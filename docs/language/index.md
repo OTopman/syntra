@@ -2,7 +2,7 @@
 
 Welcome to the comprehensive Syntra Language Reference (Edition 2026).
 
-Syntra combines modern syntax with static type safety, explicit memory domain boundaries, structured concurrency, and empirical self-optimization.
+Syntra combines modern syntax with static type checking, structured concurrency, runtime arena APIs, and empirical self-optimization. Allocation-domain tags do not provide ownership or isolation checks.
 
 ---
 
@@ -27,4 +27,4 @@ Syntra combines modern syntax with static type safety, explicit memory domain bo
    * Asynchronous tasks (`Task<T>`), worker pools (`ThreadPool`), FIFO channels (`Channel<T>`), and non-blocking multiplexing with `Channel.select()`.
 
 7. [**Memory Domains & Safety**](memory-domains.md)
-   * Linear ownership, strict memory safety, zero-leak domain isolation (MEM-001..004), and arena allocators.
+   * Runtime arena behavior and the fact that compile-time ownership and domain isolation checks are not implemented.

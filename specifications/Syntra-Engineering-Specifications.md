@@ -1,23 +1,23 @@
-# Aether Engineering Specifications
+# Syntra Engineering Specifications
 **Version:** 0.1 architecture baseline  
 **Date:** 21 November 2026  
 **Status:** Draft for engineering review
-> This specification set is internally consistent with the agreed Aether architecture. It is a normative design baseline, not evidence that the compiler/runtime has been implemented or formally verified.
+> This specification set is internally consistent with the agreed Syntra architecture. It is a normative design baseline, not evidence that the compiler/runtime has been implemented or formally verified.
 
 ---
 
-# Aether Engineering Specifications
+# Syntra Engineering Specifications
 ## Governance, terminology and shared architecture baseline
 
 **Status:** Engineering baseline  
-**Applies to:** All ten Aether specifications  
+**Applies to:** All ten Syntra specifications  
 **Normative language:** The terms MUST, MUST NOT, REQUIRED, SHALL, SHALL NOT, SHOULD, SHOULD NOT, MAY and OPTIONAL are to be interpreted as requirements keywords.
 
 ## 1. Product definition
 
-Aether is a general-purpose systems programming language and an autonomous, whole-program adaptive compilation and execution platform. Its purpose is to improve performance and resource efficiency through the discovery, evaluation and application of optimisation strategies, subject to semantic correctness, safety invariants, portability requirements and developer-defined policy.
+Syntra is a general-purpose systems programming language and an autonomous, whole-program adaptive compilation and execution platform. Its purpose is to improve performance and resource efficiency through the discovery, evaluation and application of optimisation strategies, subject to semantic correctness, safety invariants, portability requirements and developer-defined policy.
 
-Aether is not an AI code generator. Its intelligence engine operates on compiler-produced programme facts, structured strategy descriptions, cost models and experimental evidence. It does not invent or redefine language semantics.
+Syntra is not an AI code generator. Its intelligence engine operates on compiler-produced programme facts, structured strategy descriptions, cost models and experimental evidence. It does not invent or redefine language semantics.
 
 ## 2. Architectural layers
 
@@ -26,7 +26,7 @@ The implementation SHALL preserve these logical layers:
 1. **Language:** syntax, types, effects, modules, memory and concurrency semantics.
 2. **Frontend:** parsing, name resolution, type checking and semantic analysis.
 3. **Programme analysis:** typed programme graph, control/data flow, call graph, escape, lifetime and effect analysis.
-4. **AIR:** typed, ownership-aware, memory-domain-aware and concurrency-aware intermediate representation.
+4. **SIR:** typed, ownership-aware, memory-domain-aware and concurrency-aware intermediate representation.
 5. **Verification and optimisation:** deterministic verification, legal transformations and optimisation passes.
 6. **Intelligence:** opportunity detection, strategy planning, cost prediction, candidate ranking and explainability.
 7. **Experimental compilation:** isolated candidate compilation, validation, benchmarking and evidence collection.
@@ -49,7 +49,7 @@ The implementation MAY deploy these as separate libraries, processes or services
 
 ## 4. Requirement identifiers
 
-Requirements use stable identifiers: `LANG`, `MEM`, `AIR`, `AIE`, `ACE`, `RUN`, `SAFE`, `LEARN`, `BUILD` and `ENG`, followed by a unique number. Implementations, tests and design decisions SHOULD reference these identifiers.
+Requirements use stable identifiers: `LANG`, `MEM`, `SIR`, `AIE`, `ACE`, `RUN`, `SAFE`, `LEARN`, `BUILD` and `ENG`, followed by a unique number. Implementations, tests and design decisions SHOULD reference these identifiers.
 
 ## 5. Shared interfaces and records
 
@@ -59,7 +59,7 @@ The following conceptual records are shared across specifications:
 - **ProgrammeFacts:** compiler-derived facts with scope, source location, proof status and invalidation dependencies.
 - **ProfileSnapshot:** observed runtime measurements, workload identity, hardware identity, sampling method and confidence/uncertainty.
 - **Strategy:** immutable, versioned transformation proposal with preconditions, scope, effects, safety obligations, resource bounds and expected benefit.
-- **Candidate:** strategy set plus compiler, AIR, target, profile and policy identities.
+- **Candidate:** strategy set plus compiler, SIR, target, profile and policy identities.
 - **VerificationResult:** verifier identity/version, checked properties, status, diagnostics and evidence references.
 - **ExperimentResult:** candidate identity, environment, inputs, correctness result, metrics, uncertainty and reproducibility metadata.
 - **ApprovalRecord:** approving principal, policy version, strategy/candidate digest, scope and time.
@@ -77,7 +77,7 @@ Records MUST be versioned, serialisable and validated at trust boundaries. Unkno
 5. Production execution MUST have a valid baseline or fallback path.
 6. All applied non-baseline strategies MUST be traceable to immutable provenance.
 7. Compiler, model and runtime failures MUST degrade to a defined safe behaviour, not undefined behaviour.
-8. Aether MUST work without an external AI API. Intelligence unavailability MUST NOT prevent deterministic compilation.
+8. Syntra MUST work without an external AI API. Intelligence unavailability MUST NOT prevent deterministic compilation.
 
 ## 7. Cross-cutting quality requirements
 
@@ -89,25 +89,25 @@ A component conforms only when its requirements have implementation evidence, au
 
 ---
 
-# 1. Aether Master Language Specification
+# 1. Syntra Master Language Specification
 ## Language semantics, syntax, type system and modules
 
 **Status:** Normative language design baseline  
-**Scope:** Source-language contract for all conforming Aether implementations.
+**Scope:** Source-language contract for all conforming Syntra implementations.
 
 ## 1. Goals and non-goals
 
-Aether SHALL provide a general-purpose, statically typed systems language with predictable native execution, explicit effects, safe memory semantics and first-class support for multiple memory domains. It SHALL support systems programming, services, concurrent applications and performance-sensitive workloads.
+Syntra SHALL provide a general-purpose, statically typed systems language with predictable native execution, explicit effects, safe memory semantics and first-class support for multiple memory domains. It SHALL support systems programming, services, concurrent applications and performance-sensitive workloads.
 
-Aether SHALL NOT make runtime AI availability a language requirement. The language SHALL NOT promise that every programme can be statically proven safe or that one memory strategy is optimal for all workloads.
+Syntra SHALL NOT make runtime AI availability a language requirement. The language SHALL NOT promise that every programme can be statically proven safe or that one memory strategy is optimal for all workloads.
 
 ## 2. Core semantic model
 
-**LANG-001** Aether MUST define observable behaviour independently of compiler implementation, target architecture and optimisation level.
+**LANG-001** Syntra MUST define observable behaviour independently of compiler implementation, target architecture and optimisation level.
 
 **LANG-002** The specification MUST define evaluation order, integer overflow behaviour, floating-point behaviour, mutation visibility, error propagation, destruction timing where observable, and concurrency memory ordering.
 
-**LANG-003** Safe Aether code MUST have defined behaviour. Undefined behaviour MUST be restricted to explicitly marked unsafe operations and documented foreign-interface obligations. A compiler MUST NOT silently treat an ordinary failed check as permission for undefined behaviour.
+**LANG-003** Safe Syntra code MUST have defined behaviour. Undefined behaviour MUST be restricted to explicitly marked unsafe operations and documented foreign-interface obligations. A compiler MUST NOT silently treat an ordinary failed check as permission for undefined behaviour.
 
 **LANG-004** The language MUST distinguish compile-time constants, runtime values and compile-time evaluation. Compile-time execution MUST be resource-bounded and MUST NOT gain unrestricted filesystem, network or host-process access.
 
@@ -133,7 +133,7 @@ The initial release SHOULD prefer a compact grammar over extensive syntactic nov
 
 ## 4. Type system
 
-Aether SHALL use static type checking. The type system MUST specify primitive types, aggregates, tuples, enums/sum types, function types, generic types, references, pointers, arrays/slices, traits or interfaces, and foreign types.
+Syntra SHALL use static type checking. The type system MUST specify primitive types, aggregates, tuples, enums/sum types, function types, generic types, references, pointers, arrays/slices, traits or interfaces, and foreign types.
 
 **LANG-020** Type checking MUST complete before native code generation for the checked compilation unit.
 
@@ -165,7 +165,7 @@ The language MUST define effects for at least mutation, I/O, allocation, concurr
 
 ## 6. Memory and ownership integration
 
-The language MUST expose memory-domain semantics defined in the Memory and Ownership Specification. A type's storage domain, ownership permissions and lifetime obligations MUST be available to the frontend and AIR.
+The language MUST expose memory-domain semantics defined in the Memory and Ownership Specification. A type's storage domain, ownership permissions and lifetime obligations MUST be available to the frontend and SIR.
 
 **LANG-040** Safe references MUST have statically valid lifetime relationships or use a checked managed handle model.
 
@@ -225,14 +225,14 @@ Required suites: lexer/parser conformance, grammar fuzzing, type-system positive
 
 ---
 
-# 2. Aether Memory and Ownership Specification
+# 2. Syntra Memory and Ownership Specification
 ## Memory domains, ownership, garbage collection and domain transitions
 
 **Status:** Normative memory-model baseline
 
 ## 1. Objectives
 
-Aether SHALL support multiple memory-management strategies in one application without making safety dependent on the intelligence engine. Memory domains are language/runtime concepts with explicit semantics. The compiler may select or recommend a domain only when the programme's declared semantics and verification evidence permit it.
+Syntra SHALL support multiple memory-management strategies in one application without making safety dependent on the intelligence engine. Memory domains are language/runtime concepts with explicit semantics. The compiler may select or recommend a domain only when the programme's declared semantics and verification evidence permit it.
 
 ## 2. Memory domains
 
@@ -267,7 +267,7 @@ The baseline safe model SHALL support unique ownership, shared immutable borrowi
 
 **MEM-014** Destruction MUST occur exactly according to the type/domain contract. Double destruction and use after destruction MUST be prevented in safe code.
 
-The compiler MUST track provenance and aliasing through AIR. Conservative rejection is preferable to unsound acceptance.
+The compiler MUST track provenance and aliasing through SIR. Conservative rejection is preferable to unsound acceptance.
 
 ## 4. Domain transition model
 
@@ -280,7 +280,7 @@ Legal transition mechanisms are:
 - **Pin:** prevents relocation while a valid pin capability exists; pin acquisition/release MUST be balanced.
 - **Foreign transfer:** crosses an ABI boundary under a declared ownership and destruction contract.
 
-**MEM-020** Every cross-domain transition MUST be represented in semantic analysis and AIR.
+**MEM-020** Every cross-domain transition MUST be represented in semantic analysis and SIR.
 
 **MEM-021** A transition MUST specify source domain, destination domain, ownership effect, lifetime, mutability, failure mode and cleanup responsibility.
 
@@ -356,33 +356,33 @@ Test ownership transfer, borrow exclusivity, lifetime rejection, destructor orde
 
 ---
 
-# 3. Aether Intermediate Representation Specification
-## AIR structures, invariants and transformation rules
+# 3. Syntra Intermediate Representation Specification
+## SIR structures, invariants and transformation rules
 
 **Status:** Normative compiler-internal contract
 
 ## 1. Purpose
 
-Aether Intermediate Representation (AIR) is the compiler's versioned semantic representation. It preserves enough type, ownership, effect, memory-domain, concurrency and source provenance information to support whole-program analysis, verification, optimisation and native code generation.
+Syntra Intermediate Representation (SIR) is the compiler's versioned semantic representation. It preserves enough type, ownership, effect, memory-domain, concurrency and source provenance information to support whole-program analysis, verification, optimisation and native code generation.
 
-AIR is not merely a renamed SSA form. SSA is a useful value discipline within AIR, but AIR additionally models memory and concurrency contracts explicitly.
+SIR is not merely a renamed SSA form. SSA is a useful value discipline within SIR, but SIR additionally models memory and concurrency contracts explicitly.
 
 ## 2. Layered representation
 
-AIR SHALL support the following logical stages:
+SIR SHALL support the following logical stages:
 
-- **AIR-Syntax:** source-oriented nodes, spans and desugaring provenance.
-- **AIR-Typed:** resolved symbols, types, generics, control-flow graph and effects.
-- **AIR-Memory:** allocations, ownership capabilities, borrow/lifetime relations, domain identity and transitions.
-- **AIR-Concurrent:** tasks, channels, atomics, synchronisation and happens-before-relevant operations.
-- **AIR-Optimised:** verified transformations and optimisation provenance.
-- **AIR-Target:** target-specific operations, constraints and machine features.
+- **SIR-Syntax:** source-oriented nodes, spans and desugaring provenance.
+- **SIR-Typed:** resolved symbols, types, generics, control-flow graph and effects.
+- **SIR-Memory:** allocations, ownership capabilities, borrow/lifetime relations, domain identity and transitions.
+- **SIR-Concurrent:** tasks, channels, atomics, synchronisation and happens-before-relevant operations.
+- **SIR-Optimised:** verified transformations and optimisation provenance.
+- **SIR-Target:** target-specific operations, constraints and machine features.
 
-A compiler MAY use multiple physical encodings, but MUST preserve equivalent information and provide versioned serialisation where AIR is persisted or exchanged.
+A compiler MAY use multiple physical encodings, but MUST preserve equivalent information and provide versioned serialisation where SIR is persisted or exchanged.
 
 ## 3. Core structures
 
-An AIR module MUST contain:
+An SIR module MUST contain:
 - Module identity and source/build metadata.
 - Type and symbol tables.
 - Functions and function signatures.
@@ -401,25 +401,25 @@ Functions MUST have explicit entry points, control-flow edges and terminators. E
 
 ## 4. Required invariants
 
-**AIR-001 — SSA validity:** each SSA value has one definition, all uses are dominated by the definition, and phi/block-argument inputs match predecessor structure.
+**SIR-001 — SSA validity:** each SSA value has one definition, all uses are dominated by the definition, and phi/block-argument inputs match predecessor structure.
 
-**AIR-002 — CFG validity:** every block is reachable or explicitly marked as intentionally retained; terminators and successor edges are consistent.
+**SIR-002 — CFG validity:** every block is reachable or explicitly marked as intentionally retained; terminators and successor edges are consistent.
 
-**AIR-003 — Type validity:** every operation's operands and result conform to its declared type rule.
+**SIR-003 — Type validity:** every operation's operands and result conform to its declared type rule.
 
-**AIR-004 — Ownership validity:** moves, borrows, drops and transfers obey the language ownership model.
+**SIR-004 — Ownership validity:** moves, borrows, drops and transfers obey the language ownership model.
 
-**AIR-005 — Domain validity:** every memory access is valid for the object's domain and the active capability.
+**SIR-005 — Domain validity:** every memory access is valid for the object's domain and the active capability.
 
-**AIR-006 — Lifetime validity:** no safe reference or handle is used outside its validity interval.
+**SIR-006 — Lifetime validity:** no safe reference or handle is used outside its validity interval.
 
-**AIR-007 — Effect validity:** transformations preserve observable effects and required ordering.
+**SIR-007 — Effect validity:** transformations preserve observable effects and required ordering.
 
-**AIR-008 — Concurrency validity:** task lifetimes, synchronisation, atomics and shared access obey the language memory model.
+**SIR-008 — Concurrency validity:** task lifetimes, synchronisation, atomics and shared access obey the language memory model.
 
-**AIR-009 — Provenance validity:** transformed operations retain a trace to source or generated origin and the passes responsible.
+**SIR-009 — Provenance validity:** transformed operations retain a trace to source or generated origin and the passes responsible.
 
-**AIR-010 — Target validity:** target operations are supported by the selected target or have a defined lowering.
+**SIR-010 — Target validity:** target operations are supported by the selected target or have a defined lowering.
 
 The verifier MUST report the invariant identifier and relevant IR/source locations.
 
@@ -427,7 +427,7 @@ The verifier MUST report the invariant identifier and relevant IR/source locatio
 
 Every transformation pass MUST declare:
 - Unique pass ID and version.
-- Input AIR stage and supported schema versions.
+- Input SIR stage and supported schema versions.
 - Preconditions.
 - Expected postconditions.
 - Invariants it may affect.
@@ -436,21 +436,21 @@ Every transformation pass MUST declare:
 - Resource limits.
 - Diagnostics and rollback behaviour.
 
-**AIR-020** A pass MUST NOT mutate shared AIR concurrently unless the representation and mutation protocol explicitly support it.
+**SIR-020** A pass MUST NOT mutate shared SIR concurrently unless the representation and mutation protocol explicitly support it.
 
-**AIR-021** The verifier MUST run after every pass in verification/debug builds and at defined trust boundaries in production builds.
+**SIR-021** The verifier MUST run after every pass in verification/debug builds and at defined trust boundaries in production builds.
 
-**AIR-022** A pass MUST invalidate or update analyses whose assumptions it changes.
+**SIR-022** A pass MUST invalidate or update analyses whose assumptions it changes.
 
-**AIR-023** A failed pass MUST leave the last valid AIR intact or return an explicit unusable result. Partial mutation MUST NOT be mistaken for success.
+**SIR-023** A failed pass MUST leave the last valid SIR intact or return an explicit unusable result. Partial mutation MUST NOT be mistaken for success.
 
-**AIR-024** Pass ordering MUST be explicit and versioned in build provenance.
+**SIR-024** Pass ordering MUST be explicit and versioned in build provenance.
 
-**AIR-025** A pass generated or proposed by an AI system MUST be treated as untrusted and cannot bypass the same verifier and test pipeline as a conventional pass.
+**SIR-025** A pass generated or proposed by an AI system MUST be treated as untrusted and cannot bypass the same verifier and test pipeline as a conventional pass.
 
 ## 6. Programme analysis metadata
 
-AIR MUST support conservative call graph, data-flow, alias, escape, lifetime, effect, allocation, control-flow and concurrency summaries. Each fact MUST include scope, origin, confidence/proof category and invalidation dependencies.
+SIR MUST support conservative call graph, data-flow, alias, escape, lifetime, effect, allocation, control-flow and concurrency summaries. Each fact MUST include scope, origin, confidence/proof category and invalidation dependencies.
 
 Facts SHALL distinguish:
 - **Proven:** derived by a sound static rule under stated assumptions.
@@ -462,28 +462,28 @@ The compiler MUST NOT treat Observed or Predicted facts as Proven.
 
 ## 7. Serialisation and compatibility
 
-AIR serialisation MUST include schema version, producer identity, target assumptions and integrity digest. Readers MUST reject incompatible mandatory schema versions. Optional metadata MAY be ignored only where doing so cannot affect correctness. Persisted AIR MUST be treated as untrusted input and fully verified before use.
+SIR serialisation MUST include schema version, producer identity, target assumptions and integrity digest. Readers MUST reject incompatible mandatory schema versions. Optional metadata MAY be ignored only where doing so cannot affect correctness. Persisted SIR MUST be treated as untrusted input and fully verified before use.
 
 ## 8. Failure handling and security
 
-Malformed AIR, invalid references, oversized modules, recursive type graphs and hostile metadata MUST fail safely under resource limits. Deserialisation MUST validate lengths, indices, enum values and checksums before allocation or interpretation. A failed verification MUST block code generation for the affected candidate.
+Malformed SIR, invalid references, oversized modules, recursive type graphs and hostile metadata MUST fail safely under resource limits. Deserialisation MUST validate lengths, indices, enum values and checksums before allocation or interpretation. A failed verification MUST block code generation for the affected candidate.
 
 ## 9. Testing and acceptance
 
-Required tests include verifier unit tests for every invariant, malformed AIR fuzzing, pass precondition/postcondition tests, differential pass testing, translation validation where applicable, determinism tests, analysis invalidation tests and round-trip serialisation tests.
+Required tests include verifier unit tests for every invariant, malformed SIR fuzzing, pass precondition/postcondition tests, differential pass testing, translation validation where applicable, determinism tests, analysis invalidation tests and round-trip serialisation tests.
 
-**Acceptance gate:** AIR cannot be used as a trusted code-generation input until all mandatory invariants are machine-checked and every production pass has a declared contract, regression suite and provenance record.
+**Acceptance gate:** SIR cannot be used as a trusted code-generation input until all mandatory invariants are machine-checked and every production pass has a declared contract, regression suite and provenance record.
 
 ---
 
-# 4. Aether Intelligence Engine Specification
+# 4. Syntra Intelligence Engine Specification
 ## Agents, planning, strategy contracts and developer policy
 
 **Status:** Normative autonomy and decision-governance contract
 
 ## 1. Purpose and limits
 
-The Aether Intelligence Engine (AIE) discovers optimisation opportunities, generates structured strategy candidates, estimates costs, coordinates experiments and explains recommendations. It is not a semantic authority, code generator with unrestricted privileges, or safety verifier.
+The Syntra Intelligence Engine (AIE) discovers optimisation opportunities, generates structured strategy candidates, estimates costs, coordinates experiments and explains recommendations. It is not a semantic authority, code generator with unrestricted privileges, or safety verifier.
 
 The six initial agents are logical components: Programme, Memory, Execution, Hardware, Performance and Research. They need not be separate processes or LLMs.
 
@@ -577,20 +577,20 @@ Test agent isolation, strategy schema validation, precondition failures, policy 
 
 ---
 
-# 5. Aether Experimental Compilation Specification
+# 5. Syntra Experimental Compilation Specification
 ## Search, candidate evaluation and benchmarking
 
 **Status:** Normative candidate experimentation contract
 
 ## 1. Purpose
 
-The Aether Experimental Compilation Engine (ACE) creates isolated alternative compilation plans and evaluates them against a baseline. It is the evidence-producing mechanism for adaptive optimisation. It MUST NOT experiment directly on production state or silently replace production binaries.
+The Syntra Experimental Compilation Engine (ACE) creates isolated alternative compilation plans and evaluates them against a baseline. It is the evidence-producing mechanism for adaptive optimisation. It MUST NOT experiment directly on production state or silently replace production binaries.
 
 ## 2. Candidate model
 
 A Candidate MUST identify:
 - ProgrammeIdentity and source/dependency digests.
-- AIR schema and digest.
+- SIR schema and digest.
 - Compiler/backend versions.
 - Target architecture and enabled features.
 - Strategy IDs and versions.
@@ -620,7 +620,7 @@ Search SHOULD combine deterministic pruning, analytical cost models, profile-gui
 1. Opportunity identification.
 2. Strategy composition.
 3. Preconditions and compatibility validation.
-4. AIR transformation and verification.
+4. SIR transformation and verification.
 5. Isolated native compilation.
 6. Correctness tests and workload validation.
 7. Benchmark execution.
@@ -679,14 +679,14 @@ Test sandbox boundaries, resource limits, cancellation, deterministic candidate 
 
 ---
 
-# 6. Aether Runtime and Concurrency Specification
+# 6. Syntra Runtime and Concurrency Specification
 ## Scheduler, runtime adaptation and deoptimisation
 
 **Status:** Normative runtime contract
 
 ## 1. Objectives
 
-The Aether Adaptive Runtime (AAR) executes native code, manages runtime resources and may activate previously validated specialisations. Runtime adaptation is optional and policy-controlled. Baseline native execution MUST remain available.
+The Syntra Adaptive Runtime (SAR) executes native code, manages runtime resources and may activate previously validated specialisations. Runtime adaptation is optional and policy-controlled. Baseline native execution MUST remain available.
 
 ## 2. Runtime components
 
@@ -763,7 +763,7 @@ If state reconstruction cannot be proven correct, the specialisation MUST NOT be
 
 ## 7. Code cache
 
-The code cache MUST be bounded, keyed by complete specialisation identity and protected against stale or incompatible entries. Cache entries MUST include target, compiler, AIR, strategy, guard and policy identities. Eviction MUST not invalidate code currently in use.
+The code cache MUST be bounded, keyed by complete specialisation identity and protected against stale or incompatible entries. Cache entries MUST include target, compiler, SIR, strategy, guard and policy identities. Eviction MUST not invalidate code currently in use.
 
 ## 8. Resource and failure policy
 
@@ -783,21 +783,21 @@ Test scheduler fairness and starvation, cancellation, back-pressure, race detect
 
 ---
 
-# 7. Aether Safety and Verification Specification
+# 7. Syntra Safety and Verification Specification
 ## Correctness, static verification and validation
 
 **Status:** Normative trust and correctness contract
 
 ## 1. Objective
 
-This specification defines how Aether establishes that source programs and compiler transformations satisfy language rules. It does not claim that arbitrary program equivalence is decidable or that testing alone proves correctness.
+This specification defines how Syntra establishes that source programs and compiler transformations satisfy language rules. It does not claim that arbitrary program equivalence is decidable or that testing alone proves correctness.
 
 ## 2. Verification layers
 
 1. Lexical, syntactic and type/semantic validation.
 2. Ownership, lifetime and memory-domain verification.
 3. Effect and concurrency verification.
-4. AIR structural/invariant verification.
+4. SIR structural/invariant verification.
 5. Transformation validation.
 6. Backend/code-generation validation.
 7. Runtime guard and deoptimisation validation.
@@ -838,7 +838,7 @@ Concurrency verification SHOULD combine static checks, runtime instrumentation, 
 
 ## 6. Verification interfaces
 
-A VerificationRequest MUST include candidate/AIR digest, verifier version, target assumptions, required properties, policy level and resource limits.
+A VerificationRequest MUST include candidate/SIR digest, verifier version, target assumptions, required properties, policy level and resource limits.
 
 A VerificationResult MUST include pass/fail/unknown, properties checked, assumptions, diagnostics, proof/check artefacts, verifier version, resource use and digest. Results MUST be bound to the exact candidate digest.
 
@@ -853,7 +853,7 @@ Backend validation MUST include ABI tests, instruction legality, register/stack 
 Required test families:
 - Language conformance and negative tests.
 - Property-based and metamorphic tests.
-- Parser, AIR and binary-format fuzzing.
+- Parser, SIR and binary-format fuzzing.
 - Differential compilation and execution.
 - Memory and concurrency stress tests.
 - Fault injection and OOM tests.
@@ -869,20 +869,20 @@ Verification timeout or resource exhaustion MUST return Unknown, not Pass. Crash
 
 ## 10. Acceptance
 
-A transformation is eligible for production only when its required properties are checked, all relevant tests pass, its limitations are documented and provenance is complete. Safe-language release requires memory and concurrency semantics to be enforced, not merely described. Aether MUST publish a clear statement of what is proven, checked, observed and unsupported.
+A transformation is eligible for production only when its required properties are checked, all relevant tests pass, its limitations are documented and provenance is complete. Safe-language release requires memory and concurrency semantics to be enforced, not merely described. Syntra MUST publish a clear statement of what is proven, checked, observed and unsupported.
 
 ---
 
-# 8. Aether Learning System Specification
+# 8. Syntra Learning System Specification
 ## Training data, models, inference and model governance
 
 **Status:** Normative ML governance contract
 
 ## 1. Purpose
 
-The Aether Learning System (ALS) learns cost and strategy-selection relationships from compiler features, hardware characteristics and measured outcomes. ML improves prioritisation and search efficiency; it does not establish semantic correctness or safety.
+The Syntra Learning System (ALS) learns cost and strategy-selection relationships from compiler features, hardware characteristics and measured outcomes. ML improves prioritisation and search efficiency; it does not establish semantic correctness or safety.
 
-Aether MUST remain usable offline and without third-party AI APIs. Python MAY be used for offline research/training; production compiler and runtime operation MUST NOT require Python.
+Syntra MUST remain usable offline and without third-party AI APIs. Python MAY be used for offline research/training; production compiler and runtime operation MUST NOT require Python.
 
 ## 2. Model families
 
@@ -967,14 +967,14 @@ Test feature schema compatibility, deterministic inference where supported, out-
 
 ---
 
-# 9. Aether Reproducible Build Specification
+# 9. Syntra Reproducible Build Specification
 ## Build identities, provenance and deterministic output
 
 **Status:** Normative build integrity contract
 
 ## 1. Objective
 
-Aether builds MUST be identifiable, traceable and reproducible to the extent supported by the target toolchain and environment. Adaptive intelligence MUST NOT silently mutate a build's strategy after its identity has been established.
+Syntra builds MUST be identifiable, traceable and reproducible to the extent supported by the target toolchain and environment. Adaptive intelligence MUST NOT silently mutate a build's strategy after its identity has been established.
 
 ## 2. Build identity
 
@@ -983,7 +983,7 @@ BuildIdentity MUST cover all inputs that can affect generated output or strategy
 - Module graph and exact dependency lock.
 - Language edition/specification version.
 - Compiler, optimiser, backend and linker versions.
-- AIR schema/version and relevant AIR digest.
+- SIR schema/version and relevant SIR digest.
 - Target architecture, ABI and enabled CPU features.
 - Build flags and environment-derived configuration.
 - Strategy IDs/versions and optimisation pass order.
@@ -1050,7 +1050,7 @@ Run clean-room rebuilds, cross-directory builds, parallel/sequential builds, cac
 
 ---
 
-# 10. Aether Engineering and Implementation Plan
+# 10. Syntra Engineering and Implementation Plan
 ## Repository boundaries, implementation sequence and acceptance gates
 
 **Status:** Normative programme execution plan  
@@ -1058,7 +1058,7 @@ Run clean-room rebuilds, cross-directory builds, parallel/sequential builds, cac
 
 ## 1. Engineering principles
 
-Aether is a greenfield compiler/runtime project. The team MUST resist building the intelligence and learning layers before it has a correct language, IR, verifier and native backend. A high-performance compiler cannot be established by architecture diagrams, AI agents or benchmark claims. It requires a working semantic core, a trusted compiler pipeline and repeatable evidence.
+Syntra is a greenfield compiler/runtime project. The team MUST resist building the intelligence and learning layers before it has a correct language, IR, verifier and native backend. A high-performance compiler cannot be established by architecture diagrams, AI agents or benchmark claims. It requires a working semantic core, a trusted compiler pipeline and repeatable evidence.
 
 The implementation MUST prioritise correctness, observability, reproducibility and narrow vertical slices over breadth.
 
@@ -1069,7 +1069,7 @@ Recommended top-level areas:
 - `language/`: specification, grammar, semantics, type system, conformance tests.
 - `compiler/frontend/`: lexer, parser, name resolution, type checking, diagnostics.
 - `compiler/analysis/`: ownership, effects, control/data flow, programme graph.
-- `compiler/air/`: IR structures, verifier, serialisation and pass manager.
+- `compiler/sir/`: IR structures, verifier, serialisation and pass manager.
 - `compiler/optimisation/`: deterministic optimisation passes and analysis invalidation.
 - `compiler/backend/`: x86-64 and ARM64 lowering, register allocation, object emission.
 - `intelligence/`: coordinator, agents, planner, policies, cost models and reports.
@@ -1087,8 +1087,8 @@ Recommended top-level areas:
 
 1. Language specifications do not depend on compiler implementation.
 2. Frontend may depend on language definitions, but not on AIE or ML.
-3. AIR verifier is deterministic and independent of model inference.
-4. Optimisation passes depend on AIR contracts and verifier interfaces.
+3. SIR verifier is deterministic and independent of model inference.
+4. Optimisation passes depend on SIR contracts and verifier interfaces.
 5. AIE consumes analysis/strategy interfaces; it cannot modify semantic authority.
 6. ACE consumes candidates and verification interfaces; it cannot write production artefacts directly.
 7. Runtime may consume approved strategy manifests and profiles, not training pipelines.
@@ -1100,7 +1100,7 @@ CI MUST enforce dependency boundaries and reject circular dependencies.
 
 ## 4. Technology guidance
 
-Compiler and runtime implementation SHOULD use a systems language suitable for low-level control, such as C++ or Rust, selected by an explicit engineering decision. Aether's frontend, AIR and core optimiser should be proprietary implementations. Existing assemblers, linkers, object-file libraries, profilers, sanitiser ecosystems and platform interfaces MAY be reused where licences and portability permit.
+Compiler and runtime implementation SHOULD use a systems language suitable for low-level control, such as C++ or Rust, selected by an explicit engineering decision. Syntra's frontend, SIR and core optimiser should be proprietary implementations. Existing assemblers, linkers, object-file libraries, profilers, sanitiser ecosystems and platform interfaces MAY be reused where licences and portability permit.
 
 Python MAY support offline model training and analysis but MUST NOT be a production runtime dependency. Initial targets SHOULD be x86-64 and ARM64. Debug information SHOULD begin with DWARF where applicable.
 
@@ -1111,10 +1111,10 @@ Deliver language specification, grammar, type-system design, memory/concurrency 
 
 **Gate:** normative semantics and conformance tests agreed; unresolved memory/ownership questions block implementation freeze.
 
-### Phase 2 — Frontend and AIR foundation (months 4–6)
-Implement lexer/parser, diagnostics, name resolution, type checker, typed AIR, CFG, SSA discipline and verifier.
+### Phase 2 — Frontend and SIR foundation (months 4–6)
+Implement lexer/parser, diagnostics, name resolution, type checker, typed SIR, CFG, SSA discipline and verifier.
 
-**Gate:** positive/negative language tests pass; malformed AIR is rejected; no native code generation from unverified AIR.
+**Gate:** positive/negative language tests pass; malformed SIR is rejected; no native code generation from unverified SIR.
 
 ### Phase 3 — Native compiler baseline (months 7–10)
 Implement x86-64 backend, ABI, object generation, linking integration, basic optimisation and C interoperability. ARM64 follows when architecture allows.
@@ -1164,10 +1164,10 @@ CI SHOULD include formatting, static analysis, unit/integration tests, fuzz smok
 
 ## 7. Release criteria
 
-Aether MUST NOT declare a stable systems-language release until:
+Syntra MUST NOT declare a stable systems-language release until:
 - Language semantics and ABI are versioned.
 - Compiler emits correct native code for the supported subset.
-- AIR invariants are enforced.
+- SIR invariants are enforced.
 - Safe ownership and memory-domain transitions are implemented.
 - GC root/reclamation behaviour is validated.
 - Concurrency semantics and scheduler behaviour are defined.
@@ -1181,7 +1181,7 @@ Aether MUST NOT declare a stable systems-language release until:
 
 ## 8. Performance evaluation
 
-Benchmark against optimised C, C++, Rust, Go and Zig using equivalent algorithms, inputs, compiler settings and hardware. Report runtime, tail latency, memory, CPU, compile time and binary size as relevant. Separate baseline compiler performance from gains attributable to AIE/ACE/AAR. Publish workload limitations and confidence intervals. Do not claim general superiority without broad, independently repeatable evidence.
+Benchmark against optimised C, C++, Rust, Go and Zig using equivalent algorithms, inputs, compiler settings and hardware. Report runtime, tail latency, memory, CPU, compile time and binary size as relevant. Separate baseline compiler performance from gains attributable to AIE/ACE/SAR. Publish workload limitations and confidence intervals. Do not claim general superiority without broad, independently repeatable evidence.
 
 ## 9. Principal risks and mitigations
 

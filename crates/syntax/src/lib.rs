@@ -135,6 +135,13 @@ mod tests {
     }
 
     #[test]
+    fn interpolation_rejects_trailing_tokens() {
+        let src = r#"func main(): string { return $"bad {1 2}"; }"#;
+        let errors = parse(src).expect_err("interpolation must consume its complete expression");
+        assert!(errors[0].message.contains("after interpolation expression"));
+    }
+
+    #[test]
     fn test_parse_generics_and_lambdas() {
         let src = r#"
         class Box<T> {
@@ -248,6 +255,45 @@ mod tests {
         } else {
             panic!("Expected ClassDecl for User");
         }
+    }
+
+    #[test]
+    fn test_class_member_visibility_defaults() {
+        let source = r#"
+        class Example {
+            int hiddenField;
+            public int exposedField;
+            func exposedMethod(): int { return 1; }
+            private func hiddenMethod(): int { return 2; }
+        }
+        "#;
+        let program = parse(source).expect("class visibility defaults should parse");
+        let Item::Class(class) = &program.items[0] else {
+            panic!("expected class declaration");
+        };
+
+        let ClassMember::Field(hidden_field) = &class.members[0] else {
+            panic!("expected field declaration");
+        };
+        assert!(!hidden_field.is_public, "class fields default to private");
+
+        let ClassMember::Field(exposed_field) = &class.members[1] else {
+            panic!("expected field declaration");
+        };
+        assert!(exposed_field.is_public, "public modifier exposes the field");
+
+        let ClassMember::Method(exposed_method) = &class.members[2] else {
+            panic!("expected method declaration");
+        };
+        assert!(exposed_method.is_public, "class methods default to public");
+
+        let ClassMember::Method(hidden_method) = &class.members[3] else {
+            panic!("expected method declaration");
+        };
+        assert!(
+            !hidden_method.is_public,
+            "private modifier hides the method"
+        );
     }
 
     #[test]

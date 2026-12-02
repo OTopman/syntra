@@ -1,6 +1,5 @@
 // Syntra Standard Library: Syntax & Compiler Subsystem (Specification 01 & 02)
-// Provides a zero-GC self-hosting Lexer, AST, and recursive-descent Parser
-// utilizing Syntra Memory Domains (Scoped Arenas) for high-performance compilation.
+// Experimental Syntra source for lexer, AST, and recursive-descent parser components.
 
 /// Source code location span tracking byte offsets, 1-based line, and 1-based column coordinates.
 ///
@@ -230,6 +229,9 @@ class Lexer {
     /// Current 1-based source column.
     public int col;
 
+    /// Lexical error diagnostics accumulated during scanning.
+    public string[] errors;
+
     /// Constructs a lexer over the given source code string.
     ///
     /// @param src Source code string.
@@ -240,6 +242,12 @@ class Lexer {
         this.len = src.length();
         this.line = 1;
         this.col = 1;
+        this.errors = [];
+    }
+
+    /// Checks whether any lexical errors were recorded.
+    func hasErrors(): bool {
+        return this.errors.length() > 0;
     }
 
     /// Checks if the scanner cursor has reached or passed the end of the source.
@@ -312,6 +320,8 @@ class Lexer {
                         this.advance();
                     }
                 } else if (next == 42) { // Multi-line comment: /* ... */
+                    int commentLine = this.line;
+                    int commentCol = this.col;
                     this.advance();
                     this.advance();
                     bool inComment = true;
@@ -323,6 +333,11 @@ class Lexer {
                         } else {
                             this.advance();
                         }
+                    }
+                    if (inComment) {
+                        string errMsg = "LEXER ERROR at " + commentLine + ":" + commentCol + ": Unterminated block comment";
+                        this.errors.push(errMsg);
+                        println(errMsg);
                     }
                 } else {
                     scanning = false;
@@ -377,19 +392,21 @@ class Lexer {
                 inStr = false;
             } else if (c == 92) { // escape '\'
                 this.advance();
-                int esc = this.advance();
-                if (esc == 110) { // '\n'
-                    content = content + "\n";
-                } else if (esc == 116) { // '\t'
-                    content = content + "\t";
-                } else if (esc == 114) { // '\r'
-                    content = content + "\r";
-                } else if (esc == 34) { // '\"'
-                    content = content + "\"";
-                } else if (esc == 92) { // '\\'
-                    content = content + "\\";
-                } else {
-                    content = content + this.src.charAt(this.pos - 1);
+                if (this.isEof() == false) {
+                    int esc = this.advance();
+                    if (esc == 110) { // '\n'
+                        content = content + "\n";
+                    } else if (esc == 116) { // '\t'
+                        content = content + "\t";
+                    } else if (esc == 114) { // '\r'
+                        content = content + "\r";
+                    } else if (esc == 34) { // '\"'
+                        content = content + "\"";
+                    } else if (esc == 92) { // '\\'
+                        content = content + "\\";
+                    } else {
+                        content = content + this.src.charAt(this.pos - 1);
+                    }
                 }
             } else {
                 content = content + this.src.charAt(this.pos);
@@ -398,6 +415,12 @@ class Lexer {
         }
 
         Span span = new Span(startPos, this.pos, startLine, startCol);
+        if (inStr) {
+            string errMsg = "LEXER ERROR at " + startLine + ":" + startCol + ": Unterminated string literal";
+            this.errors.push(errMsg);
+            println(errMsg);
+            return new Token("Error", content, span);
+        }
         return new Token("StringLit", content, span);
     }
 
@@ -557,6 +580,9 @@ class Lexer {
             return new Token("PipePipe", "||", span);
         }
 
+        string unkMsg = "LEXER ERROR at " + startLine + ":" + startCol + ": Unexpected character '" + this.src.charAt(startPos) + "'";
+        this.errors.push(unkMsg);
+        println(unkMsg);
         return new Token("Unknown", this.src.charAt(startPos), span);
     }
 
@@ -603,6 +629,9 @@ class Parser {
     /// Scoped memory arena allocating AST node lifetimes.
     public Arena arena;
 
+    /// Syntax error diagnostics accumulated during parsing.
+    public string[] errors;
+
     /// Constructs a parser instance over the token array.
     ///
     /// @param tokens Input token sequence.
@@ -613,6 +642,18 @@ class Parser {
         this.pos = 0;
         this.count = tokens.length();
         this.arena = arena;
+        this.errors = [];
+    }
+
+    /// Checks whether any syntax errors were recorded.
+    func hasErrors(): bool {
+        return this.errors.length() > 0;
+    }
+
+    /// Records and prints a parser diagnostic error.
+    func addError(string msg) {
+        this.errors.push(msg);
+        println(msg);
     }
 
     /// Allocates an AST node directly in the attached memory arena.
@@ -699,7 +740,7 @@ class Parser {
         if (this.check(kind)) {
             return this.advance();
         }
-        println("PARSER ERROR at " + this.peek().span.toString() + ": " + errMsg + " (got '" + this.peekKind() + "')");
+        this.addError("PARSER ERROR at " + this.peek().span.toString() + ": " + errMsg + " (got '" + this.peekKind() + "')");
         return this.peek();
     }
 
@@ -973,7 +1014,7 @@ class Parser {
             return arrNode;
         }
 
-        println("UNEXPECTED TOKEN in parsePrimary: " + tok.toString());
+        this.addError("UNEXPECTED TOKEN in parsePrimary: " + tok.toString());
         this.advance();
         return this.allocNode("ErrorNode", tok.text, 0, tok.span);
     }
@@ -1194,7 +1235,7 @@ class Parser {
 
         if (this.check("RParen") == false) {
             bool moreParams = true;
-            while (moreParams) {
+            while (moreParams && this.isEof() == false) {
                 Token pTypeTok = this.advance();
                 string pType = pTypeTok.text;
                 if (this.matchToken("LBracket")) {
@@ -1257,7 +1298,7 @@ class Parser {
                 AstNode ctorParams = this.allocNode("Params", "", 0, ctorTok.span);
                 if (this.check("RParen") == false) {
                     bool moreParams = true;
-                    while (moreParams) {
+                    while (moreParams && this.isEof() == false) {
                         Token cpTypeTok = this.advance();
                         string cpType = cpTypeTok.text;
                         if (this.matchToken("LBracket")) {
@@ -1310,6 +1351,10 @@ class Parser {
                 // Top-level statements
                 prog.addChild(this.parseStatement());
             }
+        }
+
+        if (this.hasErrors()) {
+            return this.allocNode("ErrorNode", this.errors[0], this.errors.length(), progSpan);
         }
 
         return prog;

@@ -1,18 +1,18 @@
-# 7. Aether Safety and Verification Specification
+# 7. Syntra Safety and Verification Specification
 ## Correctness, static verification and validation
 
 **Status:** Normative trust and correctness contract
 
 ## 1. Objective
 
-This specification defines how Aether establishes that source programs and compiler transformations satisfy language rules. It does not claim that arbitrary program equivalence is decidable or that testing alone proves correctness.
+This specification defines how Syntra establishes that source programs and compiler transformations satisfy language rules. It does not claim that arbitrary program equivalence is decidable or that testing alone proves correctness.
 
 ## 2. Verification layers
 
 1. Lexical, syntactic and type/semantic validation.
 2. Ownership, lifetime and memory-domain verification.
 3. Effect and concurrency verification.
-4. AIR structural/invariant verification.
+4. SIR structural/invariant verification.
 5. Transformation validation.
 6. Backend/code-generation validation.
 7. Runtime guard and deoptimisation validation.
@@ -53,7 +53,7 @@ Concurrency verification SHOULD combine static checks, runtime instrumentation, 
 
 ## 6. Verification interfaces
 
-A VerificationRequest MUST include candidate/AIR digest, verifier version, target assumptions, required properties, policy level and resource limits.
+A VerificationRequest MUST include candidate/SIR digest, verifier version, target assumptions, required properties, policy level and resource limits.
 
 A VerificationResult MUST include pass/fail/unknown, properties checked, assumptions, diagnostics, proof/check artefacts, verifier version, resource use and digest. Results MUST be bound to the exact candidate digest.
 
@@ -68,7 +68,7 @@ Backend validation MUST include ABI tests, instruction legality, register/stack 
 Required test families:
 - Language conformance and negative tests.
 - Property-based and metamorphic tests.
-- Parser, AIR and binary-format fuzzing.
+- Parser, SIR and binary-format fuzzing.
 - Differential compilation and execution.
 - Memory and concurrency stress tests.
 - Fault injection and OOM tests.
@@ -84,4 +84,4 @@ Verification timeout or resource exhaustion MUST return Unknown, not Pass. Crash
 
 ## 10. Acceptance
 
-A transformation is eligible for production only when its required properties are checked, all relevant tests pass, its limitations are documented and provenance is complete. Safe-language release requires memory and concurrency semantics to be enforced, not merely described. Aether MUST publish a clear statement of what is proven, checked, observed and unsupported.
+A transformation is eligible for production only when its required properties are checked, all relevant tests pass, its limitations are documented and provenance is complete. Safe-language release requires memory and concurrency semantics to be enforced, not merely described. Syntra MUST publish a clear statement of what is proven, checked, observed and unsupported.

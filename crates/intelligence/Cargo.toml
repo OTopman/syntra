@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-syntra_air = { path = "../air" }
+sha2 = "0.11.1"
+syntra_sir = { path = "../sir" }
 syntra_opt = { path = "../opt" }
 syntra_diagnostics = { path = "../diagnostics" }
 syntra_runtime = { path = "../runtime" }

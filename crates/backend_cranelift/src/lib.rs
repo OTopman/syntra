@@ -1,6 +1,6 @@
 //! # Syntra Cranelift Native Backend
 //!
-//! Compiles SSA AIR intermediate representation modules directly into machine code objects
+//! Compiles SSA SIR intermediate representation modules directly into machine code objects
 //! and links standalone native binaries using Cranelift code generator.
 //! Supports x86-64 and aarch64 (Apple Silicon / Linux ARM64).
 
@@ -34,7 +34,7 @@ func main(): int {
 }
 "#;
         let prog = syntra_syntax::parse(code).expect("Parse failed");
-        let module = syntra_air::lower_and_verify(&prog).expect("AIR failed");
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
 
         let dir = temp_test_dir("arithmetic");
         let obj_path = dir.join("test.o");
@@ -56,6 +56,169 @@ func main(): int {
     }
 
     #[test]
+    fn backend_rejects_unsupported_sir_block_arguments_before_codegen() {
+        use syntra_frontend::Type;
+        use syntra_sir::ir::{
+            BasicBlock, BlockId, Instruction, Op, SirFunction, SirModule, SirParam, Terminator,
+            ValueId,
+        };
+
+        let cases = vec![
+            (
+                "block parameters",
+                SirFunction {
+                    name: "block_parameter_case".to_string(),
+                    params: Vec::new(),
+                    return_type: Type::Void,
+                    blocks: vec![BasicBlock {
+                        id: BlockId(0),
+                        params: vec![(ValueId(0), Type::Int)],
+                        instructions: Vec::new(),
+                        terminator: Terminator::Return(None, Default::default()),
+                    }],
+                    entry_block: BlockId(0),
+                },
+            ),
+            (
+                "branch arguments",
+                SirFunction {
+                    name: "branch_argument_case".to_string(),
+                    params: vec![SirParam {
+                        id: ValueId(0),
+                        name: "value".to_string(),
+                        ty: Type::Int,
+                    }],
+                    return_type: Type::Int,
+                    blocks: vec![
+                        BasicBlock {
+                            id: BlockId(0),
+                            params: Vec::new(),
+                            instructions: Vec::new(),
+                            terminator: Terminator::Branch(
+                                BlockId(1),
+                                vec![ValueId(0)],
+                                Default::default(),
+                            ),
+                        },
+                        BasicBlock {
+                            id: BlockId(1),
+                            params: vec![(ValueId(1), Type::Int)],
+                            instructions: Vec::new(),
+                            terminator: Terminator::Return(Some(ValueId(1)), Default::default()),
+                        },
+                    ],
+                    entry_block: BlockId(0),
+                },
+            ),
+            (
+                "conditional branch arguments",
+                SirFunction {
+                    name: "conditional_argument_case".to_string(),
+                    params: vec![
+                        SirParam {
+                            id: ValueId(0),
+                            name: "condition".to_string(),
+                            ty: Type::Bool,
+                        },
+                        SirParam {
+                            id: ValueId(1),
+                            name: "value".to_string(),
+                            ty: Type::Int,
+                        },
+                    ],
+                    return_type: Type::Void,
+                    blocks: vec![
+                        BasicBlock {
+                            id: BlockId(0),
+                            params: Vec::new(),
+                            instructions: Vec::new(),
+                            terminator: Terminator::CondBranch {
+                                cond: ValueId(0),
+                                then_block: BlockId(1),
+                                then_args: vec![ValueId(1)],
+                                else_block: BlockId(2),
+                                else_args: Vec::new(),
+                                span: Default::default(),
+                            },
+                        },
+                        BasicBlock {
+                            id: BlockId(1),
+                            params: vec![(ValueId(2), Type::Int)],
+                            instructions: Vec::new(),
+                            terminator: Terminator::Return(None, Default::default()),
+                        },
+                        BasicBlock {
+                            id: BlockId(2),
+                            params: Vec::new(),
+                            instructions: Vec::new(),
+                            terminator: Terminator::Return(None, Default::default()),
+                        },
+                    ],
+                    entry_block: BlockId(0),
+                },
+            ),
+            (
+                "guard deoptimization arguments",
+                SirFunction {
+                    name: "guard_argument_case".to_string(),
+                    params: vec![
+                        SirParam {
+                            id: ValueId(0),
+                            name: "condition".to_string(),
+                            ty: Type::Bool,
+                        },
+                        SirParam {
+                            id: ValueId(1),
+                            name: "value".to_string(),
+                            ty: Type::Int,
+                        },
+                    ],
+                    return_type: Type::Void,
+                    blocks: vec![
+                        BasicBlock {
+                            id: BlockId(0),
+                            params: Vec::new(),
+                            instructions: vec![Instruction {
+                                result: ValueId(2),
+                                ty: Type::Void,
+                                op: Op::Guard {
+                                    cond: ValueId(0),
+                                    deopt_target: BlockId(1),
+                                    deopt_args: vec![ValueId(1)],
+                                    reason: "test".to_string(),
+                                },
+                                span: Default::default(),
+                            }],
+                            terminator: Terminator::Return(None, Default::default()),
+                        },
+                        BasicBlock {
+                            id: BlockId(1),
+                            params: vec![(ValueId(2), Type::Int)],
+                            instructions: Vec::new(),
+                            terminator: Terminator::Return(None, Default::default()),
+                        },
+                    ],
+                    entry_block: BlockId(0),
+                },
+            ),
+        ];
+
+        let dir = temp_test_dir("reject_sir_arguments");
+        for (index, (expected_message, function)) in cases.into_iter().enumerate() {
+            let module = SirModule {
+                name: "invalid_backend_input".to_string(),
+                functions: vec![function],
+                class_sizes: std::collections::HashMap::new(),
+            };
+            let object_path = dir.join(format!("{}_{}.o", std::process::id(), index));
+            let error = compile_module_to_object(&module, &object_path)
+                .expect_err("backend must reject block/edge arguments instead of dropping them");
+            assert!(error.to_string().contains(expected_message));
+            assert!(!object_path.exists());
+        }
+    }
+
+    #[test]
     fn test_native_compile_void_main() {
         let code = r#"
 func main() {
@@ -64,7 +227,7 @@ func main() {
 }
 "#;
         let prog = syntra_syntax::parse(code).expect("Parse failed");
-        let module = syntra_air::lower_and_verify(&prog).expect("AIR failed");
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
 
         let dir = temp_test_dir("void_main");
         let obj_path = dir.join("void_test.o");
@@ -83,20 +246,587 @@ func main() {
     }
 
     #[test]
-    fn test_native_compile_float_arithmetic() {
+    fn test_native_string_index_and_out_of_range_char_code_are_bounded() {
         let code = r#"
 func main(): int {
-    float a = 12.5;
-    float b = 2.5;
-    float c = a / b;
-    if (c == 5.0) {
+    string text = "λA";
+    string first = text[0];
+    int outside = text.charCodeAt(99);
+    int invalid_index_caught = 0;
+    try {
+        string invalid = text[-1];
+    } catch (err) {
+        invalid_index_caught = 1;
+    }
+    string iterated = "";
+    for (scalar in text) {
+        iterated = iterated + scalar;
+    }
+    if (first == "λ" && outside == -1 && invalid_index_caught == 1 && iterated == text) {
         return 42;
     }
     return 1;
 }
 "#;
         let prog = syntra_syntax::parse(code).expect("Parse failed");
-        let module = syntra_air::lower_and_verify(&prog).expect("AIR failed");
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
+
+        let dir = temp_test_dir("bounded_string_indexing");
+        let obj_path = dir.join("bounded_string_indexing.o");
+        let bin_path = dir.join("bounded_string_indexing");
+
+        compile_module_to_object(&module, &obj_path).expect("Object compilation failed");
+        link_executable(&obj_path, &bin_path).expect("Link failed");
+
+        let output = Command::new(&bin_path)
+            .output()
+            .expect("Failed to execute native binary");
+        assert_eq!(output.status.code(), Some(42));
+
+        let _ = fs::remove_file(obj_path);
+        let _ = fs::remove_file(bin_path);
+    }
+
+    #[test]
+    fn test_native_string_slice_uses_unicode_scalar_boundaries() {
+        let code = r#"
+func main(): int {
+    string text = "λ世界";
+    string middle = text.slice(1, 3);
+    string clamped = text.substring(-1, 2);
+    string past_end = text.slice(2, 99);
+    if (middle == "世界" && clamped == "λ世" && past_end == "界") {
+        return 42;
+    }
+    return 1;
+}
+"#;
+        let program = syntra_syntax::parse(code).expect("program should parse");
+        let module = syntra_sir::lower_and_verify(&program).expect("SIR should verify");
+
+        let dir = temp_test_dir("unicode_string_slice");
+        let obj_path = dir.join("unicode_string_slice.o");
+        let bin_path = dir.join("unicode_string_slice");
+        compile_module_to_object(&module, &obj_path).expect("object compilation should succeed");
+        link_executable(&obj_path, &bin_path).expect("native link should succeed");
+
+        let output = Command::new(&bin_path)
+            .output()
+            .expect("native binary should run");
+        assert_eq!(output.status.code(), Some(42));
+
+        let _ = fs::remove_file(obj_path);
+        let _ = fs::remove_file(bin_path);
+    }
+
+    #[test]
+    fn test_native_array_join_accepts_only_string_elements() {
+        let code = r#"
+func main(): int {
+    string[] words = ["security", "and", "speed"];
+    string joined = words.join(" ");
+    if (joined == "security and speed") {
+        return 42;
+    }
+    return 1;
+}
+"#;
+        let prog = syntra_syntax::parse(code).expect("Parse failed");
+        syntra_frontend::check(&prog).expect("string arrays should be joinable");
+
+        let interpreted = syntra_runtime::run(&prog).expect("Interpreter execution failed");
+        assert!(matches!(interpreted, syntra_runtime::Value::Int(42)));
+
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
+        let dir = temp_test_dir("array_join");
+        let obj_path = dir.join("array_join.o");
+        let bin_path = dir.join("array_join");
+
+        compile_module_to_object(&module, &obj_path).expect("Object compilation failed");
+        link_executable(&obj_path, &bin_path).expect("Link failed");
+        let output = Command::new(&bin_path)
+            .output()
+            .expect("Failed to execute native binary");
+        assert_eq!(output.status.code(), Some(42));
+
+        let invalid_code = r#"
+func main(): int {
+    int[] numbers = [1, 2, 3];
+    string joined = numbers.join(",");
+    return joined.length;
+}
+"#;
+        let invalid_prog = syntra_syntax::parse(invalid_code).expect("Parse failed");
+        let errors = syntra_frontend::check(&invalid_prog)
+            .expect_err("non-string array elements must be rejected before native lowering");
+        assert!(errors.iter().any(|error| error
+            .message
+            .contains("Array.join requires string elements")));
+
+        let _ = fs::remove_file(obj_path);
+        let _ = fs::remove_file(bin_path);
+    }
+
+    #[test]
+    fn native_array_get_and_push_match_interpreter_for_typed_elements() {
+        let code = r#"
+func main(): int {
+    int[] numbers = [4, 7];
+    int new_length = numbers.push(9);
+    int selected = numbers.get(1);
+
+    bool[] flags = [false];
+    flags.push(true);
+    bool flag = flags.get(1);
+
+    float[] ratios = [1.25, 2.5];
+    ratios.push(3.75);
+    float ratio = ratios.get(2);
+
+    string[] words = ["safe", "fast"];
+    words.push("checked");
+    string selected_word = words.get(2);
+    string joined = words.join(" ");
+    int caught_bounds_error = 0;
+    try {
+        numbers.get(99);
+    } catch (error) {
+        caught_bounds_error = 1;
+    }
+
+    if (new_length == 3 && selected == 7 && flag && ratio == 3.75 &&
+        selected_word == "checked" && joined == "safe fast checked" &&
+        numbers.length() == 3 && flags.length() == 2 && flags.isEmpty() == false &&
+        caught_bounds_error == 1) {
+        return 42;
+    }
+    return 1;
+}
+"#;
+        let program = syntra_syntax::parse(code).expect("Parse failed");
+        syntra_frontend::check(&program).expect("typed array methods should type-check");
+        assert_eq!(
+            syntra_runtime::run(&program).expect("Interpreter execution failed"),
+            syntra_runtime::Value::Int(42)
+        );
+
+        let module = syntra_sir::lower_and_verify(&program).expect("SIR failed");
+        let dir = temp_test_dir("array_get_push_parity");
+        let object_path = dir.join("array_get_push.o");
+        let binary_path = dir.join("array_get_push");
+        compile_module_to_object(&module, &object_path).expect("Object compilation failed");
+        link_executable(&object_path, &binary_path).expect("Link failed");
+        let output = Command::new(&binary_path)
+            .output()
+            .expect("Failed to execute native binary");
+        assert_eq!(output.status.code(), Some(42));
+
+        let _ = fs::remove_file(object_path);
+        let _ = fs::remove_file(binary_path);
+    }
+
+    #[test]
+    fn test_native_map_string_keys_match_interpreter() {
+        let code = r#"
+func main(): int {
+    Map<string, string> values = new Map<string, string>();
+    values.set("key", "value");
+    string value = values.get("key");
+    bool present = values.has("key");
+    bool removed = values.remove("key");
+    if (present == false) { return 10; }
+    if (removed == false) { return 12; }
+    if (values.has("key") != false) { return 13; }
+    if (value != "value") { return 11; }
+    return 42;
+}
+"#;
+        let prog = syntra_syntax::parse(code).expect("Parse failed");
+        syntra_frontend::check(&prog).expect("string map keys should be accepted");
+
+        let interpreted = syntra_runtime::run(&prog).expect("Interpreter execution failed");
+        assert!(matches!(interpreted, syntra_runtime::Value::Int(42)));
+
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
+        let dir = temp_test_dir("native_map_string_keys");
+        let obj_path = dir.join("native_map_string_keys.o");
+        let bin_path = dir.join("native_map_string_keys");
+
+        compile_module_to_object(&module, &obj_path).expect("Object compilation failed");
+        link_executable(&obj_path, &bin_path).expect("Link failed");
+        let output = Command::new(&bin_path)
+            .output()
+            .expect("Failed to execute native binary");
+        assert_eq!(output.status.code(), Some(42));
+
+        let _ = fs::remove_file(obj_path);
+        let _ = fs::remove_file(bin_path);
+    }
+
+    #[test]
+    fn test_missing_file_read_is_catchable_in_interpreter_and_native() {
+        let dir = temp_test_dir("file_read_error");
+        let missing_path = dir.join("missing.txt");
+        let code = format!(
+            r#"
+func main(): int {{
+    string content = "";
+    try {{
+        content = File.readText("{}");
+    }} catch (err) {{
+        content = "caught";
+    }}
+    if (content == "caught") {{ return 42; }}
+    return 41;
+}}
+"#,
+            missing_path.display()
+        );
+        let prog = syntra_syntax::parse(&code).expect("Parse failed");
+        syntra_frontend::check(&prog).expect("File.readText source should type check");
+
+        let interpreted = syntra_runtime::run(&prog).expect("Interpreter execution failed");
+        assert!(matches!(interpreted, syntra_runtime::Value::Int(42)));
+
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
+        let obj_path = dir.join("file_read_error.o");
+        let bin_path = dir.join("file_read_error");
+        compile_module_to_object(&module, &obj_path).expect("Object compilation failed");
+        link_executable(&obj_path, &bin_path).expect("Link failed");
+        let output = Command::new(&bin_path)
+            .output()
+            .expect("Failed to execute native binary");
+        assert_eq!(output.status.code(), Some(42));
+
+        let _ = fs::remove_file(obj_path);
+        let _ = fs::remove_file(bin_path);
+    }
+
+    #[test]
+    fn test_integer_edge_cases_wrap_without_panicking() {
+        let code = r#"
+func main(): int {
+    int maximum = 9223372036854775807;
+    int minimum = -maximum - 1;
+    int quotient = minimum / -1;
+    int remainder = minimum % -1;
+    int absolute = Math.abs(minimum);
+    int power = Math.pow(2, 63);
+    int add_overflow = maximum + 1;
+    int subtract_overflow = minimum - 1;
+    int multiply_overflow = maximum * 2;
+    int divide_zero_caught = 0;
+    try {
+        divide_zero_caught = 1 / 0;
+    } catch (err) {
+        divide_zero_caught = 1;
+    }
+    int remainder_zero_caught = 0;
+    try {
+        remainder_zero_caught = 1 % 0;
+    } catch (err) {
+        remainder_zero_caught = 1;
+    }
+    if (quotient == minimum && remainder == 0 && absolute == minimum &&
+        power == minimum && add_overflow == minimum &&
+        subtract_overflow == maximum && multiply_overflow == -2 &&
+        divide_zero_caught == 1 && remainder_zero_caught == 1) {
+        return 42;
+    }
+    return 1;
+}
+"#;
+        let prog = syntra_syntax::parse(code).expect("Parse failed");
+        syntra_frontend::check(&prog).expect("Integer edge-case source should type check");
+
+        let interpreted = syntra_runtime::run(&prog).expect("Interpreter must not panic");
+        assert!(matches!(interpreted, syntra_runtime::Value::Int(42)));
+
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
+        let dir = temp_test_dir("integer_edge_cases");
+        let obj_path = dir.join("integer_edge_cases.o");
+        let bin_path = dir.join("integer_edge_cases");
+        compile_module_to_object(&module, &obj_path).expect("Object compilation failed");
+        link_executable(&obj_path, &bin_path).expect("Link failed");
+        let output = Command::new(&bin_path)
+            .output()
+            .expect("Failed to execute native binary");
+        assert_eq!(output.status.code(), Some(42));
+
+        let _ = fs::remove_file(obj_path);
+        let _ = fs::remove_file(bin_path);
+    }
+
+    #[test]
+    fn test_native_json_roundtrip_and_malformed_input_error() {
+        let valid_code = r#"
+func main(): int {
+    Map<string, string> parsed = Json.parse("{\"name\":\"Syntra\"}");
+    string serialized = Json.stringify(parsed);
+    string parsed_indexed = parsed["name"];
+    Map<string, string> strings = new Map<string, string>();
+    strings.set("name", "Syntra");
+    Map<string, float> ratios = new Map<string, float>();
+    ratios.set("ratio", 1.5);
+    float ratio = ratios.get("ratio");
+    float ratio_indexed = ratios["ratio"];
+    Array<float> ratio_values = ratios.values();
+    float ratio_from_values = ratio_values[0];
+    Map<string, bool> flags = new Map<string, bool>();
+    flags.set("enabled", true);
+    bool enabled_from_map = flags.get("enabled");
+    Array<bool> flag_values = flags.values();
+    bool enabled = flag_values[0];
+    if (serialized == "{\"name\":\"Syntra\"}" && parsed_indexed == "Syntra" &&
+        Json.stringify(strings) == "{\"name\":\"Syntra\"}" &&
+        Json.stringify(ratios) == "{\"ratio\":1.5}" &&
+        ratio == 1.5 &&
+        ratio_indexed == 1.5 &&
+        ratio_from_values == 1.5 &&
+        Json.stringify(flags) == "{\"enabled\":true}" && enabled_from_map) {
+        if (enabled) {
+            return 42;
+        }
+    }
+    return 1;
+}
+"#;
+        let valid_program = syntra_syntax::parse(valid_code).expect("JSON source parse failed");
+        let valid_module =
+            syntra_sir::lower_and_verify(&valid_program).expect("JSON SIR verification failed");
+        let dir = temp_test_dir("native_json_roundtrip");
+        let valid_obj = dir.join("json_valid.o");
+        let valid_bin = dir.join("json_valid");
+        compile_module_to_object(&valid_module, &valid_obj)
+            .expect("JSON object compilation failed");
+        link_executable(&valid_obj, &valid_bin).expect("JSON binary link failed");
+        let valid_output = Command::new(&valid_bin)
+            .output()
+            .expect("valid JSON binary failed to run");
+        assert_eq!(valid_output.status.code(), Some(42));
+
+        let invalid_code = r#"
+func main(): int {
+    Map<string, string> parsed = Json.parse("{\"name\":1,}");
+    return 42;
+}
+"#;
+        let invalid_program =
+            syntra_syntax::parse(invalid_code).expect("invalid JSON source parse failed");
+        let invalid_module = syntra_sir::lower_and_verify(&invalid_program)
+            .expect("invalid JSON SIR verification failed");
+        let invalid_obj = dir.join("json_invalid.o");
+        let invalid_bin = dir.join("json_invalid");
+        compile_module_to_object(&invalid_module, &invalid_obj)
+            .expect("invalid JSON object compilation failed");
+        link_executable(&invalid_obj, &invalid_bin).expect("invalid JSON binary link failed");
+        let invalid_output = Command::new(&invalid_bin)
+            .output()
+            .expect("invalid JSON binary failed to run");
+        assert_eq!(invalid_output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&invalid_output.stdout).contains("Json.parse"));
+
+        let nested_items_ok_code = r#"
+func main(): int {
+    int[] items = [7];
+    Map<string, any> values = new Map<string, any>();
+    values.set("items", items);
+    int[] fetched = values.get("items");
+    if (fetched[0] != 7) {
+        return 2;
+    }
+    string serialized = Json.stringify(values);
+    if (serialized != "{\"items\":[7]}") {
+        return 3;
+    }
+    return 42;
+}
+"#;
+        let nested_items_program = syntra_syntax::parse(nested_items_ok_code)
+            .expect("nested items JSON source parse failed");
+        let nested_items_module = syntra_sir::lower_and_verify(&nested_items_program)
+            .expect("nested items JSON SIR verification failed");
+        let nested_items_obj = dir.join("json_nested_items.o");
+        let nested_items_bin = dir.join("json_nested_items");
+        compile_module_to_object(&nested_items_module, &nested_items_obj)
+            .expect("nested items JSON object compilation failed");
+        link_executable(&nested_items_obj, &nested_items_bin)
+            .expect("nested items JSON binary link failed");
+        let nested_items_output = Command::new(&nested_items_bin)
+            .output()
+            .expect("nested items JSON binary failed to run");
+        assert_eq!(nested_items_output.status.code(), Some(42));
+        let _ = fs::remove_file(nested_items_obj);
+        let _ = fs::remove_file(nested_items_bin);
+
+        let unsupported_value_code = r#"
+func main(): int {
+    Map<string, any> cyclic = new Map<string, any>();
+    cyclic.set("self", cyclic);
+    string serialized = Json.stringify(cyclic);
+    return 42;
+}
+"#;
+        let unsupported_value_program = syntra_syntax::parse(unsupported_value_code)
+            .expect("unsupported JSON source parse failed");
+        let unsupported_value_module = syntra_sir::lower_and_verify(&unsupported_value_program)
+            .expect("unsupported JSON SIR verification failed");
+        let unsupported_value_obj = dir.join("json_unsupported.o");
+        let unsupported_value_bin = dir.join("json_unsupported");
+        compile_module_to_object(&unsupported_value_module, &unsupported_value_obj)
+            .expect("unsupported JSON object compilation failed");
+        link_executable(&unsupported_value_obj, &unsupported_value_bin)
+            .expect("unsupported JSON binary link failed");
+        let unsupported_value_output = Command::new(&unsupported_value_bin)
+            .output()
+            .expect("unsupported JSON binary failed to run");
+        assert_eq!(unsupported_value_output.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&unsupported_value_output.stdout).contains("Json.stringify")
+        );
+
+        let _ = fs::remove_file(valid_obj);
+        let _ = fs::remove_file(valid_bin);
+        let _ = fs::remove_file(invalid_obj);
+        let _ = fs::remove_file(invalid_bin);
+        let _ = fs::remove_file(unsupported_value_obj);
+        let _ = fs::remove_file(unsupported_value_bin);
+    }
+
+    #[test]
+    fn test_native_loop_conditions_with_error_checks_keep_cfg_targets() {
+        let code = r#"
+func main(): int {
+    int count = 0;
+    while (System.monotonicMs() >= 0 && count < 2) {
+        count = count + 1;
+    }
+    for (int index = 0; System.monotonicMs() >= 0 && index < 2; index = index + 1) {
+        count = count + 1;
+    }
+    if (count == 4) {
+        return 42;
+    }
+    return 1;
+}
+"#;
+        let program = syntra_syntax::parse(code).expect("loop condition source parse failed");
+        let module =
+            syntra_sir::lower_and_verify(&program).expect("loop condition SIR verification failed");
+        let dir = temp_test_dir("native_checked_loop_conditions");
+        let object_path = dir.join("loop_conditions.o");
+        let binary_path = dir.join("loop_conditions");
+        compile_module_to_object(&module, &object_path)
+            .expect("loop condition object compilation failed");
+        link_executable(&object_path, &binary_path).expect("loop condition binary link failed");
+        let output = Command::new(&binary_path)
+            .output()
+            .expect("loop condition binary failed to run");
+        assert_eq!(output.status.code(), Some(42));
+        let _ = fs::remove_file(object_path);
+        let _ = fs::remove_file(binary_path);
+    }
+
+    #[test]
+    fn test_native_array_field_push_preserves_array_header() {
+        let code = r#"
+class Box {
+    int[] values;
+    new() {
+        this.values = [];
+    }
+    func append(int value): void {
+        this.values.push(value);
+    }
+    func first(): int {
+        return this.values[0];
+    }
+}
+
+func main(): int {
+    Box box = new Box();
+    box.append(42);
+    if (box.first() == 42) {
+        return 42;
+    }
+    return 1;
+}
+"#;
+        let program = syntra_syntax::parse(code).expect("array field source parse failed");
+        let module =
+            syntra_sir::lower_and_verify(&program).expect("array field SIR verification failed");
+        let dir = temp_test_dir("native_array_field_push");
+        let object_path = dir.join("array_field.o");
+        let binary_path = dir.join("array_field");
+        compile_module_to_object(&module, &object_path)
+            .expect("array field object compilation failed");
+        link_executable(&object_path, &binary_path).expect("array field binary link failed");
+        let output = Command::new(&binary_path)
+            .output()
+            .expect("array field binary failed to run");
+        if output.status.code() != Some(42) {
+            eprintln!("STDOUT: {}", String::from_utf8_lossy(&output.stdout));
+            eprintln!("STDERR: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        assert_eq!(output.status.code(), Some(42));
+        let _ = fs::remove_file(object_path);
+        let _ = fs::remove_file(binary_path);
+    }
+
+    #[test]
+    fn test_native_case_conversion_results_do_not_alias() {
+        let code = r#"
+func main(): int {
+    string firstLower = "Upgrade".toLower();
+    string secondLower = "Connection".toLower();
+    string firstUpper = "websocket".toUpper();
+    string secondUpper = "header".toUpper();
+    if (firstLower == "upgrade" && secondLower == "connection" &&
+        firstUpper == "WEBSOCKET" && secondUpper == "HEADER" &&
+        firstLower == "upgrade" && firstUpper == "WEBSOCKET") {
+        return 42;
+    }
+    return 1;
+}
+"#;
+        let program = syntra_syntax::parse(code).expect("case conversion source parse failed");
+        let module = syntra_sir::lower_and_verify(&program)
+            .expect("case conversion SIR verification failed");
+        let dir = temp_test_dir("native_case_conversion_ownership");
+        let object_path = dir.join("case_conversion.o");
+        let binary_path = dir.join("case_conversion");
+        compile_module_to_object(&module, &object_path)
+            .expect("case conversion object compilation failed");
+        link_executable(&object_path, &binary_path).expect("case conversion binary link failed");
+        let output = Command::new(&binary_path)
+            .output()
+            .expect("case conversion binary failed to run");
+        assert_eq!(output.status.code(), Some(42));
+        let _ = fs::remove_file(object_path);
+        let _ = fs::remove_file(binary_path);
+    }
+
+    #[test]
+    fn test_native_compile_float_arithmetic() {
+        let code = r#"
+func ratio(): float {
+    return (12.5 + 2.5 * 2.0) / 2.0;
+}
+
+func main(): int {
+    float result = ratio();
+    if (result > 8.7 && result < 8.8) {
+        return 42;
+    }
+    return 1;
+}
+"#;
+        let prog = syntra_syntax::parse(code).expect("Parse failed");
+        assert_eq!(
+            syntra_runtime::run(&prog).expect("Interpreter failed"),
+            syntra_runtime::Value::Int(42)
+        );
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
 
         let dir = temp_test_dir("float_math");
         let obj_path = dir.join("float_test.o");
@@ -129,7 +859,7 @@ func main(): int {
 }
 "#;
         let prog = syntra_syntax::parse(code).expect("Parse failed");
-        let module = syntra_air::lower_and_verify(&prog).expect("AIR failed");
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
 
         let dir = temp_test_dir("recursion");
         let obj_path = dir.join("fib_test.o");
@@ -156,7 +886,7 @@ func main(): int {
 }
 "#;
         let prog = syntra_syntax::parse(code).expect("Parse failed");
-        let module = syntra_air::lower_and_verify(&prog).expect("AIR failed");
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
 
         let dir = temp_test_dir("cross_isa");
         let obj_x86 = dir.join("test_x86.o");
@@ -200,7 +930,7 @@ fn main(): int {
 }
 "#;
         let prog = syntra_syntax::parse(code).expect("Parse failed");
-        let module = syntra_air::lower_and_verify(&prog).expect("AIR failed");
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
 
         let dir = temp_test_dir("channel_select");
         let obj_path = dir.join("chan_sel.o");
@@ -237,7 +967,7 @@ fn main(): int {
 }
 "#;
         let prog = syntra_syntax::parse(code).expect("Parse failed");
-        let module = syntra_air::lower_and_verify(&prog).expect("AIR failed");
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
 
         let dir = temp_test_dir("gc_loop");
         let obj_path = dir.join("gc_loop.o");
@@ -315,6 +1045,11 @@ int main(void) {
             .arg("-O0")
             .arg("-o")
             .arg(&bin)
+            .args(if cfg!(target_os = "windows") {
+                vec!["-lbcrypt"]
+            } else {
+                Vec::new()
+            })
             .status()
             .expect("Failed to compile C GC test");
         assert!(status.success());
@@ -330,6 +1065,658 @@ int main(void) {
 
         let _ = fs::remove_file(src_c);
         let _ = fs::remove_file(bin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_native_memory_safety_edges_under_sanitizers() {
+        let test_c_code = r#"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+void* syntra_alloc_array(int64_t length);
+void syntra_array_set(void* array, int64_t index, int64_t value);
+int64_t syntra_array_push(void* array, int64_t val);
+void syntra_array_set_len(void* array, int64_t length);
+void syntra_test_force_array_realloc_fail(int enable);
+int64_t syntra_has_error(void);
+void syntra_clear_error(void);
+int64_t syntra_str_len(const char* value);
+int64_t syntra_str_char_code_at(const char* value, int64_t index);
+char* syntra_str_slice(const char* value, int64_t start, int64_t end);
+char* syntra_str_char_at(const char* value, int64_t index);
+char* syntra_str_to_lower(const char* value);
+char* syntra_str_to_upper(const char* value);
+char* syntra_concat_str(const char* a, const char* b);
+char* syntra_str_replace(const char* value, const char* target, const char* replacement);
+char* syntra_string_from_char_code(int64_t codepoint);
+char* syntra_get_error(void);
+char* syntra_json_stringify(void* map);
+void* syntra_json_parse(const char* json);
+void syntra_free(void* value);
+void* syntra_map_new(void);
+void syntra_map_set_typed(void* map, const char* key, int64_t value, int value_type);
+void syntra_map_set_reference(void* map, const char* key, void* value);
+void syntra_map_set_float(void* map, const char* key, double value);
+double syntra_map_get_float(void* map, const char* key);
+void syntra_map_set_bool(void* map, const char* key, int64_t value);
+char* syntra_map_get_string(void* map, const char* key);
+void syntra_map_set_string(void* map, const char* key, const char* value);
+void* syntra_map_keys(void* map);
+void* syntra_map_values(void* map);
+char* syntra_json_stringify(void* map);
+char* syntra_json_stringify_int(int64_t v);
+char* syntra_json_stringify_float(double v);
+char* syntra_json_stringify_bool(int64_t v);
+char* syntra_json_stringify_str(const char* s);
+char* syntra_json_stringify_array(void* array_ptr, int64_t elem_kind);
+int64_t syntra_map_remove(void* map, const char* key);
+int64_t syntra_map_get(void* map, const char* key);
+int64_t syntra_map_len(void* map);
+void syntra_map_clear(void* map);
+int syntra_try_free_pooled_map(void* map);
+char* syntra_tcp_read_ws_frame(void* stream);
+void* syntra_crypto_secure_random(int64_t count);
+char* syntra_crypto_sha256(const char* input);
+int64_t syntra_array_len(void* array);
+
+typedef struct {
+    int64_t length;
+    int64_t capacity;
+    int64_t* elements;
+} test_array_t;
+
+typedef struct {
+    int fd;
+} test_tcp_stream_t;
+
+static void assert_native_ws_length_rejected(uint64_t payload_length) {
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    uint8_t frame[14] = {0x81, 0xFF};
+    for (int i = 0; i < 8; i++) {
+        frame[2 + i] = (uint8_t)(payload_length >> (56 - 8 * i));
+    }
+    frame[10] = 0xA1;
+    frame[11] = 0xB2;
+    frame[12] = 0xC3;
+    frame[13] = 0xD4;
+    assert(send(sockets[1], frame, sizeof(frame), 0) == (ssize_t)sizeof(frame));
+
+    test_tcp_stream_t stream = {.fd = sockets[0]};
+    char* result = syntra_tcp_read_ws_frame(&stream);
+    assert(result != NULL && result[0] == '\0');
+    syntra_free(result);
+
+    uint8_t unread_mask[4];
+    assert(recv(sockets[0], unread_mask, sizeof(unread_mask), MSG_DONTWAIT) ==
+           (ssize_t)sizeof(unread_mask));
+    assert(unread_mask[0] == 0xA1 && unread_mask[1] == 0xB2 &&
+           unread_mask[2] == 0xC3 && unread_mask[3] == 0xD4);
+    close(sockets[0]);
+    close(sockets[1]);
+}
+
+static void assert_native_ws_max_length_is_bounded(void) {
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    const uint64_t max_payload = UINT64_C(16) * 1024 * 1024;
+    uint8_t frame[14] = {0x81, 0xFF};
+    for (int i = 0; i < 8; i++) {
+        frame[2 + i] = (uint8_t)(max_payload >> (56 - 8 * i));
+    }
+    memset(frame + 10, 0x5A, 4);
+    assert(send(sockets[1], frame, sizeof(frame), 0) == (ssize_t)sizeof(frame));
+    assert(shutdown(sockets[1], SHUT_WR) == 0);
+
+    test_tcp_stream_t stream = {.fd = sockets[0]};
+    char* result = syntra_tcp_read_ws_frame(&stream);
+    assert(result != NULL && result[0] == '\0');
+    syntra_free(result);
+    close(sockets[0]);
+    close(sockets[1]);
+}
+
+int main(void) {
+    assert(strcmp(
+        syntra_crypto_sha256(""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ) == 0);
+    assert(strcmp(
+        syntra_crypto_sha256("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    ) == 0);
+    assert(strcmp(
+        syntra_crypto_sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    ) == 0);
+
+    assert_native_ws_length_rejected((UINT64_C(16) * 1024 * 1024) + 1);
+    assert_native_ws_length_rejected(UINT64_C(1) << 63);
+    assert_native_ws_length_rejected(UINT64_MAX);
+    assert_native_ws_max_length_is_bounded();
+
+    test_array_t* random_bytes = (test_array_t*)syntra_crypto_secure_random(32);
+    assert(random_bytes != NULL && syntra_has_error() == 0);
+    assert(syntra_array_len(random_bytes) == 32);
+    for (int64_t i = 0; i < random_bytes->length; i++) {
+        assert(random_bytes->elements[i] >= 0 && random_bytes->elements[i] <= 255);
+    }
+    syntra_free(random_bytes);
+    assert(syntra_crypto_secure_random(INT64_MAX) == NULL);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+
+    char raw_string[] = "stack-backed";
+    assert(syntra_str_len(raw_string) == 12);
+    assert(syntra_str_char_code_at(raw_string, 0) == 's');
+    assert(syntra_str_char_code_at(raw_string, 11) == 'd');
+    assert(syntra_str_char_code_at(raw_string, 12) == -1);
+    assert(syntra_str_char_code_at(raw_string, INT64_MAX) == -1);
+    assert(syntra_str_char_code_at(raw_string, -1) == -1);
+    char* raw_concat = syntra_concat_str(raw_string, "!");
+    assert(strcmp(raw_concat, "stack-backed!") == 0);
+    syntra_free(raw_concat);
+    syntra_free(raw_string);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+
+    char* first_lower = syntra_str_to_lower("Upgrade");
+    char* second_lower = syntra_str_to_lower("Connection");
+    char* first_upper = syntra_str_to_upper("websocket");
+    char* second_upper = syntra_str_to_upper("header");
+    assert(strcmp(first_lower, "upgrade") == 0);
+    assert(strcmp(second_lower, "connection") == 0);
+    assert(strcmp(first_upper, "WEBSOCKET") == 0);
+    assert(strcmp(second_upper, "HEADER") == 0);
+    assert(strcmp(first_lower, "upgrade") == 0);
+    assert(strcmp(first_upper, "WEBSOCKET") == 0);
+    syntra_free(first_lower);
+    syntra_free(second_lower);
+    syntra_free(first_upper);
+    syntra_free(second_upper);
+    assert(syntra_has_error() == 0);
+
+    char* replaced = syntra_str_replace("a-b", "-", "!");
+    assert(strcmp(replaced, "a!b") == 0);
+    syntra_free(replaced);
+    assert(syntra_has_error() == 0);
+    char* from_code = syntra_string_from_char_code(0x1F642);
+    assert(syntra_str_len(from_code) == 1);
+    syntra_free(from_code);
+    assert(syntra_has_error() == 0);
+
+    void* json_map = syntra_map_new();
+    char json_key[] = "quote\"key";
+    const char json_source_value[] = "line\n\001";
+    char* json_value = (char*)malloc(sizeof(json_source_value));
+    assert(json_value != NULL);
+    memcpy(json_value, json_source_value, sizeof(json_source_value));
+    syntra_map_set_typed(json_map, json_key, (int64_t)json_value, 1);
+    char* json_text = syntra_json_stringify(json_map);
+    assert(strcmp(json_text, "{\"quote\\\"key\":\"line\\n\\u0001\"}") == 0);
+    syntra_free(json_text);
+    assert(syntra_has_error() == 0);
+    syntra_map_clear(json_map);
+    assert(syntra_try_free_pooled_map(json_map) == 1);
+
+    void* map_string_lifetime = syntra_map_new();
+    char* stored_map_value = strdup("value survives removal");
+    assert(map_string_lifetime != NULL && stored_map_value != NULL);
+    syntra_map_set_typed(map_string_lifetime, "key", (int64_t)stored_map_value, 1);
+    char* fetched_map_value = syntra_map_get_string(map_string_lifetime, "key");
+    assert(fetched_map_value != NULL && fetched_map_value != stored_map_value);
+    assert(strcmp(fetched_map_value, "value survives removal") == 0);
+    assert(syntra_map_remove(map_string_lifetime, "key") == 1);
+    assert(strcmp(fetched_map_value, "value survives removal") == 0);
+    syntra_free(fetched_map_value);
+    assert(syntra_try_free_pooled_map(map_string_lifetime) == 1);
+
+    void* owned_value_map = syntra_map_new();
+    char* owned_map_value = syntra_concat_str(NULL, "owned map value");
+    syntra_map_set_typed(owned_value_map, "value", (int64_t)owned_map_value, 1);
+    syntra_map_clear(owned_value_map);
+    syntra_free(owned_map_value);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    assert(syntra_try_free_pooled_map(owned_value_map) == 1);
+
+    void* parsed = syntra_json_parse("{\"name\":\"S\\u0079ntra\",\"enabled\":true,\"nothing\":null}");
+    assert(parsed != NULL && syntra_has_error() == 0);
+    char* parsed_name = (char*)syntra_map_get(parsed, "name");
+    assert(parsed_name != NULL && strcmp(parsed_name, "Syntra") == 0);
+    char* parsed_text = syntra_json_stringify(parsed);
+    assert(parsed_text != NULL);
+    assert(strstr(parsed_text, "\"enabled\":true") != NULL);
+    assert(strstr(parsed_text, "\"nothing\":null") != NULL);
+    assert(strstr(parsed_text, "\"name\":\"Syntra\"") != NULL);
+    syntra_free(parsed_text);
+    syntra_map_clear(parsed);
+    assert(syntra_try_free_pooled_map(parsed) == 1);
+
+    void* typed_map = syntra_map_new();
+    syntra_map_set_float(typed_map, "fraction", 1.5);
+    assert(syntra_map_get_float(typed_map, "fraction") == 1.5);
+    syntra_map_set_bool(typed_map, "enabled", 1);
+    char* typed_text = syntra_json_stringify(typed_map);
+    assert(typed_text != NULL);
+    assert(strstr(typed_text, "\"fraction\":1.5") != NULL);
+    assert(strstr(typed_text, "\"enabled\":true") != NULL);
+    syntra_free(typed_text);
+    syntra_map_clear(typed_map);
+    assert(syntra_try_free_pooled_map(typed_map) == 1);
+
+    void* unsupported_array = syntra_alloc_array(1);
+    syntra_array_set(unsupported_array, 0, 7);
+    void* unsupported_json_map = syntra_map_new();
+    syntra_map_set_reference(unsupported_json_map, "items", unsupported_array);
+    assert((void*)syntra_map_get(unsupported_json_map, "items") == unsupported_array);
+    assert(syntra_json_stringify(unsupported_json_map) == NULL);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    syntra_map_clear(unsupported_json_map);
+    assert(syntra_try_free_pooled_map(unsupported_json_map) == 1);
+    syntra_free(unsupported_array);
+    assert(syntra_has_error() == 0);
+
+    void* parsed_float = syntra_json_parse("{\"x\":1.5,\"y\":-2e3}");
+    assert(parsed_float != NULL && syntra_has_error() == 0);
+    assert(syntra_map_get_float(parsed_float, "x") == 1.5);
+    assert(syntra_map_get_float(parsed_float, "y") == -2000.0);
+    syntra_map_clear(parsed_float);
+    assert(syntra_try_free_pooled_map(parsed_float) == 1);
+
+    assert(syntra_json_parse("{\"bad\":1,}") == NULL);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    assert(syntra_json_parse("{\"x\":1} trailing") == NULL);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    assert(syntra_json_parse("{\"x\":1,\"x\":2}") == NULL);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    assert(syntra_json_parse("{\"x\":\"bad\\q\"}") == NULL);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    assert(syntra_json_parse("{\"x\":01}") == NULL);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    void* supported_float = syntra_json_parse("{\"x\":1.5}");
+    assert(supported_float != NULL && syntra_has_error() == 0);
+    syntra_map_clear(supported_float);
+    assert(syntra_try_free_pooled_map(supported_float) == 1);
+    assert(syntra_json_parse("{\"x\":1e999}") == NULL);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    assert(syntra_json_parse("{\"x\":[1,]}") == NULL);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    void* parsed_with_arr = syntra_json_parse(
+        "{\"tags\":[\"a\",\"b\"],\"nums\":[1,2],\"nested\":[{\"x\":1.5},null,false]}"
+    );
+    assert(parsed_with_arr != NULL && syntra_has_error() == 0);
+    void* parsed_nums = (void*)syntra_map_get(parsed_with_arr, "nums");
+    assert(parsed_nums != NULL && syntra_array_len(parsed_nums) == 2);
+    char* sorted_arr_json = syntra_json_stringify(parsed_with_arr);
+    assert(sorted_arr_json != NULL);
+    assert(strcmp(
+        sorted_arr_json,
+        "{\"nested\":[{\"x\":1.5},null,false],\"nums\":[1,2],\"tags\":[\"a\",\"b\"]}"
+    ) == 0);
+    syntra_free(sorted_arr_json);
+    syntra_map_clear(parsed_with_arr);
+    assert(syntra_try_free_pooled_map(parsed_with_arr) == 1);
+
+    char* j_i = syntra_json_stringify_int(-9);
+    assert(strcmp(j_i, "-9") == 0);
+    syntra_free(j_i);
+    char* j_f = syntra_json_stringify_float(0.00001);
+    assert(strcmp(j_f, "0.00001") == 0);
+    syntra_free(j_f);
+    assert(syntra_json_stringify_float(__builtin_nan("")) == NULL && syntra_has_error() == 1);
+    syntra_clear_error();
+    char* j_b = syntra_json_stringify_bool(1);
+    assert(strcmp(j_b, "true") == 0);
+    syntra_free(j_b);
+    char* j_s = syntra_json_stringify_str("a\"b\n");
+    assert(strcmp(j_s, "\"a\\\"b\\n\"") == 0);
+    syntra_free(j_s);
+    void* typed_int_arr = syntra_alloc_array(2);
+    syntra_array_set(typed_int_arr, 0, 10);
+    syntra_array_set(typed_int_arr, 1, 20);
+    char* j_arr = syntra_json_stringify_array(typed_int_arr, 0);
+    assert(strcmp(j_arr, "[10,20]") == 0);
+    syntra_free(j_arr);
+    syntra_free(typed_int_arr);
+
+    void* key_ret_map = syntra_map_new();
+    syntra_map_set_string(key_ret_map, "long_heap_key_0123456789abcdefghijklmnopqrstuvwxyz_0123456789_extra", "val_owned");
+    test_array_t* retained_keys = (test_array_t*)syntra_map_keys(key_ret_map);
+    test_array_t* retained_vals = (test_array_t*)syntra_map_values(key_ret_map);
+    assert(retained_keys != NULL && retained_keys->length == 1);
+    assert(retained_vals != NULL && retained_vals->length == 1);
+    char* saved_key = (char*)retained_keys->elements[0];
+    char* saved_val = (char*)retained_vals->elements[0];
+    syntra_map_clear(key_ret_map);
+    assert(strcmp(saved_key, "long_heap_key_0123456789abcdefghijklmnopqrstuvwxyz_0123456789_extra") == 0);
+    assert(strcmp(saved_val, "val_owned") == 0);
+    syntra_free(saved_key);
+    syntra_free(saved_val);
+    syntra_free(retained_keys);
+    syntra_free(retained_vals);
+    assert(syntra_try_free_pooled_map(key_ret_map) == 1);
+
+    char* error_message = syntra_get_error();
+    assert(error_message != NULL && error_message[0] == '\0');
+    syntra_free(error_message);
+    assert(syntra_has_error() == 0);
+
+    char* slice = syntra_str_slice("bounded", 1, 4);
+    assert(syntra_str_len(slice) == 3);
+    syntra_free(slice);
+    char* scalar = syntra_str_char_at("λ", 0);
+    assert(syntra_str_len(scalar) == 1);
+    syntra_free(scalar);
+    char* cached = syntra_concat_str(NULL, "cached-length");
+    assert(syntra_str_len(cached) == 13);
+    cached = syntra_concat_str(cached, "x");
+    assert(syntra_str_len(cached) == 14);
+    syntra_free(cached);
+    char* reused = syntra_concat_str(NULL, "q");
+    assert(syntra_str_len(reused) == 1);
+    syntra_free(reused);
+
+    void* map = syntra_map_new();
+    assert(map != NULL);
+    char key[16];
+    for (int i = 0; i < 8; i++) {
+        snprintf(key, sizeof(key), "static_%d", i);
+        syntra_map_set_typed(map, key, i, 0);
+    }
+    char dynamic_key[64];
+    memset(dynamic_key, 'k', sizeof(dynamic_key) - 1);
+    dynamic_key[sizeof(dynamic_key) - 1] = '\0';
+    syntra_map_set_typed(map, dynamic_key, 9, 0);
+    for (int i = 0; i < 8; i++) {
+        snprintf(key, sizeof(key), "static_%d", i);
+        assert(syntra_map_remove(map, key) == 1);
+    }
+    assert(syntra_map_remove(map, dynamic_key) == 1);
+    assert(syntra_map_len(map) == 0);
+    syntra_map_set_typed(map, "after_remove", 10, 0);
+    syntra_map_clear(map);
+    assert(syntra_map_len(map) == 0);
+    syntra_map_set_typed(map, "after_clear", 11, 0);
+    assert(syntra_map_len(map) == 1);
+    assert(syntra_try_free_pooled_map(map) == 1);
+
+    void* live_maps[24];
+    for (int i = 0; i < 24; i++) {
+        live_maps[i] = syntra_map_new();
+        assert(live_maps[i] != NULL);
+        syntra_map_set_typed(live_maps[i], "map_id", i, 0);
+    }
+    for (int i = 0; i < 24; i++) {
+        assert(syntra_map_get(live_maps[i], "map_id") == i);
+    }
+    for (int i = 0; i < 24; i++) {
+        assert(syntra_try_free_pooled_map(live_maps[i]) == 1);
+    }
+
+    void* array = syntra_alloc_array(1);
+    assert(array != NULL);
+    syntra_array_set(array, 0, 12345);
+    assert(((test_array_t*)array)->length == 1 && ((test_array_t*)array)->capacity == 16);
+    syntra_test_force_array_realloc_fail(1);
+    syntra_array_set(array, 32, 999);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    assert(((test_array_t*)array)->length == 1);
+    assert(((test_array_t*)array)->capacity == 16);
+    assert(((test_array_t*)array)->elements[0] == 12345);
+    syntra_array_set_len(array, 40);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    assert(((test_array_t*)array)->length == 1);
+    syntra_test_force_array_realloc_fail(0);
+    for (int64_t i = 1; i < 16; i++) {
+        assert(syntra_array_push(array, i) == i + 1);
+    }
+    syntra_test_force_array_realloc_fail(1);
+    assert(syntra_array_push(array, 777) == 0);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    assert(((test_array_t*)array)->length == 16);
+    assert(((test_array_t*)array)->capacity == 16);
+    assert(((test_array_t*)array)->elements[0] == 12345);
+    syntra_test_force_array_realloc_fail(0);
+    assert(syntra_array_push(array, 777) == 17);
+    assert(((test_array_t*)array)->elements[16] == 777);
+
+    syntra_array_set(array, INT64_MAX, 1);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    syntra_array_set_len(array, INT64_MAX);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+    syntra_free(array);
+    syntra_free(array);
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
+
+    char seed[701];
+    memset(seed, 'z', sizeof(seed) - 1);
+    seed[sizeof(seed) - 1] = '\0';
+    char* value = syntra_concat_str(NULL, seed);
+    assert(value != NULL && strlen(value) == 700);
+    for (int i = 0; i < 7; i++) {
+        value = syntra_concat_str(value, value);
+        assert(value != NULL);
+        assert(strlen(value) == (size_t)700 << (i + 1));
+        assert(syntra_str_len(value) == (int64_t)700 << (i + 1));
+    }
+    for (size_t i = 0; i < strlen(value); i++) assert(value[i] == 'z');
+    return 42;
+}
+"#;
+        let dir = temp_test_dir("native_memory_safety_sanitizers");
+        let src_c = dir.join("memory_safety.c");
+        let bin = dir.join("memory_safety_bin");
+        fs::write(&src_c, test_c_code).unwrap();
+
+        let rt_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/native/syntra_rt.c");
+        let status = Command::new("cc")
+            .arg(&src_c)
+            .arg(&rt_path)
+            .args([
+                "-O1",
+                "-g",
+                "-DSYNTRA_TESTING",
+                "-DSYNTRA_FORCE_SHA256_FALLBACK",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-o",
+            ])
+            .arg(&bin)
+            .status()
+            .expect("Failed to compile sanitized native runtime test");
+        assert!(status.success());
+
+        let output = Command::new(&bin)
+            .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+            .env("UBSAN_OPTIONS", "halt_on_error=1")
+            .output()
+            .expect("Failed to run sanitized native runtime test");
+        if output.status.code() != Some(42) {
+            eprintln!("STDOUT: {}", String::from_utf8_lossy(&output.stdout));
+            eprintln!("STDERR: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        assert_eq!(output.status.code(), Some(42));
+
+        let _ = fs::remove_file(src_c);
+        let _ = fs::remove_file(bin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_native_websocket_client_uses_fresh_mask_keys() {
+        let test_c_code = r#"
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+typedef struct { int fd; } test_tcp_stream_t;
+int64_t syntra_tcp_write_ws_client_frame(void* stream, const char* data);
+void syntra_ws_test_random_enable(int enabled);
+
+static void read_exact(int fd, uint8_t* output, size_t length) {
+    size_t offset = 0;
+    while (offset < length) {
+        ssize_t count = recv(fd, output + offset, length - offset, 0);
+        assert(count > 0);
+        offset += (size_t)count;
+    }
+}
+
+static void assert_text_frame(
+    const uint8_t* frame,
+    const uint8_t expected_mask[4],
+    const char* expected_text
+) {
+    assert(frame[0] == 0x81);
+    assert(frame[1] == (0x80 | strlen(expected_text)));
+    assert(memcmp(frame + 2, expected_mask, 4) == 0);
+    for (size_t i = 0; i < strlen(expected_text); i++) {
+        assert((frame[6 + i] ^ expected_mask[i % 4]) == (uint8_t)expected_text[i]);
+    }
+}
+
+int main(void) {
+    int sockets[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    test_tcp_stream_t stream = {.fd = sockets[0]};
+    const uint8_t first_mask[4] = {0, 1, 2, 3};
+    const uint8_t second_mask[4] = {4, 5, 6, 7};
+    uint8_t first_frame[11];
+    uint8_t second_frame[11];
+
+    syntra_ws_test_random_enable(1);
+    assert(syntra_tcp_write_ws_client_frame(&stream, "hello") == 11);
+    assert(syntra_tcp_write_ws_client_frame(&stream, "world") == 11);
+    read_exact(sockets[1], first_frame, sizeof(first_frame));
+    read_exact(sockets[1], second_frame, sizeof(second_frame));
+    assert_text_frame(first_frame, first_mask, "hello");
+    assert_text_frame(second_frame, second_mask, "world");
+    assert(memcmp(first_frame + 2, second_frame + 2, 4) != 0);
+    syntra_ws_test_random_enable(0);
+
+    close(sockets[0]);
+    close(sockets[1]);
+    return 42;
+}
+"#;
+        let dir = temp_test_dir("native_ws_client_mask");
+        let src_c = dir.join("test_ws_mask.c");
+        let bin = dir.join("test_ws_mask_bin");
+        fs::write(&src_c, test_c_code).unwrap();
+
+        let rt_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/native/syntra_rt.c");
+        let status = Command::new("cc")
+            .arg(&src_c)
+            .arg(&rt_path)
+            .args([
+                "-O1",
+                "-g",
+                "-DSYNTRA_TESTING",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-o",
+            ])
+            .arg(&bin)
+            .status()
+            .expect("Failed to compile WebSocket mask regression");
+        assert!(status.success());
+
+        let output = Command::new(&bin)
+            .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+            .env("UBSAN_OPTIONS", "halt_on_error=1")
+            .output()
+            .expect("Failed to run WebSocket mask regression");
+        if output.status.code() != Some(42) {
+            eprintln!("STDOUT: {}", String::from_utf8_lossy(&output.stdout));
+            eprintln!("STDERR: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        assert_eq!(output.status.code(), Some(42));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_native_http_reactor_returns_error_when_platform_backend_is_unavailable() {
+        let test_c_code = r#"
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+
+int64_t syntra_http_serve_reactor(int64_t port, int64_t workers);
+int64_t syntra_has_error(void);
+char* syntra_get_error(void);
+void syntra_clear_error(void);
+void syntra_free(void* value);
+
+int main(void) {
+    assert(syntra_http_serve_reactor(8080, 1) == -1);
+    assert(syntra_has_error() == 1);
+    char* message = syntra_get_error();
+    assert(message != NULL);
+    assert(strstr(message, "HTTP reactor is currently supported only on") != NULL);
+    syntra_free(message);
+    syntra_clear_error();
+    assert(syntra_has_error() == 0);
+    return 42;
+}
+"#;
+        let dir = temp_test_dir("native_http_reactor_unsupported");
+        let src_c = dir.join("test_http_reactor.c");
+        let bin = dir.join("test_http_reactor_bin");
+        fs::write(&src_c, test_c_code).unwrap();
+
+        let rt_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/native/syntra_rt.c");
+        let status = Command::new("cc")
+            .arg(&src_c)
+            .arg(&rt_path)
+            .args([
+                "-O1",
+                "-g",
+                "-DSYNTRA_FORCE_NO_HTTP_REACTOR",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-o",
+            ])
+            .arg(&bin)
+            .status()
+            .expect("Failed to compile unsupported HTTP reactor regression");
+        assert!(status.success());
+
+        let output = Command::new(&bin)
+            .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+            .env("UBSAN_OPTIONS", "halt_on_error=1")
+            .output()
+            .expect("Failed to run unsupported HTTP reactor regression");
+        if output.status.code() != Some(42) {
+            eprintln!("STDOUT: {}", String::from_utf8_lossy(&output.stdout));
+            eprintln!("STDERR: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        assert_eq!(output.status.code(), Some(42));
     }
 
     #[test]
@@ -362,7 +1749,7 @@ func main(): int {
         let interp_res = syntra_runtime::run(&prog).expect("Interpreter failed");
         assert_eq!(interp_res, syntra_runtime::Value::Int(42));
 
-        let module = syntra_air::lower_and_verify(&prog).expect("AIR failed");
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
         let dir = temp_test_dir("closure_parity");
         let obj_path = dir.join("test_closure.o");
         let bin_path = dir.join("test_closure_bin");

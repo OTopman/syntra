@@ -7,11 +7,9 @@ import io;
 /// deletion, and size inspection.
 ///
 /// ```syntra
-/// import File;
-///
 /// func main(): void {
 ///     if (File.exists("Package.syn")) {
-///         let manifest = File.readText("Package.syn");
+///         string manifest = File.readText("Package.syn");
 ///         System.println("Manifest loaded (" + manifest.length() + " chars)");
 ///     }
 /// }

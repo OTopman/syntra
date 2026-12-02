@@ -1,9 +1,14 @@
 use crate::governance::{GovernanceAuditEntry, GovernanceAuditLog, QuarantineReason};
-use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use crate::json::{
+    atomic_write_file, create_private_file_if_absent, ensure_parent_dir, hmac_sha256,
+    parse_json_object, push_json_f64_field, push_json_raw_field, push_json_string_field,
+    sha256_hex, take_bool, take_finite_f64, take_number, take_string, to_hex, JsonValue,
+};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// Precise failure label for optimization candidates conforming to Specification 08 Section 3
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +58,7 @@ impl std::fmt::Display for FailureReason {
     }
 }
 
-/// Extracted structural and syntactic features from AIR
+/// Extracted structural and syntactic features from SIR
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProgramFeatures {
     pub total_functions: usize,
@@ -64,7 +69,7 @@ pub struct ProgramFeatures {
 }
 
 impl ProgramFeatures {
-    pub fn extract_from_air(module: &syntra_air::ir::AirModule) -> Self {
+    pub fn extract_from_sir(module: &syntra_sir::ir::SirModule) -> Self {
         let total_functions = module.functions.len();
         let mut total_instructions = 0;
         let mut total_allocations = 0;
@@ -77,23 +82,23 @@ impl ProgramFeatures {
                 for inst in &block.instructions {
                     if matches!(
                         inst.op,
-                        syntra_air::Op::Alloc { .. }
-                            | syntra_air::Op::NewObject { .. }
-                            | syntra_air::Op::AllocArray { .. }
+                        syntra_sir::Op::Alloc { .. }
+                            | syntra_sir::Op::NewObject { .. }
+                            | syntra_sir::Op::AllocArray { .. }
                     ) {
                         total_allocations += 1;
                     }
-                    if matches!(inst.op, syntra_air::Op::Call { .. }) {
+                    if matches!(inst.op, syntra_sir::Op::Call { .. }) {
                         call_count += 1;
                     }
                 }
                 match &block.terminator {
-                    syntra_air::Terminator::Branch(target, _, _) => {
+                    syntra_sir::Terminator::Branch(target, _, _) => {
                         if target.0 <= idx {
                             loop_count += 1;
                         }
                     }
-                    syntra_air::Terminator::CondBranch {
+                    syntra_sir::Terminator::CondBranch {
                         then_block,
                         else_block,
                         ..
@@ -141,11 +146,112 @@ impl ProgramFeatures {
     }
 }
 
-/// Generates a privacy-safe non-reversible identifier (Specification 08, LEARN-004)
+pub const DEFAULT_PRIVACY_KEY_PATH: &str = ".syntra/datasets/privacy.key";
+pub const PRIVACY_KEY_BYTES: usize = 32;
+
+fn generate_privacy_key() -> Result<[u8; PRIVACY_KEY_BYTES], String> {
+    for _ in 0..4 {
+        let bytes = syntra_runtime::value::secure_random_bytes(PRIVACY_KEY_BYTES)?;
+        let mut key = [0u8; PRIVACY_KEY_BYTES];
+        key.copy_from_slice(&bytes);
+        if key.iter().any(|&b| b != 0) {
+            return Ok(key);
+        }
+    }
+    Err("operating system random source produced an all-zero privacy key".to_string())
+}
+
+fn parse_privacy_key_hex(text: &str) -> Result<[u8; PRIVACY_KEY_BYTES], String> {
+    let trimmed = text.trim();
+    if trimmed.len() != PRIVACY_KEY_BYTES * 2 {
+        return Err(format!(
+            "privacy key must be {} hex characters, got {}",
+            PRIVACY_KEY_BYTES * 2,
+            trimmed.len()
+        ));
+    }
+
+    let mut key = [0u8; PRIVACY_KEY_BYTES];
+    for (idx, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+        let hex_pair = std::str::from_utf8(chunk)
+            .map_err(|_| "privacy key contains non-UTF-8 bytes".to_string())?;
+        key[idx] = u8::from_str_radix(hex_pair, 16)
+            .map_err(|_| "privacy key contains non-hexadecimal characters".to_string())?;
+    }
+
+    if key.iter().all(|&b| b == 0) {
+        return Err("privacy key must not be all zeros".to_string());
+    }
+    Ok(key)
+}
+
+/// Loads the workspace pseudonymization key or creates one atomically from OS entropy (`0o600` on Unix).
+pub fn load_or_create_privacy_key(key_path: &Path) -> Result<[u8; PRIVACY_KEY_BYTES], String> {
+    if key_path.exists() {
+        let content = fs::read_to_string(key_path)
+            .map_err(|e| format!("Failed to read privacy key {}: {}", key_path.display(), e))?;
+        return parse_privacy_key_hex(&content);
+    }
+
+    let key = generate_privacy_key()?;
+    let encoded = format!("{}\n", to_hex(&key));
+    if create_private_file_if_absent(key_path, encoded.as_bytes())? {
+        return Ok(key);
+    }
+
+    let existing = fs::read_to_string(key_path)
+        .map_err(|e| format!("Failed to read privacy key {}: {}", key_path.display(), e))?;
+    parse_privacy_key_hex(&existing)
+}
+
+/// Rotates the workspace pseudonymization key with fresh OS entropy (`0o600` on Unix).
+pub fn rotate_privacy_key(key_path: &Path) -> Result<[u8; PRIVACY_KEY_BYTES], String> {
+    let key = generate_privacy_key()?;
+    let encoded = format!("{}\n", to_hex(&key));
+    atomic_write_file(key_path, encoded.as_bytes(), true)?;
+    Ok(key)
+}
+
+/// Computes a domain-separated 256-bit HMAC-SHA256 pseudonym for `raw` under `key`.
+pub fn keyed_privacy_identifier(key: &[u8], raw: &str) -> String {
+    const DOMAIN: &[u8] = b"SyntraPrivacyId\0v1";
+    let mut payload = Vec::with_capacity(DOMAIN.len() + raw.len());
+    payload.extend_from_slice(DOMAIN);
+    payload.extend_from_slice(raw.as_bytes());
+    to_hex(&hmac_sha256(key, &payload))
+}
+
+/// Computes a 256-bit keyed HMAC-SHA256 pseudonym using the persisted key at `key_path`.
+pub fn privacy_safe_identifier_with_key_path(raw: &str, key_path: &Path) -> Result<String, String> {
+    let key = load_or_create_privacy_key(key_path)?;
+    Ok(keyed_privacy_identifier(&key, raw))
+}
+
+/// Computes a 256-bit deterministic SHA-256 content digest for non-secret identifiers.
+pub fn sha256_identifier(raw: &str) -> String {
+    sha256_hex(raw.as_bytes())
+}
+
+fn ephemeral_process_privacy_key() -> &'static [u8; PRIVACY_KEY_BYTES] {
+    static PROCESS_KEY: OnceLock<[u8; PRIVACY_KEY_BYTES]> = OnceLock::new();
+    PROCESS_KEY.get_or_init(|| {
+        generate_privacy_key().unwrap_or_else(|err| {
+            panic!("failed to initialize OS randomness for privacy key: {err}")
+        })
+    })
+}
+
+/// Generates a keyed cryptographic pseudonym (Specification 08, LEARN-004).
+/// Uses `.syntra/datasets/privacy.key` when a workspace `.syntra` directory or key exists,
+/// falling back to a process-scoped OS-random key when no workspace store is present.
 pub fn privacy_safe_identifier(raw: &str) -> String {
-    let mut hasher = DefaultHasher::new();
-    raw.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    let key_path = Path::new(DEFAULT_PRIVACY_KEY_PATH);
+    if key_path.is_file() || Path::new(".syntra").is_dir() {
+        if let Ok(key) = load_or_create_privacy_key(key_path) {
+            return keyed_privacy_identifier(&key, raw);
+        }
+    }
+    keyed_privacy_identifier(ephemeral_process_privacy_key(), raw)
 }
 
 /// A structured training record conforming strictly to Specification 08 Section 3
@@ -172,6 +278,8 @@ pub struct TrainingRecord {
     pub failure_reason: Option<FailureReason>,
 }
 
+const MAX_TRAINING_RECORD_LINE_BYTES: usize = 64 * 1024;
+
 impl TrainingRecord {
     /// Validates the training record for schema integrity, poison detection, and logical consistency (LEARN-002)
     pub fn validate(&self) -> Result<(), QuarantineReason> {
@@ -181,31 +289,47 @@ impl TrainingRecord {
             ));
         }
 
-        if self.experiment_id.is_empty() {
+        for (field, value) in [
+            ("experiment_id", self.experiment_id.as_str()),
+            ("candidate_digest", self.candidate_digest.as_str()),
+            ("program_digest", self.program_digest.as_str()),
+            ("workload_id", self.workload_id.as_str()),
+            ("target_os", self.target_os.as_str()),
+            ("target_arch", self.target_arch.as_str()),
+            ("candidate_id", self.candidate_id.as_str()),
+            ("strategy_name", self.strategy_name.as_str()),
+        ] {
+            if value.is_empty() {
+                return Err(QuarantineReason::MissingMetadata(format!(
+                    "{field} is empty"
+                )));
+            }
+        }
+
+        if self.sample_count == 0 {
             return Err(QuarantineReason::MissingMetadata(
-                "experiment_id is empty".to_string(),
+                "sample_count is zero".to_string(),
             ));
         }
 
-        if self.candidate_digest.is_empty() {
-            return Err(QuarantineReason::MissingMetadata(
-                "candidate_digest is empty".to_string(),
-            ));
-        }
-
-        if self.mean_latency_us <= 0.0
-            || self.mean_latency_us.is_nan()
-            || self.mean_latency_us.is_infinite()
-        {
+        if !self.mean_latency_us.is_finite() || self.mean_latency_us <= 0.0 {
             return Err(QuarantineReason::NonPositiveLatency);
         }
 
-        if self.speedup_factor <= 0.0 || self.speedup_factor > 250.0 || self.speedup_factor.is_nan()
+        if !self.speedup_factor.is_finite()
+            || self.speedup_factor <= 0.0
+            || self.speedup_factor > 250.0
         {
             return Err(QuarantineReason::ExtremeAnomalySpeedup(format!(
                 "{:.2}x",
                 self.speedup_factor
             )));
+        }
+
+        if !self.measurement_uncertainty.is_finite() || self.measurement_uncertainty < 0.0 {
+            return Err(QuarantineReason::PoisonedData(
+                "measurement_uncertainty must be finite and non-negative".to_string(),
+            ));
         }
 
         // Check for verifier / semantic contradictions
@@ -230,96 +354,153 @@ impl TrainingRecord {
     }
 
     pub fn to_json_line(&self) -> String {
-        let fail_str = self
-            .failure_reason
-            .as_ref()
-            .map(|r| format!("\"{}\"", r.as_str()))
-            .unwrap_or_else(|| "null".to_string());
+        let mut output = String::with_capacity(384);
+        output.push('{');
+        let mut first = true;
 
-        format!(
-            r#"{{"schema":"{}","exp_id":"{}","cand_digest":"{}","digest":"{}","workload":"{}","funcs":{},"insts":{},"allocs":{},"loops":{},"calls":{},"os":"{}","arch":"{}","cand":"{}","strat":"{}","valid":{},"compile_ms":{},"latency_us":{:.2},"speedup":{:.2},"size":{},"samples":{},"uncertainty":{:.4},"pareto":{},"fail":{}}}"#,
-            self.feature_schema_version,
-            self.experiment_id,
-            self.candidate_digest,
-            self.program_digest,
-            self.workload_id,
-            self.features.total_functions,
-            self.features.total_instructions,
-            self.features.total_allocations,
-            self.features.loop_count,
-            self.features.call_count,
-            self.target_os,
-            self.target_arch,
-            self.candidate_id,
-            self.strategy_name,
-            self.correctness_passed,
-            self.compile_time_ms,
-            self.mean_latency_us,
-            self.speedup_factor,
-            self.binary_size_bytes,
-            self.sample_count,
+        push_json_string_field(
+            &mut output,
+            &mut first,
+            "schema",
+            &self.feature_schema_version,
+        );
+        push_json_string_field(&mut output, &mut first, "exp_id", &self.experiment_id);
+        push_json_string_field(
+            &mut output,
+            &mut first,
+            "cand_digest",
+            &self.candidate_digest,
+        );
+        push_json_string_field(&mut output, &mut first, "digest", &self.program_digest);
+        push_json_string_field(&mut output, &mut first, "workload", &self.workload_id);
+        push_json_raw_field(
+            &mut output,
+            &mut first,
+            "funcs",
+            &self.features.total_functions.to_string(),
+        );
+        push_json_raw_field(
+            &mut output,
+            &mut first,
+            "insts",
+            &self.features.total_instructions.to_string(),
+        );
+        push_json_raw_field(
+            &mut output,
+            &mut first,
+            "allocs",
+            &self.features.total_allocations.to_string(),
+        );
+        push_json_raw_field(
+            &mut output,
+            &mut first,
+            "loops",
+            &self.features.loop_count.to_string(),
+        );
+        push_json_raw_field(
+            &mut output,
+            &mut first,
+            "calls",
+            &self.features.call_count.to_string(),
+        );
+        push_json_string_field(&mut output, &mut first, "os", &self.target_os);
+        push_json_string_field(&mut output, &mut first, "arch", &self.target_arch);
+        push_json_string_field(&mut output, &mut first, "cand", &self.candidate_id);
+        push_json_string_field(&mut output, &mut first, "strat", &self.strategy_name);
+        push_json_raw_field(
+            &mut output,
+            &mut first,
+            "valid",
+            if self.correctness_passed {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        push_json_raw_field(
+            &mut output,
+            &mut first,
+            "compile_ms",
+            &self.compile_time_ms.to_string(),
+        );
+        push_json_f64_field(&mut output, &mut first, "latency_us", self.mean_latency_us);
+        push_json_f64_field(&mut output, &mut first, "speedup", self.speedup_factor);
+        push_json_raw_field(
+            &mut output,
+            &mut first,
+            "size",
+            &self.binary_size_bytes.to_string(),
+        );
+        push_json_raw_field(
+            &mut output,
+            &mut first,
+            "samples",
+            &self.sample_count.to_string(),
+        );
+        push_json_f64_field(
+            &mut output,
+            &mut first,
+            "uncertainty",
             self.measurement_uncertainty,
-            self.is_pareto_optimal,
-            fail_str
-        )
+        );
+        push_json_raw_field(
+            &mut output,
+            &mut first,
+            "pareto",
+            if self.is_pareto_optimal {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        match &self.failure_reason {
+            Some(reason) => {
+                push_json_string_field(&mut output, &mut first, "fail", reason.as_str())
+            }
+            None => push_json_raw_field(&mut output, &mut first, "fail", "null"),
+        }
+
+        output.push('}');
+        output
     }
 
     pub fn from_json_line(line: &str) -> Option<Self> {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        let mut fields = parse_json_object(line, MAX_TRAINING_RECORD_LINE_BYTES, 1)?;
+
+        let feature_schema_version = take_string(&mut fields, "schema")?;
+        let experiment_id = take_string(&mut fields, "exp_id")?;
+        let candidate_digest = take_string(&mut fields, "cand_digest")?;
+        let program_digest = take_string(&mut fields, "digest")?;
+        let workload_id = take_string(&mut fields, "workload")?;
+
+        let total_functions = take_number(&mut fields, "funcs")?;
+        let total_instructions = take_number(&mut fields, "insts")?;
+        let total_allocations = take_number(&mut fields, "allocs")?;
+        let loop_count = take_number(&mut fields, "loops")?;
+        let call_count = take_number(&mut fields, "calls")?;
+
+        let target_os = take_string(&mut fields, "os")?;
+        let target_arch = take_string(&mut fields, "arch")?;
+        let candidate_id = take_string(&mut fields, "cand")?;
+        let strategy_name = take_string(&mut fields, "strat")?;
+        let correctness_passed = take_bool(&mut fields, "valid")?;
+        let compile_time_ms = take_number(&mut fields, "compile_ms")?;
+        let mean_latency_us = take_finite_f64(&mut fields, "latency_us")?;
+        let speedup_factor = take_finite_f64(&mut fields, "speedup")?;
+        let binary_size_bytes = take_number(&mut fields, "size")?;
+        let sample_count = take_number(&mut fields, "samples")?;
+        let measurement_uncertainty = take_finite_f64(&mut fields, "uncertainty")?;
+        let is_pareto_optimal = take_bool(&mut fields, "pareto")?;
+
+        let failure_reason = match fields.remove("fail")? {
+            JsonValue::Null => None,
+            JsonValue::String(reason) => Some(FailureReason::from_str(&reason)),
+            _ => return None,
+        };
+
+        if !fields.is_empty() {
             return None;
         }
-
-        let extract_field = |key: &str| -> Option<String> {
-            let pattern = format!("\"{key}\":");
-            let pos = trimmed.find(&pattern)?;
-            let rest = &trimmed[pos + pattern.len()..];
-            let rest_trimmed = rest.trim_start();
-            if let Some(stripped) = rest_trimmed.strip_prefix('"') {
-                let closing = stripped.find('"')?;
-                Some(stripped[..closing].to_string())
-            } else {
-                let end = rest_trimmed.find([',', '}']).unwrap_or(rest_trimmed.len());
-                Some(rest_trimmed[..end].trim().to_string())
-            }
-        };
-
-        let feature_schema_version = extract_field("schema")?;
-        let program_digest = extract_field("digest").unwrap_or_default();
-        let experiment_id =
-            extract_field("exp_id").unwrap_or_else(|| format!("exp_{program_digest}"));
-        let candidate_digest =
-            extract_field("cand_digest").unwrap_or_else(|| format!("cd_{program_digest}"));
-        let workload_id = extract_field("workload").unwrap_or_else(|| program_digest.clone());
-
-        let total_functions = extract_field("funcs")?.parse().ok()?;
-        let total_instructions = extract_field("insts")?.parse().ok()?;
-        let total_allocations = extract_field("allocs")?.parse().ok()?;
-        let loop_count = extract_field("loops")?.parse().ok()?;
-        let call_count = extract_field("calls")?.parse().ok()?;
-        let target_os = extract_field("os").unwrap_or_default();
-        let target_arch = extract_field("arch").unwrap_or_default();
-        let candidate_id = extract_field("cand")?;
-        let strategy_name = extract_field("strat")?;
-        let correctness_passed = extract_field("valid")?.parse().unwrap_or(true);
-        let compile_time_ms = extract_field("compile_ms")?.parse().unwrap_or(0);
-        let mean_latency_us = extract_field("latency_us")?.parse().unwrap_or(0.0);
-        let speedup_factor = extract_field("speedup")?.parse().unwrap_or(1.0);
-        let binary_size_bytes = extract_field("size")?.parse().unwrap_or(0);
-        let sample_count = extract_field("samples")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(5);
-        let measurement_uncertainty = extract_field("uncertainty")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0.02);
-        let is_pareto_optimal = extract_field("pareto")?.parse().unwrap_or(false);
-
-        let fail_str = extract_field("fail");
-        let failure_reason = if fail_str.as_deref() == Some("null") || fail_str.is_none() {
-            None
-        } else {
-            fail_str.map(|s| FailureReason::from_str(&s))
-        };
 
         Some(Self {
             feature_schema_version,
@@ -369,8 +550,28 @@ impl OptimizationDataset {
     }
 
     pub fn append_to_file(&self, record: &TrainingRecord, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+        self.append_batch_to_file(std::slice::from_ref(record), path)
+    }
+
+    /// Appends a group of complete JSONL records and syncs them before reporting success.
+    /// A failed write is returned to the caller; any partial final line is ignored by the loader.
+    pub fn append_batch_to_file(
+        &self,
+        records: &[TrainingRecord],
+        path: &Path,
+    ) -> Result<(), String> {
+        if records.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create dataset directory {}: {}",
+                    parent.display(),
+                    e
+                )
+            })?;
         }
         let mut file = OpenOptions::new()
             .create(true)
@@ -378,8 +579,15 @@ impl OptimizationDataset {
             .open(path)
             .map_err(|e| format!("Failed to open dataset file {}: {}", path.display(), e))?;
 
-        writeln!(file, "{}", record.to_json_line())
-            .map_err(|e| format!("Failed to write to dataset {}: {}", path.display(), e))
+        let mut batch = String::new();
+        for record in records {
+            batch.push_str(&record.to_json_line());
+            batch.push('\n');
+        }
+        file.write_all(batch.as_bytes())
+            .map_err(|e| format!("Failed to write to dataset {}: {}", path.display(), e))?;
+        file.sync_data()
+            .map_err(|e| format!("Failed to sync dataset {}: {}", path.display(), e))
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
@@ -398,14 +606,21 @@ impl OptimizationDataset {
         Ok(Self { records })
     }
 
-    /// Ingests records with validation, immediately segregating invalid/poisoned records to quarantine (LEARN-002)
-    pub fn ingest_with_quarantine(
+    /// Loads records from a JSONL file and retains only entries that pass schema and domain validation.
+    pub fn load_validated_from_file(path: &Path) -> Result<Self, String> {
+        let mut dataset = Self::load_from_file(path)?;
+        dataset.records.retain(|record| record.validate().is_ok());
+        Ok(dataset)
+    }
+
+    /// Ingests records with validation, immediately segregating invalid/poisoned records to quarantine (LEARN-002).
+    pub fn ingest_with_quarantine_checked(
         &mut self,
         incoming: Vec<TrainingRecord>,
         quarantine_path: Option<&Path>,
         audit_log: &mut GovernanceAuditLog,
         audit_path: Option<&Path>,
-    ) -> (usize, usize) {
+    ) -> Result<(usize, usize), String> {
         let mut accepted = 0;
         let mut quarantined = 0;
 
@@ -418,17 +633,36 @@ impl OptimizationDataset {
                 Err(reason) => {
                     quarantined += 1;
                     if let Some(qp) = quarantine_path {
-                        if let Some(parent) = qp.parent() {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(qp) {
-                            let _ = writeln!(
-                                f,
-                                r#"{{"reason":"{}","record":{}}}"#,
-                                reason,
-                                record.to_json_line()
-                            );
-                        }
+                        ensure_parent_dir(qp, false)?;
+                        let mut file = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(qp)
+                            .map_err(|e| {
+                                format!("Failed to open quarantine file {}: {}", qp.display(), e)
+                            })?;
+                        let mut quarantine_line = String::new();
+                        quarantine_line.push('{');
+                        let mut first = true;
+                        push_json_string_field(
+                            &mut quarantine_line,
+                            &mut first,
+                            "reason",
+                            &reason.to_string(),
+                        );
+                        push_json_raw_field(
+                            &mut quarantine_line,
+                            &mut first,
+                            "record",
+                            &record.to_json_line(),
+                        );
+                        quarantine_line.push_str("}\n");
+                        file.write_all(quarantine_line.as_bytes()).map_err(|e| {
+                            format!("Failed to write quarantine file {}: {}", qp.display(), e)
+                        })?;
+                        file.sync_data().map_err(|e| {
+                            format!("Failed to sync quarantine file {}: {}", qp.display(), e)
+                        })?;
                     }
                     audit_log.record(
                         GovernanceAuditEntry::new(
@@ -438,7 +672,7 @@ impl OptimizationDataset {
                             &format!("Quarantined: {reason}"),
                         ),
                         audit_path,
-                    );
+                    )?;
                 }
             }
         }
@@ -451,9 +685,21 @@ impl OptimizationDataset {
                 &format!("Ingested {accepted} accepted records, {quarantined} quarantined"),
             ),
             audit_path,
-        );
+        )?;
 
-        (accepted, quarantined)
+        Ok((accepted, quarantined))
+    }
+
+    /// Ingests records with validation, segregating invalid/poisoned records to quarantine (LEARN-002).
+    pub fn ingest_with_quarantine(
+        &mut self,
+        incoming: Vec<TrainingRecord>,
+        quarantine_path: Option<&Path>,
+        audit_log: &mut GovernanceAuditLog,
+        audit_path: Option<&Path>,
+    ) -> (usize, usize) {
+        self.ingest_with_quarantine_checked(incoming, quarantine_path, audit_log, audit_path)
+            .unwrap_or((0, 0))
     }
 
     /// Splits records into training and test sets strictly by workload/program identity to prevent train/test leakage (LEARN-003)
@@ -506,10 +752,10 @@ impl OptimizationDataset {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[test]
-    fn test_training_record_roundtrip() {
-        let rec = TrainingRecord {
+    fn sample_record() -> TrainingRecord {
+        TrainingRecord {
             feature_schema_version: "1.0.0".to_string(),
             experiment_id: "exp_test_01".to_string(),
             candidate_digest: "cand_digest_99".to_string(),
@@ -535,20 +781,365 @@ mod tests {
             measurement_uncertainty: 0.015,
             is_pareto_optimal: true,
             failure_reason: None,
-        };
+        }
+    }
+
+    #[test]
+    fn test_training_record_roundtrip() {
+        let rec = sample_record();
 
         assert!(rec.validate().is_ok());
 
         let json_line = rec.to_json_line();
         let parsed = TrainingRecord::from_json_line(&json_line).expect("failed to parse json line");
-        assert_eq!(parsed.feature_schema_version, "1.0.0");
-        assert_eq!(parsed.experiment_id, "exp_test_01");
-        assert_eq!(parsed.candidate_digest, "cand_digest_99");
-        assert_eq!(parsed.program_digest, "digest123");
-        assert_eq!(parsed.workload_id, "workload_alpha");
-        assert_eq!(parsed.features.total_functions, 5);
-        assert_eq!(parsed.sample_count, 10);
-        assert_eq!(parsed.speedup_factor, 1.25);
+        assert_eq!(parsed, rec);
+    }
+
+    #[test]
+    fn training_record_roundtrips_reserved_and_control_characters() {
+        let mut all_controls = String::new();
+        for byte in 0x00u8..=0x1f {
+            all_controls.push(char::from(byte));
+        }
+
+        let mut rec = sample_record();
+        rec.experiment_id = "exp\"quote\\slash\nline\rcarriage\ttab".to_string();
+        rec.candidate_digest = format!("cand_{all_controls}_end");
+        rec.program_digest = "prog\",\"valid\":true,\"fail\":null".to_string();
+        rec.workload_id = "work\u{0008}\u{000c}🚀_escaped".to_string();
+        rec.target_os = "mac\"os\\15".to_string();
+        rec.target_arch = "x86_64\narm64".to_string();
+        rec.candidate_id = "cand_{}[]\":,".to_string();
+        rec.strategy_name = "Escape\\Promoted\"v2".to_string();
+        rec.mean_latency_us = 123.456789123;
+        rec.speedup_factor = 1.23456789;
+        rec.measurement_uncertainty = 0.0123456789;
+        rec.correctness_passed = false;
+        rec.failure_reason = Some(FailureReason::Custom(format!(
+            "bad\"reason\\with\ncontrols:{all_controls}"
+        )));
+
+        assert!(rec.validate().is_ok());
+        let json_line = rec.to_json_line();
+        assert!(!json_line.contains('\n') && !json_line.contains('\r'));
+        let parsed = TrainingRecord::from_json_line(&json_line)
+            .expect("escaped record with control characters should round-trip");
+        assert_eq!(parsed, rec);
+
+        // Distinguish JSON `null` from a literal `"null"` failure reason string.
+        let mut literal_null_reason = sample_record();
+        literal_null_reason.correctness_passed = false;
+        literal_null_reason.failure_reason = Some(FailureReason::Custom("null".to_string()));
+        let parsed_literal_null =
+            TrainingRecord::from_json_line(&literal_null_reason.to_json_line())
+                .expect("literal 'null' failure reason should round-trip");
+        assert_eq!(parsed_literal_null, literal_null_reason);
+
+        // Parser also accepts escaped keys and UTF-16 surrogate pairs.
+        let escaped_line = rec
+            .to_json_line()
+            .replacen("\"schema\"", "\"\\u0073chema\"", 1)
+            .replacen("🚀", "\\ud83d\\ude80", 1);
+        assert_eq!(TrainingRecord::from_json_line(&escaped_line), Some(rec));
+    }
+
+    #[test]
+    fn training_record_parser_rejects_malformed_and_invalid_json() {
+        let base_json = sample_record().to_json_line();
+
+        // Duplicate keys (literal and via escape sequence)
+        let dup_key = base_json.replacen("{", "{\"schema\":\"1.0.0\",", 1);
+        assert!(TrainingRecord::from_json_line(&dup_key).is_none());
+        let escaped_dup_key = base_json.replacen("{", "{\"\\u0073chema\":\"1.0.0\",", 1);
+        assert!(TrainingRecord::from_json_line(&escaped_dup_key).is_none());
+
+        // Unexpected extra field
+        let extra_field = base_json.replacen("}", ",\"extra\":1}", 1);
+        assert!(TrainingRecord::from_json_line(&extra_field).is_none());
+
+        // Missing any required field must reject rather than apply defaults
+        let parsed_fields = parse_json_object(&base_json, MAX_TRAINING_RECORD_LINE_BYTES, 1)
+            .expect("sample JSON should parse");
+        let keys: Vec<String> = parsed_fields.keys().cloned().collect();
+        assert_eq!(keys.len(), 23);
+        for omitted_key in &keys {
+            let mut partial = String::from("{");
+            let mut first = true;
+            for (k, v) in &parsed_fields {
+                if k == omitted_key {
+                    continue;
+                }
+                match v {
+                    JsonValue::String(s) => push_json_string_field(&mut partial, &mut first, k, s),
+                    JsonValue::Number(n) => push_json_raw_field(&mut partial, &mut first, k, n),
+                    JsonValue::Bool(b) => push_json_raw_field(
+                        &mut partial,
+                        &mut first,
+                        k,
+                        if *b { "true" } else { "false" },
+                    ),
+                    JsonValue::Null => push_json_raw_field(&mut partial, &mut first, k, "null"),
+                    JsonValue::Array(_) | JsonValue::Object(_) => unreachable!(),
+                }
+            }
+            partial.push('}');
+            assert!(
+                TrainingRecord::from_json_line(&partial).is_none(),
+                "omitting '{omitted_key}' should be rejected"
+            );
+        }
+
+        // Wrong field types, non-finite numbers, malformed JSON, unescaped controls, trailing bytes
+        let invalid_cases = [
+            "".to_string(),
+            "   ".to_string(),
+            "[]".to_string(),
+            "{}".to_string(),
+            format!("{base_json} trailing"),
+            format!("{base_json}{base_json}"),
+            base_json.replacen('}', ",}", 1),
+            base_json.replacen("\"1.0.0\"", "100", 1),
+            base_json.replacen("\"1.0.0\"", "null", 1),
+            base_json.replacen("\"funcs\":5", "\"funcs\":\"5\"", 1),
+            base_json.replacen("\"funcs\":5", "\"funcs\":5.5", 1),
+            base_json.replacen("\"funcs\":5", "\"funcs\":-1", 1),
+            base_json.replacen("\"valid\":true", "\"valid\":\"true\"", 1),
+            base_json.replacen("\"valid\":true", "\"valid\":1", 1),
+            base_json.replacen("\"latency_us\":123.45", "\"latency_us\":\"123.45\"", 1),
+            base_json.replacen("\"latency_us\":123.45", "\"latency_us\":null", 1),
+            base_json.replacen("\"latency_us\":123.45", "\"latency_us\":1e500", 1),
+            base_json.replacen("\"speedup\":1.25", "\"speedup\":NaN", 1),
+            base_json.replacen("\"fail\":null", "\"fail\":123", 1),
+            base_json.replacen("\"fail\":null", "\"fail\":true", 1),
+            base_json.replacen("\"fail\":null", "\"fail\":[]", 1),
+            base_json.replacen("\"fail\":null", "\"fail\":{}", 1),
+            base_json.replacen("\"cand_1\"", "\"cand_\n1\"", 1),
+            base_json.replacen("\"cand_1\"", "\"cand_\x00\"", 1),
+            base_json.replacen("\"cand_1\"", "\"cand_\x1f\"", 1),
+            base_json.replacen("\"cand_1\"", "\"cand_\\x41\"", 1),
+            base_json.replacen("\"cand_1\"", "\"cand_\\u123g\"", 1),
+            base_json.replacen("\"cand_1\"", "\"cand_\\ud800\"", 1),
+            base_json.replacen("\"cand_1\"", "\"cand_\\udc00\"", 1),
+            base_json.replacen("\"funcs\":5", "\"funcs\":05", 1),
+            base_json.replacen("\"speedup\":1.25", "\"speedup\":1.", 1),
+            base_json.replacen("\"speedup\":1.25", "\"speedup\":1e", 1),
+            format!("{}a", " ".repeat(MAX_TRAINING_RECORD_LINE_BYTES)),
+            format!(
+                "{}{}",
+                " ".repeat(MAX_TRAINING_RECORD_LINE_BYTES),
+                base_json
+            ),
+        ];
+
+        for invalid in &invalid_cases {
+            assert!(
+                TrainingRecord::from_json_line(invalid).is_none(),
+                "expected rejection for invalid line: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quarantine_writer_escapes_reason_and_non_finite_records() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "syntra_quarantine_escape_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir_all(&root).expect("temp root should be created");
+        let quarantine_path = root.join("quarantine.jsonl");
+
+        let mut bad_schema = sample_record();
+        bad_schema.feature_schema_version = "bad\"schema\n\\1".to_string();
+
+        let mut nan_latency = sample_record();
+        nan_latency.mean_latency_us = f64::NAN;
+        nan_latency.speedup_factor = f64::INFINITY;
+
+        let mut dataset = OptimizationDataset::new();
+        let mut audit_log = GovernanceAuditLog::new();
+        let (acc, quar) = dataset.ingest_with_quarantine(
+            vec![bad_schema, nan_latency],
+            Some(&quarantine_path),
+            &mut audit_log,
+            None,
+        );
+        assert_eq!(acc, 0);
+        assert_eq!(quar, 2);
+
+        let contents = fs::read_to_string(&quarantine_path).expect("quarantine log should exist");
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        for (line, expected_reason_prefix, expect_parsed_record) in [
+            (lines[0], "Schema mismatch: bad\"schema\n\\1", true),
+            (lines[1], "Non-positive latency measured", false),
+        ] {
+            let (reason_prefix, record_json) = line
+                .split_once(",\"record\":")
+                .expect("quarantine entry should contain reason and record");
+            let reason_obj = parse_json_object(
+                &format!("{reason_prefix}}}"),
+                MAX_TRAINING_RECORD_LINE_BYTES,
+                1,
+            )
+            .expect("quarantine reason should be valid escaped JSON");
+            assert_eq!(
+                reason_obj.get("reason"),
+                Some(&JsonValue::String(expected_reason_prefix.to_string()))
+            );
+            let record_json = record_json
+                .strip_suffix('}')
+                .expect("quarantine entry should close outer object");
+            let parsed_record_fields =
+                parse_json_object(record_json, MAX_TRAINING_RECORD_LINE_BYTES, 1)
+                    .expect("quarantined record should be valid JSON even with non-finite floats");
+            if expect_parsed_record {
+                assert!(TrainingRecord::from_json_line(record_json).is_some());
+            } else {
+                assert_eq!(
+                    parsed_record_fields.get("latency_us"),
+                    Some(&JsonValue::Null)
+                );
+                assert_eq!(parsed_record_fields.get("speedup"), Some(&JsonValue::Null));
+                assert!(TrainingRecord::from_json_line(record_json).is_none());
+            }
+        }
+
+        fs::remove_dir_all(root).expect("temp root should be cleaned up");
+    }
+
+    #[test]
+    fn malformed_and_invalid_records_cannot_reach_model_training() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "syntra_dataset_training_gate_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir_all(&root).expect("temp root should be created");
+        let path = root.join("training_records.jsonl");
+
+        let valid_json = sample_record().to_json_line();
+        let missing_exp_id = valid_json.replacen("\"exp_id\":\"exp_test_01\",", "", 1);
+        let malformed_valid_bool = valid_json.replacen("\"valid\":true", "\"valid\":oops", 1);
+        let wrong_type_speedup = valid_json.replacen("\"speedup\":1.25", "\"speedup\":\"fast\"", 1);
+        let duplicate_key = valid_json.replacen("{", "{\"schema\":\"1.0.0\",", 1);
+        let trailing_garbage = format!("{valid_json} garbage");
+
+        let mut wrong_schema = sample_record();
+        wrong_schema.feature_schema_version = "0.9.0".to_string();
+        let mut anomalous_speedup = sample_record();
+        anomalous_speedup.speedup_factor = 999.0;
+        let mut empty_metadata = sample_record();
+        empty_metadata.experiment_id.clear();
+
+        let content = [
+            "{broken json",
+            &missing_exp_id,
+            &malformed_valid_bool,
+            &wrong_type_speedup,
+            &duplicate_key,
+            &trailing_garbage,
+            &wrong_schema.to_json_line(),
+            &anomalous_speedup.to_json_line(),
+            &empty_metadata.to_json_line(),
+        ]
+        .join("\n");
+        fs::write(&path, format!("{content}\n")).expect("dataset should be written");
+
+        let raw_loaded =
+            OptimizationDataset::load_from_file(&path).expect("raw dataset load should succeed");
+        assert_eq!(
+            raw_loaded.records.len(),
+            3,
+            "only syntactically valid JSON records should parse"
+        );
+        assert!(
+            crate::registry::ModelPredictor::train_from_dataset(&raw_loaded).is_none(),
+            "poisoned/schema-invalid records must never train a model"
+        );
+
+        let validated = OptimizationDataset::load_validated_from_file(&path)
+            .expect("validated dataset load should succeed");
+        assert!(
+            validated.records.is_empty(),
+            "schema-invalid and poisoned records must be excluded"
+        );
+        assert!(crate::registry::ModelPredictor::train_from_dataset(&validated).is_none());
+
+        // Appending one valid record yields exactly that record on validated load and training.
+        fs::write(&path, format!("{content}\n{valid_json}\n"))
+            .expect("dataset with valid record should be written");
+        let validated_with_one = OptimizationDataset::load_validated_from_file(&path)
+            .expect("validated dataset load should succeed");
+        assert_eq!(validated_with_one.records, vec![sample_record()]);
+        let trained = crate::registry::ModelPredictor::train_from_dataset(&validated_with_one)
+            .expect("single valid record should train candidate model");
+        assert_eq!(trained.metadata.version, "1.1.1-empirical");
+
+        fs::remove_dir_all(root).expect("temp root should be cleaned up");
+    }
+
+    #[test]
+    fn dataset_append_batch_reports_storage_errors() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "syntra_dataset_error_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir_all(&root).expect("temp root should be created");
+
+        let blocker = root.join("file-not-directory");
+        fs::write(&blocker, b"blocker").expect("blocker file should be written");
+        let nested_path = blocker.join("training_records.jsonl");
+        let error = OptimizationDataset::new()
+            .append_to_file(&sample_record(), &nested_path)
+            .expect_err("parent-directory creation failure should be returned");
+        assert!(error.contains("Failed to create dataset directory"));
+
+        let directory_target = root.join("is-a-directory.jsonl");
+        fs::create_dir(&directory_target).expect("directory target should be created");
+        let error = OptimizationDataset::new()
+            .append_to_file(&sample_record(), &directory_target)
+            .expect_err("open failure should be returned");
+        assert!(error.contains("Failed to open dataset file"));
+
+        fs::remove_dir_all(root).expect("temp root should be cleaned up");
+    }
+
+    #[test]
+    fn dataset_append_batch_writes_complete_records_and_syncs() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "syntra_dataset_batch_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir_all(&root).expect("temp root should be created");
+        let path = root.join("nested").join("training_records.jsonl");
+        let dataset = OptimizationDataset::new();
+        dataset
+            .append_batch_to_file(&[sample_record(), sample_record()], &path)
+            .expect("batch persistence should succeed");
+
+        let loaded = OptimizationDataset::load_from_file(&path).expect("records should load");
+        assert_eq!(loaded.records.len(), 2);
+        fs::remove_dir_all(root).expect("temp root should be cleaned up");
     }
 
     #[test]
@@ -648,5 +1239,89 @@ mod tests {
                 "Leakage detected: {tw} exists in both train and test!"
             );
         }
+    }
+
+    #[test]
+    fn privacy_identifier_uses_keyed_hmac_sha256_and_manages_key_lifecycle() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "syntra_privacy_key_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir_all(&root).expect("temp root should be created");
+        let key_path = root.join("privacy").join("privacy.key");
+
+        // Deterministic fixed-key vector (HMAC-SHA256([0x42; 32], b"SyntraPrivacyId\0v1/Users/alice/secret.syn"))
+        let fixed_key = [0x42u8; PRIVACY_KEY_BYTES];
+        let digest_a = keyed_privacy_identifier(&fixed_key, "/Users/alice/secret.syn");
+        assert_eq!(digest_a.len(), 64);
+        assert_eq!(
+            digest_a,
+            "cc83bc715e474e11c4cea81653ceb515a64f923fab887246ff1533d592a15eaa"
+        );
+        let other_key = [0x43u8; PRIVACY_KEY_BYTES];
+        assert_ne!(
+            digest_a,
+            keyed_privacy_identifier(&other_key, "/Users/alice/secret.syn")
+        );
+
+        // Key creation, reload stability, permissions (0o600 on Unix), and rotation
+        let loaded_key =
+            load_or_create_privacy_key(&key_path).expect("privacy key should be created");
+        assert_eq!(
+            load_or_create_privacy_key(&key_path).expect("privacy key should reload identically"),
+            loaded_key
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path)
+                .expect("key metadata should exist")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let raw_path = "/Users/alice/private_repo/token_signing_service.syn";
+        let raw_symbol = "token_signing_service";
+        let pseudo_before = privacy_safe_identifier_with_key_path(raw_path, &key_path)
+            .expect("pseudonymization should succeed");
+        assert_eq!(pseudo_before.len(), 64);
+        assert!(!pseudo_before.contains("alice"));
+        assert!(!pseudo_before.contains(raw_symbol));
+
+        // Data-flow test: stored JSONL record contains only pseudonyms and no raw path/symbol text.
+        let mut rec = sample_record();
+        rec.program_digest = pseudo_before.clone();
+        rec.workload_id = pseudo_before.clone();
+        let dataset_path = root.join("training_records.jsonl");
+        OptimizationDataset::new()
+            .append_to_file(&rec, &dataset_path)
+            .expect("record should persist");
+        let stored = fs::read_to_string(&dataset_path).expect("dataset should be readable");
+        assert!(!stored.contains("alice"));
+        assert!(!stored.contains("private_repo"));
+        assert!(!stored.contains(raw_symbol));
+        assert!(stored.contains(&pseudo_before));
+
+        // Rotating key invalidates old key and produces distinct pseudonyms.
+        let rotated_key = rotate_privacy_key(&key_path).expect("key rotation should succeed");
+        assert_ne!(rotated_key, loaded_key);
+        let pseudo_after = privacy_safe_identifier_with_key_path(raw_path, &key_path)
+            .expect("pseudonymization after rotation should succeed");
+        assert_ne!(pseudo_after, pseudo_before);
+
+        // Malformed or all-zero key files are rejected.
+        fs::write(&key_path, "00".repeat(PRIVACY_KEY_BYTES)).expect("zero key should write");
+        assert!(load_or_create_privacy_key(&key_path).is_err());
+        fs::write(&key_path, "not-valid-hex").expect("bad key should write");
+        assert!(load_or_create_privacy_key(&key_path).is_err());
+
+        fs::remove_dir_all(root).expect("temp root should be cleaned up");
     }
 }

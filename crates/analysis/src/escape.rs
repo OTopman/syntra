@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use syntra_air::ir::{AirFunction, AirModule, MemoryDomain, Op, Terminator, ValueId};
 use syntra_frontend::Type;
+use syntra_sir::ir::{MemoryDomain, Op, SirFunction, SirModule, Terminator, ValueId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProofStatus {
-    Proven,
+pub enum AnalysisStatus {
+    Heuristic,
     Checked,
     Observed,
     Predicted,
@@ -31,19 +31,19 @@ pub struct AllocationFact {
     pub function_name: String,
     pub ty: Type,
     pub domain: MemoryDomain,
-    pub status: ProofStatus,
+    pub status: AnalysisStatus,
     pub escape_state: EscapeState,
-    pub promotable_to_stack: bool,
-    pub violates_arena_lifetime: bool,
+    pub stack_promotion_candidate: bool,
+    pub potentially_violates_arena_lifetime: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct EscapeReport {
     pub facts: Vec<AllocationFact>,
     pub total_allocations: usize,
-    pub proven_non_escaping: usize,
+    pub classified_non_escaping: usize,
     pub escaped_allocations: usize,
-    pub arena_violations: usize,
+    pub potential_arena_escapes: usize,
 }
 
 impl EscapeReport {
@@ -51,28 +51,31 @@ impl EscapeReport {
         Self::default()
     }
 
-    pub fn promotable_count(&self) -> usize {
-        self.facts.iter().filter(|f| f.promotable_to_stack).count()
+    pub fn stack_promotion_candidate_count(&self) -> usize {
+        self.facts
+            .iter()
+            .filter(|f| f.stack_promotion_candidate)
+            .count()
     }
 }
 
 pub struct EscapeAnalyzer;
 
 impl EscapeAnalyzer {
-    pub fn analyze_module(module: &AirModule) -> EscapeReport {
+    pub fn analyze_module(module: &SirModule) -> EscapeReport {
         let mut report = EscapeReport::new();
 
         for func in &module.functions {
             let func_facts = Self::analyze_function(func, module);
             for fact in func_facts {
                 report.total_allocations += 1;
-                if fact.promotable_to_stack {
-                    report.proven_non_escaping += 1;
+                if fact.stack_promotion_candidate {
+                    report.classified_non_escaping += 1;
                 } else {
                     report.escaped_allocations += 1;
                 }
-                if fact.violates_arena_lifetime {
-                    report.arena_violations += 1;
+                if fact.potentially_violates_arena_lifetime {
+                    report.potential_arena_escapes += 1;
                 }
                 report.facts.push(fact);
             }
@@ -81,7 +84,25 @@ impl EscapeAnalyzer {
         report
     }
 
-    pub fn analyze_function(func: &AirFunction, _module: &AirModule) -> Vec<AllocationFact> {
+    pub fn verify_strict_domains(module: &SirModule) -> Result<(), Vec<String>> {
+        let report = Self::analyze_module(module);
+        let mut errors = Vec::new();
+        for fact in report.facts {
+            if fact.potentially_violates_arena_lifetime {
+                errors.push(format!(
+                    "[MEM-023] Arena allocation %{} in '{}' ({:?}) escapes its region ({:?})",
+                    fact.value_id.0, fact.function_name, fact.domain, fact.escape_state
+                ));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    pub fn analyze_function(func: &SirFunction, _module: &SirModule) -> Vec<AllocationFact> {
         let mut facts = Vec::new();
         let mut allocations: HashMap<ValueId, (Type, MemoryDomain)> = HashMap::new();
 
@@ -231,10 +252,10 @@ impl EscapeAnalyzer {
                 function_name: func.name.clone(),
                 ty,
                 domain,
-                status: ProofStatus::Proven,
+                status: AnalysisStatus::Heuristic,
                 escape_state,
-                promotable_to_stack: promotable,
-                violates_arena_lifetime: violates_arena,
+                stack_promotion_candidate: promotable,
+                potentially_violates_arena_lifetime: violates_arena,
             });
         }
 

@@ -34,7 +34,6 @@
 <div class="sidebar-section">
 <h4 class="sidebar-title">Standard Library</h4>
 <ul class="sidebar-nav">
-<li><a href="air.html">air</a></li>
 <li><a href="checker.html">checker</a></li>
 <li><a href="codegen.html">codegen</a></li>
 <li><a href="concurrency.html">concurrency</a></li>
@@ -47,6 +46,7 @@
 <li><a href="loader.html">loader</a></li>
 <li><a href="map.html">map</a></li>
 <li><a href="net.html">net</a></li>
+<li><a href="sir.html">sir</a></li>
 <li><a href="syntax.html">syntax</a></li>
 <li><a href="system.html" class="active">system</a></li>
 <li><a href="web.html">web</a></li>
@@ -80,17 +80,15 @@
 <h2>System</h2>
 </div>
 <div class="doc-text"><p>The <code class="inline-code">System</code> namespace provides foundational operating system primitives, process lifecycle management, standard console I/O, execution timers, and access to the host environment.</p>
-<p>All functions in this namespace interface directly with the runtime kernel without intermediate allocation overhead.</p>
+<p>All functions in this namespace delegate to the runtime OS bindings.</p>
 <div class="code-card">
 <div class="code-header">
 <span class="code-lang">syntra</span>
 <button class="copy-button" onclick="copySnippet(this)" title="Copy code to clipboard">Copy</button>
 </div>
-<pre><code class="language-syntra">import System;
-
-func main(): void {
+<pre><code class="language-syntra">func main(): void {
     System.println(&quot;Application started at &quot; + System.timeMs() + &quot; ms&quot;);
-    let user = System.getEnv(&quot;USER&quot;);
+    string user = System.getEnv(&quot;USER&quot;);
     System.println(&quot;Running as user: &quot; + user);
 }</code></pre>
 </div>
@@ -112,7 +110,7 @@ func main(): void {
 <span class="code-lang">syntra</span>
 <button class="copy-button" onclick="copySnippet(this)" title="Copy code to clipboard">Copy</button>
 </div>
-<pre><code class="language-syntra">let args = System.args();
+<pre><code class="language-syntra">string[] args = System.args();
 for arg in args {
     System.println(&quot;Arg: &quot; + arg);
 }</code></pre>
@@ -251,8 +249,8 @@ System.println(&quot;] 100%&quot;);</code></pre>
 <span class="code-lang">syntra</span>
 <button class="copy-button" onclick="copySnippet(this)" title="Copy code to clipboard">Copy</button>
 </div>
-<pre><code class="language-syntra">let path = System.getEnv(&quot;PATH&quot;);
-let port = System.getEnv(&quot;PORT&quot;);</code></pre>
+<pre><code class="language-syntra">string path = System.getEnv(&quot;PATH&quot;);
+string port = System.getEnv(&quot;PORT&quot;);</code></pre>
 </div>
 </div>
 <div class="params-section">
@@ -282,20 +280,34 @@ let port = System.getEnv(&quot;PORT&quot;);</code></pre>
 <span class="keyword">func</span> <span class="method-name">timeMs</span>() -&gt; <span class="return-type">int</span>
 </div>
 <div class="doc-text"><p>Returns the current Unix epoch time in milliseconds.</p>
-<p>Measures monotonic wall-clock elapsed time since 00:00:00 UTC, January 1, 1970.</p>
+<p>Returns a wall-clock timestamp. The system clock can move, so this is not suitable for measuring elapsed time.</p>
 <div class="code-card">
 <div class="code-header">
 <span class="code-lang">syntra</span>
 <button class="copy-button" onclick="copySnippet(this)" title="Copy code to clipboard">Copy</button>
 </div>
-<pre><code class="language-syntra">let start = System.timeMs();
-doComputation();
-let elapsed = System.timeMs() - start;
-System.println(&quot;Duration: &quot; + elapsed + &quot; ms&quot;);</code></pre>
+<pre><code class="language-syntra">int timestamp = System.timeMs();
+System.println(&quot;Unix timestamp: &quot; + timestamp + &quot; ms&quot;);</code></pre>
 </div>
 </div>
 <div class="returns-section">
 <h5 class="sub-title">Returns</h5><p><span class="type-pill">int</span> &mdash; 64-bit integer timestamp in milliseconds.</p>
+</div>
+</div>
+<div id="func-System-monotonicMs" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge since">Since v0.1.0</span>
+</div>
+<a href="#func-System-monotonicMs" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">monotonicMs</span>() -&gt; <span class="return-type">int</span>
+</div>
+<div class="doc-text"><p>Returns milliseconds from an unspecified monotonic clock origin. Use differences between readings to measure elapsed time; do not interpret the returned value as a wall-clock timestamp.</p>
+</div>
+<div class="returns-section">
+<h5 class="sub-title">Returns</h5><p><span class="type-pill">int</span> &mdash; 64-bit monotonic millisecond reading.</p>
 </div>
 </div>
 <div id="func-System-exec" class="method-card">
@@ -315,7 +327,7 @@ System.println(&quot;Duration: &quot; + elapsed + &quot; ms&quot;);</code></pre>
 <span class="code-lang">syntra</span>
 <button class="copy-button" onclick="copySnippet(this)" title="Copy code to clipboard">Copy</button>
 </div>
-<pre><code class="language-syntra">let status = System.exec(&quot;git status --short&quot;);
+<pre><code class="language-syntra">int status = System.exec(&quot;git status --short&quot;);
 if (status != 0) {
     System.println(&quot;Git command failed.&quot;);
 }</code></pre>
@@ -335,6 +347,65 @@ if (status != 0) {
 </div>
 <div class="returns-section">
 <h5 class="sub-title">Returns</h5><p><span class="type-pill">int</span> &mdash; Process exit status code returned by the OS.</p>
+</div>
+</div>
+<div id="func-System-execArgs" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge since">Since v0.1.0</span>
+</div>
+<a href="#func-System-execArgs" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">execArgs</span>(<span class="param-type">string</span> <span class="param-name">program</span>, <span class="param-type">string[]</span> <span class="param-name">args</span>) -&gt; <span class="return-type">int</span>
+</div>
+<div class="doc-text"><p>Runs a program directly with separate arguments and no shell parsing.</p>
+<p>Use this API when any argument contains a path or other untrusted text. The program receives the current process environment. At most 4096 string arguments are accepted. A process-start failure returns <code class="inline-code">-1</code>; otherwise the child exit status is returned.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>program</code></td>
+<td><span class="type-pill">string</span></td>
+<td>Executable name or path.</td>
+</tr>
+<tr>
+<td><code>args</code></td>
+<td><span class="type-pill">string[]</span></td>
+<td>Argument vector, with each value passed as one argument.</td>
+</tr>
+</tbody></table></div>
+</div>
+<div class="returns-section">
+<h5 class="sub-title">Returns</h5><p><span class="type-pill">int</span> &mdash; Child process exit status, or <code class="inline-code">-1</code> if it could not start.</p>
+</div>
+</div>
+<div id="func-System-free" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge since">Since v0.1.0</span>
+</div>
+<a href="#func-System-free" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">free</span>(<span class="param-type">string</span> <span class="param-name">val</span>) -&gt; <span class="return-type">void</span>
+</div>
+<div class="doc-text"><p>Frees or recycles the allocated memory of an object or dynamic string.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>val</code></td>
+<td><span class="type-pill">string</span></td>
+<td>The value or string to free.</td>
+</tr>
+</tbody></table></div>
 </div>
 </div>
 </section>

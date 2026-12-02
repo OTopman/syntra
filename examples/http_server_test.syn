@@ -103,5 +103,30 @@ fn main(): void {
     // Await server task completion
     await serverTask;
 
+    if (getRes.statusCode != 200 || getRes.body != "Item list") {
+        System.println("FAILED: GET assertion mismatch");
+        System.exit(1);
+    }
+    if (postRes.statusCode != 201 || postRes.body != "{\"id\":1}") {
+        System.println("FAILED: POST assertion mismatch");
+        System.exit(1);
+    }
+    if (putRes.statusCode != 200 || putRes.body != "{\"updated\":true}") {
+        System.println("FAILED: PUT assertion mismatch");
+        System.exit(1);
+    }
+    if (patchRes.statusCode != 200 || patchRes.body != "{\"patched\":true}") {
+        System.println("FAILED: PATCH assertion mismatch");
+        System.exit(1);
+    }
+    if (deleteRes.statusCode != 204 || deleteRes.statusText != "No Content") {
+        System.println("FAILED: DELETE assertion mismatch");
+        System.exit(1);
+    }
+    if (optRes.statusCode != 200 || optRes.getHeader("Allow") != "GET, POST, PUT, PATCH, DELETE, OPTIONS") {
+        System.println("FAILED: OPTIONS assertion mismatch");
+        System.exit(1);
+    }
+
     System.println("--- All 6 HTTP Methods Verified Successfully ---");
 }

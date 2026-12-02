@@ -1,9 +1,226 @@
 use crate::value::{Instance, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 use syntra_diagnostics::Span;
 use syntra_syntax::ast::*;
 use thiserror::Error;
+
+static NEXT_DEBUG_TASK_ID: AtomicU64 = AtomicU64::new(2);
+
+struct DebugTaskDropGuard {
+    debug_state: Option<Arc<Mutex<crate::debug::DebugHookState>>>,
+    task_id: u64,
+}
+
+impl Drop for DebugTaskDropGuard {
+    fn drop(&mut self) {
+        if let Some(ref dbg) = self.debug_state {
+            if let Ok(mut state) = dbg.lock() {
+                state.task_stacks.remove(&self.task_id);
+                if state.active_paused_task == Some(self.task_id) {
+                    state.active_paused_task = None;
+                }
+                if state.step_target_task == Some(self.task_id) {
+                    state.step_target_task = None;
+                }
+            }
+        }
+    }
+}
+
+fn debug_scopes_for_frame(
+    scopes: &[HashMap<String, Value>],
+    call_frames_top_first: &[crate::debug::DebugCallFrame],
+    frame_id: usize,
+) -> Option<Vec<HashMap<String, Value>>> {
+    let frame = call_frames_top_first.get(frame_id)?;
+    let start = frame.scope_start.min(scopes.len());
+    let end = if frame_id == 0 {
+        scopes.len()
+    } else {
+        call_frames_top_first
+            .get(frame_id - 1)?
+            .scope_start
+            .min(scopes.len())
+    };
+    if end < start {
+        return None;
+    }
+
+    let mut frame_scopes = Vec::with_capacity(end - start + 1);
+    if let Some(globals) = scopes.first() {
+        frame_scopes.push(globals.clone());
+    }
+    frame_scopes.extend(scopes.get(start..end)?.iter().cloned());
+    Some(frame_scopes)
+}
+
+fn debug_variables_for_frame(
+    scopes: &[HashMap<String, Value>],
+    call_frames_top_first: &[crate::debug::DebugCallFrame],
+    frame_id: usize,
+) -> Option<HashMap<String, Value>> {
+    let frame_scopes = debug_scopes_for_frame(scopes, call_frames_top_first, frame_id)?;
+    let mut variables = HashMap::new();
+    for scope in frame_scopes {
+        variables.extend(scope);
+    }
+    Some(variables)
+}
+
+fn value_as_f64(v: &Value) -> f64 {
+    match v {
+        Value::Float(f) => *f,
+        Value::Int(i) => *i as f64,
+        _ => 0.0,
+    }
+}
+
+fn f64_min_ieee(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() {
+            a
+        } else {
+            b
+        }
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn f64_max_ieee(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() {
+            b
+        } else {
+            a
+        }
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn eval_math_min(evaluated_args: &[Value]) -> Value {
+    if evaluated_args.len() == 1 {
+        match &evaluated_args[0] {
+            Value::Array(arr) => {
+                let b = arr.lock().unwrap();
+                if b.is_empty() {
+                    return Value::Int(0);
+                }
+                if b.iter().any(|e| matches!(e, Value::Float(_))) {
+                    let mut m = value_as_f64(&b[0]);
+                    for elem in &b[1..] {
+                        m = f64_min_ieee(m, value_as_f64(elem));
+                    }
+                    return Value::Float(m);
+                }
+                let mut m = match &b[0] {
+                    Value::Int(v) => *v,
+                    _ => 0,
+                };
+                for elem in &b[1..] {
+                    if let Value::Int(v) = elem {
+                        if *v < m {
+                            m = *v;
+                        }
+                    }
+                }
+                return Value::Int(m);
+            }
+            Value::Float(v) => return Value::Float(*v),
+            Value::Int(v) => return Value::Int(*v),
+            _ => return Value::Int(0),
+        }
+    } else if evaluated_args.len() >= 2 {
+        if evaluated_args.iter().any(|e| matches!(e, Value::Float(_))) {
+            let mut m = value_as_f64(&evaluated_args[0]);
+            for arg in &evaluated_args[1..] {
+                m = f64_min_ieee(m, value_as_f64(arg));
+            }
+            return Value::Float(m);
+        }
+        let mut m = match &evaluated_args[0] {
+            Value::Int(v) => *v,
+            _ => 0,
+        };
+        for arg in &evaluated_args[1..] {
+            if let Value::Int(v) = arg {
+                if *v < m {
+                    m = *v;
+                }
+            }
+        }
+        return Value::Int(m);
+    }
+    Value::Int(0)
+}
+
+fn eval_math_max(evaluated_args: &[Value]) -> Value {
+    if evaluated_args.len() == 1 {
+        match &evaluated_args[0] {
+            Value::Array(arr) => {
+                let b = arr.lock().unwrap();
+                if b.is_empty() {
+                    return Value::Int(0);
+                }
+                if b.iter().any(|e| matches!(e, Value::Float(_))) {
+                    let mut m = value_as_f64(&b[0]);
+                    for elem in &b[1..] {
+                        m = f64_max_ieee(m, value_as_f64(elem));
+                    }
+                    return Value::Float(m);
+                }
+                let mut m = match &b[0] {
+                    Value::Int(v) => *v,
+                    _ => 0,
+                };
+                for elem in &b[1..] {
+                    if let Value::Int(v) = elem {
+                        if *v > m {
+                            m = *v;
+                        }
+                    }
+                }
+                return Value::Int(m);
+            }
+            Value::Float(v) => return Value::Float(*v),
+            Value::Int(v) => return Value::Int(*v),
+            _ => return Value::Int(0),
+        }
+    } else if evaluated_args.len() >= 2 {
+        if evaluated_args.iter().any(|e| matches!(e, Value::Float(_))) {
+            let mut m = value_as_f64(&evaluated_args[0]);
+            for arg in &evaluated_args[1..] {
+                m = f64_max_ieee(m, value_as_f64(arg));
+            }
+            return Value::Float(m);
+        }
+        let mut m = match &evaluated_args[0] {
+            Value::Int(v) => *v,
+            _ => 0,
+        };
+        for arg in &evaluated_args[1..] {
+            if let Value::Int(v) = arg {
+                if *v > m {
+                    m = *v;
+                }
+            }
+        }
+        return Value::Int(m);
+    }
+    Value::Int(0)
+}
 
 #[derive(Error, Debug)]
 pub enum RuntimeError {
@@ -20,14 +237,17 @@ enum ControlFlow {
 pub struct Interpreter {
     classes: HashMap<String, ClassDecl>,
     functions: HashMap<String, FunctionDecl>,
-    scopes: Vec<HashMap<String, Value>>,
+    pub(crate) scopes: Vec<HashMap<String, Value>>,
     current_instance: Option<Arc<Mutex<Instance>>>,
     args: Vec<String>,
     pub profiler: crate::profile::SharedProfileCollector,
     pub debug_state: Option<Arc<Mutex<crate::debug::DebugHookState>>>,
+    pub debug_task_id: u64,
+    pub is_evaluating_debug_expr: bool,
     pub sources: HashMap<String, String>,
     pub current_file: String,
     pub current_fn: String,
+    pub sar: Option<crate::sar::SharedSarEngine>,
 }
 
 impl Default for Interpreter {
@@ -46,14 +266,57 @@ impl Interpreter {
             args: Vec::new(),
             profiler: crate::profile::SharedProfileCollector::new(),
             debug_state: None,
+            debug_task_id: 1,
+            is_evaluating_debug_expr: false,
             sources: HashMap::new(),
             current_file: String::new(),
             current_fn: String::new(),
+            sar: None,
+        }
+    }
+
+    fn spawn_worker_interpreter(&mut self, task_name: String) -> (Self, DebugTaskDropGuard) {
+        let mut sub_interp = self.clone();
+        if let Some(ref dbg) = self.debug_state {
+            let task_id = NEXT_DEBUG_TASK_ID.fetch_add(1, Ordering::Relaxed);
+            sub_interp.debug_task_id = task_id;
+            if let Ok(mut state) = dbg.lock() {
+                if let Some(caller_task) = state.task_stacks.get_mut(&self.debug_task_id) {
+                    caller_task.paused_scopes = Some(self.scopes.clone());
+                }
+                state.task_stacks.insert(
+                    task_id,
+                    crate::debug::DebugTaskState {
+                        name: task_name,
+                        call_stack: Vec::new(),
+                        paused_scopes: None,
+                    },
+                );
+            }
+            let guard = DebugTaskDropGuard {
+                debug_state: Some(Arc::clone(dbg)),
+                task_id,
+            };
+            (sub_interp, guard)
+        } else {
+            (
+                sub_interp,
+                DebugTaskDropGuard {
+                    debug_state: None,
+                    task_id: self.debug_task_id,
+                },
+            )
         }
     }
 
     pub fn attach_debugger(&mut self, state: Arc<Mutex<crate::debug::DebugHookState>>) {
         self.debug_state = Some(state);
+    }
+
+    pub fn bind_global(&mut self, name: impl Into<String>, value: Value) {
+        if let Some(root) = self.scopes.first_mut() {
+            root.insert(name.into(), value);
+        }
     }
 
     pub fn set_source(&mut self, file: &str, content: &str) {
@@ -87,19 +350,47 @@ impl Interpreter {
     fn record_fn_enter(&mut self, name: &str) {
         self.current_fn = name.to_string();
         if let Some(ref dbg) = self.debug_state {
-            dbg.lock()
-                .unwrap()
-                .call_stack
-                .push((name.to_string(), self.current_file.clone(), 1));
+            let frame = crate::debug::DebugCallFrame {
+                fn_name: name.to_string(),
+                file: self.current_file.clone(),
+                line: 1,
+                scope_start: self.scopes.len(),
+            };
+            let mut state = dbg.lock().unwrap();
+            if self.debug_task_id == 1 {
+                state.call_stack.push(frame.clone());
+            }
+            let task = state
+                .task_stacks
+                .entry(self.debug_task_id)
+                .or_insert_with(|| crate::debug::DebugTaskState {
+                    name: if self.debug_task_id == 1 {
+                        "main".to_string()
+                    } else {
+                        format!("task #{}", self.debug_task_id)
+                    },
+                    call_stack: Vec::new(),
+                    paused_scopes: None,
+                });
+            task.call_stack.push(frame);
         }
     }
 
     fn record_fn_exit(&mut self, _name: &str) {
         if let Some(ref dbg) = self.debug_state {
             let mut state = dbg.lock().unwrap();
-            state.call_stack.pop();
-            if let Some(top) = state.call_stack.last() {
-                self.current_fn = top.0.clone();
+            if self.debug_task_id == 1 {
+                state.call_stack.pop();
+            }
+            if let Some(task) = state.task_stacks.get_mut(&self.debug_task_id) {
+                task.call_stack.pop();
+                if let Some(top) = task.call_stack.last() {
+                    self.current_fn = top.fn_name.clone();
+                } else {
+                    self.current_fn.clear();
+                }
+            } else if let Some(top) = state.call_stack.last() {
+                self.current_fn = top.fn_name.clone();
             } else {
                 self.current_fn.clear();
             }
@@ -129,6 +420,9 @@ impl Interpreter {
     }
 
     fn check_debug_hook(&mut self, stmt: &Stmt) -> Result<(), ControlFlow> {
+        if self.is_evaluating_debug_expr {
+            return Ok(());
+        }
         let debug_state_arc = match &self.debug_state {
             Some(s) => s.clone(),
             None => return Ok(()),
@@ -143,10 +437,17 @@ impl Interpreter {
         let mut should_pause = false;
         let mut pause_reason = crate::debug::PauseReason::Step;
 
-        {
+        let pause_gate = {
             let mut state = debug_state_arc.lock().unwrap();
-            if let Some(top) = state.call_stack.last_mut() {
-                top.2 = line;
+            if self.debug_task_id == 1 {
+                if let Some(top) = state.call_stack.last_mut() {
+                    top.line = line;
+                }
+            }
+            if let Some(task) = state.task_stacks.get_mut(&self.debug_task_id) {
+                if let Some(top) = task.call_stack.last_mut() {
+                    top.line = line;
+                }
             }
 
             // 1. Check if breakpoint hit
@@ -166,8 +467,10 @@ impl Interpreter {
                     file: cur_file.clone(),
                     line,
                 };
-            } else {
-                // 2. Check step mode
+            } else if state.step_target_task.is_none()
+                || state.step_target_task == Some(self.debug_task_id)
+            {
+                // 2. Check step mode for the active stepping task
                 match state.step_mode {
                     crate::debug::StepMode::Continue => {}
                     crate::debug::StepMode::StepInto => {
@@ -188,15 +491,22 @@ impl Interpreter {
                     }
                 }
             }
-        }
+            Arc::clone(&state.pause_gate)
+        };
 
         if !should_pause {
             return Ok(());
         }
 
-        // Send Paused event
+        let _pause_guard = pause_gate.lock().unwrap();
+
+        // Record active paused task + send Paused event
         {
-            let state = debug_state_arc.lock().unwrap();
+            let mut state = debug_state_arc.lock().unwrap();
+            state.active_paused_task = Some(self.debug_task_id);
+            if let Some(task) = state.task_stacks.get_mut(&self.debug_task_id) {
+                task.paused_scopes = Some(self.scopes.clone());
+            }
             let _ = state.event_tx.send(crate::debug::DebugEvent::Paused {
                 reason: pause_reason,
                 file: cur_file.clone(),
@@ -221,21 +531,41 @@ impl Interpreter {
                 crate::debug::DebugCommand::Continue => {
                     let mut state = debug_state_arc.lock().unwrap();
                     state.step_mode = crate::debug::StepMode::Continue;
+                    state.step_target_task = None;
+                    state.active_paused_task = None;
+                    if let Some(task) = state.task_stacks.get_mut(&self.debug_task_id) {
+                        task.paused_scopes = None;
+                    }
                     break;
                 }
                 crate::debug::DebugCommand::StepInto => {
                     let mut state = debug_state_arc.lock().unwrap();
                     state.step_mode = crate::debug::StepMode::StepInto;
+                    state.step_target_task = Some(self.debug_task_id);
+                    state.active_paused_task = None;
+                    if let Some(task) = state.task_stacks.get_mut(&self.debug_task_id) {
+                        task.paused_scopes = None;
+                    }
                     break;
                 }
                 crate::debug::DebugCommand::StepOver => {
                     let mut state = debug_state_arc.lock().unwrap();
                     state.step_mode = crate::debug::StepMode::StepOver(cur_depth);
+                    state.step_target_task = Some(self.debug_task_id);
+                    state.active_paused_task = None;
+                    if let Some(task) = state.task_stacks.get_mut(&self.debug_task_id) {
+                        task.paused_scopes = None;
+                    }
                     break;
                 }
                 crate::debug::DebugCommand::StepOut => {
                     let mut state = debug_state_arc.lock().unwrap();
                     state.step_mode = crate::debug::StepMode::StepOut(cur_depth);
+                    state.step_target_task = Some(self.debug_task_id);
+                    state.active_paused_task = None;
+                    if let Some(task) = state.task_stacks.get_mut(&self.debug_task_id) {
+                        task.paused_scopes = None;
+                    }
                     break;
                 }
                 crate::debug::DebugCommand::SetBreakpoint { file, line } => {
@@ -248,48 +578,142 @@ impl Interpreter {
                         lines.remove(&line);
                     }
                 }
+                crate::debug::DebugCommand::ClearBreakpoints { file } => {
+                    let mut state = debug_state_arc.lock().unwrap();
+                    let target_base = std::path::Path::new(&file)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&file);
+                    state.breakpoints.retain(|k, _| {
+                        let kb = std::path::Path::new(k)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(k);
+                        k != &file && kb != target_base
+                    });
+                }
+                crate::debug::DebugCommand::GetThreads(reply) => {
+                    let state = debug_state_arc.lock().unwrap();
+                    let threads: Vec<crate::debug::DebugThreadInfo> = state
+                        .task_stacks
+                        .iter()
+                        .map(|(&id, task)| crate::debug::DebugThreadInfo {
+                            id,
+                            name: task.name.clone(),
+                        })
+                        .collect();
+                    let _ = reply.send(threads);
+                }
+                crate::debug::DebugCommand::GetActiveThread(reply) => {
+                    let state = debug_state_arc.lock().unwrap();
+                    let active = state.active_paused_task.unwrap_or(self.debug_task_id);
+                    let _ = reply.send(active);
+                }
                 crate::debug::DebugCommand::GetStackTrace(reply) => {
                     let state = debug_state_arc.lock().unwrap();
-                    let mut frames = Vec::new();
-                    for (frame_id, (f_name, f_file, f_line)) in
-                        state.call_stack.iter().rev().enumerate()
-                    {
-                        let mut vars = HashMap::new();
-                        if frame_id == 0 {
-                            for scope in &self.scopes {
-                                for (k, v) in scope {
-                                    vars.insert(k.clone(), v.clone());
-                                }
-                            }
-                        }
-                        frames.push(crate::debug::StackFrame {
+                    let call_frames: Vec<_> = state
+                        .task_stacks
+                        .get(&self.debug_task_id)
+                        .map(|t| t.call_stack.iter().rev().cloned().collect())
+                        .unwrap_or_else(|| state.call_stack.iter().rev().cloned().collect());
+                    drop(state);
+                    let frames = call_frames
+                        .iter()
+                        .enumerate()
+                        .map(|(frame_id, call_frame)| crate::debug::StackFrame {
                             id: frame_id,
-                            fn_name: f_name.clone(),
-                            file: f_file.clone(),
-                            line: *f_line,
-                            variables: vars,
-                        });
-                    }
+                            fn_name: call_frame.fn_name.clone(),
+                            file: call_frame.file.clone(),
+                            line: call_frame.line,
+                            variables: debug_variables_for_frame(
+                                &self.scopes,
+                                &call_frames,
+                                frame_id,
+                            )
+                            .unwrap_or_default(),
+                        })
+                        .collect();
                     let _ = reply.send(frames);
                 }
-                crate::debug::DebugCommand::GetVariables { frame_id: _, reply } => {
-                    let mut vars = HashMap::new();
-                    for scope in &self.scopes {
-                        for (k, v) in scope {
-                            vars.insert(k.clone(), v.clone());
-                        }
-                    }
+                crate::debug::DebugCommand::GetStackTraceForThread { thread_id, reply } => {
+                    let state = debug_state_arc.lock().unwrap();
+                    let (call_frames, task_scopes) =
+                        if let Some(task) = state.task_stacks.get(&thread_id) {
+                            (
+                                task.call_stack.iter().rev().cloned().collect::<Vec<_>>(),
+                                task.paused_scopes.clone(),
+                            )
+                        } else if thread_id == self.debug_task_id {
+                            (state.call_stack.iter().rev().cloned().collect(), None)
+                        } else {
+                            (Vec::new(), None)
+                        };
+                    drop(state);
+                    let scopes_ref = if thread_id == self.debug_task_id {
+                        &self.scopes
+                    } else if let Some(ref snap) = task_scopes {
+                        snap
+                    } else {
+                        &self.scopes
+                    };
+                    let frames = call_frames
+                        .iter()
+                        .enumerate()
+                        .map(|(frame_id, call_frame)| crate::debug::StackFrame {
+                            id: frame_id,
+                            fn_name: call_frame.fn_name.clone(),
+                            file: call_frame.file.clone(),
+                            line: call_frame.line,
+                            variables: debug_variables_for_frame(
+                                scopes_ref,
+                                &call_frames,
+                                frame_id,
+                            )
+                            .unwrap_or_default(),
+                        })
+                        .collect();
+                    let _ = reply.send(frames);
+                }
+                crate::debug::DebugCommand::GetVariables { frame_id, reply } => {
+                    let state = debug_state_arc.lock().unwrap();
+                    let call_frames: Vec<_> = state
+                        .task_stacks
+                        .get(&self.debug_task_id)
+                        .map(|t| t.call_stack.iter().rev().cloned().collect())
+                        .unwrap_or_else(|| state.call_stack.iter().rev().cloned().collect());
+                    drop(state);
+                    let vars = debug_variables_for_frame(&self.scopes, &call_frames, frame_id)
+                        .unwrap_or_default();
                     let _ = reply.send(vars);
                 }
                 crate::debug::DebugCommand::Evaluate {
                     expr,
-                    frame_id: _,
+                    frame_id,
                     reply,
                 } => {
-                    let res = self.eval_expr_str(&expr);
+                    let state = debug_state_arc.lock().unwrap();
+                    let call_frames: Vec<_> = state
+                        .task_stacks
+                        .get(&self.debug_task_id)
+                        .map(|t| t.call_stack.iter().rev().cloned().collect())
+                        .unwrap_or_else(|| state.call_stack.iter().rev().cloned().collect());
+                    drop(state);
+                    let res = match debug_scopes_for_frame(&self.scopes, &call_frames, frame_id) {
+                        Some(frame_scopes) => {
+                            let previous = std::mem::replace(&mut self.scopes, frame_scopes);
+                            self.is_evaluating_debug_expr = true;
+                            let result = self.eval_expr_str(&expr);
+                            self.is_evaluating_debug_expr = false;
+                            self.scopes = previous;
+                            result
+                        }
+                        None => Err(format!("No debugger stack frame with id {frame_id}")),
+                    };
                     let _ = reply.send(res);
                 }
                 crate::debug::DebugCommand::Quit => {
+                    let mut state = debug_state_arc.lock().unwrap();
+                    state.active_paused_task = None;
                     return Err(ControlFlow::Error(RuntimeError::General {
                         message: "Debugger aborted execution".to_string(),
                         span,
@@ -464,27 +888,64 @@ impl Interpreter {
         func: &FunctionDecl,
         args: Vec<Value>,
     ) -> Result<Value, ControlFlow> {
-        self.profiler.record_call_enter(&func.name);
-        self.record_fn_enter(&func.name);
         if func.is_async {
-            let mut sub_interp = self.clone();
+            let (mut sub_interp, task_guard) =
+                self.spawn_worker_interpreter(format!("async {}", func.name));
             let func_clone = func.clone();
-            let handle = std::thread::spawn(move || {
-                sub_interp.enter_scope();
-                for (param, arg) in func_clone.params.iter().zip(args) {
-                    sub_interp.define_variable(&param.name, arg);
-                }
-                let res = sub_interp.execute_block(&func_clone.body);
-                sub_interp.exit_scope();
-                sub_interp.profiler.record_call_exit(&func_clone.name);
-                match res {
-                    Ok(()) => Value::Void,
-                    Err(ControlFlow::Return(val)) => val,
-                    Err(_) => Value::Void,
-                }
+            let shared: Arc<(Mutex<Option<crate::value::TaskResult>>, Condvar)> =
+                Arc::new((Mutex::new(None), Condvar::new()));
+            let shared_clone = Arc::clone(&shared);
+            let job = Box::new(move || {
+                let _task_guard = task_guard;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _profile_call = sub_interp.profiler.scoped_call(&func_clone.name);
+                    sub_interp.record_fn_enter(&func_clone.name);
+                    sub_interp.enter_scope();
+                    for (param, arg) in func_clone.params.iter().zip(args) {
+                        sub_interp.define_variable(&param.name, arg);
+                    }
+                    let execution = sub_interp.execute_block(&func_clone.body);
+                    sub_interp.exit_scope();
+                    sub_interp.record_fn_exit(&func_clone.name);
+                    match execution {
+                        Ok(()) => Ok(Value::Void),
+                        Err(ControlFlow::Return(val)) => Ok(val),
+                        Err(ControlFlow::Error(err)) => Err(err.to_string()),
+                    }
+                }))
+                .unwrap_or_else(|_| Err("Task execution panicked".to_string()));
+                crate::value::publish_task_result(&shared_clone, result);
             });
-            return Ok(Value::Task(crate::value::TaskHandle::new(handle)));
+            let executor = crate::value::default_task_executor().map_err(|message| {
+                ControlFlow::Error(RuntimeError::General {
+                    message,
+                    span: Span::default(),
+                })
+            })?;
+            executor.try_submit(job).map_err(|message| {
+                ControlFlow::Error(RuntimeError::General {
+                    message,
+                    span: Span::default(),
+                })
+            })?;
+            return Ok(Value::Task(crate::value::TaskHandle::new_pool(
+                shared, executor,
+            )));
         }
+
+        let _profile_call = self.profiler.scoped_call(&func.name);
+        if self.debug_state.is_none() {
+            let jit_val = self.sar.as_ref().and_then(|sar_arc| {
+                sar_arc
+                    .lock()
+                    .ok()
+                    .and_then(|mut s| s.execute_or_specialise(func, &args))
+            });
+            if let Some(val) = jit_val {
+                return Ok(val);
+            }
+        }
+        self.record_fn_enter(&func.name);
 
         self.enter_scope();
 
@@ -495,7 +956,6 @@ impl Interpreter {
         let res = self.execute_block(&func.body);
         self.exit_scope();
         self.record_fn_exit(&func.name);
-        self.profiler.record_call_exit(&func.name);
 
         match res {
             Ok(()) => Ok(Value::Void),
@@ -523,6 +983,14 @@ impl Interpreter {
                 call_scope.insert(param.clone(), arg);
             }
             run_scopes.push(call_scope);
+            let captured_this = captured_scopes
+                .iter()
+                .rev()
+                .find_map(|s| match s.get("this") {
+                    Some(Value::Object(inst)) => Some(inst.clone()),
+                    _ => None,
+                });
+            let prev_instance = captured_this.map(|inst| self.current_instance.replace(inst));
             let prev_scopes = std::mem::replace(&mut self.scopes, run_scopes);
 
             let res = if let Some(expr) = body_expr {
@@ -538,6 +1006,9 @@ impl Interpreter {
             };
 
             let executed_scopes = std::mem::replace(&mut self.scopes, prev_scopes);
+            if let Some(prev_inst) = prev_instance {
+                self.current_instance = prev_inst;
+            }
             for (idx, scope) in executed_scopes.into_iter().enumerate() {
                 if idx < self.scopes.len() {
                     for (k, v) in scope {
@@ -675,25 +1146,29 @@ impl Interpreter {
                 ..
             } => {
                 self.enter_scope();
-                if let Some(i) = init {
-                    self.execute_statement(i)?;
-                }
-                loop {
-                    if let Some(c) = condition {
-                        if !self.eval_expr(c).map_err(ControlFlow::Error)?.is_truthy() {
-                            break;
+                let loop_result = (|| {
+                    if let Some(i) = init {
+                        self.execute_statement(i)?;
+                    }
+                    loop {
+                        if let Some(c) = condition {
+                            if !self.eval_expr(c).map_err(ControlFlow::Error)?.is_truthy() {
+                                break;
+                            }
+                        }
+                        self.enter_scope();
+                        let res = self.execute_block(body);
+                        self.exit_scope();
+                        res?;
+
+                        if let Some(u) = update {
+                            self.execute_statement(u)?;
                         }
                     }
-                    self.enter_scope();
-                    let res = self.execute_block(body);
-                    self.exit_scope();
-                    res?;
-
-                    if let Some(u) = update {
-                        self.execute_statement(u)?;
-                    }
-                }
+                    Ok(())
+                })();
                 self.exit_scope();
+                loop_result?;
             }
             Stmt::ForIn {
                 item_name,
@@ -704,8 +1179,14 @@ impl Interpreter {
                 let iter_val = self.eval_expr(iterable).map_err(ControlFlow::Error)?;
                 match iter_val {
                     Value::Array(arr) => {
-                        let elements = arr.lock().unwrap().clone();
-                        for item in elements {
+                        let initial_len = arr.lock().unwrap().len();
+                        for idx in 0..initial_len {
+                            let Some(item) = ({
+                                let guard = arr.lock().unwrap();
+                                guard.get(idx).cloned()
+                            }) else {
+                                break;
+                            };
                             self.enter_scope();
                             if let Some(scope) = self.scopes.last_mut() {
                                 scope.insert(item_name.clone(), item);
@@ -834,14 +1315,12 @@ impl Interpreter {
             Expr::Variable(name, span) => {
                 if let Some(val) = self.get_variable(name) {
                     Ok(val)
-                } else if let Some(inst) = &self.current_instance {
-                    if let Some(val) = inst.lock().unwrap().fields.get(name) {
-                        return Ok(val.clone());
-                    }
-                    Err(RuntimeError::General {
-                        message: format!("Undefined variable or field '{name}'"),
-                        span: *span,
-                    })
+                } else if let Some(val) = self
+                    .current_instance
+                    .as_ref()
+                    .and_then(|inst| inst.lock().unwrap().fields.get(name).cloned())
+                {
+                    Ok(val)
                 } else if let Some(func) = self.functions.get(name).cloned() {
                     Ok(Value::Lambda {
                         params: func.params.iter().map(|p| p.name.clone()).collect(),
@@ -851,6 +1330,11 @@ impl Interpreter {
                     })
                 } else if self.classes.contains_key(name) {
                     Ok(Value::String(name.clone()))
+                } else if self.current_instance.is_some() {
+                    Err(RuntimeError::General {
+                        message: format!("Undefined variable or field '{name}'"),
+                        span: *span,
+                    })
                 } else {
                     Err(RuntimeError::General {
                         message: format!("Undefined variable '{name}'"),
@@ -897,7 +1381,7 @@ impl Interpreter {
                                     span: *span,
                                 })
                             } else {
-                                Ok(Value::Int(l / r))
+                                Ok(Value::Int(l.wrapping_div(r)))
                             }
                         }
                         (Value::Float(l), Value::Float(r)) => Ok(Value::Float(l / r)),
@@ -908,18 +1392,14 @@ impl Interpreter {
                     },
                     BinaryOp::EqualEqual => match (l_val, r_val) {
                         (Value::Int(l), Value::Int(r)) => Ok(Value::Bool(l == r)),
-                        (Value::Float(l), Value::Float(r)) => {
-                            Ok(Value::Bool((l - r).abs() < f64::EPSILON))
-                        }
+                        (Value::Float(l), Value::Float(r)) => Ok(Value::Bool(l == r)),
                         (Value::Bool(l), Value::Bool(r)) => Ok(Value::Bool(l == r)),
                         (Value::String(l), Value::String(r)) => Ok(Value::Bool(l == r)),
                         _ => Ok(Value::Bool(false)),
                     },
                     BinaryOp::NotEqual => match (l_val, r_val) {
                         (Value::Int(l), Value::Int(r)) => Ok(Value::Bool(l != r)),
-                        (Value::Float(l), Value::Float(r)) => {
-                            Ok(Value::Bool((l - r).abs() >= f64::EPSILON))
-                        }
+                        (Value::Float(l), Value::Float(r)) => Ok(Value::Bool(l != r)),
                         (Value::Bool(l), Value::Bool(r)) => Ok(Value::Bool(l != r)),
                         (Value::String(l), Value::String(r)) => Ok(Value::Bool(l != r)),
                         _ => Ok(Value::Bool(true)),
@@ -978,7 +1458,7 @@ impl Interpreter {
                                     span: *span,
                                 })
                             } else {
-                                Ok(Value::Int(l % r))
+                                Ok(Value::Int(l.wrapping_rem(r)))
                             }
                         }
                         _ => Err(RuntimeError::General {
@@ -1056,84 +1536,15 @@ impl Interpreter {
                                 input.trim_end_matches(['\r', '\n']).to_string(),
                             ));
                         } else if fn_name == "abs" {
-                            if let Some(Value::Int(i)) = evaluated_args.first() {
-                                return Ok(Value::Int(i.abs()));
-                            }
-                            return Ok(Value::Int(0));
+                            return match evaluated_args.first() {
+                                Some(Value::Int(i)) => Ok(Value::Int(i.wrapping_abs())),
+                                Some(Value::Float(f)) => Ok(Value::Float(f.abs())),
+                                _ => Ok(Value::Int(0)),
+                            };
                         } else if fn_name == "min" {
-                            if evaluated_args.len() == 1 {
-                                if let Value::Array(arr) = &evaluated_args[0] {
-                                    let b = arr.lock().unwrap();
-                                    if b.is_empty() {
-                                        return Ok(Value::Int(0));
-                                    }
-                                    let mut m = match &b[0] {
-                                        Value::Int(v) => *v,
-                                        _ => 0,
-                                    };
-                                    for elem in &b[1..] {
-                                        if let Value::Int(v) = elem {
-                                            if *v < m {
-                                                m = *v;
-                                            }
-                                        }
-                                    }
-                                    return Ok(Value::Int(m));
-                                } else if let Value::Int(v) = &evaluated_args[0] {
-                                    return Ok(Value::Int(*v));
-                                }
-                            } else if evaluated_args.len() >= 2 {
-                                let mut m = match &evaluated_args[0] {
-                                    Value::Int(v) => *v,
-                                    _ => 0,
-                                };
-                                for arg in &evaluated_args[1..] {
-                                    if let Value::Int(v) = arg {
-                                        if *v < m {
-                                            m = *v;
-                                        }
-                                    }
-                                }
-                                return Ok(Value::Int(m));
-                            }
-                            return Ok(Value::Int(0));
+                            return Ok(eval_math_min(&evaluated_args));
                         } else if fn_name == "max" {
-                            if evaluated_args.len() == 1 {
-                                if let Value::Array(arr) = &evaluated_args[0] {
-                                    let b = arr.lock().unwrap();
-                                    if b.is_empty() {
-                                        return Ok(Value::Int(0));
-                                    }
-                                    let mut m = match &b[0] {
-                                        Value::Int(v) => *v,
-                                        _ => 0,
-                                    };
-                                    for elem in &b[1..] {
-                                        if let Value::Int(v) = elem {
-                                            if *v > m {
-                                                m = *v;
-                                            }
-                                        }
-                                    }
-                                    return Ok(Value::Int(m));
-                                } else if let Value::Int(v) = &evaluated_args[0] {
-                                    return Ok(Value::Int(*v));
-                                }
-                            } else if evaluated_args.len() >= 2 {
-                                let mut m = match &evaluated_args[0] {
-                                    Value::Int(v) => *v,
-                                    _ => 0,
-                                };
-                                for arg in &evaluated_args[1..] {
-                                    if let Value::Int(v) = arg {
-                                        if *v > m {
-                                            m = *v;
-                                        }
-                                    }
-                                }
-                                return Ok(Value::Int(m));
-                            }
-                            return Ok(Value::Int(0));
+                            return Ok(eval_math_max(&evaluated_args));
                         }
 
                         // User-defined function call
@@ -1163,89 +1574,39 @@ impl Interpreter {
                         if let Expr::Variable(obj_name, _) = object.as_ref() {
                             if obj_name == "Math" {
                                 if member == "min" {
-                                    if evaluated_args.len() == 1 {
-                                        if let Value::Array(arr) = &evaluated_args[0] {
-                                            let b = arr.lock().unwrap();
-                                            if b.is_empty() {
-                                                return Ok(Value::Int(0));
-                                            }
-                                            let mut m = match &b[0] {
-                                                Value::Int(v) => *v,
-                                                _ => 0,
-                                            };
-                                            for elem in &b[1..] {
-                                                if let Value::Int(v) = elem {
-                                                    if *v < m {
-                                                        m = *v;
-                                                    }
-                                                }
-                                            }
-                                            return Ok(Value::Int(m));
-                                        } else if let Value::Int(v) = &evaluated_args[0] {
-                                            return Ok(Value::Int(*v));
-                                        }
-                                    } else if evaluated_args.len() >= 2 {
-                                        let mut m = match &evaluated_args[0] {
-                                            Value::Int(v) => *v,
-                                            _ => 0,
-                                        };
-                                        for arg in &evaluated_args[1..] {
-                                            if let Value::Int(v) = arg {
-                                                if *v < m {
-                                                    m = *v;
-                                                }
-                                            }
-                                        }
-                                        return Ok(Value::Int(m));
-                                    }
-                                    return Ok(Value::Int(0));
+                                    return Ok(eval_math_min(&evaluated_args));
                                 }
                                 if member == "max" {
-                                    if evaluated_args.len() == 1 {
-                                        if let Value::Array(arr) = &evaluated_args[0] {
-                                            let b = arr.lock().unwrap();
-                                            if b.is_empty() {
-                                                return Ok(Value::Int(0));
-                                            }
-                                            let mut m = match &b[0] {
-                                                Value::Int(v) => *v,
-                                                _ => 0,
-                                            };
-                                            for elem in &b[1..] {
-                                                if let Value::Int(v) = elem {
-                                                    if *v > m {
-                                                        m = *v;
-                                                    }
-                                                }
-                                            }
-                                            return Ok(Value::Int(m));
-                                        } else if let Value::Int(v) = &evaluated_args[0] {
-                                            return Ok(Value::Int(*v));
-                                        }
-                                    } else if evaluated_args.len() >= 2 {
-                                        let mut m = match &evaluated_args[0] {
-                                            Value::Int(v) => *v,
-                                            _ => 0,
-                                        };
-                                        for arg in &evaluated_args[1..] {
-                                            if let Value::Int(v) = arg {
-                                                if *v > m {
-                                                    m = *v;
-                                                }
-                                            }
-                                        }
-                                        return Ok(Value::Int(m));
-                                    }
-                                    return Ok(Value::Int(0));
+                                    return Ok(eval_math_max(&evaluated_args));
                                 }
                                 if member == "abs" {
-                                    if let Some(Value::Int(v)) = evaluated_args.first() {
-                                        return Ok(Value::Int(v.abs()));
-                                    }
-                                    return Ok(Value::Int(0));
+                                    return match evaluated_args.first() {
+                                        Some(Value::Int(v)) => Ok(Value::Int(v.wrapping_abs())),
+                                        Some(Value::Float(v)) => Ok(Value::Float(v.abs())),
+                                        _ => Ok(Value::Int(0)),
+                                    };
                                 }
                                 if member == "clamp" {
                                     if evaluated_args.len() >= 3 {
+                                        let any_float = evaluated_args[..3]
+                                            .iter()
+                                            .any(|v| matches!(v, Value::Float(_)));
+                                        if any_float {
+                                            let val = value_as_f64(&evaluated_args[0]);
+                                            let low = value_as_f64(&evaluated_args[1]);
+                                            let high = value_as_f64(&evaluated_args[2]);
+                                            let c = if val.is_nan() || low.is_nan() || high.is_nan()
+                                            {
+                                                f64::NAN
+                                            } else if val < low {
+                                                low
+                                            } else if val > high {
+                                                high
+                                            } else {
+                                                val
+                                            };
+                                            return Ok(Value::Float(c));
+                                        }
                                         if let (
                                             Value::Int(val),
                                             Value::Int(low),
@@ -1269,24 +1630,46 @@ impl Interpreter {
                                 }
                                 if member == "pow" {
                                     if evaluated_args.len() >= 2 {
+                                        let any_float = evaluated_args[..2]
+                                            .iter()
+                                            .any(|v| matches!(v, Value::Float(_)));
+                                        if any_float {
+                                            let base = value_as_f64(&evaluated_args[0]);
+                                            let exp = value_as_f64(&evaluated_args[1]);
+                                            return Ok(Value::Float(base.powf(exp)));
+                                        }
                                         if let (Value::Int(base), Value::Int(exp)) =
                                             (&evaluated_args[0], &evaluated_args[1])
                                         {
                                             if *exp >= 0 {
-                                                return Ok(Value::Int(base.pow(*exp as u32)));
+                                                let mut exponent = *exp;
+                                                let mut factor = *base;
+                                                let mut result = 1i64;
+                                                while exponent > 0 {
+                                                    if exponent & 1 == 1 {
+                                                        result = result.wrapping_mul(factor);
+                                                    }
+                                                    factor = factor.wrapping_mul(factor);
+                                                    exponent >>= 1;
+                                                }
+                                                return Ok(Value::Int(result));
                                             }
                                         }
                                     }
                                     return Ok(Value::Int(0));
                                 }
                                 if member == "sqrt" {
-                                    if let Some(Value::Int(v)) = evaluated_args.first() {
-                                        if *v >= 0 {
-                                            let r = (*v as f64).sqrt() as i64;
-                                            return Ok(Value::Int(r));
+                                    match evaluated_args.first() {
+                                        Some(Value::Float(v)) => return Ok(Value::Float(v.sqrt())),
+                                        Some(Value::Int(v)) => {
+                                            if *v >= 0 {
+                                                let r = (*v as f64).sqrt() as i64;
+                                                return Ok(Value::Int(r));
+                                            }
+                                            return Ok(Value::Int(0));
                                         }
+                                        _ => return Ok(Value::Int(0)),
                                     }
-                                    return Ok(Value::Int(0));
                                 }
                                 return Err(RuntimeError::General {
                                     message: format!("Unknown method 'Math.{member}'"),
@@ -1303,7 +1686,14 @@ impl Interpreter {
                                             .map(|a| a.to_string())
                                             .unwrap_or_default();
                                         let content =
-                                            std::fs::read_to_string(&path).unwrap_or_default();
+                                            std::fs::read_to_string(&path).map_err(|err| {
+                                                RuntimeError::General {
+                                                    message: format!(
+                                                        "File.readText failed for '{path}': {err}"
+                                                    ),
+                                                    span: *span,
+                                                }
+                                            })?;
                                         return Ok(Value::String(content));
                                     }
                                     "writeText" => {
@@ -1348,6 +1738,16 @@ impl Interpreter {
                                         let ok = std::path::Path::new(&path).exists();
                                         return Ok(Value::Bool(ok));
                                     }
+                                    "canonicalPath" => {
+                                        let path = evaluated_args
+                                            .first()
+                                            .map(|a| a.to_string())
+                                            .unwrap_or_default();
+                                        let canon = std::fs::canonicalize(&path)
+                                            .map(|p| p.to_string_lossy().into_owned())
+                                            .unwrap_or_default();
+                                        return Ok(Value::String(canon));
+                                    }
                                     "delete" => {
                                         let path = evaluated_args
                                             .first()
@@ -1372,7 +1772,14 @@ impl Interpreter {
                                             .map(|a| a.to_string())
                                             .unwrap_or_default();
                                         let content =
-                                            std::fs::read_to_string(&path).unwrap_or_default();
+                                            std::fs::read_to_string(&path).map_err(|err| {
+                                                RuntimeError::General {
+                                                    message: format!(
+                                                        "File.readLines failed for '{path}': {err}"
+                                                    ),
+                                                    span: *span,
+                                                }
+                                            })?;
                                         let lines: Vec<Value> = content
                                             .split('\n')
                                             .map(|l| Value::String(l.to_string()))
@@ -1390,10 +1797,87 @@ impl Interpreter {
 
                             if obj_name == "String" && member == "fromCharCode" {
                                 let code = match evaluated_args.first() {
-                                    Some(Value::Int(i)) => (*i as u8) as char,
-                                    _ => ' ',
+                                    Some(Value::Int(i)) => u32::try_from(*i)
+                                        .ok()
+                                        .and_then(char::from_u32)
+                                        .ok_or_else(|| RuntimeError::General {
+                                            message:
+                                                "String.fromCharCode expects a Unicode scalar value"
+                                                    .to_string(),
+                                            span: *span,
+                                        })?,
+                                    _ => {
+                                        return Err(RuntimeError::General {
+                                            message:
+                                                "String.fromCharCode expects an integer code point"
+                                                    .to_string(),
+                                            span: *span,
+                                        });
+                                    }
                                 };
                                 return Ok(Value::String(code.to_string()));
+                            }
+
+                            if obj_name == "SecureRandom" {
+                                if member != "bytes" && member != "hex" {
+                                    return Err(RuntimeError::General {
+                                        message: format!("Unknown method 'SecureRandom.{member}'"),
+                                        span: *span,
+                                    });
+                                }
+                                let count = match evaluated_args.first() {
+                                    Some(Value::Int(count)) if *count >= 0 => {
+                                        usize::try_from(*count).map_err(|_| {
+                                            RuntimeError::General {
+                                                message: "SecureRandom request is out of range"
+                                                    .to_string(),
+                                                span: *span,
+                                            }
+                                        })?
+                                    }
+                                    Some(Value::Int(_)) => {
+                                        return Err(RuntimeError::General {
+                                            message: "SecureRandom byte count cannot be negative"
+                                                .to_string(),
+                                            span: *span,
+                                        });
+                                    }
+                                    Some(_) => {
+                                        return Err(RuntimeError::General {
+                                            message: "SecureRandom byte count must be an integer"
+                                                .to_string(),
+                                            span: *span,
+                                        });
+                                    }
+                                    None => {
+                                        return Err(RuntimeError::General {
+                                            message: "SecureRandom requires a byte count"
+                                                .to_string(),
+                                            span: *span,
+                                        });
+                                    }
+                                };
+                                let bytes = crate::value::secure_random_bytes(count).map_err(
+                                    |message| RuntimeError::General {
+                                        message,
+                                        span: *span,
+                                    },
+                                )?;
+                                if member == "bytes" {
+                                    return Ok(Value::Array(Arc::new(Mutex::new(
+                                        bytes
+                                            .into_iter()
+                                            .map(|byte| Value::Int(i64::from(byte)))
+                                            .collect(),
+                                    ))));
+                                }
+                                const HEX: &[u8; 16] = b"0123456789abcdef";
+                                let mut encoded = String::with_capacity(bytes.len() * 2);
+                                for byte in bytes {
+                                    encoded.push(HEX[(byte >> 4) as usize] as char);
+                                    encoded.push(HEX[(byte & 0x0f) as usize] as char);
+                                }
+                                return Ok(Value::String(encoded));
                             }
 
                             // Check for static System namespace calls
@@ -1428,6 +1912,56 @@ impl Interpreter {
                                             .unwrap_or(-1);
                                         return Ok(Value::Int(code));
                                     }
+                                    "execArgs" => {
+                                        let Some(Value::String(program)) = evaluated_args.first()
+                                        else {
+                                            return Err(RuntimeError::General {
+                                                message:
+                                                    "System.execArgs requires a program string"
+                                                        .to_string(),
+                                                span: *span,
+                                            });
+                                        };
+                                        let Some(Value::Array(arguments)) = evaluated_args.get(1)
+                                        else {
+                                            return Err(RuntimeError::General {
+                                                message: "System.execArgs requires a string[] argument list".to_string(),
+                                                span: *span,
+                                            });
+                                        };
+                                        let arguments = arguments.lock().map_err(|_| {
+                                            RuntimeError::General {
+                                                message:
+                                                    "System.execArgs argument list is unavailable"
+                                                        .to_string(),
+                                                span: *span,
+                                            }
+                                        })?;
+                                        if arguments.len() > 4096 {
+                                            return Err(RuntimeError::General {
+                                                message: "System.execArgs argument count exceeds the 4096 item limit".to_string(),
+                                                span: *span,
+                                            });
+                                        }
+                                        let arguments = arguments
+                                            .iter()
+                                            .map(|argument| match argument {
+                                                Value::String(value) => Ok(value.clone()),
+                                                _ => Err(RuntimeError::General {
+                                                    message:
+                                                        "System.execArgs arguments must be strings"
+                                                            .to_string(),
+                                                    span: *span,
+                                                }),
+                                            })
+                                            .collect::<Result<Vec<_>, _>>()?;
+                                        let code = std::process::Command::new(program)
+                                            .args(arguments)
+                                            .status()
+                                            .map(|status| status.code().unwrap_or(128) as i64)
+                                            .unwrap_or(-1);
+                                        return Ok(Value::Int(code));
+                                    }
                                     "getEnv" => {
                                         let key = match evaluated_args.first() {
                                             Some(Value::String(s)) => s.clone(),
@@ -1437,6 +1971,54 @@ impl Interpreter {
                                         let val = std::env::var(&key).unwrap_or_default();
                                         return Ok(Value::String(val));
                                     }
+                                    "secureRandomBytes" => {
+                                        let count = match evaluated_args.first() {
+                                            Some(Value::Int(count)) if *count >= 0 => {
+                                                usize::try_from(*count).map_err(|_| {
+                                                    RuntimeError::General {
+                                                        message:
+                                                            "SecureRandom request is out of range"
+                                                                .to_string(),
+                                                        span: *span,
+                                                    }
+                                                })?
+                                            }
+                                            Some(Value::Int(_)) => {
+                                                return Err(RuntimeError::General {
+                                                    message:
+                                                        "SecureRandom byte count cannot be negative"
+                                                            .to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                            Some(_) => {
+                                                return Err(RuntimeError::General {
+                                                    message:
+                                                        "SecureRandom byte count must be an integer"
+                                                            .to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                            None => {
+                                                return Err(RuntimeError::General {
+                                                    message: "System.secureRandomBytes requires a byte count"
+                                                        .to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                        };
+                                        let bytes = crate::value::secure_random_bytes(count)
+                                            .map_err(|message| RuntimeError::General {
+                                                message,
+                                                span: *span,
+                                            })?;
+                                        return Ok(Value::Array(Arc::new(Mutex::new(
+                                            bytes
+                                                .into_iter()
+                                                .map(|byte| Value::Int(i64::from(byte)))
+                                                .collect(),
+                                        ))));
+                                    }
                                     "timeMs" | "currentTimeMillis" => {
                                         use std::time::{SystemTime, UNIX_EPOCH};
                                         let ms = match SystemTime::now().duration_since(UNIX_EPOCH)
@@ -1444,6 +2026,13 @@ impl Interpreter {
                                             Ok(d) => d.as_millis() as i64,
                                             Err(_) => 0,
                                         };
+                                        return Ok(Value::Int(ms));
+                                    }
+                                    "monotonicMs" => {
+                                        static START: std::sync::OnceLock<Instant> =
+                                            std::sync::OnceLock::new();
+                                        let elapsed = START.get_or_init(Instant::now).elapsed();
+                                        let ms = elapsed.as_millis().min(i64::MAX as u128) as i64;
                                         return Ok(Value::Int(ms));
                                     }
                                     "println" => {
@@ -1475,18 +2064,56 @@ impl Interpreter {
                                     "spawn" => {
                                         let fn_val =
                                             evaluated_args.first().cloned().unwrap_or(Value::Void);
-                                        let mut sub_interp = self.clone();
+                                        let (mut sub_interp, task_guard) =
+                                            self.spawn_worker_interpreter("Task.spawn".to_string());
                                         let task_args: Vec<Value> =
                                             evaluated_args.iter().skip(1).cloned().collect();
-                                        let handle = std::thread::spawn(move || match fn_val {
-                                            Value::Lambda { .. } => sub_interp
-                                                .invoke_lambda(&fn_val, task_args, Span::default())
-                                                .unwrap_or(Value::Void),
-                                            _ => Value::Void,
+                                        let shared: Arc<(
+                                            Mutex<Option<crate::value::TaskResult>>,
+                                            Condvar,
+                                        )> = Arc::new((Mutex::new(None), Condvar::new()));
+                                        let shared_clone = Arc::clone(&shared);
+                                        let job = Box::new(move || {
+                                            let _task_guard = task_guard;
+                                            let result = std::panic::catch_unwind(
+                                                std::panic::AssertUnwindSafe(|| match fn_val {
+                                                    Value::Lambda { .. } => {
+                                                        sub_interp.record_fn_enter("Task.spawn");
+                                                        let r = sub_interp
+                                                            .invoke_lambda(
+                                                                &fn_val,
+                                                                task_args,
+                                                                Span::default(),
+                                                            )
+                                                            .map_err(|err| err.to_string());
+                                                        sub_interp.record_fn_exit("Task.spawn");
+                                                        r
+                                                    }
+                                                    _ => Ok(Value::Void),
+                                                }),
+                                            )
+                                            .unwrap_or_else(|_| {
+                                                Err("Task execution panicked".to_string())
+                                            });
+                                            crate::value::publish_task_result(
+                                                &shared_clone,
+                                                result,
+                                            );
                                         });
-                                        return Ok(Value::Task(crate::value::TaskHandle::new(
-                                            handle,
-                                        )));
+                                        let executor = crate::value::default_task_executor()
+                                            .map_err(|message| RuntimeError::General {
+                                                message,
+                                                span: *span,
+                                            })?;
+                                        executor.try_submit(job).map_err(|message| {
+                                            RuntimeError::General {
+                                                message,
+                                                span: *span,
+                                            }
+                                        })?;
+                                        return Ok(Value::Task(
+                                            crate::value::TaskHandle::new_pool(shared, executor),
+                                        ));
                                     }
                                     "sleep" => {
                                         let ms = match evaluated_args.first() {
@@ -1508,6 +2135,33 @@ impl Interpreter {
                             // Check for static Channel calls
                             if obj_name == "Channel" {
                                 match member.as_str() {
+                                    "new" => {
+                                        let capacity = match evaluated_args.first() {
+                                            Some(Value::Int(n)) if *n > 0 => usize::try_from(*n)
+                                                .ok()
+                                                .filter(|n| *n <= 65_536)
+                                                .ok_or_else(|| RuntimeError::General {
+                                                    message: "Channel capacity must be between 1 and 65536".to_string(),
+                                                    span: *span,
+                                                })?,
+                                            Some(Value::Int(_)) => {
+                                                return Err(RuntimeError::General {
+                                                    message: "Channel capacity must be between 1 and 65536".to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                            Some(_) => {
+                                                return Err(RuntimeError::General {
+                                                    message: "Channel capacity must be an integer".to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                            None => crate::value::ChannelHandle::DEFAULT_CAPACITY,
+                                        };
+                                        return Ok(Value::Channel(
+                                            crate::value::ChannelHandle::new(capacity),
+                                        ));
+                                    }
                                     "select" => {
                                         let channels_arg =
                                             evaluated_args.first().cloned().unwrap_or(Value::Void);
@@ -1544,6 +2198,49 @@ impl Interpreter {
                                 }
                             }
 
+                            if obj_name == "ThreadPool" {
+                                match member.as_str() {
+                                    "new" => {
+                                        let workers = match evaluated_args.first() {
+                                            Some(Value::Int(n)) if *n > 0 => usize::try_from(*n)
+                                                .ok()
+                                                .filter(|n| *n <= 64)
+                                                .ok_or_else(|| RuntimeError::General {
+                                                    message: "ThreadPool worker count must be between 1 and 64".to_string(),
+                                                    span: *span,
+                                                })?,
+                                            Some(Value::Int(_)) => {
+                                                return Err(RuntimeError::General {
+                                                    message: "ThreadPool worker count must be between 1 and 64".to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                            Some(_) => {
+                                                return Err(RuntimeError::General {
+                                                    message: "ThreadPool worker count must be an integer".to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                            None => 4,
+                                        };
+                                        let pool = crate::value::ThreadPoolHandle::new(workers)
+                                            .map_err(|message| RuntimeError::General {
+                                                message,
+                                                span: *span,
+                                            })?;
+                                        return Ok(Value::ThreadPool(pool));
+                                    }
+                                    _ => {
+                                        return Err(RuntimeError::General {
+                                            message: format!(
+                                                "Unknown method 'ThreadPool.{member}'"
+                                            ),
+                                            span: *span,
+                                        });
+                                    }
+                                }
+                            }
+
                             // Check for static TcpListener calls
                             if obj_name == "TcpListener" {
                                 match member.as_str() {
@@ -1570,6 +2267,14 @@ impl Interpreter {
                                             .local_addr()
                                             .map(|a| a.port())
                                             .unwrap_or(port);
+                                        std_listener.set_nonblocking(true).map_err(|e| {
+                                            RuntimeError::General {
+                                                message: format!(
+                                                    "TcpListener could not enable interruptible accept: {e}"
+                                                ),
+                                                span: *span,
+                                            }
+                                        })?;
                                         return Ok(Value::TcpListener(
                                             crate::value::TcpListenerHandle::new(
                                                 actual_port,
@@ -1613,6 +2318,45 @@ impl Interpreter {
                                             crate::value::TcpStreamHandle::new(std_stream),
                                         ));
                                     }
+                                    "connectTls" | "connectTlsWithCa" => {
+                                        let host = evaluated_args
+                                            .first()
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_default();
+                                        let port = match evaluated_args.get(1) {
+                                            Some(Value::Int(p)) if *p >= 1 && *p <= 65535 => {
+                                                *p as u16
+                                            }
+                                            _ => {
+                                                return Err(RuntimeError::General {
+                                                    message: "TLS destination port must be between 1 and 65535".to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                        };
+                                        let ca_path = if member == "connectTlsWithCa" {
+                                            evaluated_args.get(2).map(|v| v.to_string())
+                                        } else {
+                                            None
+                                        };
+                                        let tls = crate::tls::TlsTcpStream::connect(
+                                            &host,
+                                            port,
+                                            ca_path
+                                                .as_deref()
+                                                .filter(|s| !s.is_empty())
+                                                .map(std::path::Path::new),
+                                        )
+                                        .map_err(|message| RuntimeError::General {
+                                            message: format!(
+                                                "TcpStream.{member} failed: {message}"
+                                            ),
+                                            span: *span,
+                                        })?;
+                                        return Ok(Value::TcpStream(
+                                            crate::value::TcpStreamHandle::new_tls(tls),
+                                        ));
+                                    }
                                     "computeWsAccept" => {
                                         let key = evaluated_args
                                             .first()
@@ -1635,13 +2379,29 @@ impl Interpreter {
                             if obj_name == "Arena" {
                                 match member.as_str() {
                                     "create" => {
-                                        let cap = evaluated_args
-                                            .first()
-                                            .and_then(|v| match v {
-                                                Value::Int(n) => Some(*n as usize),
-                                                _ => None,
-                                            })
-                                            .unwrap_or(65536);
+                                        let cap = match evaluated_args.first() {
+                                            Some(Value::Int(n)) if *n > 0 => usize::try_from(*n)
+                                                .map_err(|_| RuntimeError::General {
+                                                    message: "Arena capacity is out of range"
+                                                        .to_string(),
+                                                    span: *span,
+                                                })?,
+                                            Some(Value::Int(_)) => {
+                                                return Err(RuntimeError::General {
+                                                    message: "Arena capacity must be positive"
+                                                        .to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                            Some(_) => {
+                                                return Err(RuntimeError::General {
+                                                    message: "Arena capacity must be an integer"
+                                                        .to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                            None => 65536,
+                                        };
                                         return Ok(Value::Arena(crate::value::ArenaHandle::new(
                                             cap,
                                         )));
@@ -1680,11 +2440,28 @@ impl Interpreter {
                                             Some(other) => other.to_string(),
                                             None => "".to_string(),
                                         };
-                                        return Ok(parse_json_value(&json_str));
+                                        let parsed =
+                                            parse_json_value(&json_str).map_err(|message| {
+                                                RuntimeError::General {
+                                                    message: format!(
+                                                        "Json.parse failed: {message}"
+                                                    ),
+                                                    span: *span,
+                                                }
+                                            })?;
+                                        return Ok(parsed);
                                     }
                                     "stringify" => {
                                         let val = evaluated_args.first().unwrap_or(&Value::Void);
-                                        return Ok(Value::String(json_stringify(val)));
+                                        let json = json_stringify(val).map_err(|message| {
+                                            RuntimeError::General {
+                                                message: format!(
+                                                    "Json.stringify failed: {message}"
+                                                ),
+                                                span: *span,
+                                            }
+                                        })?;
+                                        return Ok(Value::String(json));
                                     }
                                     _ => {
                                         return Err(RuntimeError::General {
@@ -1793,26 +2570,34 @@ impl Interpreter {
                                     return Ok(Value::String(s.trim().to_string()));
                                 }
                                 "slice" | "substring" => {
+                                    let scalar_len = s.chars().count();
                                     let start = match evaluated_args.first() {
-                                        Some(Value::Int(i)) => *i.max(&0) as usize,
+                                        Some(Value::Int(i)) => {
+                                            usize::try_from((*i).max(0)).unwrap_or(usize::MAX)
+                                        }
                                         _ => 0,
                                     };
                                     let end = match evaluated_args.get(1) {
-                                        Some(Value::Int(i)) => *i.max(&0) as usize,
-                                        _ => s.len(),
+                                        Some(Value::Int(i)) => {
+                                            usize::try_from((*i).max(0)).unwrap_or(usize::MAX)
+                                        }
+                                        _ => scalar_len,
                                     };
-                                    let clamped_start = start.min(s.len());
-                                    let clamped_end = end.min(s.len()).max(clamped_start);
-                                    return Ok(Value::String(
-                                        s[clamped_start..clamped_end].to_string(),
-                                    ));
+                                    let clamped_start = start.min(scalar_len);
+                                    let clamped_end = end.min(scalar_len).max(clamped_start);
+                                    let result = s
+                                        .chars()
+                                        .skip(clamped_start)
+                                        .take(clamped_end - clamped_start)
+                                        .collect();
+                                    return Ok(Value::String(result));
                                 }
                                 "charAt" => {
                                     let idx = match evaluated_args.first() {
                                         Some(Value::Int(i)) => *i,
                                         _ => 0,
                                     };
-                                    if idx >= 0 && (idx as usize) < s.len() {
+                                    if idx >= 0 && (idx as usize) < s.chars().count() {
                                         let ch = s
                                             .chars()
                                             .nth(idx as usize)
@@ -1827,9 +2612,10 @@ impl Interpreter {
                                         Some(Value::Int(i)) => *i,
                                         _ => 0,
                                     };
-                                    if idx >= 0 && (idx as usize) < s.len() {
-                                        let b = s.as_bytes()[idx as usize];
-                                        return Ok(Value::Int(b as i64));
+                                    if idx >= 0 {
+                                        if let Some(ch) = s.chars().nth(idx as usize) {
+                                            return Ok(Value::Int(ch as u32 as i64));
+                                        }
                                     }
                                     return Ok(Value::Int(-1));
                                 }
@@ -1878,6 +2664,28 @@ impl Interpreter {
                                         arr.lock().unwrap().push(val.clone());
                                     }
                                     return Ok(Value::Int(arr.lock().unwrap().len() as i64));
+                                }
+                                "get" => {
+                                    let [Value::Int(index)] = evaluated_args.as_slice() else {
+                                        return Err(RuntimeError::General {
+                                            message:
+                                                "Array.get(index) expects exactly one integer index"
+                                                    .to_string(),
+                                            span: *span,
+                                        });
+                                    };
+                                    let values = arr.lock().unwrap();
+                                    if *index < 0 || (*index as usize) >= values.len() {
+                                        return Err(RuntimeError::General {
+                                            message: format!(
+                                                "Array index out of bounds: index {} for length {}",
+                                                index,
+                                                values.len()
+                                            ),
+                                            span: *span,
+                                        });
+                                    }
+                                    return Ok(values[*index as usize].clone());
                                 }
                                 "length" | "len" => {
                                     return Ok(Value::Int(arr.lock().unwrap().len() as i64))
@@ -2028,38 +2836,17 @@ impl Interpreter {
 
                         if let Value::Task(ref t) = obj_val {
                             match member.as_str() {
-                                "join" | "wait" | "await" => {
-                                    let mut lock = t.handle.lock().unwrap();
-                                    if let Some(h) = lock.take() {
-                                        match h.join() {
-                                            Ok(val) => return Ok(val),
-                                            Err(_) => {
-                                                return Err(RuntimeError::General {
-                                                    message: "Task execution panicked".to_string(),
-                                                    span: *span,
-                                                });
-                                            }
-                                        }
-                                    } else if let Some(ref shared) = t.shared_result {
-                                        let (lock, cvar) = &**shared;
-                                        let mut res_guard = lock.lock().unwrap();
-                                        while res_guard.is_none() {
-                                            res_guard = cvar.wait(res_guard).unwrap();
-                                        }
-                                        return Ok(res_guard.clone().unwrap());
+                                "join" | "wait" | "await" => match t.await_result() {
+                                    Ok(value) => return Ok(value),
+                                    Err(message) => {
+                                        return Err(RuntimeError::General {
+                                            message,
+                                            span: *span,
+                                        });
                                     }
-                                    return Ok(Value::Void);
-                                }
+                                },
                                 "isDone" | "isFinished" => {
-                                    let lock = t.handle.lock().unwrap();
-                                    if let Some(ref h) = *lock {
-                                        return Ok(Value::Bool(h.is_finished()));
-                                    }
-                                    if let Some(ref shared) = t.shared_result {
-                                        let (l, _) = &**shared;
-                                        return Ok(Value::Bool(l.lock().unwrap().is_some()));
-                                    }
-                                    return Ok(Value::Bool(true));
+                                    return Ok(Value::Bool(t.is_done()));
                                 }
                                 _ => {
                                     return Err(RuntimeError::General {
@@ -2075,11 +2862,30 @@ impl Interpreter {
                                 "send" => {
                                     let val =
                                         evaluated_args.first().cloned().unwrap_or(Value::Void);
-                                    ch.state.send(val);
+                                    let sent = if crate::value::current_thread_is_runtime_worker() {
+                                        ch.state.send_with_help(val, || {
+                                            crate::value::current_worker_try_run_one();
+                                        })
+                                    } else {
+                                        ch.state.send(val)
+                                    };
+                                    if !sent {
+                                        return Err(RuntimeError::General {
+                                            message: "Channel is closed".to_string(),
+                                            span: *span,
+                                        });
+                                    }
                                     return Ok(Value::Void);
                                 }
                                 "recv" | "receive" => {
-                                    let val = ch.state.recv().unwrap_or(Value::Void);
+                                    let val = if crate::value::current_thread_is_runtime_worker() {
+                                        ch.state.recv_with_help(|| {
+                                            crate::value::current_worker_try_run_one();
+                                        })
+                                    } else {
+                                        ch.state.recv()
+                                    }
+                                    .unwrap_or(Value::Void);
                                     return Ok(val);
                                 }
                                 "tryRecv" => {
@@ -2121,42 +2927,50 @@ impl Interpreter {
                                     }
                                     let fn_val = evaluated_args[0].clone();
                                     let task_arg = evaluated_args.get(1).cloned();
-                                    let shared: Arc<(Mutex<Option<Value>>, Condvar)> =
-                                        Arc::new((Mutex::new(None), Condvar::new()));
+                                    let shared: Arc<(
+                                        Mutex<Option<crate::value::TaskResult>>,
+                                        Condvar,
+                                    )> = Arc::new((Mutex::new(None), Condvar::new()));
                                     let shared_clone = Arc::clone(&shared);
 
                                     let mut sub_interp = self.clone();
                                     let job = Box::new(move || {
-                                        let result = match fn_val {
-                                            Value::Lambda { .. } => {
-                                                let args =
-                                                    task_arg.map(|a| vec![a]).unwrap_or_default();
-                                                sub_interp
-                                                    .invoke_lambda(&fn_val, args, Span::default())
-                                                    .unwrap_or(Value::Void)
-                                            }
-                                            _ => Value::Void,
-                                        };
-                                        let (lock, cvar): &(Mutex<Option<Value>>, Condvar) =
-                                            &shared_clone;
-                                        let mut res_guard = lock.lock().unwrap();
-                                        *res_guard = Some(result);
-                                        cvar.notify_all();
+                                        let result = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| match fn_val {
+                                                Value::Lambda { .. } => {
+                                                    let args = task_arg
+                                                        .map(|a| vec![a])
+                                                        .unwrap_or_default();
+                                                    sub_interp
+                                                        .invoke_lambda(
+                                                            &fn_val,
+                                                            args,
+                                                            Span::default(),
+                                                        )
+                                                        .map_err(|err| err.to_string())
+                                                }
+                                                _ => Ok(Value::Void),
+                                            }),
+                                        )
+                                        .unwrap_or_else(|_| {
+                                            Err("Task execution panicked".to_string())
+                                        });
+                                        crate::value::publish_task_result(&shared_clone, result);
                                     });
 
-                                    let _ = pool.sender.send(Some(job));
+                                    pool.try_submit(job).map_err(|message| {
+                                        RuntimeError::General {
+                                            message,
+                                            span: *span,
+                                        }
+                                    })?;
                                     return Ok(Value::Task(crate::value::TaskHandle::new_pool(
                                         shared,
+                                        pool.clone(),
                                     )));
                                 }
                                 "shutdown" => {
-                                    for _ in 0..pool.workers {
-                                        let _ = pool.sender.send(None);
-                                    }
-                                    let mut threads = pool.threads.lock().unwrap();
-                                    for h in threads.drain(..) {
-                                        let _ = h.join();
-                                    }
+                                    pool.shutdown();
                                     return Ok(Value::Void);
                                 }
                                 "workers" => {
@@ -2176,28 +2990,72 @@ impl Interpreter {
                         if let Value::TcpListener(ref lh) = obj_val {
                             match member.as_str() {
                                 "accept" => {
-                                    let lock = lh.listener.lock().unwrap();
-                                    if let Some(ref l) = *lock {
-                                        let (stream, _) =
-                                            l.accept().map_err(|e| RuntimeError::General {
+                                    let listener = {
+                                        let lock = lh.listener.lock().unwrap();
+                                        lock.as_ref()
+                                            .map(|listener| listener.try_clone())
+                                            .transpose()
+                                            .map_err(|e| RuntimeError::General {
                                                 message: format!("TcpListener.accept failed: {e}"),
                                                 span: *span,
-                                            })?;
-                                        let _ = stream.set_nodelay(true);
-                                        return Ok(Value::TcpStream(
-                                            crate::value::TcpStreamHandle::new(stream),
-                                        ));
-                                    } else {
+                                            })?
+                                    };
+                                    let Some(listener) = listener else {
                                         return Err(RuntimeError::General {
                                             message: "TcpListener is closed".to_string(),
                                             span: *span,
                                         });
+                                    };
+                                    loop {
+                                        if lh.closed.load(Ordering::SeqCst) {
+                                            return Err(RuntimeError::General {
+                                                message: "TcpListener is closed".to_string(),
+                                                span: *span,
+                                            });
+                                        }
+                                        match listener.accept() {
+                                            Ok((stream, _)) => {
+                                                // Accepted sockets can inherit O_NONBLOCK from the
+                                                // listener on BSD/macOS; restore blocking mode so
+                                                // read/write timeouts govern stream I/O accurately.
+                                                let _ = stream.set_nonblocking(false);
+                                                let _ = stream.set_nodelay(true);
+                                                let _ = stream.set_read_timeout(Some(
+                                                    std::time::Duration::from_secs(2),
+                                                ));
+                                                let _ = stream.set_write_timeout(Some(
+                                                    std::time::Duration::from_secs(2),
+                                                ));
+                                                return Ok(Value::TcpStream(
+                                                    crate::value::TcpStreamHandle::new(stream),
+                                                ));
+                                            }
+                                            Err(err)
+                                                if err.kind() == std::io::ErrorKind::WouldBlock =>
+                                            {
+                                                std::thread::sleep(
+                                                    std::time::Duration::from_millis(10),
+                                                );
+                                            }
+                                            Err(err)
+                                                if err.kind()
+                                                    == std::io::ErrorKind::Interrupted => {}
+                                            Err(e) => {
+                                                return Err(RuntimeError::General {
+                                                    message: format!(
+                                                        "TcpListener.accept failed: {e}"
+                                                    ),
+                                                    span: *span,
+                                                });
+                                            }
+                                        }
                                     }
                                 }
                                 "port" => {
                                     return Ok(Value::Int(lh.port as i64));
                                 }
                                 "close" => {
+                                    lh.closed.store(true, Ordering::SeqCst);
                                     let mut lock = lh.listener.lock().unwrap();
                                     *lock = None;
                                     return Ok(Value::Void);
@@ -2217,31 +3075,40 @@ impl Interpreter {
                             match member.as_str() {
                                 "read" => {
                                     let max_len = match evaluated_args.first() {
-                                        Some(Value::Int(n)) if *n > 0 => *n as usize,
+                                        Some(Value::Int(n)) if *n > 0 => usize::try_from(*n)
+                                            .unwrap_or(65536)
+                                            .min(16 * 1024 * 1024),
                                         _ => 65536,
                                     };
-                                    let mut lock = sh.stream.lock().unwrap();
-                                    if let Some(ref mut stream) = *lock {
-                                        use std::io::Read;
-                                        let mut buf = vec![0u8; max_len];
-                                        match stream.read(&mut buf) {
-                                            Ok(n) => {
-                                                let s =
-                                                    String::from_utf8_lossy(&buf[..n]).to_string();
-                                                return Ok(Value::String(s));
-                                            }
-                                            Err(e) => {
-                                                return Err(RuntimeError::General {
-                                                    message: format!("TcpStream.read failed: {e}"),
-                                                    span: *span,
-                                                });
-                                            }
-                                        }
-                                    } else {
-                                        return Err(RuntimeError::General {
-                                            message: "TcpStream is closed".to_string(),
+                                    let _read_guard = sh.read_lock.lock().unwrap();
+                                    let mut stream = sh.try_clone_stream().map_err(|e| {
+                                        RuntimeError::General {
+                                            message: format!("TcpStream.read failed: {e}"),
                                             span: *span,
-                                        });
+                                        }
+                                    })?;
+                                    use std::io::Read;
+                                    let mut buf = vec![0u8; max_len];
+                                    match stream.read(&mut buf) {
+                                        Ok(n) => {
+                                            let s = String::from_utf8_lossy(&buf[..n]).to_string();
+                                            return Ok(Value::String(s));
+                                        }
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                std::io::ErrorKind::WouldBlock
+                                                    | std::io::ErrorKind::TimedOut
+                                            ) =>
+                                        {
+                                            return Ok(Value::String(String::new()));
+                                        }
+                                        Err(e) => {
+                                            return Err(RuntimeError::General {
+                                                message: format!("TcpStream.read failed: {e}"),
+                                                span: *span,
+                                            });
+                                        }
                                     }
                                 }
                                 "write" => {
@@ -2249,56 +3116,80 @@ impl Interpreter {
                                         .first()
                                         .map(|v| v.to_string())
                                         .unwrap_or_default();
-                                    let mut lock = sh.stream.lock().unwrap();
-                                    if let Some(ref mut stream) = *lock {
-                                        use std::io::Write;
-                                        match stream.write_all(data.as_bytes()) {
-                                            Ok(()) => {
-                                                let _ = stream.flush();
-                                                return Ok(Value::Int(data.len() as i64));
-                                            }
-                                            Err(e) => {
-                                                return Err(RuntimeError::General {
-                                                    message: format!("TcpStream.write failed: {e}"),
-                                                    span: *span,
-                                                });
-                                            }
-                                        }
-                                    } else {
+                                    if data.len() > 16 * 1024 * 1024 {
                                         return Err(RuntimeError::General {
-                                            message: "TcpStream is closed".to_string(),
+                                            message:
+                                                "TcpStream.write exceeds the 16 MiB per-call limit"
+                                                    .to_string(),
                                             span: *span,
                                         });
+                                    }
+                                    let _write_guard = sh.write_lock.lock().unwrap();
+                                    let mut stream = sh.try_clone_stream().map_err(|e| {
+                                        RuntimeError::General {
+                                            message: format!("TcpStream.write failed: {e}"),
+                                            span: *span,
+                                        }
+                                    })?;
+                                    use std::io::Write;
+                                    match stream.write_all(data.as_bytes()) {
+                                        Ok(()) => {
+                                            let _ = stream.flush();
+                                            return Ok(Value::Int(data.len() as i64));
+                                        }
+                                        Err(e) => {
+                                            return Err(RuntimeError::General {
+                                                message: format!("TcpStream.write failed: {e}"),
+                                                span: *span,
+                                            });
+                                        }
                                     }
                                 }
                                 "close" => {
-                                    let mut lock = sh.stream.lock().unwrap();
-                                    if let Some(ref mut stream) = *lock {
-                                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                                    sh.close();
+                                    return Ok(Value::Void);
+                                }
+                                "startTls" | "startTlsWithCa" => {
+                                    let host = evaluated_args
+                                        .first()
+                                        .map(|a| a.to_string())
+                                        .unwrap_or_default();
+                                    let ca_path = if member == "startTlsWithCa" {
+                                        evaluated_args.get(1).map(|a| a.to_string())
+                                    } else {
+                                        None
+                                    };
+                                    let ca_opt = ca_path
+                                        .as_deref()
+                                        .filter(|p| !p.is_empty())
+                                        .map(std::path::Path::new);
+                                    if let Err(msg) = sh.upgrade_to_tls(&host, ca_opt) {
+                                        return Err(RuntimeError::General {
+                                            message: format!("TcpStream.{member} failed: {msg}"),
+                                            span: *span,
+                                        });
                                     }
-                                    *lock = None;
                                     return Ok(Value::Void);
                                 }
                                 "readWsFrame" => {
-                                    let mut lock = sh.stream.lock().unwrap();
-                                    if let Some(ref mut stream) = *lock {
-                                        match crate::websocket::read_websocket_frame(stream) {
-                                            Ok(Some(text)) => return Ok(Value::String(text)),
-                                            Ok(None) => return Ok(Value::String(String::new())),
-                                            Err(e) => {
-                                                return Err(RuntimeError::General {
-                                                    message: format!(
-                                                        "TcpStream.readWsFrame failed: {e}"
-                                                    ),
-                                                    span: *span,
-                                                });
-                                            }
-                                        }
-                                    } else {
-                                        return Err(RuntimeError::General {
-                                            message: "TcpStream is closed".to_string(),
+                                    let _read_guard = sh.read_lock.lock().unwrap();
+                                    let mut stream = sh.try_clone_stream().map_err(|e| {
+                                        RuntimeError::General {
+                                            message: format!("TcpStream.readWsFrame failed: {e}"),
                                             span: *span,
-                                        });
+                                        }
+                                    })?;
+                                    match crate::websocket::read_websocket_frame(&mut stream) {
+                                        Ok(Some(text)) => return Ok(Value::String(text)),
+                                        Ok(None) => return Ok(Value::String(String::new())),
+                                        Err(e) => {
+                                            return Err(RuntimeError::General {
+                                                message: format!(
+                                                    "TcpStream.readWsFrame failed: {e}"
+                                                ),
+                                                span: *span,
+                                            });
+                                        }
                                     }
                                 }
                                 "writeWsFrame" => {
@@ -2306,25 +3197,26 @@ impl Interpreter {
                                         .first()
                                         .map(|a| a.to_string())
                                         .unwrap_or_default();
-                                    let mut lock = sh.stream.lock().unwrap();
-                                    if let Some(ref mut stream) = *lock {
-                                        match crate::websocket::write_websocket_frame(stream, &data)
-                                        {
-                                            Ok(n) => return Ok(Value::Int(n as i64)),
-                                            Err(e) => {
-                                                return Err(RuntimeError::General {
-                                                    message: format!(
-                                                        "TcpStream.writeWsFrame failed: {e}"
-                                                    ),
-                                                    span: *span,
-                                                });
-                                            }
-                                        }
-                                    } else {
-                                        return Err(RuntimeError::General {
-                                            message: "TcpStream is closed".to_string(),
+                                    let _write_guard = sh.write_lock.lock().unwrap();
+                                    let mut stream = sh.try_clone_stream().map_err(|e| {
+                                        RuntimeError::General {
+                                            message: format!("TcpStream.writeWsFrame failed: {e}"),
                                             span: *span,
-                                        });
+                                        }
+                                    })?;
+                                    match crate::websocket::write_websocket_frame(
+                                        &mut stream,
+                                        &data,
+                                    ) {
+                                        Ok(n) => return Ok(Value::Int(n as i64)),
+                                        Err(e) => {
+                                            return Err(RuntimeError::General {
+                                                message: format!(
+                                                    "TcpStream.writeWsFrame failed: {e}"
+                                                ),
+                                                span: *span,
+                                            });
+                                        }
                                     }
                                 }
                                 "writeWsClientFrame" => {
@@ -2332,26 +3224,28 @@ impl Interpreter {
                                         .first()
                                         .map(|a| a.to_string())
                                         .unwrap_or_default();
-                                    let mut lock = sh.stream.lock().unwrap();
-                                    if let Some(ref mut stream) = *lock {
-                                        match crate::websocket::write_websocket_client_frame(
-                                            stream, &data,
-                                        ) {
-                                            Ok(n) => return Ok(Value::Int(n as i64)),
-                                            Err(e) => {
-                                                return Err(RuntimeError::General {
-                                                    message: format!(
-                                                        "TcpStream.writeWsClientFrame failed: {e}"
-                                                    ),
-                                                    span: *span,
-                                                });
-                                            }
-                                        }
-                                    } else {
-                                        return Err(RuntimeError::General {
-                                            message: "TcpStream is closed".to_string(),
+                                    let _write_guard = sh.write_lock.lock().unwrap();
+                                    let mut stream = sh.try_clone_stream().map_err(|e| {
+                                        RuntimeError::General {
+                                            message: format!(
+                                                "TcpStream.writeWsClientFrame failed: {e}"
+                                            ),
                                             span: *span,
-                                        });
+                                        }
+                                    })?;
+                                    match crate::websocket::write_websocket_client_frame(
+                                        &mut stream,
+                                        &data,
+                                    ) {
+                                        Ok(n) => return Ok(Value::Int(n as i64)),
+                                        Err(e) => {
+                                            return Err(RuntimeError::General {
+                                                message: format!(
+                                                    "TcpStream.writeWsClientFrame failed: {e}"
+                                                ),
+                                                span: *span,
+                                            });
+                                        }
                                     }
                                 }
                                 _ => {
@@ -2407,7 +3301,14 @@ impl Interpreter {
                                 match member.as_str() {
                                     "readText" => {
                                         let content =
-                                            std::fs::read_to_string(&path).unwrap_or_default();
+                                            std::fs::read_to_string(&path).map_err(|err| {
+                                                RuntimeError::General {
+                                                    message: format!(
+                                                        "File.readText failed for '{path}': {err}"
+                                                    ),
+                                                    span: *span,
+                                                }
+                                            })?;
                                         return Ok(Value::String(content));
                                     }
                                     "writeText" => {
@@ -2455,7 +3356,14 @@ impl Interpreter {
                                     }
                                     "readLines" => {
                                         let content =
-                                            std::fs::read_to_string(&path).unwrap_or_default();
+                                            std::fs::read_to_string(&path).map_err(|err| {
+                                                RuntimeError::General {
+                                                    message: format!(
+                                                        "File.readLines failed for '{path}': {err}"
+                                                    ),
+                                                    span: *span,
+                                                }
+                                            })?;
                                         let lines: Vec<Value> = content
                                             .split('\n')
                                             .map(|l| Value::String(l.to_string()))
@@ -2683,7 +3591,7 @@ impl Interpreter {
                         Value::Array(arr) => {
                             return Ok(Value::Int(arr.lock().unwrap().len() as i64))
                         }
-                        Value::String(s) => return Ok(Value::Int(s.len() as i64)),
+                        Value::String(s) => return Ok(Value::Int(s.chars().count() as i64)),
                         Value::Map(m) => return Ok(Value::Int(m.lock().unwrap().len() as i64)),
                         Value::Channel(ch) => return Ok(Value::Int(ch.state.len() as i64)),
                         _ => {}
@@ -2725,22 +3633,85 @@ impl Interpreter {
                 }
 
                 if class_name == "Channel" {
-                    return Ok(Value::Channel(crate::value::ChannelHandle::new()));
+                    let capacity = match evaluated_args.first() {
+                        Some(Value::Int(n)) if *n > 0 => usize::try_from(*n)
+                            .ok()
+                            .filter(|n| *n <= 65_536)
+                            .ok_or_else(|| RuntimeError::General {
+                                message: "Channel capacity must be between 1 and 65536".to_string(),
+                                span: *span,
+                            })?,
+                        Some(Value::Int(_)) => {
+                            return Err(RuntimeError::General {
+                                message: "Channel capacity must be between 1 and 65536".to_string(),
+                                span: *span,
+                            });
+                        }
+                        Some(_) => {
+                            return Err(RuntimeError::General {
+                                message: "Channel capacity must be an integer".to_string(),
+                                span: *span,
+                            });
+                        }
+                        None => crate::value::ChannelHandle::DEFAULT_CAPACITY,
+                    };
+                    return Ok(Value::Channel(crate::value::ChannelHandle::new(capacity)));
                 }
 
                 if class_name == "ThreadPool" {
                     let workers = match evaluated_args.first() {
-                        Some(Value::Int(i)) => *i.max(&1) as usize,
+                        Some(Value::Int(i)) if *i > 0 => usize::try_from(*i)
+                            .ok()
+                            .filter(|workers| *workers <= 64)
+                            .ok_or_else(|| RuntimeError::General {
+                                message: "ThreadPool worker count must be between 1 and 64"
+                                    .to_string(),
+                                span: *span,
+                            })?,
+                        Some(Value::Int(_)) => {
+                            return Err(RuntimeError::General {
+                                message: "ThreadPool worker count must be between 1 and 64"
+                                    .to_string(),
+                                span: *span,
+                            });
+                        }
+                        Some(_) => {
+                            return Err(RuntimeError::General {
+                                message: "ThreadPool worker count must be an integer".to_string(),
+                                span: *span,
+                            });
+                        }
                         _ => 4,
                     };
-                    return Ok(Value::ThreadPool(crate::value::ThreadPoolHandle::new(
-                        workers,
-                    )));
+                    let pool = crate::value::ThreadPoolHandle::new(workers).map_err(|message| {
+                        RuntimeError::General {
+                            message,
+                            span: *span,
+                        }
+                    })?;
+                    return Ok(Value::ThreadPool(pool));
                 }
 
                 if class_name == "Arena" {
                     let cap = match evaluated_args.first() {
-                        Some(Value::Int(i)) => *i.max(&1) as usize,
+                        Some(Value::Int(i)) if *i > 0 => {
+                            usize::try_from(*i).map_err(|_| RuntimeError::General {
+                                message: "Arena capacity is out of range".to_string(),
+                                span: *span,
+                            })?
+                        }
+                        Some(Value::Int(_)) => {
+                            return Err(RuntimeError::General {
+                                message: "Arena capacity must be positive".to_string(),
+                                span: *span,
+                            });
+                        }
+                        Some(_) => {
+                            return Err(RuntimeError::General {
+                                message: "Arena capacity must be an integer".to_string(),
+                                span: *span,
+                            });
+                        }
                         _ => 65536,
                     };
                     return Ok(Value::Arena(crate::value::ArenaHandle::new(cap)));
@@ -2883,11 +3854,17 @@ impl Interpreter {
                 span: _,
             } => {
                 let param_names = params.iter().map(|p| p.name.clone()).collect();
+                let mut captured_scopes = self.scopes.clone();
+                if let Some(ref inst) = self.current_instance {
+                    let mut this_scope = HashMap::new();
+                    this_scope.insert("this".to_string(), Value::Object(inst.clone()));
+                    captured_scopes.push(this_scope);
+                }
                 Ok(Value::Lambda {
                     params: param_names,
                     body_expr: body_expr.clone(),
                     body_block: body_block.clone(),
-                    captured_scopes: self.scopes.clone(),
+                    captured_scopes,
                 })
             }
             Expr::Await { expr, span } => {
@@ -2967,251 +3944,459 @@ impl Interpreter {
     }
 }
 
-pub fn json_stringify(val: &Value) -> String {
-    match val {
-        Value::Int(i) => i.to_string(),
-        Value::Float(f) => {
-            if f.fract() == 0.0 {
-                format!("{f:.1}")
-            } else {
-                f.to_string()
-            }
-        }
-        Value::Bool(b) => b.to_string(),
-        Value::String(s) => {
-            let mut out = String::from("\"");
-            for c in s.chars() {
-                match c {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    other => out.push(other),
-                }
-            }
-            out.push('"');
-            out
-        }
-        Value::Array(arr) => {
-            let items: Vec<String> = arr.lock().unwrap().iter().map(json_stringify).collect();
-            format!("[{}]", items.join(", "))
-        }
-        Value::Map(m) => {
-            let mut pairs: Vec<String> = m
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(k, v)| {
-                    let mut k_esc = String::from("\"");
-                    for c in k.chars() {
-                        if c == '"' {
-                            k_esc.push_str("\\\"");
-                        } else {
-                            k_esc.push(c);
-                        }
-                    }
-                    k_esc.push('"');
-                    format!("{}: {}", k_esc, json_stringify(v))
-                })
-                .collect();
-            pairs.sort();
-            format!("{{{}}}", pairs.join(", "))
-        }
-        Value::Object(obj) => {
-            let inst = obj.lock().unwrap();
-            let mut pairs: Vec<String> = inst
-                .fields
-                .iter()
-                .map(|(k, v)| {
-                    let mut k_esc = String::from("\"");
-                    for c in k.chars() {
-                        if c == '"' {
-                            k_esc.push_str("\\\"");
-                        } else {
-                            k_esc.push(c);
-                        }
-                    }
-                    k_esc.push('"');
-                    format!("{}: {}", k_esc, json_stringify(v))
-                })
-                .collect();
-            pairs.sort();
-            format!("{{{}}}", pairs.join(", "))
-        }
-        Value::Task(t) => format!("\"<Task #{}>\"", t.id),
-        Value::Channel(c) => format!("\"<Channel #{}>\"", c.id),
-        Value::ThreadPool(p) => format!("\"<ThreadPool #{}>\"", p.id),
-        Value::TcpListener(l) => format!("\"<TcpListener port={}>\"", l.port),
-        Value::TcpStream(s) => format!("\"<TcpStream #{}>\"", s.id),
-        Value::Arena(a) => format!("\"<Arena #{}>\"", a.id),
-        Value::Lambda { .. } => "\"<lambda>\"".to_string(),
-        Value::Void => "null".to_string(),
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_JSON_DEPTH: usize = 128;
+const MAX_JSON_VALUES: usize = 262_144;
+
+fn append_json(out: &mut String, text: &str) -> Result<(), String> {
+    let new_len = out
+        .len()
+        .checked_add(text.len())
+        .ok_or_else(|| "serialized JSON size overflow".to_string())?;
+    if new_len > MAX_JSON_BYTES {
+        return Err(format!("serialized JSON exceeds {MAX_JSON_BYTES} bytes"));
     }
+    out.try_reserve(text.len())
+        .map_err(|_| "could not allocate serialized JSON".to_string())?;
+    out.push_str(text);
+    Ok(())
+}
+
+fn append_json_char(out: &mut String, ch: char) -> Result<(), String> {
+    let new_len = out
+        .len()
+        .checked_add(ch.len_utf8())
+        .ok_or_else(|| "serialized JSON size overflow".to_string())?;
+    if new_len > MAX_JSON_BYTES {
+        return Err(format!("serialized JSON exceeds {MAX_JSON_BYTES} bytes"));
+    }
+    out.try_reserve(ch.len_utf8())
+        .map_err(|_| "could not allocate serialized JSON".to_string())?;
+    out.push(ch);
+    Ok(())
+}
+
+fn append_json_string(out: &mut String, value: &str) -> Result<(), String> {
+    append_json(out, "\"")?;
+    for ch in value.chars() {
+        match ch {
+            '"' => append_json(out, "\\\"")?,
+            '\\' => append_json(out, "\\\\")?,
+            '\u{0008}' => append_json(out, "\\b")?,
+            '\u{000C}' => append_json(out, "\\f")?,
+            '\n' => append_json(out, "\\n")?,
+            '\r' => append_json(out, "\\r")?,
+            '\t' => append_json(out, "\\t")?,
+            ch if ch <= '\u{001F}' => {
+                append_json(out, &format!("\\u{:04x}", ch as u32))?;
+            }
+            ch => append_json_char(out, ch)?,
+        }
+    }
+    append_json(out, "\"")
+}
+
+fn write_json_value(val: &Value, out: &mut String, depth: usize) -> Result<(), String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(format!("JSON nesting exceeds {MAX_JSON_DEPTH} levels"));
+    }
+    match val {
+        Value::Int(i) => append_json(out, &i.to_string()),
+        Value::Float(f) => {
+            if !f.is_finite() {
+                return Err("JSON cannot represent a non-finite number".to_string());
+            }
+            append_json(out, &f.to_string())
+        }
+        Value::Bool(b) => append_json(out, if *b { "true" } else { "false" }),
+        Value::String(s) => append_json_string(out, s),
+        Value::Array(arr) => {
+            let guard = arr.lock().unwrap();
+            if guard.len() > MAX_JSON_VALUES {
+                return Err(format!("JSON array exceeds {MAX_JSON_VALUES} values"));
+            }
+            let mut values = Vec::new();
+            values
+                .try_reserve(guard.len())
+                .map_err(|_| "could not allocate JSON array snapshot".to_string())?;
+            values.extend(guard.iter().cloned());
+            drop(guard);
+            append_json(out, "[")?;
+            for (index, value) in values.iter().enumerate() {
+                if index > 0 {
+                    append_json(out, ",")?;
+                }
+                write_json_value(value, out, depth + 1)?;
+            }
+            append_json(out, "]")
+        }
+        Value::Map(map) => {
+            let guard = map.lock().unwrap();
+            if guard.len() > MAX_JSON_VALUES {
+                return Err(format!("JSON object exceeds {MAX_JSON_VALUES} fields"));
+            }
+            let mut entries = Vec::new();
+            entries
+                .try_reserve(guard.len())
+                .map_err(|_| "could not allocate JSON object snapshot".to_string())?;
+            entries.extend(
+                guard
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+            drop(guard);
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            append_json(out, "{")?;
+            for (index, (key, value)) in entries.iter().enumerate() {
+                if index > 0 {
+                    append_json(out, ",")?;
+                }
+                append_json_string(out, key)?;
+                append_json(out, ":")?;
+                write_json_value(value, out, depth + 1)?;
+            }
+            append_json(out, "}")
+        }
+        Value::Object(object) => {
+            let guard = object.lock().unwrap();
+            if guard.fields.len() > MAX_JSON_VALUES {
+                return Err(format!("JSON object exceeds {MAX_JSON_VALUES} fields"));
+            }
+            let mut entries = Vec::new();
+            entries
+                .try_reserve(guard.fields.len())
+                .map_err(|_| "could not allocate JSON object snapshot".to_string())?;
+            entries.extend(
+                guard
+                    .fields
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+            drop(guard);
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            append_json(out, "{")?;
+            for (index, (key, value)) in entries.iter().enumerate() {
+                if index > 0 {
+                    append_json(out, ",")?;
+                }
+                append_json_string(out, key)?;
+                append_json(out, ":")?;
+                write_json_value(value, out, depth + 1)?;
+            }
+            append_json(out, "}")
+        }
+        Value::Task(task) => append_json_string(out, &format!("<Task #{}>", task.id)),
+        Value::Channel(channel) => append_json_string(out, &format!("<Channel #{}>", channel.id)),
+        Value::ThreadPool(pool) => append_json_string(out, &format!("<ThreadPool #{}>", pool.id)),
+        Value::TcpListener(listener) => {
+            append_json_string(out, &format!("<TcpListener port={}>", listener.port))
+        }
+        Value::TcpStream(stream) => append_json_string(out, &format!("<TcpStream #{}>", stream.id)),
+        Value::Arena(arena) => append_json_string(out, &format!("<Arena #{}>", arena.id)),
+        Value::Lambda { .. } => append_json_string(out, "<lambda>"),
+        Value::Void => append_json(out, "null"),
+    }
+}
+
+pub fn json_stringify(val: &Value) -> Result<String, String> {
+    let mut out = String::new();
+    write_json_value(val, &mut out, 0)?;
+    Ok(out)
 }
 
 struct JsonParser<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
+    remaining_values: usize,
 }
 
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
             chars: input.chars().peekable(),
+            remaining_values: MAX_JSON_VALUES,
         }
     }
 
     fn skip_whitespace(&mut self) {
-        while let Some(&c) = self.chars.peek() {
-            if c.is_whitespace() {
-                self.chars.next();
-            } else {
-                break;
-            }
+        while matches!(self.chars.peek().copied(), Some(' ' | '\t' | '\n' | '\r')) {
+            self.chars.next();
         }
     }
 
-    fn parse_value(&mut self) -> Value {
+    fn parse_document(&mut self) -> Result<Value, String> {
+        let value = self.parse_value(0)?;
         self.skip_whitespace();
-        match self.chars.peek() {
-            Some('{') => self.parse_object(),
-            Some('[') => self.parse_array(),
-            Some('"') => self.parse_string(),
-            Some('t') | Some('f') => self.parse_bool(),
-            Some('n') => self.parse_null(),
-            Some(&c) if c.is_ascii_digit() || c == '-' => self.parse_number(),
-            _ => Value::Void,
+        if self.chars.next().is_some() {
+            return Err("trailing content after the JSON value".to_string());
+        }
+        Ok(value)
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<Value, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting exceeds {MAX_JSON_DEPTH} levels"));
+        }
+        if self.remaining_values == 0 {
+            return Err(format!("JSON contains more than {MAX_JSON_VALUES} values"));
+        }
+        self.remaining_values -= 1;
+        self.skip_whitespace();
+        match self.chars.peek().copied() {
+            Some('{') => self.parse_object(depth),
+            Some('[') => self.parse_array(depth),
+            Some('"') => self.parse_string().map(Value::String),
+            Some('t') => {
+                self.parse_literal("true")?;
+                Ok(Value::Bool(true))
+            }
+            Some('f') => {
+                self.parse_literal("false")?;
+                Ok(Value::Bool(false))
+            }
+            Some('n') => {
+                self.parse_literal("null")?;
+                Ok(Value::Void)
+            }
+            Some('-' | '0'..='9') => self.parse_number(),
+            _ => Err("expected a JSON value".to_string()),
         }
     }
 
-    fn parse_object(&mut self) -> Value {
-        self.chars.next(); // consume '{'
+    fn parse_object(&mut self, depth: usize) -> Result<Value, String> {
+        self.chars.next();
         let mut map = HashMap::new();
+        self.skip_whitespace();
+        if self.chars.peek() == Some(&'}') {
+            self.chars.next();
+            return Ok(Value::Map(Arc::new(Mutex::new(map))));
+        }
         loop {
             self.skip_whitespace();
-            if let Some(&'}') = self.chars.peek() {
-                self.chars.next();
-                break;
+            if self.chars.peek() != Some(&'"') {
+                return Err("object keys must be JSON strings".to_string());
             }
-            let key = match self.parse_value() {
-                Value::String(s) => s,
-                other => other.to_string(),
-            };
+            let key = self.parse_string()?;
             self.skip_whitespace();
-            if let Some(&':') = self.chars.peek() {
-                self.chars.next();
+            if self.chars.next() != Some(':') {
+                return Err("expected ':' after object key".to_string());
             }
-            let val = self.parse_value();
-            map.insert(key, val);
+            let value = self.parse_value(depth + 1)?;
+            map.try_reserve(1)
+                .map_err(|_| "could not allocate JSON object".to_string())?;
+            if map.insert(key, value).is_some() {
+                return Err("duplicate object key".to_string());
+            }
             self.skip_whitespace();
-            if let Some(&',') = self.chars.peek() {
-                self.chars.next();
-            } else if let Some(&'}') = self.chars.peek() {
-                self.chars.next();
-                break;
-            } else {
-                break;
-            }
-        }
-        Value::Map(Arc::new(Mutex::new(map)))
-    }
-
-    fn parse_array(&mut self) -> Value {
-        self.chars.next(); // consume '['
-        let mut arr = Vec::new();
-        loop {
-            self.skip_whitespace();
-            if let Some(&']') = self.chars.peek() {
-                self.chars.next();
-                break;
-            }
-            let val = self.parse_value();
-            arr.push(val);
-            self.skip_whitespace();
-            if let Some(&',') = self.chars.peek() {
-                self.chars.next();
-            } else if let Some(&']') = self.chars.peek() {
-                self.chars.next();
-                break;
-            } else {
-                break;
-            }
-        }
-        Value::Array(Arc::new(Mutex::new(arr)))
-    }
-
-    fn parse_string(&mut self) -> Value {
-        self.chars.next(); // consume '"'
-        let mut s = String::new();
-        while let Some(c) = self.chars.next() {
-            if c == '"' {
-                break;
-            } else if c == '\\' {
-                if let Some(esc) = self.chars.next() {
-                    match esc {
-                        '"' => s.push('"'),
-                        '\\' => s.push('\\'),
-                        'n' => s.push('\n'),
-                        'r' => s.push('\r'),
-                        't' => s.push('\t'),
-                        other => s.push(other),
+            match self.chars.next() {
+                Some(',') => {
+                    self.skip_whitespace();
+                    if self.chars.peek() == Some(&'}') {
+                        return Err("trailing comma in object".to_string());
                     }
                 }
-            } else {
-                s.push(c);
+                Some('}') => break,
+                _ => return Err("expected ',' or '}' after object value".to_string()),
             }
         }
-        Value::String(s)
+        Ok(Value::Map(Arc::new(Mutex::new(map))))
     }
 
-    fn parse_bool(&mut self) -> Value {
-        let mut word = String::new();
-        while let Some(&c) = self.chars.peek() {
-            if c.is_alphabetic() {
-                word.push(c);
-                self.chars.next();
-            } else {
-                break;
+    fn parse_array(&mut self, depth: usize) -> Result<Value, String> {
+        self.chars.next();
+        let mut values = Vec::new();
+        self.skip_whitespace();
+        if self.chars.peek() == Some(&']') {
+            self.chars.next();
+            return Ok(Value::Array(Arc::new(Mutex::new(values))));
+        }
+        loop {
+            values
+                .try_reserve(1)
+                .map_err(|_| "could not allocate JSON array".to_string())?;
+            values.push(self.parse_value(depth + 1)?);
+            self.skip_whitespace();
+            match self.chars.next() {
+                Some(',') => {
+                    self.skip_whitespace();
+                    if self.chars.peek() == Some(&']') {
+                        return Err("trailing comma in array".to_string());
+                    }
+                }
+                Some(']') => break,
+                _ => return Err("expected ',' or ']' after array value".to_string()),
             }
         }
-        Value::Bool(word == "true")
+        Ok(Value::Array(Arc::new(Mutex::new(values))))
     }
 
-    fn parse_null(&mut self) -> Value {
-        while let Some(&c) = self.chars.peek() {
-            if c.is_alphabetic() {
-                self.chars.next();
-            } else {
-                break;
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.chars.next() != Some('"') {
+            return Err("expected string".to_string());
+        }
+        let mut value = String::new();
+        loop {
+            let Some(ch) = self.chars.next() else {
+                return Err("unterminated string".to_string());
+            };
+            match ch {
+                '"' => return Ok(value),
+                '\\' => {
+                    let Some(escape) = self.chars.next() else {
+                        return Err("incomplete string escape".to_string());
+                    };
+                    match escape {
+                        '"' => Self::push_string_char(&mut value, '"')?,
+                        '\\' => Self::push_string_char(&mut value, '\\')?,
+                        '/' => Self::push_string_char(&mut value, '/')?,
+                        'b' => Self::push_string_char(&mut value, '\u{0008}')?,
+                        'f' => Self::push_string_char(&mut value, '\u{000C}')?,
+                        'n' => Self::push_string_char(&mut value, '\n')?,
+                        'r' => Self::push_string_char(&mut value, '\r')?,
+                        't' => Self::push_string_char(&mut value, '\t')?,
+                        'u' => {
+                            let first = self.parse_hex_quad()?;
+                            let scalar = if (0xD800..=0xDBFF).contains(&first) {
+                                if self.chars.next() != Some('\\') || self.chars.next() != Some('u')
+                                {
+                                    return Err(
+                                        "high surrogate is missing its low surrogate".to_string()
+                                    );
+                                }
+                                let second = self.parse_hex_quad()?;
+                                if !(0xDC00..=0xDFFF).contains(&second) {
+                                    return Err("invalid low surrogate".to_string());
+                                }
+                                0x10000
+                                    + (((u32::from(first) - 0xD800) << 10)
+                                        | (u32::from(second) - 0xDC00))
+                            } else if (0xDC00..=0xDFFF).contains(&first) {
+                                return Err("unpaired low surrogate".to_string());
+                            } else {
+                                u32::from(first)
+                            };
+                            let ch = char::from_u32(scalar)
+                                .ok_or_else(|| "invalid Unicode scalar in escape".to_string())?;
+                            Self::push_string_char(&mut value, ch)?;
+                        }
+                        _ => return Err("invalid string escape".to_string()),
+                    }
+                }
+                ch if ch <= '\u{001F}' => {
+                    return Err("unescaped control character in string".to_string());
+                }
+                ch => Self::push_string_char(&mut value, ch)?,
             }
         }
-        Value::Void
     }
 
-    fn parse_number(&mut self) -> Value {
-        let mut num_str = String::new();
+    fn push_string_char(value: &mut String, ch: char) -> Result<(), String> {
+        value
+            .try_reserve(ch.len_utf8())
+            .map_err(|_| "could not allocate JSON string".to_string())?;
+        value.push(ch);
+        Ok(())
+    }
+
+    fn parse_hex_quad(&mut self) -> Result<u16, String> {
+        let mut value = 0u16;
+        for _ in 0..4 {
+            let Some(ch) = self.chars.next() else {
+                return Err("incomplete Unicode escape".to_string());
+            };
+            let digit = ch
+                .to_digit(16)
+                .ok_or_else(|| "invalid hexadecimal digit in Unicode escape".to_string())?;
+            value = (value << 4) | digit as u16;
+        }
+        Ok(value)
+    }
+
+    fn parse_literal(&mut self, literal: &str) -> Result<(), String> {
+        for expected in literal.chars() {
+            if self.chars.next() != Some(expected) {
+                return Err(format!("invalid JSON literal; expected '{literal}'"));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_number(&mut self) -> Result<Value, String> {
+        let mut number = String::new();
         let mut is_float = false;
-        while let Some(&c) = self.chars.peek() {
-            if c.is_ascii_digit() || c == '-' || c == '+' {
-                num_str.push(c);
-                self.chars.next();
-            } else if c == '.' {
-                is_float = true;
-                num_str.push(c);
-                self.chars.next();
-            } else {
-                break;
+        if self.chars.peek() == Some(&'-') {
+            Self::push_number_char(&mut number, '-')?;
+            self.chars.next();
+        }
+        match self.chars.next() {
+            Some('0') => {
+                Self::push_number_char(&mut number, '0')?;
+                if matches!(self.chars.peek().copied(), Some('0'..='9')) {
+                    return Err("leading zero in JSON number".to_string());
+                }
+            }
+            Some(ch @ '1'..='9') => {
+                Self::push_number_char(&mut number, ch)?;
+                while matches!(self.chars.peek().copied(), Some('0'..='9')) {
+                    Self::push_number_char(&mut number, self.chars.next().unwrap())?;
+                }
+            }
+            _ => return Err("invalid JSON number".to_string()),
+        }
+        if self.chars.peek() == Some(&'.') {
+            is_float = true;
+            Self::push_number_char(&mut number, '.')?;
+            self.chars.next();
+            if !matches!(self.chars.peek().copied(), Some('0'..='9')) {
+                return Err("fraction requires at least one digit".to_string());
+            }
+            while matches!(self.chars.peek().copied(), Some('0'..='9')) {
+                Self::push_number_char(&mut number, self.chars.next().unwrap())?;
+            }
+        }
+        if matches!(self.chars.peek().copied(), Some('e' | 'E')) {
+            is_float = true;
+            Self::push_number_char(&mut number, self.chars.next().unwrap())?;
+            if matches!(self.chars.peek().copied(), Some('+' | '-')) {
+                Self::push_number_char(&mut number, self.chars.next().unwrap())?;
+            }
+            if !matches!(self.chars.peek().copied(), Some('0'..='9')) {
+                return Err("exponent requires at least one digit".to_string());
+            }
+            while matches!(self.chars.peek().copied(), Some('0'..='9')) {
+                Self::push_number_char(&mut number, self.chars.next().unwrap())?;
             }
         }
         if is_float {
-            Value::Float(num_str.parse::<f64>().unwrap_or(0.0))
+            let value = number
+                .parse::<f64>()
+                .map_err(|_| "JSON number is out of range".to_string())?;
+            if !value.is_finite() {
+                return Err("JSON number is outside the finite float range".to_string());
+            }
+            Ok(Value::Float(value))
         } else {
-            Value::Int(num_str.parse::<i64>().unwrap_or(0))
+            number
+                .parse::<i64>()
+                .map(Value::Int)
+                .map_err(|_| "JSON integer is outside the supported 64-bit range".to_string())
         }
+    }
+
+    fn push_number_char(number: &mut String, ch: char) -> Result<(), String> {
+        if number.len() >= 128 {
+            return Err("JSON number token exceeds 128 bytes".to_string());
+        }
+        number
+            .try_reserve(1)
+            .map_err(|_| "could not allocate JSON number".to_string())?;
+        number.push(ch);
+        Ok(())
     }
 }
 
-pub fn parse_json_value(input: &str) -> Value {
-    let mut parser = JsonParser::new(input);
-    parser.parse_value()
+pub fn parse_json_value(input: &str) -> Result<Value, String> {
+    if input.len() > MAX_JSON_BYTES {
+        return Err(format!("JSON input exceeds {MAX_JSON_BYTES} bytes"));
+    }
+    JsonParser::new(input).parse_document()
 }

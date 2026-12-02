@@ -1,11 +1,11 @@
-# 6. Aether Runtime and Concurrency Specification
+# 6. Syntra Runtime and Concurrency Specification
 ## Scheduler, runtime adaptation and deoptimisation
 
 **Status:** Normative runtime contract
 
 ## 1. Objectives
 
-The Aether Adaptive Runtime (AAR) executes native code, manages runtime resources and may activate previously validated specialisations. Runtime adaptation is optional and policy-controlled. Baseline native execution MUST remain available.
+The Syntra Adaptive Runtime (SAR) executes native code, manages runtime resources and may activate previously validated specialisations. Runtime adaptation is optional and policy-controlled. Baseline native execution MUST remain available.
 
 ## 2. Runtime components
 
@@ -82,7 +82,7 @@ If state reconstruction cannot be proven correct, the specialisation MUST NOT be
 
 ## 7. Code cache
 
-The code cache MUST be bounded, keyed by complete specialisation identity and protected against stale or incompatible entries. Cache entries MUST include target, compiler, AIR, strategy, guard and policy identities. Eviction MUST not invalidate code currently in use.
+The code cache MUST be bounded, keyed by complete specialisation identity and protected against stale or incompatible entries. Cache entries MUST include target, compiler, SIR, strategy, guard and policy identities. Eviction MUST not invalidate code currently in use.
 
 ## 8. Resource and failure policy
 

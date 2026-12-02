@@ -1,71 +1,28 @@
-# Networking & WebSockets
+# Networking and WebSockets
 
-Syntra includes high-throughput networking libraries built directly into the standard library (`stdlib/net.syn`, `stdlib/http.syn`, `stdlib/web.syn`, `stdlib/crypto.syn`).
+Syntra's standard library exposes TCP sockets, verified TLS (>=1.2) streams, a bounded HTTP/1 request parser, a small web framework, and text WebSocket framing. The APIs are synchronous.
 
----
+## TCP, Verified TLS, and HTTP
 
-## 🌐 HTTP Reactor & Server
+`TcpListener.listen(port)` binds a listener and `accept()` returns a `TcpStream`. `TcpStream.connectTls(host, port)` and `TcpStream.connectTlsWithCa(host, port, caPemPath)` establish verified TLS >=1.2 connections using dynamically loaded OpenSSL/LibreSSL (`libssl`) with X.509 certificate chain validation, SNI, and strict SAN/CN hostname matching (failing closed on untrusted certificates or hostname mismatches). Connected plaintext streams can upgrade in-place via `startTls(host)` or `startTlsWithCa(host, caPemPath)` (invalidating/closing the underlying socket fail-closed on upgrade failure). `TcpStream.read(maxBytes)` performs one bounded socket read; it does not promise to fill the buffer. The `App.listen()` HTTP server accumulates reads until the request headers and declared `Content-Length` body are complete, with an 8 MiB request limit, a 64 KiB header limit, and a 10-second request assembly deadline. It rejects duplicate headers, malformed lengths, transfer encoding, incomplete requests, and non-ASCII request bodies. Chunked requests and persistent connections are not supported by this API.
 
-Syntra features an asynchronous HTTP server:
+`HttpRequest.getHeader(name)` compares header names without regard to ASCII case. `HttpClient` uses verified TLS automatically for port `443`, enforces CRLF header-injection rejection, and exposes `requestTls`, `requestTlsWithCa`, `getTls`, `postTls`, `requestWithHeaders`, `requestTlsWithHeaders`, `requestTlsWithCaHeaders`, and `postTlsWithHeaders`. Plain HTTP remains explicit via non-443 `request`/`get`/`post`. In `stdlib/email.syn`, `SmtpTransport` supports implicit TLS on port `465` and mandatory `STARTTLS` + `AUTH PLAIN` on submission ports, while `ResendTransport`, `SendGridTransport`, `PostmarkTransport`, and `MailgunTransport` transmit `Authorization` / API-key headers over verified HTTPS with JSON/form escaping (non-Unix verified TLS remains unsupported).
 
-```syntra
-import Http;
+The native `serveHttpReactor` entry point implements a multi-worker HTTP reactor using `kqueue` on macOS and `epoll` on Linux (the Linux path is implemented in source and remains untested on a Linux host; other targets return an unsupported-platform error). It is not the `App` framework's general-purpose server.
 
-func handle_request(HttpRequest req, HttpResponse res): void {
-    if req.path == "/health" {
-        res.status = 200;
-        res.send("{\"status\":\"ok\"}");
-    } else {
-        res.status = 404;
-        res.send("Not Found");
-    }
-}
+## WebSockets
 
-func main(): void {
-    let server = new HttpServer(8080);
-    server.on_request(handle_request);
-    System.println("HTTP Server listening on http://127.0.0.1:8080");
-    server.listen();
-}
-```
+The web framework accepts only GET HTTP/1.1 upgrades with `Connection: Upgrade`, `Upgrade: websocket`, version 13, and a canonical Base64 key encoding 16 bytes. Text frame reads are synchronous, require masked client frames, validate UTF-8 and close status/reason, and cap individual and assembled messages at 16 MiB. Binary messages are rejected. `WebSocket.receive()` reads directly from the socket; no background reader populates the optional caller-managed channel.
 
----
+Client frames use a fresh operating-system random mask for each frame. If secure randomness is unavailable, the frame is not sent.
 
-## 🔌 RFC 6455 WebSockets
+## Cryptographic boundaries
 
-Syntra provides full native RFC 6455 WebSocket client and server capabilities:
+`SecureRandom.bytes()` and `.hex()` use the operating-system CSPRNG and reject requests over 1 MiB. The legacy `ConstantTime` helpers do not guarantee constant-time execution. Use a reviewed cryptographic provider where that property is required.
 
-### WebSocket Server
-```syntra
-import Web;
+## Current limitations
 
-func main(): void {
-    let ws_server = new WebSocketServer(9001);
-
-    ws_server.on_connect(fn(client) {
-        System.println("New WebSocket client connected!");
-        client.send_text("Welcome to Syntra Real-time Gateway");
-    });
-
-    ws_server.on_message(fn(client, msg) {
-        System.println("Received: " + msg);
-        // Echo back with prefix
-        client.send_text("Echo: " + msg);
-    });
-
-    ws_server.listen();
-}
-```
-
-### Features
-* **RFC 6455 Handshake:** Automatic `Sec-WebSocket-Key` decoding, GUID concatenation (`258EAFA5-E914-47DA-95CA-C5AB0DC85B11`), SHA-1 hash computation, and Base64 response encoding.
-* **XOR Frame Masking:** Full client frame unmasking and server frame unmasked framing.
-* **Ping / Pong & Keep-Alive:** Automatic protocol control frame handling.
-
----
-
-## 🔐 Cryptography (`Crypto`)
-
-* `Crypto.sha1(string input): string`: Generates 160-bit SHA-1 hash.
-* `Crypto.base64_encode(string input): string`: Encodes data to Base64 format.
-* `Crypto.base64_decode(string input): string`: Decodes Base64 data back to raw UTF-8 string.
+- Verified TLS requires OpenSSL/LibreSSL shared libraries (`libssl`) on Unix; Windows verified TLS and `syn mail` non-Unix transport support remain unimplemented.
+- HTTP chunked framing and binary request bodies are rejected.
+- WebSocket message delivery is synchronous and text-only.
+- Linux `epoll` HTTP reactor and Linux `libssl` paths are implemented in source but remain untested on a Linux host; Windows native HTTP reactor backends are unavailable.

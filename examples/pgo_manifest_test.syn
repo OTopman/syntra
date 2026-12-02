@@ -28,6 +28,6 @@ func main(): int {
         println("FAILED: Expected " + iterations + ", got " + res);
         return 1;
     }
-    println("PGO_EXECUTION_VERIFIED: True");
+    println("PGO_WORKLOAD_COMPUTED: total=" + res + " (run `syn profile --lock` + `syn build --pgo` for PGO inlining)");
     return 0;
 }

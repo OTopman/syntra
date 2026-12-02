@@ -7,5 +7,5 @@ edition = "2021"
 syntra_diagnostics = { path = "../diagnostics" }
 syntra_syntax = { path = "../syntax" }
 syntra_frontend = { path = "../frontend" }
-syntra_air = { path = "../air" }
+syntra_sir = { path = "../sir" }
 syntra_runtime = { path = "../runtime" }

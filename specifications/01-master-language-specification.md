@@ -1,22 +1,22 @@
-# 1. Aether Master Language Specification
+# 1. Syntra Master Language Specification
 ## Language semantics, syntax, type system and modules
 
 **Status:** Normative language design baseline  
-**Scope:** Source-language contract for all conforming Aether implementations.
+**Scope:** Source-language contract for all conforming Syntra implementations.
 
 ## 1. Goals and non-goals
 
-Aether SHALL provide a general-purpose, statically typed systems language with predictable native execution, explicit effects, safe memory semantics and first-class support for multiple memory domains. It SHALL support systems programming, services, concurrent applications and performance-sensitive workloads.
+Syntra SHALL provide a general-purpose, statically typed systems language with predictable native execution, explicit effects, safe memory semantics and first-class support for multiple memory domains. It SHALL support systems programming, services, concurrent applications and performance-sensitive workloads.
 
-Aether SHALL NOT make runtime AI availability a language requirement. The language SHALL NOT promise that every programme can be statically proven safe or that one memory strategy is optimal for all workloads.
+Syntra SHALL NOT make runtime AI availability a language requirement. The language SHALL NOT promise that every programme can be statically proven safe or that one memory strategy is optimal for all workloads.
 
 ## 2. Core semantic model
 
-**LANG-001** Aether MUST define observable behaviour independently of compiler implementation, target architecture and optimisation level.
+**LANG-001** Syntra MUST define observable behaviour independently of compiler implementation, target architecture and optimisation level.
 
 **LANG-002** The specification MUST define evaluation order, integer overflow behaviour, floating-point behaviour, mutation visibility, error propagation, destruction timing where observable, and concurrency memory ordering.
 
-**LANG-003** Safe Aether code MUST have defined behaviour. Undefined behaviour MUST be restricted to explicitly marked unsafe operations and documented foreign-interface obligations. A compiler MUST NOT silently treat an ordinary failed check as permission for undefined behaviour.
+**LANG-003** Safe Syntra code MUST have defined behaviour. Undefined behaviour MUST be restricted to explicitly marked unsafe operations and documented foreign-interface obligations. A compiler MUST NOT silently treat an ordinary failed check as permission for undefined behaviour.
 
 **LANG-004** The language MUST distinguish compile-time constants, runtime values and compile-time evaluation. Compile-time execution MUST be resource-bounded and MUST NOT gain unrestricted filesystem, network or host-process access.
 
@@ -42,7 +42,7 @@ The initial release SHOULD prefer a compact grammar over extensive syntactic nov
 
 ## 4. Type system
 
-Aether SHALL use static type checking. The type system MUST specify primitive types, aggregates, tuples, enums/sum types, function types, generic types, references, pointers, arrays/slices, traits or interfaces, and foreign types.
+Syntra SHALL use static type checking. The type system MUST specify primitive types, aggregates, tuples, enums/sum types, function types, generic types, references, pointers, arrays/slices, traits or interfaces, and foreign types.
 
 **LANG-020** Type checking MUST complete before native code generation for the checked compilation unit.
 
@@ -74,7 +74,7 @@ The language MUST define effects for at least mutation, I/O, allocation, concurr
 
 ## 6. Memory and ownership integration
 
-The language MUST expose memory-domain semantics defined in the Memory and Ownership Specification. A type's storage domain, ownership permissions and lifetime obligations MUST be available to the frontend and AIR.
+The language MUST expose memory-domain semantics defined in the Memory and Ownership Specification. A type's storage domain, ownership permissions and lifetime obligations MUST be available to the frontend and SIR.
 
 **LANG-040** Safe references MUST have statically valid lifetime relationships or use a checked managed handle model.
 

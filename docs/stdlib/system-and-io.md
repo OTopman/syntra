@@ -32,22 +32,30 @@ for arg in arguments {
 }
 ```
 
-### `System.time_now_ms(): int`
-Returns the current Unix epoch time in milliseconds.
+### `System.timeMs(): int`
+Returns the current Unix epoch timestamp in milliseconds. The system clock can move, so use `System.monotonicMs()` for elapsed-time measurements.
 
 ```syntra
-let start = System.time_now_ms();
+let timestamp = System.timeMs();
+System.println("Unix timestamp: " + timestamp + " ms");
+```
+
+### `System.monotonicMs(): int`
+Returns milliseconds from an unspecified monotonic clock origin. Subtract readings to measure elapsed time; do not interpret the result as a wall-clock timestamp.
+
+```syntra
+let start = System.monotonicMs();
 // ... run heavy computation ...
-let elapsed = System.time_now_ms() - start;
+let elapsed = System.monotonicMs() - start;
 System.println("Elapsed: " + elapsed + " ms");
 ```
 
-### `System.env(string key): string`
+### `System.getEnv(string key): string`
 Retrieves the value of an environment variable. Returns empty string if not set.
 
 ```syntra
-let path = System.env("PATH");
-let user = System.env("USER");
+let path = System.getEnv("PATH");
+let user = System.getEnv("USER");
 ```
 
 ### `System.exit(int code): void`
@@ -58,3 +66,12 @@ if has_error {
     System.exit(1);
 }
 ```
+
+### `System.execArgs(string program, string[] args): int`
+Starts a program directly with each array element passed as one argument. This API does not parse a shell command, so paths and untrusted argument text remain literal. It inherits the current process environment and accepts at most 4096 arguments. A process-start failure returns `-1`; otherwise it returns the child exit status.
+
+```syntra
+let status = System.execArgs("clang", ["-o", outputPath, assemblyPath]);
+```
+
+Use this API when passing data or paths to a child process. `System.exec(string cmd)` is a separate shell-command interface and interprets shell syntax.

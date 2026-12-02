@@ -701,7 +701,10 @@ fn generate_directory_docs(dir: &Path, format: &str, output: Option<PathBuf>) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() && path.extension().map(|e| e == "syn").unwrap_or(false) {
+            let is_regular = fs::symlink_metadata(&path)
+                .map(|metadata| metadata.file_type().is_file())
+                .unwrap_or(false);
+            if is_regular && path.extension().map(|e| e == "syn").unwrap_or(false) {
                 syn_files.push(path);
             }
         }
@@ -726,6 +729,13 @@ fn generate_directory_docs(dir: &Path, format: &str, output: Option<PathBuf>) {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
+        if !is_safe_doc_module_name(&stem) {
+            eprintln!(
+                "❌ Refusing unsafe documentation module name derived from '{}'.",
+                file_path.display()
+            );
+            exit(1);
+        }
         let filename = file_path
             .file_name()
             .unwrap_or_default()
@@ -830,6 +840,16 @@ fn generate_directory_docs(dir: &Path, format: &str, output: Option<PathBuf>) {
             out_dir.display()
         );
     }
+}
+
+fn is_safe_doc_module_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'-'))
 }
 
 /// Generates documentation for a single `.syn` file.
@@ -1075,7 +1095,7 @@ fn build_search_index(modules: &[ModuleDoc]) -> Vec<SearchItem> {
             kind: "module".to_string(),
             module: m.name.clone(),
             parent: None,
-            url: format!("{}.html", m.name),
+            url: format!("{}.html", encode_url_component(&m.name)),
             description: m.summary.chars().take(120).collect(),
         });
 
@@ -1086,7 +1106,7 @@ fn build_search_index(modules: &[ModuleDoc]) -> Vec<SearchItem> {
                 kind: "namespace".to_string(),
                 module: m.name.clone(),
                 parent: None,
-                url: format!("{}.html#ns-{}", m.name, ns.name),
+                url: format!("{}.html#ns-{}", encode_url_component(&m.name), ns.name),
                 description: ns
                     .doc
                     .as_ref()
@@ -1099,7 +1119,12 @@ fn build_search_index(modules: &[ModuleDoc]) -> Vec<SearchItem> {
                     kind: "function".to_string(),
                     module: m.name.clone(),
                     parent: Some(ns.name.clone()),
-                    url: format!("{}.html#func-{}-{}", m.name, ns.name, f.name),
+                    url: format!(
+                        "{}.html#func-{}-{}",
+                        encode_url_component(&m.name),
+                        ns.name,
+                        f.name
+                    ),
                     description: f
                         .doc
                         .as_ref()
@@ -1116,7 +1141,7 @@ fn build_search_index(modules: &[ModuleDoc]) -> Vec<SearchItem> {
                 kind: "class".to_string(),
                 module: m.name.clone(),
                 parent: None,
-                url: format!("{}.html#class-{}", m.name, cls.name),
+                url: format!("{}.html#class-{}", encode_url_component(&m.name), cls.name),
                 description: cls
                     .doc
                     .as_ref()
@@ -1131,7 +1156,12 @@ fn build_search_index(modules: &[ModuleDoc]) -> Vec<SearchItem> {
                     kind: "method".to_string(),
                     module: m.name.clone(),
                     parent: Some(cls.name.clone()),
-                    url: format!("{}.html#method-{}-{}", m.name, cls.name, meth.name),
+                    url: format!(
+                        "{}.html#method-{}-{}",
+                        encode_url_component(&m.name),
+                        cls.name,
+                        meth.name
+                    ),
                     description: meth
                         .doc
                         .as_ref()
@@ -1148,7 +1178,11 @@ fn build_search_index(modules: &[ModuleDoc]) -> Vec<SearchItem> {
                 kind: "interface".to_string(),
                 module: m.name.clone(),
                 parent: None,
-                url: format!("{}.html#interface-{}", m.name, iface.name),
+                url: format!(
+                    "{}.html#interface-{}",
+                    encode_url_component(&m.name),
+                    iface.name
+                ),
                 description: iface
                     .doc
                     .as_ref()
@@ -1164,7 +1198,7 @@ fn build_search_index(modules: &[ModuleDoc]) -> Vec<SearchItem> {
                 kind: "function".to_string(),
                 module: m.name.clone(),
                 parent: None,
-                url: format!("{}.html#func-{}", m.name, f.name),
+                url: format!("{}.html#func-{}", encode_url_component(&m.name), f.name),
                 description: f
                     .doc
                     .as_ref()
@@ -1200,11 +1234,38 @@ fn serialize_search_index(items: &[SearchItem]) -> String {
 }
 
 fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', " ")
-        .replace('\r', "")
-        .replace('\t', " ")
+    let mut escaped = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '<' => escaped.push_str("\\u003c"),
+            '>' => escaped.push_str("\\u003e"),
+            '&' => escaped.push_str("\\u0026"),
+            '\u{08}' => escaped.push_str("\\b"),
+            '\u{0c}' => escaped.push_str("\\f"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            '\u{2028}' => escaped.push_str("\\u2028"),
+            '\u{2029}' => escaped.push_str("\\u2029"),
+            ch if ch <= '\u{1f}' => escaped.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn encode_url_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 // =========================================================================
@@ -1268,12 +1329,15 @@ pub fn render_index_html(modules: &[ModuleDoc]) -> String {
         let (icon, category) = get_module_meta(&m.name);
         out.push_str(&format!(
             "<a href=\"{}.html\" class=\"module-card\">\n",
-            m.name
+            escape_html(&encode_url_component(&m.name))
         ));
         out.push_str("<div class=\"module-card-header\">\n");
         out.push_str(&format!("<span class=\"module-icon\">{icon}</span>\n"));
         out.push_str("<div class=\"module-info\">\n");
-        out.push_str(&format!("<h3 class=\"module-name\">{}</h3>\n", m.name));
+        out.push_str(&format!(
+            "<h3 class=\"module-name\">{}</h3>\n",
+            escape_html(&m.name)
+        ));
         out.push_str(&format!(
             "<span class=\"module-category\">{category}</span>\n"
         ));
@@ -1326,7 +1390,7 @@ pub fn render_module_html(m: &ModuleDoc, all_modules: &[ModuleDoc]) -> String {
     out.push_str("<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
     out.push_str(&format!(
         "<title>Module: {} - Syntra Documentation</title>\n",
-        m.name
+        escape_html(&m.name)
     ));
     out.push_str("<link rel=\"stylesheet\" href=\"style.css\">\n");
     out.push_str("</head>\n<body>\n");
@@ -1346,7 +1410,9 @@ pub fn render_module_html(m: &ModuleDoc, all_modules: &[ModuleDoc]) -> String {
         let active_class = if is_active { " class=\"active\"" } else { "" };
         out.push_str(&format!(
             "<li><a href=\"{}.html\"{}>{}</a></li>\n",
-            other.name, active_class, other.name
+            escape_html(&encode_url_component(&other.name)),
+            active_class,
+            escape_html(&other.name)
         ));
     }
     out.push_str("</ul>\n");
@@ -1359,9 +1425,10 @@ pub fn render_module_html(m: &ModuleDoc, all_modules: &[ModuleDoc]) -> String {
     if !m.namespaces.is_empty() {
         out.push_str("<li><span class=\"toc-group\">Namespaces</span><ul>\n");
         for ns in &m.namespaces {
+            let target = escape_html(&format!("#ns-{}", ns.name));
             out.push_str(&format!(
-                "<li><a href=\"#ns-{}\">{}</a></li>\n",
-                ns.name, ns.name
+                "<li><a href=\"{target}\">{}</a></li>\n",
+                escape_html(&ns.name)
             ));
         }
         out.push_str("</ul></li>\n");
@@ -1369,9 +1436,10 @@ pub fn render_module_html(m: &ModuleDoc, all_modules: &[ModuleDoc]) -> String {
     if !m.classes.is_empty() {
         out.push_str("<li><span class=\"toc-group\">Classes</span><ul>\n");
         for cls in &m.classes {
+            let target = escape_html(&format!("#class-{}", cls.name));
             out.push_str(&format!(
-                "<li><a href=\"#class-{}\">{}</a></li>\n",
-                cls.name, cls.name
+                "<li><a href=\"{target}\">{}</a></li>\n",
+                escape_html(&cls.name)
             ));
         }
         out.push_str("</ul></li>\n");
@@ -1379,9 +1447,10 @@ pub fn render_module_html(m: &ModuleDoc, all_modules: &[ModuleDoc]) -> String {
     if !m.interfaces.is_empty() {
         out.push_str("<li><span class=\"toc-group\">Interfaces</span><ul>\n");
         for iface in &m.interfaces {
+            let target = escape_html(&format!("#interface-{}", iface.name));
             out.push_str(&format!(
-                "<li><a href=\"#interface-{}\">{}</a></li>\n",
-                iface.name, iface.name
+                "<li><a href=\"{target}\">{}</a></li>\n",
+                escape_html(&iface.name)
             ));
         }
         out.push_str("</ul></li>\n");
@@ -1389,9 +1458,10 @@ pub fn render_module_html(m: &ModuleDoc, all_modules: &[ModuleDoc]) -> String {
     if !m.functions.is_empty() {
         out.push_str("<li><span class=\"toc-group\">Functions</span><ul>\n");
         for f in &m.functions {
+            let target = escape_html(&format!("#func-{}", f.name));
             out.push_str(&format!(
-                "<li><a href=\"#func-{}\">{}</a></li>\n",
-                f.name, f.name
+                "<li><a href=\"{target}\">{}</a></li>\n",
+                escape_html(&f.name)
             ));
         }
         out.push_str("</ul></li>\n");
@@ -1430,9 +1500,9 @@ pub fn render_module_html(m: &ModuleDoc, all_modules: &[ModuleDoc]) -> String {
 
     // Namespaces
     for ns in &m.namespaces {
+        let section_id = escape_html(&format!("ns-{}", ns.name));
         out.push_str(&format!(
-            "<section id=\"ns-{}\" class=\"api-section\">\n",
-            ns.name
+            "<section id=\"{section_id}\" class=\"api-section\">\n"
         ));
         out.push_str("<div class=\"section-title-bar\">\n");
         out.push_str("<span class=\"kind-tag namespace\">namespace</span>\n");
@@ -1454,9 +1524,9 @@ pub fn render_module_html(m: &ModuleDoc, all_modules: &[ModuleDoc]) -> String {
 
     // Classes
     for cls in &m.classes {
+        let section_id = escape_html(&format!("class-{}", cls.name));
         out.push_str(&format!(
-            "<section id=\"class-{}\" class=\"api-section card-section\">\n",
-            cls.name
+            "<section id=\"{section_id}\" class=\"api-section card-section\">\n"
         ));
         out.push_str("<div class=\"section-title-bar\">\n");
         out.push_str("<span class=\"kind-tag class\">class</span>\n");
@@ -1539,9 +1609,9 @@ pub fn render_module_html(m: &ModuleDoc, all_modules: &[ModuleDoc]) -> String {
 
     // Interfaces
     for iface in &m.interfaces {
+        let section_id = escape_html(&format!("interface-{}", iface.name));
         out.push_str(&format!(
-            "<section id=\"interface-{}\" class=\"api-section card-section\">\n",
-            iface.name
+            "<section id=\"{section_id}\" class=\"api-section card-section\">\n"
         ));
         out.push_str("<div class=\"section-title-bar\">\n");
         out.push_str("<span class=\"kind-tag interface\">interface</span>\n");
@@ -1621,7 +1691,7 @@ pub fn render_standalone_single_file_html(m: &ModuleDoc) -> String {
     out.push_str("<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
     out.push_str(&format!(
         "<title>API Reference: {} - Syntra</title>\n",
-        m.name
+        escape_html(&m.name)
     ));
     out.push_str("<style>\n");
     out.push_str(get_style_css());
@@ -1646,9 +1716,9 @@ pub fn render_standalone_single_file_html(m: &ModuleDoc) -> String {
 
     // Classes
     for cls in &m.classes {
+        let section_id = escape_html(&format!("class-{}", cls.name));
         out.push_str(&format!(
-            "<section id=\"class-{}\" class=\"api-section card-section\">\n",
-            cls.name
+            "<section id=\"{section_id}\" class=\"api-section card-section\">\n"
         ));
         out.push_str("<div class=\"section-title-bar\">\n");
         out.push_str("<span class=\"kind-tag class\">class</span>\n");
@@ -1701,7 +1771,10 @@ pub fn render_standalone_single_file_html(m: &ModuleDoc) -> String {
 fn render_method_card(meth: &MethodDoc, class_name: &str) -> String {
     let mut out = String::new();
     let anchor_id = format!("method-{}-{}", class_name, meth.name);
-    out.push_str(&format!("<div id=\"{anchor_id}\" class=\"method-card\">\n"));
+    out.push_str(&format!(
+        "<div id=\"{}\" class=\"method-card\">\n",
+        escape_html(&anchor_id)
+    ));
 
     // Header bar
     out.push_str("<div class=\"method-card-header\">\n");
@@ -1729,7 +1802,8 @@ fn render_method_card(meth: &MethodDoc, class_name: &str) -> String {
     out.push_str("</div>\n"); // method-badges
 
     out.push_str(&format!(
-        "<a href=\"#{anchor_id}\" class=\"anchor-link\" title=\"Permanent link\">#</a>\n"
+        "<a href=\"#{}\" class=\"anchor-link\" title=\"Permanent link\">#</a>\n",
+        escape_html(&anchor_id)
     ));
     out.push_str("</div>\n"); // method-card-header
 
@@ -1820,7 +1894,10 @@ fn render_function_card(func: &FunctionDoc, ns_name: Option<&str>) -> String {
         None => format!("func-{}", func.name),
     };
 
-    out.push_str(&format!("<div id=\"{anchor_id}\" class=\"method-card\">\n"));
+    out.push_str(&format!(
+        "<div id=\"{}\" class=\"method-card\">\n",
+        escape_html(&anchor_id)
+    ));
     out.push_str("<div class=\"method-card-header\">\n");
     out.push_str("<div class=\"method-badges\">\n");
     if func.is_async {
@@ -1836,7 +1913,8 @@ fn render_function_card(func: &FunctionDoc, ns_name: Option<&str>) -> String {
     }
     out.push_str("</div>\n");
     out.push_str(&format!(
-        "<a href=\"#{anchor_id}\" class=\"anchor-link\" title=\"Permanent link\">#</a>\n"
+        "<a href=\"#{}\" class=\"anchor-link\" title=\"Permanent link\">#</a>\n",
+        escape_html(&anchor_id)
     ));
     out.push_str("</div>\n");
 
@@ -1974,7 +2052,7 @@ fn get_module_meta(name: &str) -> (&'static str, &'static str) {
         "loader" => ("📦", "Dynamic Module Loader"),
         "syntax" => ("🌲", "AST & Lexer Engine"),
         "checker" => ("🔍", "Type Checking & Semantics"),
-        "air" => ("🧬", "Intermediate Representation"),
+        "sir" => ("🧬", "Intermediate Representation"),
         "codegen" => ("⚙️", "Cranelift Code Generation"),
         _ => ("📦", "Standard Library"),
     }
@@ -2485,7 +2563,7 @@ function initSearch() {{
         const query = input.value.trim().toLowerCase();
         if (query.length < 1) {{
             dropdown.classList.add('hidden');
-            dropdown.innerHTML = '';
+            dropdown.replaceChildren();
             selectedIndex = -1;
             return;
         }}
@@ -2499,7 +2577,10 @@ function initSearch() {{
         }}).slice(0, 15);
 
         if (currentResults.length === 0) {{
-            dropdown.innerHTML = '<div style="padding: 1rem; color: var(--text-muted); font-size: 0.85rem; text-align: center;">No matching symbols found.</div>';
+            const empty = document.createElement('div');
+            empty.className = 'search-empty';
+            empty.textContent = 'No matching symbols found.';
+            dropdown.replaceChildren(empty);
             dropdown.classList.remove('hidden');
             selectedIndex = -1;
             return;
@@ -2524,7 +2605,12 @@ function initSearch() {{
         }} else if (e.key === 'Enter') {{
             e.preventDefault();
             if (selectedIndex >= 0 && selectedIndex < currentResults.length) {{
-                window.location.href = currentResults[selectedIndex].url;
+                try {{
+                    const target = new URL(currentResults[selectedIndex].url, window.location.href);
+                    if (target.protocol === window.location.protocol && target.origin === window.location.origin) {{
+                        window.location.assign(target.href);
+                    }}
+                }} catch (_) {{}}
             }}
         }} else if (e.key === 'Escape') {{
             dropdown.classList.add('hidden');
@@ -2541,20 +2627,46 @@ function initSearch() {{
 }}
 
 function renderSearchResults(dropdown, results, selectedIdx) {{
-    let html = '';
+    const nodes = [];
     results.forEach((item, idx) => {{
-        const isSel = idx === selectedIdx ? ' selected' : '';
-        const parentDisplay = item.parent ? `${{item.parent}}.` : '';
-        html += `
-        <a href="${{item.url}}" class="search-item${{isSel}}">
-            <div class="search-item-header">
-                <span class="search-item-title">${{parentDisplay}}${{item.name}}</span>
-                <span class="search-item-meta"><span class="kind-tag ${{item.kind}}">${{item.kind}}</span> in ${{item.module}}</span>
-            </div>
-            ${{item.desc ? `<div class="search-item-desc">${{item.desc}}</div>` : ''}}
-        </a>`;
+        let target;
+        try {{
+            target = new URL(item.url, window.location.href);
+        }} catch (_) {{
+            return;
+        }}
+        if (target.protocol !== window.location.protocol || target.origin !== window.location.origin) return;
+
+        const link = document.createElement('a');
+        link.href = target.href;
+        link.className = 'search-item';
+        if (idx === selectedIdx) link.classList.add('selected');
+
+        const header = document.createElement('div');
+        header.className = 'search-item-header';
+        const title = document.createElement('span');
+        title.className = 'search-item-title';
+        title.textContent = `${{item.parent ? `${{item.parent}}.` : ''}}${{item.name}}`;
+        const meta = document.createElement('span');
+        meta.className = 'search-item-meta';
+        const kind = document.createElement('span');
+        kind.className = 'kind-tag';
+        const allowedKinds = new Set(['module', 'namespace', 'function', 'class', 'method', 'interface']);
+        if (allowedKinds.has(item.kind)) kind.classList.add(item.kind);
+        kind.textContent = String(item.kind || 'symbol');
+        meta.append(kind, document.createTextNode(` in ${{String(item.module || '')}}`));
+        header.append(title, meta);
+        link.appendChild(header);
+
+        if (item.desc) {{
+            const description = document.createElement('div');
+            description.className = 'search-item-desc';
+            description.textContent = String(item.desc);
+            link.appendChild(description);
+        }}
+        nodes.push(link);
     }});
-    dropdown.innerHTML = html;
+    dropdown.replaceChildren(...nodes);
 }}
 
 function highlightSelected(dropdown, selectedIdx) {{
@@ -2582,4 +2694,33 @@ function copySnippet(btn) {{
 }}
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{get_search_js, serialize_search_index, SearchItem};
+
+    #[test]
+    fn search_index_escapes_markup_and_javascript_line_separators() {
+        let item = SearchItem {
+            name: "preview".to_string(),
+            kind: "function".to_string(),
+            module: "docs_test".to_string(),
+            parent: None,
+            url: "docs_test.html#func-preview".to_string(),
+            description: "</script><script>alert(1)</script>\u{2028}\u{2029}".to_string(),
+        };
+        let json = serialize_search_index(&[item]);
+        assert!(json.contains("\\u003c/script\\u003e"));
+        assert!(json.contains("\\u003cscript\\u003e"));
+        assert!(json.contains("\\u2028"));
+        assert!(json.contains("\\u2029"));
+        assert!(!json.contains('<'));
+        assert!(!json.contains('\u{2028}'));
+        assert!(!json.contains('\u{2029}'));
+
+        let search_js = get_search_js(&json);
+        assert!(search_js.contains("description.textContent = String(item.desc)"));
+        assert!(!search_js.contains("innerHTML"));
+    }
 }

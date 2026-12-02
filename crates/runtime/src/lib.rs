@@ -14,8 +14,10 @@ pub mod debug;
 pub mod deopt;
 pub mod eval;
 pub mod guards;
+pub mod jit;
 pub mod profile;
 pub mod sar;
+pub mod tls;
 pub mod value;
 pub mod websocket;
 
@@ -23,12 +25,13 @@ pub use code_cache::{
     CodeCache, CodeCacheEntry, CodeCacheError, SharedCodeCache, SpecialisationIdentity,
 };
 pub use debug::{
-    create_debug_channel, DebugCommand, DebugEvent, DebugHandle, DebugHookState, PauseReason,
-    StackFrame, StepMode,
+    create_debug_channel, DebugCommand, DebugEvent, DebugHandle, DebugHookState, DebugTaskState,
+    DebugThreadInfo, PauseReason, StackFrame, StepMode,
 };
 pub use deopt::{ContinuationFrame, DeoptEvent, DeoptManager, DeoptReason};
 pub use eval::{Interpreter, RuntimeError};
 pub use guards::{DynamicGuard, GuardEvaluationResult, GuardManager, TypeTag};
+pub use jit::CompiledJitFunction;
 pub use profile::{
     FunctionProfile, HardwareProfile, LockedFunctionProfile, ProfileLockfile,
     RuntimeProfileCollector, RuntimeProfileData, SharedProfileCollector,
@@ -62,6 +65,18 @@ pub fn run(program: &Program) -> Result<Value, RuntimeError> {
 pub fn run_with_args(program: &Program, args: Vec<String>) -> Result<Value, RuntimeError> {
     let mut interp = Interpreter::new();
     interp.set_args(args);
+    interp.run_program(program)
+}
+
+/// Executes a parsed Syntra AST program with live guard-checked SAR Cranelift JIT specialization.
+pub fn run_with_sar(
+    program: &Program,
+    args: Vec<String>,
+    sar: SharedSarEngine,
+) -> Result<Value, RuntimeError> {
+    let mut interp = Interpreter::new();
+    interp.set_args(args);
+    interp.sar = Some(sar);
     interp.run_program(program)
 }
 
@@ -111,6 +126,34 @@ mod tests {
         let prog = syntra_syntax::parse(src).expect("Parse error");
         let res = run(&prog).expect("Runtime error");
         assert_eq!(res, Value::Int(60));
+    }
+
+    #[test]
+    fn array_get_push_and_length_methods_execute_with_element_values() {
+        let source = r#"
+            func main(): int {
+                int[] numbers = [4, 7];
+                int length = numbers.push(9);
+                int selected = numbers.get(1);
+                return length + selected + numbers.length();
+            }
+        "#;
+        let program = syntra_syntax::parse(source).expect("array method source should parse");
+        let result = run(&program).expect("array methods should execute");
+        assert_eq!(result, Value::Int(13));
+    }
+
+    #[test]
+    fn array_get_rejects_out_of_bounds_indices() {
+        let source = r#"
+            func main(): int {
+                int[] numbers = [4];
+                return numbers.get(1);
+            }
+        "#;
+        let program = syntra_syntax::parse(source).expect("array method source should parse");
+        let error = run(&program).expect_err("out-of-bounds get must fail");
+        assert!(error.to_string().contains("Array index out of bounds"));
     }
 
     #[test]
@@ -174,6 +217,25 @@ mod tests {
         } else {
             panic!("Expected array from split");
         }
+    }
+
+    #[test]
+    fn string_slice_uses_unicode_scalar_boundaries_without_panicking() {
+        let mut interp = Interpreter::new();
+        let middle = interp
+            .eval_line(r#""λ世界".slice(1, 3)"#)
+            .expect("slice at Unicode scalar boundaries should not panic");
+        assert_eq!(middle, Some(Value::String("世界".to_string())));
+
+        let clamped = interp
+            .eval_line(r#""λ世界".substring(-1, 2)"#)
+            .expect("negative start should clamp safely");
+        assert_eq!(clamped, Some(Value::String("λ世".to_string())));
+
+        let past_end = interp
+            .eval_line(r#""λ世界".slice(2, 99)"#)
+            .expect("out-of-range end should clamp safely");
+        assert_eq!(past_end, Some(Value::String("界".to_string())));
     }
 
     #[test]
@@ -319,5 +381,655 @@ mod tests {
         let prog = syntra_syntax::parse(src).expect("Parse error");
         let res = run(&prog).expect("Runtime error");
         assert_eq!(res, Value::Int(777));
+    }
+
+    #[test]
+    fn test_task_result_is_repeatable_for_concurrent_and_cloned_waiters() {
+        let task = crate::value::TaskHandle::new(std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            Ok(Value::Int(42))
+        }));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let mut waiters = Vec::with_capacity(2);
+
+        for _ in 0..2 {
+            let task = task.clone();
+            let barrier = barrier.clone();
+            let result_tx = result_tx.clone();
+            waiters.push(std::thread::spawn(move || {
+                barrier.wait();
+                result_tx.send(task.await_result()).unwrap();
+            }));
+        }
+
+        barrier.wait();
+        for _ in 0..2 {
+            assert_eq!(
+                result_rx
+                    .recv_timeout(std::time::Duration::from_secs(1))
+                    .unwrap()
+                    .unwrap(),
+                Value::Int(42)
+            );
+        }
+        for waiter in waiters {
+            waiter.join().unwrap();
+        }
+        assert_eq!(task.await_result().unwrap(), Value::Int(42));
+    }
+
+    #[test]
+    fn test_async_and_spawn_task_errors_reach_await_catch_blocks() {
+        let src = r#"
+        async fn fail_async(): int {
+            throw "async failure";
+        }
+
+        func main(): int {
+            string async_error = "";
+            try {
+                await fail_async();
+            } catch (err) {
+                async_error = err;
+            }
+
+            Task spawned = Task.spawn(() => {
+                throw "spawn failure";
+            });
+            string spawn_error = "";
+            try {
+                await spawned;
+            } catch (err) {
+                spawn_error = err;
+            }
+
+            if (async_error.contains("async failure") && spawn_error.contains("spawn failure")) {
+                return 42;
+            }
+            return 0;
+        }
+        "#;
+        let program = syntra_syntax::parse(src).expect("Parse error");
+        assert_eq!(run(&program).expect("Runtime error"), Value::Int(42));
+
+        let uncaught_src = r#"
+        async fn fail_async(): int {
+            throw "uncaught async failure";
+        }
+        func main(): int {
+            return await fail_async();
+        }
+        "#;
+        let program = syntra_syntax::parse(uncaught_src).expect("Parse error");
+        let error = run(&program).expect_err("uncaught task failure must reach the caller");
+        assert!(error.to_string().contains("uncaught async failure"));
+    }
+
+    #[test]
+    fn test_for_loop_scope_is_restored_on_return_and_errors() {
+        let mut interp = Interpreter::new();
+        interp
+            .eval_line(
+                r#"
+                func return_from_for(): int {
+                    int return_scope_sentinel = 11;
+                    for (int i = 0; i < 1; i = i + 1) {
+                        return 42;
+                    }
+                    return 0;
+                }
+                func error_in_for_init(): int {
+                    int init_scope_sentinel = 12;
+                    for (int i = missing_init(); i < 1; i = i + 1) { }
+                    return 0;
+                }
+                func error_in_for_condition(): int {
+                    int condition_scope_sentinel = 13;
+                    for (int i = 0; missing_condition(); i = i + 1) { }
+                    return 0;
+                }
+                func error_in_for_body(): int {
+                    int body_scope_sentinel = 14;
+                    for (int i = 0; i < 1; i = i + 1) {
+                        missing_body();
+                    }
+                    return 0;
+                }
+                func error_in_for_update(): int {
+                    int update_scope_sentinel = 15;
+                    for (int i = 0; i < 1; missing_update()) { }
+                    return 0;
+                }
+                "#,
+            )
+            .expect("function declarations should register");
+
+        assert_eq!(
+            interp.eval_line("return_from_for()").unwrap(),
+            Some(Value::Int(42))
+        );
+        for (call, leaked_name) in [
+            ("error_in_for_init()", "init_scope_sentinel"),
+            ("error_in_for_condition()", "condition_scope_sentinel"),
+            ("error_in_for_body()", "body_scope_sentinel"),
+            ("error_in_for_update()", "update_scope_sentinel"),
+        ] {
+            assert!(interp.eval_line(call).is_err(), "{call} should fail");
+            assert!(
+                interp.eval_line(leaked_name).is_err(),
+                "{leaked_name} escaped its function after {call}"
+            );
+        }
+        assert!(interp.eval_line("return_scope_sentinel").is_err());
+    }
+
+    #[test]
+    fn test_async_calls_do_not_leave_stale_debugger_frames() {
+        let src = r#"
+        async fn worker(): int {
+            return 42;
+        }
+        func main(): int {
+            Task task = worker();
+            return await task;
+        }
+        "#;
+        let program = syntra_syntax::parse(src).expect("Parse error");
+        let (debug_state, _debug_handle) = crate::debug::create_debug_channel();
+        debug_state.lock().unwrap().step_mode = crate::debug::StepMode::Continue;
+        let mut interp = Interpreter::new();
+        interp.attach_debugger(debug_state.clone());
+
+        assert_eq!(interp.run_program(&program).unwrap(), Value::Int(42));
+        assert!(debug_state.lock().unwrap().call_stack.is_empty());
+    }
+
+    #[test]
+    fn debugger_variables_and_evaluation_use_the_selected_frame() {
+        use std::collections::HashSet;
+
+        let source = r#"func main(): int {
+    int shared = 1;
+    int result = caller();
+    return result;
+}
+func caller(): int {
+    int shared = 11;
+    int callerOnly = 22;
+    return callee(33);
+}
+func callee(int shared): int {
+    int calleeOnly = 44;
+    return shared;
+}
+"#;
+        let program = syntra_syntax::parse(source).expect("Parse debugger scope fixture");
+        let file = "debugger_scope_test.syn";
+        let (debug_state, handle) = create_debug_channel();
+        {
+            let mut state = debug_state.lock().unwrap();
+            state.step_mode = StepMode::Continue;
+            state
+                .breakpoints
+                .insert(file.to_string(), HashSet::from([12]));
+        }
+
+        let debug_state_worker = debug_state.clone();
+        let worker = std::thread::spawn(move || {
+            let mut interpreter = Interpreter::new();
+            interpreter.set_source(file, source);
+            interpreter.current_file = file.to_string();
+            interpreter.attach_debugger(debug_state_worker);
+            interpreter.run_program(&program)
+        });
+
+        match handle.recv_event().expect("receive breakpoint pause") {
+            DebugEvent::Paused {
+                file: paused_file,
+                line,
+                fn_name,
+                ..
+            } => {
+                assert_eq!(paused_file, file);
+                assert_eq!(line, 12);
+                assert_eq!(fn_name, "callee");
+            }
+            event => panic!("expected pause in callee, found {event:?}"),
+        }
+
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        handle
+            .send(DebugCommand::GetStackTrace(reply_tx))
+            .expect("request stack trace");
+        let frames = reply_rx.recv().expect("receive stack trace");
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| frame.fn_name.as_str())
+                .collect::<Vec<_>>(),
+            ["callee", "caller", "main"]
+        );
+        assert_eq!(frames[0].variables.get("shared"), Some(&Value::Int(33)));
+        assert_eq!(frames[1].variables.get("shared"), Some(&Value::Int(11)));
+        assert_eq!(frames[1].variables.get("callerOnly"), Some(&Value::Int(22)));
+        assert_eq!(frames[2].variables.get("shared"), Some(&Value::Int(1)));
+        assert!(!frames[1].variables.contains_key("calleeOnly"));
+
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        handle
+            .send(DebugCommand::Evaluate {
+                expr: "shared + callerOnly".to_string(),
+                frame_id: 1,
+                reply: reply_tx,
+            })
+            .expect("request caller-frame evaluation");
+        assert_eq!(reply_rx.recv().unwrap(), Ok(Value::Int(33)));
+
+        handle
+            .send(DebugCommand::Quit)
+            .expect("stop paused interpreter");
+        assert!(worker.join().expect("join debugger worker").is_err());
+    }
+
+    #[test]
+    fn test_async_debugger_tracks_worker_task_stacks_and_breakpoints() {
+        use std::collections::HashSet;
+
+        let source = r#"async func computeAsync(int base): int {
+    int doubled = base * 2;
+    return doubled + 5;
+}
+func main(): int {
+    Task t = computeAsync(10);
+    return await t;
+}
+"#;
+        let program = syntra_syntax::parse(source).expect("Parse async debugger fixture");
+        let file = "async_debug_test.syn";
+        let (debug_state, handle) = create_debug_channel();
+        {
+            let mut state = debug_state.lock().unwrap();
+            state.step_mode = StepMode::Continue;
+            state
+                .breakpoints
+                .insert(file.to_string(), HashSet::from([3]));
+        }
+
+        let debug_state_worker = debug_state.clone();
+        let worker = std::thread::spawn(move || {
+            let mut interpreter = Interpreter::new();
+            interpreter.set_source(file, source);
+            interpreter.current_file = file.to_string();
+            interpreter.attach_debugger(debug_state_worker);
+            interpreter.run_program(&program)
+        });
+
+        match handle
+            .recv_event()
+            .expect("receive worker breakpoint pause")
+        {
+            DebugEvent::Paused {
+                file: paused_file,
+                line,
+                fn_name,
+                ..
+            } => {
+                assert_eq!(paused_file, file);
+                assert_eq!(line, 3);
+                assert_eq!(fn_name, "computeAsync");
+            }
+            event => panic!("expected pause in computeAsync, found {event:?}"),
+        }
+
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        handle
+            .send(DebugCommand::GetActiveThread(tid_tx))
+            .expect("query active thread");
+        let active_tid = tid_rx.recv().expect("receive active tid");
+        assert!(active_tid > 1, "worker task should have task id > 1");
+
+        let (threads_tx, threads_rx) = std::sync::mpsc::channel();
+        handle
+            .send(DebugCommand::GetThreads(threads_tx))
+            .expect("query debug threads");
+        let threads = threads_rx.recv().expect("receive threads");
+        assert!(threads.iter().any(|t| t.id == 1 && t.name == "main"));
+        assert!(threads
+            .iter()
+            .any(|t| t.id == active_tid && t.name.contains("computeAsync")));
+
+        let (st_tx, st_rx) = std::sync::mpsc::channel();
+        handle
+            .send(DebugCommand::GetStackTraceForThread {
+                thread_id: active_tid,
+                reply: st_tx,
+            })
+            .expect("query worker stack trace");
+        let frames = st_rx.recv().expect("receive worker frames");
+        assert!(!frames.is_empty());
+        assert_eq!(frames[0].fn_name, "computeAsync");
+        assert_eq!(frames[0].variables.get("base"), Some(&Value::Int(10)));
+        assert_eq!(frames[0].variables.get("doubled"), Some(&Value::Int(20)));
+
+        handle.send(DebugCommand::Continue).expect("resume worker");
+        assert_eq!(worker.join().unwrap().unwrap(), Value::Int(25));
+    }
+
+    #[test]
+    fn test_rt010_arena_capacity_reset_destroy_and_concurrent_races() {
+        // 1. Interpreter language-level capacity, reset, destroy, and negative constructor checks.
+        let src = r#"
+        class Node {
+            public int v;
+            new(int v) { this.v = v; }
+        }
+
+        func main(): int {
+            bool zero_rejected = false;
+            try {
+                Arena bad = new Arena(0);
+            } catch (e) {
+                zero_rejected = true;
+            }
+
+            // Object allocation in interpreter uses 64 aligned bytes.
+            Arena a = new Arena(64);
+            Node n1 = a.alloc(new Node(7));
+            int used_one = a.allocatedBytes();
+
+            bool overflow_caught = false;
+            try {
+                Node n2 = a.alloc(new Node(8));
+            } catch (e) {
+                overflow_caught = e.contains("Arena capacity exceeded");
+            }
+
+            a.reset();
+            int after_reset = a.allocatedBytes();
+            Node n3 = a.alloc(new Node(9));
+
+            a.destroy();
+            bool destroyed_caught = false;
+            try {
+                Node n4 = a.alloc(new Node(10));
+            } catch (e) {
+                destroyed_caught = e.contains("destroyed Arena");
+            }
+
+            if (zero_rejected && used_one == 64 && overflow_caught && after_reset == 0 && n3.v == 9 && destroyed_caught) {
+                return 42;
+            }
+            return 0;
+        }
+        "#;
+        let prog = syntra_syntax::parse(src).expect("parse arena test");
+        assert_eq!(
+            run(&prog).expect("arena test should succeed"),
+            Value::Int(42)
+        );
+
+        // 2. Exact boundary and concurrent allocation race on ArenaHandle.
+        let arena = crate::value::ArenaHandle::new(640); // Fits at most 40 x 16-byte Int allocations
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let arena_clone = arena.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut ok_count = 0usize;
+                for i in 0..20 {
+                    if arena_clone.alloc(Value::Int(i)).is_ok() {
+                        ok_count += 1;
+                    }
+                }
+                ok_count
+            }));
+        }
+        let total_ok: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(
+            total_ok, 40,
+            "exactly 40 x 16-byte allocations must fit in 640 bytes"
+        );
+        assert_eq!(arena.allocated_bytes(), 640);
+        assert!(arena.alloc(Value::Int(1)).is_err());
+    }
+
+    #[test]
+    fn test_rt011_channel_capacity_backpressure_and_bounds() {
+        for bad_src in [
+            "func main(): int { Channel c = new Channel(0); return 0; }",
+            "func main(): int { Channel c = new Channel(-4); return 0; }",
+            "func main(): int { Channel c = new Channel(70000); return 0; }",
+        ] {
+            let prog = syntra_syntax::parse(bad_src).unwrap();
+            assert!(
+                run(&prog).is_err(),
+                "invalid channel capacity must fail: {bad_src}"
+            );
+        }
+
+        let ch = crate::value::ChannelHandle::new(2);
+        assert!(ch.state.try_send(Value::Int(10)));
+        assert!(ch.state.try_send(Value::Int(20)));
+        assert!(
+            !ch.state.try_send(Value::Int(30)),
+            "full channel must reject try_send"
+        );
+        assert_eq!(ch.state.len(), 2);
+
+        // Producer blocks when queue is at capacity and unblocks once consumer drains one item.
+        let ch_prod = ch.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            let sent = ch_prod.state.send(Value::Int(30));
+            done_tx.send(sent).unwrap();
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(30))
+                .is_err(),
+            "producer must block while channel is at capacity"
+        );
+        assert_eq!(ch.state.len(), 2);
+
+        assert_eq!(ch.state.recv(), Some(Value::Int(10)));
+        assert!(done_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("producer must unblock after consumer recv"));
+        producer.join().unwrap();
+        assert_eq!(ch.state.len(), 2);
+        assert_eq!(ch.state.recv(), Some(Value::Int(20)));
+        assert_eq!(ch.state.recv(), Some(Value::Int(30)));
+    }
+
+    #[test]
+    fn test_rt012_bounded_thread_pool_queue_and_global_worker_limit() {
+        for bad_src in [
+            "func main(): int { ThreadPool p = new ThreadPool(0); return 0; }",
+            "func main(): int { ThreadPool p = new ThreadPool(-2); return 0; }",
+            "func main(): int { ThreadPool p = new ThreadPool(65); return 0; }",
+        ] {
+            let prog = syntra_syntax::parse(bad_src).unwrap();
+            assert!(
+                run(&prog).is_err(),
+                "invalid worker count must fail: {bad_src}"
+            );
+        }
+
+        // 1-worker pool has queue_capacity = 8. Hold worker 1 inside job 0 and verify backpressure.
+        let pool = crate::value::ThreadPoolHandle::new(1).expect("create 1-worker pool");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        pool.try_submit(Box::new(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+        }))
+        .expect("submit blocker job");
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("worker must dequeue blocker job");
+
+        for _ in 0..8 {
+            pool.try_submit(Box::new(|| {}))
+                .expect("within queue capacity");
+        }
+        let overflow_err = pool
+            .try_submit(Box::new(|| {}))
+            .expect_err("9th queued job must be rejected by bounded queue");
+        assert!(overflow_err.contains("ThreadPool queue is full"));
+
+        let _ = release_tx.send(());
+        pool.shutdown();
+
+        // Verify many async tasks reuse the shared bounded executor cleanly.
+        let burst_src = r#"
+        async fn step(int x): int {
+            return x + 1;
+        }
+        func main(): int {
+            int total = 0;
+            for (int i = 0; i < 32; i = i + 1) {
+                total = total + await step(i);
+            }
+            return total;
+        }
+        "#;
+        let burst_prog = syntra_syntax::parse(burst_src).expect("parse burst async");
+        assert_eq!(
+            run(&burst_prog).unwrap(),
+            Value::Int((0..32).map(|i| i + 1).sum())
+        );
+    }
+
+    fn make_nonblocking_test_listener() -> (std::net::TcpListener, u16, Option<std::path::PathBuf>)
+    {
+        match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => {
+                let port = listener.local_addr().unwrap().port();
+                listener.set_nonblocking(true).unwrap();
+                (listener, port, None)
+            }
+            #[cfg(unix)]
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                let sock_path = std::env::temp_dir().join(format!(
+                    "syntra_rt027_listener_{}_{}.sock",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                let _ = std::fs::remove_file(&sock_path);
+                let unix_listener = std::os::unix::net::UnixListener::bind(&sock_path)
+                    .expect("bind AF_UNIX fallback listener");
+                unix_listener.set_nonblocking(true).unwrap();
+                let owned_fd = std::os::fd::OwnedFd::from(unix_listener);
+                (std::net::TcpListener::from(owned_fd), 0, Some(sock_path))
+            }
+            Err(err) => panic!("bind test listener failed: {err}"),
+        }
+    }
+
+    fn make_connected_test_streams() -> (std::net::TcpStream, std::net::TcpStream) {
+        let tcp_attempt = std::net::TcpListener::bind("127.0.0.1:0").and_then(|server_sock| {
+            let server_addr = server_sock.local_addr()?;
+            let client_sock = std::net::TcpStream::connect(server_addr)?;
+            let (peer_sock, _) = server_sock.accept()?;
+            Ok((client_sock, peer_sock))
+        });
+        match tcp_attempt {
+            Ok(pair) => pair,
+            #[cfg(unix)]
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                let (a, b) = std::os::unix::net::UnixStream::pair()
+                    .expect("create AF_UNIX connected stream pair");
+                (
+                    std::net::TcpStream::from(std::os::fd::OwnedFd::from(a)),
+                    std::net::TcpStream::from(std::os::fd::OwnedFd::from(b)),
+                )
+            }
+            Err(err) => panic!("create connected test streams failed: {err}"),
+        }
+    }
+
+    #[test]
+    fn test_rt027_tcp_close_interrupts_blocked_accept_read_and_ws_read() {
+        // 1. Concurrent close interrupts blocked TcpListener.accept()
+        let (raw_listener, port, sock_cleanup) = make_nonblocking_test_listener();
+        let lh = crate::value::TcpListenerHandle::new(port, raw_listener);
+
+        let mut interp_accept = Interpreter::new();
+        interp_accept.bind_global("srv", Value::TcpListener(lh.clone()));
+        let (acc_done_tx, acc_done_rx) = std::sync::mpsc::channel();
+        let accept_thread = std::thread::spawn(move || {
+            let res = interp_accept.eval_line("srv.accept()");
+            acc_done_tx.send(res).unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        lh.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        *lh.listener.lock().unwrap() = None;
+        let acc_res = acc_done_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("TcpListener.close must interrupt blocked accept within 1s");
+        assert!(acc_res.is_err());
+        accept_thread.join().unwrap();
+        if let Some(path) = sock_cleanup {
+            let _ = std::fs::remove_file(path);
+        }
+
+        // 2. Concurrent close interrupts blocked TcpStream.read() (and stream blocks while open)
+        let (client_sock, _peer_sock) = make_connected_test_streams();
+        client_sock
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let sh = crate::value::TcpStreamHandle::new(client_sock);
+
+        let mut interp_read = Interpreter::new();
+        interp_read.bind_global("conn", Value::TcpStream(sh.clone()));
+        let (read_done_tx, read_done_rx) = std::sync::mpsc::channel();
+        let read_thread = std::thread::spawn(move || {
+            let res = interp_read.eval_line("conn.read()");
+            read_done_tx.send(res).unwrap();
+        });
+        assert!(
+            read_done_rx
+                .recv_timeout(std::time::Duration::from_millis(40))
+                .is_err(),
+            "blocking TcpStream.read must wait while peer is open and quiet"
+        );
+        sh.close();
+        let _ = read_done_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("TcpStream.close must interrupt blocked read within 1s");
+        read_thread.join().unwrap();
+
+        // 3. Concurrent close interrupts blocked TcpStream.readWsFrame()
+        let (ws_client, _ws_peer) = make_connected_test_streams();
+        ws_client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let ws_sh = crate::value::TcpStreamHandle::new(ws_client);
+
+        let mut interp_ws = Interpreter::new();
+        interp_ws.bind_global("ws_conn", Value::TcpStream(ws_sh.clone()));
+        let (ws_done_tx, ws_done_rx) = std::sync::mpsc::channel();
+        let ws_thread = std::thread::spawn(move || {
+            let res = interp_ws.eval_line("ws_conn.readWsFrame()");
+            ws_done_tx.send(res).unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        ws_sh.close();
+        let _ = ws_done_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("TcpStream.close must interrupt blocked readWsFrame within 1s");
+        ws_thread.join().unwrap();
     }
 }

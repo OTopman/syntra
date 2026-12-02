@@ -31,11 +31,22 @@ func main(): int {
     println("SSE Status: " + res.statusCode);
     println("SSE Content-Type: " + res.headers.get("Content-Type"));
     println("SSE Response Body:\n" + res.body.trim());
+    if (res.statusCode != 200 ||
+        res.headers.get("Content-Type").contains("text/event-stream") == false ||
+        res.body.contains("event: connect") == false ||
+        res.body.contains("event: update") == false) {
+        println("FAILED: SSE response assertions failed");
+        return 1;
+    }
 
     // 4. Test WebSocket Hub
     println("--- Testing WebSocketHub ---");
     println("Initial Hub Client Count: " + hub.count());
+    if (hub.count() != 0) {
+        println("FAILED: Expected empty initial WebSocketHub count");
+        return 1;
+    }
 
-    println("ALL_REALTIME_WEBSOCKET_TESTS_PASSED");
+    println("SSE_AND_HUB_REGISTRATION_CHECKS_PASSED (RFC 6455 handshake/frames tested in rfc6455_interop_test.syn)");
     return 0;
 }

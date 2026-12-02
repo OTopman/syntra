@@ -34,7 +34,6 @@
 <div class="sidebar-section">
 <h4 class="sidebar-title">Standard Library</h4>
 <ul class="sidebar-nav">
-<li><a href="air.html">air</a></li>
 <li><a href="checker.html" class="active">checker</a></li>
 <li><a href="codegen.html">codegen</a></li>
 <li><a href="concurrency.html">concurrency</a></li>
@@ -47,6 +46,7 @@
 <li><a href="loader.html">loader</a></li>
 <li><a href="map.html">map</a></li>
 <li><a href="net.html">net</a></li>
+<li><a href="sir.html">sir</a></li>
 <li><a href="syntax.html">syntax</a></li>
 <li><a href="system.html">system</a></li>
 <li><a href="web.html">web</a></li>
@@ -77,7 +77,7 @@
 <h1>checker</h1>
 <span class="badge category">Type Checking & Semantics</span>
 </div>
-<div class="module-lead"><p>Provides a zero-GC self-hosting Type Checker, Symbol Table, and Scope Analyzer in Syntra.</p>
+<div class="module-lead"><p>Experimental Syntra source for type-checking and scope-analysis components.</p>
 </div>
 </header>
 <section id="class-Type" class="api-section card-section">
@@ -134,6 +134,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-Type-isNumeric" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Type-isNumeric" class="anchor-link" title="Permanent link">#</a>
@@ -150,6 +151,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-Type-isBool" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Type-isBool" class="anchor-link" title="Permanent link">#</a>
@@ -166,6 +168,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-Type-isString" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Type-isString" class="anchor-link" title="Permanent link">#</a>
@@ -182,6 +185,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-Type-isVoid" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Type-isVoid" class="anchor-link" title="Permanent link">#</a>
@@ -198,6 +202,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-Type-isAssignableTo" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Type-isAssignableTo" class="anchor-link" title="Permanent link">#</a>
@@ -227,6 +232,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-Type-toString" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Type-toString" class="anchor-link" title="Permanent link">#</a>
@@ -452,6 +458,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-Diagnostic-toString" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Diagnostic-toString" class="anchor-link" title="Permanent link">#</a>
@@ -565,6 +572,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-FnSymbol-addParam" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-FnSymbol-addParam" class="anchor-link" title="Permanent link">#</a>
@@ -595,6 +603,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-FnSymbol-paramCount" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-FnSymbol-paramCount" class="anchor-link" title="Permanent link">#</a>
@@ -650,6 +659,18 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <td>Member method symbols list.</td>
 </tr>
 <tr>
+<td><code>hasExplicitCtor</code></td>
+<td><span class="type-pill">bool</span></td>
+<td><span class="badge pub">public</span></td>
+<td>True if class declares an explicit <code class="inline-code">new(...)</code> constructor.</td>
+</tr>
+<tr>
+<td><code>ctor</code></td>
+<td><span class="type-pill">FnSymbol</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Explicit constructor signature if <code class="inline-code">hasExplicitCtor</code> is true.</td>
+</tr>
+<tr>
 <td><code>span</code></td>
 <td><span class="type-pill">Span</span></td>
 <td><span class="badge pub">public</span></td>
@@ -661,9 +682,48 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 </div>
 <div class="members-group">
 <h3 class="members-heading">Methods</h3>
+<div id="method-ClassSymbol-getFieldOffset" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-ClassSymbol-getFieldOffset" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">getFieldOffset</span>(<span class="param-type">string</span> <span class="param-name">name</span>) -&gt; <span class="return-type">int</span>
+</div>
+<div class="doc-text"><p>Computes the 8-byte slot byte offset of <code class="inline-code">name</code>, or <code class="inline-code">-1</code> if absent.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>name</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+</tbody></table></div>
+</div>
+</div>
+<div id="method-ClassSymbol-byteSize" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-ClassSymbol-byteSize" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">byteSize</span>() -&gt; <span class="return-type">int</span>
+</div>
+<div class="doc-text"><p>Returns the allocation size in bytes for instances of this class (minimum 8 bytes).</p>
+</div>
+</div>
 <div id="method-ClassSymbol-addField" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-ClassSymbol-addField" class="anchor-link" title="Permanent link">#</a>
@@ -694,6 +754,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-ClassSymbol-addMethod" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-ClassSymbol-addMethod" class="anchor-link" title="Permanent link">#</a>
@@ -719,6 +780,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-ClassSymbol-getFieldType" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-ClassSymbol-getFieldType" class="anchor-link" title="Permanent link">#</a>
@@ -747,6 +809,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-ClassSymbol-hasField" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-ClassSymbol-hasField" class="anchor-link" title="Permanent link">#</a>
@@ -775,6 +838,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-ClassSymbol-getMethod" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-ClassSymbol-getMethod" class="anchor-link" title="Permanent link">#</a>
@@ -803,6 +867,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-ClassSymbol-hasMethod" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-ClassSymbol-hasMethod" class="anchor-link" title="Permanent link">#</a>
@@ -860,6 +925,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-Scope-define" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Scope-define" class="anchor-link" title="Permanent link">#</a>
@@ -885,6 +951,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-Scope-lookup" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Scope-lookup" class="anchor-link" title="Permanent link">#</a>
@@ -913,6 +980,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <div id="method-Scope-contains" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Scope-contains" class="anchor-link" title="Permanent link">#</a>
@@ -946,7 +1014,7 @@ println(arrTy.toString()); // &quot;int[]&quot;</code></pre>
 <h2>TypeChecker</h2>
 </div>
 <div class="since-badge"><span class="badge pill since">Since v0.1.0</span></div>
-<div class="doc-text"><p>Syntra Self-Hosting Type Checker and Semantic Analyzer (Specification 01: LANG-020).</p>
+<div class="doc-text"><p>Experimental Syntra type-checker and semantic-analysis components.</p>
 <p>Executes two-pass semantic analysis:</p>
 <ul class="doc-list">
 <li>Pass 1 (<code class="inline-code">collectSymbols</code>): Discovers and registers global functions, classes, and fields.</li>
@@ -1018,6 +1086,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-registerBuiltins" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-registerBuiltins" class="anchor-link" title="Permanent link">#</a>
@@ -1037,6 +1106,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-enterScope" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-enterScope" class="anchor-link" title="Permanent link">#</a>
@@ -1050,6 +1120,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-exitScope" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-exitScope" class="anchor-link" title="Permanent link">#</a>
@@ -1063,6 +1134,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-defineVar" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-defineVar" class="anchor-link" title="Permanent link">#</a>
@@ -1088,6 +1160,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-lookupVar" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-lookupVar" class="anchor-link" title="Permanent link">#</a>
@@ -1116,6 +1189,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-hasVar" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-hasVar" class="anchor-link" title="Permanent link">#</a>
@@ -1144,6 +1218,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-getFunction" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-getFunction" class="anchor-link" title="Permanent link">#</a>
@@ -1172,6 +1247,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-hasFunction" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-hasFunction" class="anchor-link" title="Permanent link">#</a>
@@ -1200,6 +1276,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-getClass" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-getClass" class="anchor-link" title="Permanent link">#</a>
@@ -1228,6 +1305,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-hasClass" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-hasClass" class="anchor-link" title="Permanent link">#</a>
@@ -1256,6 +1334,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-error" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-error" class="anchor-link" title="Permanent link">#</a>
@@ -1286,6 +1365,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-errorCount" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-errorCount" class="anchor-link" title="Permanent link">#</a>
@@ -1302,6 +1382,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-hasErrors" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-hasErrors" class="anchor-link" title="Permanent link">#</a>
@@ -1318,6 +1399,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-parseType" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-parseType" class="anchor-link" title="Permanent link">#</a>
@@ -1347,6 +1429,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-collectSymbols" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-collectSymbols" class="anchor-link" title="Permanent link">#</a>
@@ -1372,6 +1455,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-checkProgram" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-checkProgram" class="anchor-link" title="Permanent link">#</a>
@@ -1398,6 +1482,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-checkFunctionDecl" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-checkFunctionDecl" class="anchor-link" title="Permanent link">#</a>
@@ -1423,6 +1508,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-checkClassDecl" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-checkClassDecl" class="anchor-link" title="Permanent link">#</a>
@@ -1448,6 +1534,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-checkBlock" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-checkBlock" class="anchor-link" title="Permanent link">#</a>
@@ -1473,6 +1560,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-checkStatement" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-checkStatement" class="anchor-link" title="Permanent link">#</a>
@@ -1495,9 +1583,50 @@ if (checker.hasErrors()) {
 </tbody></table></div>
 </div>
 </div>
+<div id="method-TypeChecker-validateCallArgsFrom" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-TypeChecker-validateCallArgsFrom" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">validateCallArgsFrom</span>(<span class="param-type">FnSymbol</span> <span class="param-name">fnSym</span>, <span class="param-type">string</span> <span class="param-name">displayName</span>, <span class="param-type">AstNode</span> <span class="param-name">callNode</span>, <span class="param-type">int</span> <span class="param-name">startIdx</span>) -&gt; <span class="return-type">Type</span>
+</div>
+<div class="doc-text"><p>Validates argument count and parameter types for a function, method, or constructor call.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>fnSym</code></td>
+<td><span class="type-pill">FnSymbol</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>displayName</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>callNode</code></td>
+<td><span class="type-pill">AstNode</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>startIdx</code></td>
+<td><span class="type-pill">int</span></td>
+<td>-</td>
+</tr>
+</tbody></table></div>
+</div>
+</div>
 <div id="method-TypeChecker-checkVarDecl" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-checkVarDecl" class="anchor-link" title="Permanent link">#</a>
@@ -1523,6 +1652,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-checkIfStmt" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-checkIfStmt" class="anchor-link" title="Permanent link">#</a>
@@ -1548,6 +1678,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-checkWhileStmt" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-checkWhileStmt" class="anchor-link" title="Permanent link">#</a>
@@ -1573,6 +1704,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-checkReturnStmt" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-checkReturnStmt" class="anchor-link" title="Permanent link">#</a>
@@ -1598,6 +1730,7 @@ if (checker.hasErrors()) {
 <div id="method-TypeChecker-checkExpression" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-TypeChecker-checkExpression" class="anchor-link" title="Permanent link">#</a>

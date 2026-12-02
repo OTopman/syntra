@@ -1,5 +1,5 @@
 use crate::value::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +28,28 @@ pub struct StackFrame {
     pub variables: HashMap<String, Value>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DebugCallFrame {
+    pub fn_name: String,
+    pub file: String,
+    pub line: usize,
+    /// Scope index where this function's locals begin, before its function scope is entered.
+    pub scope_start: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DebugThreadInfo {
+    pub id: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DebugTaskState {
+    pub name: String,
+    pub call_stack: Vec<DebugCallFrame>,
+    pub paused_scopes: Option<Vec<HashMap<String, Value>>>,
+}
+
 #[derive(Debug)]
 pub enum DebugCommand {
     Continue,
@@ -42,7 +64,16 @@ pub enum DebugCommand {
         file: String,
         line: usize,
     },
+    ClearBreakpoints {
+        file: String,
+    },
+    GetThreads(Sender<Vec<DebugThreadInfo>>),
+    GetActiveThread(Sender<u64>),
     GetStackTrace(Sender<Vec<StackFrame>>),
+    GetStackTraceForThread {
+        thread_id: u64,
+        reply: Sender<Vec<StackFrame>>,
+    },
     GetVariables {
         frame_id: usize,
         reply: Sender<HashMap<String, Value>>,
@@ -74,7 +105,11 @@ pub struct DebugHookState {
     pub step_mode: StepMode,
     pub cmd_rx: Receiver<DebugCommand>,
     pub event_tx: Sender<DebugEvent>,
-    pub call_stack: Vec<(String, String, usize)>, // (fn_name, file, line)
+    pub call_stack: Vec<DebugCallFrame>,
+    pub task_stacks: BTreeMap<u64, DebugTaskState>,
+    pub active_paused_task: Option<u64>,
+    pub step_target_task: Option<u64>,
+    pub pause_gate: Arc<Mutex<()>>,
 }
 
 pub struct DebugHandle {
@@ -99,12 +134,25 @@ impl DebugHandle {
 pub fn create_debug_channel() -> (Arc<Mutex<DebugHookState>>, DebugHandle) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
+    let mut task_stacks = BTreeMap::new();
+    task_stacks.insert(
+        1,
+        DebugTaskState {
+            name: "main".to_string(),
+            call_stack: Vec::new(),
+            paused_scopes: None,
+        },
+    );
     let state = Arc::new(Mutex::new(DebugHookState {
         breakpoints: HashMap::new(),
         step_mode: StepMode::StepInto,
         cmd_rx,
         event_tx,
         call_stack: Vec::new(),
+        task_stacks,
+        active_paused_task: None,
+        step_target_task: None,
+        pause_gate: Arc::new(Mutex::new(())),
     }));
     let handle = DebugHandle { cmd_tx, event_rx };
     (state, handle)

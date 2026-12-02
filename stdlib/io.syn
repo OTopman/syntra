@@ -7,7 +7,7 @@
 ///
 /// ```syntra
 /// if (fileExists("config/settings.json")) {
-///     let conf = readFile("config/settings.json");
+///     string conf = readFile("config/settings.json");
 /// }
 /// ```
 ///
@@ -24,7 +24,7 @@ func fileExists(string path): bool {
 ///
 /// ```syntra
 /// try {
-///     let content = readFile("data/input.txt");
+///     string content = readFile("data/input.txt");
 ///     System.println("File length: " + content.length());
 /// } catch (err) {
 ///     System.println("Failed to read: " + err);
@@ -45,7 +45,7 @@ func readFile(string path): string {
 /// it is created with standard permissions.
 ///
 /// ```syntra
-/// let success = writeFile("logs/app.log", "Initialized application.\n");
+/// bool success = writeFile("logs/app.log", "Initialized application.\n");
 /// if (success) {
 ///     System.println("Log recorded.");
 /// }
@@ -97,7 +97,7 @@ func deleteFile(string path): bool {
 /// Returns `-1` if the file does not exist or metadata cannot be retrieved.
 ///
 /// ```syntra
-/// let bytes = fileSize("assets/image.png");
+/// int bytes = fileSize("assets/image.png");
 /// if (bytes > 0) {
 ///     System.println("Asset size: " + bytes + " bytes");
 /// }

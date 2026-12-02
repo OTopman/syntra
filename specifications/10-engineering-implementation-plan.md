@@ -1,4 +1,4 @@
-# 10. Aether Engineering and Implementation Plan
+# 10. Syntra Engineering and Implementation Plan
 ## Repository boundaries, implementation sequence and acceptance gates
 
 **Status:** Normative programme execution plan  
@@ -6,7 +6,7 @@
 
 ## 1. Engineering principles
 
-Aether is a greenfield compiler/runtime project. The team MUST resist building the intelligence and learning layers before it has a correct language, IR, verifier and native backend. A high-performance compiler cannot be established by architecture diagrams, AI agents or benchmark claims. It requires a working semantic core, a trusted compiler pipeline and repeatable evidence.
+Syntra is a greenfield compiler/runtime project. The team MUST resist building the intelligence and learning layers before it has a correct language, IR, verifier and native backend. A high-performance compiler cannot be established by architecture diagrams, AI agents or benchmark claims. It requires a working semantic core, a trusted compiler pipeline and repeatable evidence.
 
 The implementation MUST prioritise correctness, observability, reproducibility and narrow vertical slices over breadth.
 
@@ -17,7 +17,7 @@ Recommended top-level areas:
 - `language/`: specification, grammar, semantics, type system, conformance tests.
 - `compiler/frontend/`: lexer, parser, name resolution, type checking, diagnostics.
 - `compiler/analysis/`: ownership, effects, control/data flow, programme graph.
-- `compiler/air/`: IR structures, verifier, serialisation and pass manager.
+- `compiler/sir/`: IR structures, verifier, serialisation and pass manager.
 - `compiler/optimisation/`: deterministic optimisation passes and analysis invalidation.
 - `compiler/backend/`: x86-64 and ARM64 lowering, register allocation, object emission.
 - `intelligence/`: coordinator, agents, planner, policies, cost models and reports.
@@ -35,8 +35,8 @@ Recommended top-level areas:
 
 1. Language specifications do not depend on compiler implementation.
 2. Frontend may depend on language definitions, but not on AIE or ML.
-3. AIR verifier is deterministic and independent of model inference.
-4. Optimisation passes depend on AIR contracts and verifier interfaces.
+3. SIR verifier is deterministic and independent of model inference.
+4. Optimisation passes depend on SIR contracts and verifier interfaces.
 5. AIE consumes analysis/strategy interfaces; it cannot modify semantic authority.
 6. ACE consumes candidates and verification interfaces; it cannot write production artefacts directly.
 7. Runtime may consume approved strategy manifests and profiles, not training pipelines.
@@ -48,7 +48,7 @@ CI MUST enforce dependency boundaries and reject circular dependencies.
 
 ## 4. Technology guidance
 
-Compiler and runtime implementation SHOULD use a systems language suitable for low-level control, such as C++ or Rust, selected by an explicit engineering decision. Aether's frontend, AIR and core optimiser should be proprietary implementations. Existing assemblers, linkers, object-file libraries, profilers, sanitiser ecosystems and platform interfaces MAY be reused where licences and portability permit.
+Compiler and runtime implementation SHOULD use a systems language suitable for low-level control, such as C++ or Rust, selected by an explicit engineering decision. Syntra's frontend, SIR and core optimiser should be proprietary implementations. Existing assemblers, linkers, object-file libraries, profilers, sanitiser ecosystems and platform interfaces MAY be reused where licences and portability permit.
 
 Python MAY support offline model training and analysis but MUST NOT be a production runtime dependency. Initial targets SHOULD be x86-64 and ARM64. Debug information SHOULD begin with DWARF where applicable.
 
@@ -59,10 +59,10 @@ Deliver language specification, grammar, type-system design, memory/concurrency 
 
 **Gate:** normative semantics and conformance tests agreed; unresolved memory/ownership questions block implementation freeze.
 
-### Phase 2 — Frontend and AIR foundation (months 4–6)
-Implement lexer/parser, diagnostics, name resolution, type checker, typed AIR, CFG, SSA discipline and verifier.
+### Phase 2 — Frontend and SIR foundation (months 4–6)
+Implement lexer/parser, diagnostics, name resolution, type checker, typed SIR, CFG, SSA discipline and verifier.
 
-**Gate:** positive/negative language tests pass; malformed AIR is rejected; no native code generation from unverified AIR.
+**Gate:** positive/negative language tests pass; malformed SIR is rejected; no native code generation from unverified SIR.
 
 ### Phase 3 — Native compiler baseline (months 7–10)
 Implement x86-64 backend, ABI, object generation, linking integration, basic optimisation and C interoperability. ARM64 follows when architecture allows.
@@ -112,10 +112,10 @@ CI SHOULD include formatting, static analysis, unit/integration tests, fuzz smok
 
 ## 7. Release criteria
 
-Aether MUST NOT declare a stable systems-language release until:
+Syntra MUST NOT declare a stable systems-language release until:
 - Language semantics and ABI are versioned.
 - Compiler emits correct native code for the supported subset.
-- AIR invariants are enforced.
+- SIR invariants are enforced.
 - Safe ownership and memory-domain transitions are implemented.
 - GC root/reclamation behaviour is validated.
 - Concurrency semantics and scheduler behaviour are defined.
@@ -129,7 +129,7 @@ Aether MUST NOT declare a stable systems-language release until:
 
 ## 8. Performance evaluation
 
-Benchmark against optimised C, C++, Rust, Go and Zig using equivalent algorithms, inputs, compiler settings and hardware. Report runtime, tail latency, memory, CPU, compile time and binary size as relevant. Separate baseline compiler performance from gains attributable to AIE/ACE/AAR. Publish workload limitations and confidence intervals. Do not claim general superiority without broad, independently repeatable evidence.
+Benchmark against optimised C, C++, Rust, Go and Zig using equivalent algorithms, inputs, compiler settings and hardware. Report runtime, tail latency, memory, CPU, compile time and binary size as relevant. Separate baseline compiler performance from gains attributable to AIE/ACE/SAR. Publish workload limitations and confidence intervals. Do not claim general superiority without broad, independently repeatable evidence.
 
 ## 9. Principal risks and mitigations
 

@@ -46,7 +46,7 @@
   "Task Spawn": {
     "prefix": "spawn",
     "body": [
-      "Task ${1:task} = Task.spawn(fn() {",
+      "Task ${1:task} = Task.spawn(() => {",
       "\t$0",
       "});"
     ],
@@ -135,7 +135,6 @@
       "",
       "\tbuild {",
       "\t\tmode = \"${5|native,interpreter,jit|}\"",
-      "\t\tmemory_domains = \"${6|strict,permissive,arena|}\"",
       "\t}",
       "",
       "\tnetwork {",
@@ -199,10 +198,9 @@
     "body": [
       "build {",
       "\tmode = \"${1|native,interpreter,jit|}\"",
-      "\tmemory_domains = \"${2|strict,permissive,arena|}\"",
       "}"
     ],
-    "description": "Compilation and memory domain configuration block"
+    "description": "Compilation target configuration block"
   },
   "Network Block": {
     "prefix": "network",

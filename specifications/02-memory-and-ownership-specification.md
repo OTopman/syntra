@@ -1,11 +1,11 @@
-# 2. Aether Memory and Ownership Specification
+# 2. Syntra Memory and Ownership Specification
 ## Memory domains, ownership, garbage collection and domain transitions
 
 **Status:** Normative memory-model baseline
 
 ## 1. Objectives
 
-Aether SHALL support multiple memory-management strategies in one application without making safety dependent on the intelligence engine. Memory domains are language/runtime concepts with explicit semantics. The compiler may select or recommend a domain only when the programme's declared semantics and verification evidence permit it.
+Syntra SHALL support multiple memory-management strategies in one application without making safety dependent on the intelligence engine. Memory domains are language/runtime concepts with explicit semantics. The compiler may select or recommend a domain only when the programme's declared semantics and verification evidence permit it.
 
 ## 2. Memory domains
 
@@ -40,7 +40,7 @@ The baseline safe model SHALL support unique ownership, shared immutable borrowi
 
 **MEM-014** Destruction MUST occur exactly according to the type/domain contract. Double destruction and use after destruction MUST be prevented in safe code.
 
-The compiler MUST track provenance and aliasing through AIR. Conservative rejection is preferable to unsound acceptance.
+The compiler MUST track provenance and aliasing through SIR. Conservative rejection is preferable to unsound acceptance.
 
 ## 4. Domain transition model
 
@@ -53,7 +53,7 @@ Legal transition mechanisms are:
 - **Pin:** prevents relocation while a valid pin capability exists; pin acquisition/release MUST be balanced.
 - **Foreign transfer:** crosses an ABI boundary under a declared ownership and destruction contract.
 
-**MEM-020** Every cross-domain transition MUST be represented in semantic analysis and AIR.
+**MEM-020** Every cross-domain transition MUST be represented in semantic analysis and SIR.
 
 **MEM-021** A transition MUST specify source domain, destination domain, ownership effect, lifetime, mutability, failure mode and cleanup responsibility.
 

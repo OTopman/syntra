@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use syntra_air::ir::{AirModule, Op};
+use syntra_sir::ir::{Op, SirModule};
 
 #[derive(Debug, Clone)]
 pub struct CallNode {
@@ -17,7 +17,7 @@ pub struct CallGraph {
 }
 
 impl CallGraph {
-    pub fn build(module: &AirModule) -> Self {
+    pub fn build(module: &SirModule) -> Self {
         let mut nodes: HashMap<String, CallNode> = HashMap::new();
 
         // 1. Initialize nodes for all functions

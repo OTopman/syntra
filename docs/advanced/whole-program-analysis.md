@@ -20,9 +20,13 @@ let callers = callgraph.get_callers("Worker.process");
 
 ## 🏃 Escape Analysis
 
-Escape analysis determines whether an allocated object can outlive the stack frame of its creating function:
-* **No Escape:** If an object never escapes its declaring scope, the compiler allocates it on the thread stack or reclaims it deterministically without heap allocation.
-* **Domain Escape:** If an object is returned or passed into another domain, the analysis enforces domain ownership transfer or cloning.
+Escape analysis currently uses a local alias-flow heuristic to classify allocation candidates:
+* **No escape detected:** The heuristic did not find one of its modeled escape paths. The optimizer may use this result to change an allocation to a stack slot; unmodeled aliases or operations can make the classification incomplete. The analysis report labels these results as candidates, not proofs.
+* **Escape detected:** The heuristic found a modeled return, store, or call path. It does not enforce ownership transfer, cloning, or memory-domain isolation.
+
+Treat these results as optimization analysis, not as a memory-safety proof. Compile-time ownership and borrow-lifetime checks are not implemented.
+
+The intelligence subsystem does not recommend arena recycling while reference-lifetime checks are unavailable. Stack-promotion classifications remain heuristic; agent-generated strategies are currently rejected because no trusted production verifier can mark them verified.
 
 ---
 

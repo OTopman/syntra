@@ -785,11 +785,13 @@ fn probe_linux_userns_authorized() -> bool {
             return false;
         }
     }
-    // Check current userns creation via fork + unshare(CLONE_NEWUSER)
+    // Probe full namespace tuple including CLONE_NEWPID.
     unsafe {
         let pid = libc::fork();
         if pid == 0 {
-            let rc = libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS);
+            let rc = libc::unshare(
+                libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS | libc::CLONE_NEWPID,
+            );
             libc::_exit(if rc == 0 { 0 } else { 1 });
         } else if pid > 0 {
             let mut status: libc::c_int = 0;
@@ -804,8 +806,7 @@ fn probe_linux_userns_authorized() -> bool {
 #[cfg(target_os = "linux")]
 fn probe_linux_cgroup_v2_controllers() -> LinuxCgroupProbe {
     let root = std::path::Path::new("/sys/fs/cgroup");
-    let ctrl_path = root.join("cgroup.controllers");
-    let Ok(ctrls) = std::fs::read_to_string(&ctrl_path) else {
+    if !root.join("cgroup.controllers").is_file() {
         return LinuxCgroupProbe {
             memory_writable: false,
             swap_writable: false,
@@ -813,7 +814,7 @@ fn probe_linux_cgroup_v2_controllers() -> LinuxCgroupProbe {
             clone_into_cgroup_supported: false,
             reason: "Cgroups v2 unified hierarchy not mounted at /sys/fs/cgroup".to_string(),
         };
-    };
+    }
 
     let mut base_dir = None;
     if let Ok(self_cg) = std::fs::read_to_string("/proc/self/cgroup") {
@@ -828,50 +829,152 @@ fn probe_linux_cgroup_v2_controllers() -> LinuxCgroupProbe {
         }
     }
     let test_parent = base_dir.unwrap_or_else(|| root.join("syntra_sandbox"));
+    let parent_ctrls =
+        std::fs::read_to_string(test_parent.join("cgroup.controllers")).unwrap_or_default();
+    let has_mem_ctrl = parent_ctrls.split_whitespace().any(|c| c == "memory");
+    let has_pids_ctrl = parent_ctrls.split_whitespace().any(|c| c == "pids");
+    let has_cpu_ctrl = parent_ctrls.split_whitespace().any(|c| c == "cpu");
+
     let probe_dir = test_parent.join(format!("syntra_probe_{}", std::process::id()));
-    let can_mkdir = std::fs::create_dir_all(&probe_dir).is_ok();
-    let has_mem = can_mkdir && ctrls.split_whitespace().any(|c| c == "memory");
-    let has_pids = can_mkdir && ctrls.split_whitespace().any(|c| c == "pids");
-    let mem_writable = has_mem && probe_dir.join("memory.max").exists();
-    let swap_writable = has_mem && probe_dir.join("memory.swap.max").exists();
-    let pids_writable = has_pids && probe_dir.join("pids.max").exists();
+    // Use create_dir so a stale or attacker-planted probe path is never reused.
+    let can_mkdir = std::fs::create_dir(&probe_dir).is_ok();
+    let mut mem_writable = false;
+    let mut swap_writable = false;
+    let mut pids_writable = false;
+    let mut cpu_writable = false;
+    let mut clone_into_ok = false;
+
     if can_mkdir {
-        let _ = std::fs::remove_dir(&probe_dir);
+        if has_mem_ctrl && probe_dir.join("memory.max").exists() {
+            let max_ok = std::fs::write(probe_dir.join("memory.max"), "67108864").is_ok()
+                && std::fs::read_to_string(probe_dir.join("memory.max"))
+                    .map(|v| v.trim() == "67108864")
+                    .unwrap_or(false);
+            let oom_ok = probe_dir.join("memory.oom.group").exists()
+                && std::fs::write(probe_dir.join("memory.oom.group"), "1").is_ok()
+                && std::fs::read_to_string(probe_dir.join("memory.oom.group"))
+                    .map(|v| v.trim() == "1")
+                    .unwrap_or(false);
+            mem_writable = max_ok && oom_ok;
+        }
+        if has_mem_ctrl && probe_dir.join("memory.swap.max").exists() {
+            swap_writable = std::fs::write(probe_dir.join("memory.swap.max"), "0").is_ok()
+                && std::fs::read_to_string(probe_dir.join("memory.swap.max"))
+                    .map(|v| v.trim() == "0")
+                    .unwrap_or(false);
+        }
+        if has_pids_ctrl && probe_dir.join("pids.max").exists() {
+            pids_writable = std::fs::write(probe_dir.join("pids.max"), "16").is_ok()
+                && std::fs::read_to_string(probe_dir.join("pids.max"))
+                    .map(|v| v.trim() == "16")
+                    .unwrap_or(false);
+        }
+        if has_cpu_ctrl && probe_dir.join("cpu.max").exists() {
+            cpu_writable = std::fs::write(probe_dir.join("cpu.max"), "100000 100000").is_ok()
+                && std::fs::read_to_string(probe_dir.join("cpu.max"))
+                    .map(|v| v.trim() == "100000 100000")
+                    .unwrap_or(false);
+        }
+        clone_into_ok = probe_clone_into_cgroup_syscall(&probe_dir);
     }
 
-    let clone_into_ok = probe_clone_into_cgroup_flag();
-    let reason = if !can_mkdir {
-        "Current user lacks cgroup delegation permission under /sys/fs/cgroup".to_string()
+    let cleanup_error = can_mkdir
+        .then(|| crate::security_checks::cleanup_probe_cgroup_dir(&probe_dir))
+        .and_then(Result::err);
+    if cleanup_error.is_some() {
+        // Do not report the host as admissible when the probe left state behind.
+        mem_writable = false;
+        swap_writable = false;
+        pids_writable = false;
+        cpu_writable = false;
+        clone_into_ok = false;
+    }
+
+    let reason = if let Some(error) = cleanup_error {
+        format!("Cgroups v2 capability probe cleanup failed: {error}")
+    } else if !can_mkdir {
+        format!(
+            "Current user lacks cgroup creation permission under '{}'",
+            test_parent.display()
+        )
     } else if !mem_writable {
-        "Cgroups v2 memory controller not delegated to current cgroup subtree".to_string()
+        format!(
+            "Delegated parent '{}' lacks writable cgroups v2 memory.max / memory.oom.group",
+            test_parent.display()
+        )
+    } else if !swap_writable {
+        "Cgroups v2 memory.swap.max is unavailable or not writable".to_string()
+    } else if !pids_writable {
+        "Cgroups v2 pids.max is unavailable or not writable".to_string()
+    } else if !cpu_writable {
+        "Cgroups v2 cpu.max is unavailable or not writable".to_string()
     } else if !clone_into_ok {
-        "clone3(CLONE_INTO_CGROUP) unavailable on host kernel or blocked by outer seccomp"
-            .to_string()
+        "clone3(CLONE_INTO_CGROUP) rejected by host kernel or outer seccomp policy".to_string()
     } else {
-        "Cgroups v2 delegation and clone3(CLONE_INTO_CGROUP) verified".to_string()
+        "Delegated cgroups v2 controllers (memory, oom, swap, pids, cpu) and empirical clone3(CLONE_INTO_CGROUP) verified"
+            .to_string()
     };
 
     LinuxCgroupProbe {
         memory_writable: mem_writable,
         swap_writable,
-        pids_writable,
+        pids_writable: pids_writable && cpu_writable,
         clone_into_cgroup_supported: clone_into_ok,
         reason,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn probe_clone_into_cgroup_flag() -> bool {
-    // Check kernel >= 5.7 via uname; empirical clone3 behavior is validated during spawn.
-    if let Ok(rel) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
-        let mut parts = rel.trim().split('.');
-        let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let minor: u32 = parts
-            .next()
-            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        return (major > 5) || (major == 5 && minor >= 7);
+fn probe_clone_into_cgroup_syscall(cgroup_dir: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProbeCloneArgs {
+        flags: u64,
+        pidfd: u64,
+        child_tid: u64,
+        parent_tid: u64,
+        exit_signal: u64,
+        stack: u64,
+        stack_size: u64,
+        tls: u64,
+        set_tid: u64,
+        set_tid_size: u64,
+        cgroup: u64,
+    }
+
+    let Ok(cpath) = std::ffi::CString::new(cgroup_dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe {
+        let cg_fd = libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        );
+        if cg_fd < 0 {
+            return false;
+        }
+        let mut cargs = ProbeCloneArgs {
+            flags: libc::CLONE_INTO_CGROUP as u64,
+            exit_signal: libc::SIGCHLD as u64,
+            cgroup: cg_fd as u64,
+            ..Default::default()
+        };
+        let pid = libc::syscall(
+            libc::SYS_clone3,
+            &mut cargs as *mut ProbeCloneArgs,
+            std::mem::size_of::<ProbeCloneArgs>(),
+        );
+        if pid == 0 {
+            libc::close(cg_fd);
+            libc::_exit(0);
+        }
+        libc::close(cg_fd);
+        if pid > 0 {
+            let mut st: libc::c_int = 0;
+            let _ = libc::waitpid(pid as libc::pid_t, &mut st, 0);
+            return libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0;
+        }
     }
     false
 }

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use syntra_air::ir::*;
+use syntra_sir::ir::*;
 
 pub struct DeadCodeEliminationPass;
 
@@ -14,7 +14,7 @@ impl DeadCodeEliminationPass {
         Self
     }
 
-    pub fn run_on_function(&self, func: &mut AirFunction) -> bool {
+    pub fn run_on_function(&self, func: &mut SirFunction) -> bool {
         let mut overall_changed = false;
 
         loop {
@@ -79,6 +79,7 @@ impl DeadCodeEliminationPass {
                         | Op::ConstFloat(_)
                         | Op::ConstBool(_)
                         | Op::ConstString(_)
+                        | Op::ConstNull
                         | Op::Alloc { .. }
                         | Op::FuncAddr { .. } => {}
                     }
@@ -130,6 +131,7 @@ impl DeadCodeEliminationPass {
                         | Op::ConstFloat(_)
                         | Op::ConstBool(_)
                         | Op::ConstString(_)
+                        | Op::ConstNull
                         | Op::Binary { .. }
                         | Op::Load { .. }
                         | Op::GetField { .. }

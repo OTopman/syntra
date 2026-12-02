@@ -1,12 +1,12 @@
 # Autonomous Experimentation Engine (SECE)
 
-The Syntra Experimental Compilation Engine (SECE) is an autonomous, empirical optimization candidate generator and benchmarking harness implemented in `crates/sandbox/`.
+The Syntra Experimental Compilation Engine (SECE) is a prototype candidate generator and benchmark runner implemented in `crates/sandbox/`. It currently compares four fixed SIR variants; it does not search arbitrary compiler strategies or deploy generated binaries.
 
 ---
 
 ## 🔬 How SECE Works
 
-Traditional compilers apply static heuristics to decide whether to unroll loops, inline functions, or vectorize code. SECE replaces static guesswork with **empirical experimentation**:
+The current generator emits these candidates:
 
 ```
                        ┌─────────────────────────┐
@@ -14,46 +14,44 @@ Traditional compilers apply static heuristics to decide whether to unroll loops,
                        └────────────┬────────────┘
                                     │
                        [Candidate Generation Engine]
-                      (Varying inlining, loop unrolling,
-                       vectorization, memory domains)
+                      (fixed SIR transformations)
                                     │
-                                    ├─── Candidate 1 (aggressive inlining)
-                                    ├─── Candidate 2 (vectorized loops)
-                                    └─── Candidate 3 (arena allocation)
+                                    ├─── Baseline
+                                    ├─── EscapePromoted
+                                    ├─── ConstantFolded
+                                    └─── AggressiveCombined
                                     │
                          [Process Sandbox Runner]
-                        (Isolated child process,
-                         timeout watchdog, CPU affinity)
+                        (platform sandbox provider,
+                         timeout and output limits)
                                     │
                      [Multi-Objective Metrics Collector]
-                    (Runtime, Memory, Code Size, Energy)
+                    (runtime, code size, compile time)
                                     │
                        [Pareto Frontier Optimizer]
                     (Selects non-dominated solutions)
                                     │
-                       [Optimal Variant Deployment]
+                       [Experiment Report]
 ```
+
+`EscapePromoted` applies the current escape-promotion pass. `ConstantFolded` applies constant folding and dead-code elimination. `AggressiveCombined` applies both. These names describe the current SIR passes; SECE does not currently generate loop-unrolling, vectorization, or memory-domain variants.
 
 ---
 
 ## 🛡️ Sandbox Process Isolation
 
-To ensure that experimental variants never crash the host compiler or leak resources:
-* **Child Process Sandboxing:** Each candidate is compiled and run in a separate child process.
-* **Strict Timeouts:** Candidates exceeding execution thresholds (default 5000 ms) are terminated via the watchdog.
-* **Resource Quotas:** Memory usage is bounded via OS resource limits (`RLIMIT_AS` on POSIX systems).
-* **Fault Handling:** Segmentation faults, illegal instructions, or out-of-memory errors are trapped gracefully and recorded as `FailureReason::Crash` or `FailureReason::Timeout`.
+Each candidate is compiled and executed as a child process through the configured sandbox provider. The runner defaults to strict enforcement, a five-second timeout, a 128 MiB memory ceiling, and 1 MiB stdout/stderr limits. Strict mode refuses to launch when the host cannot verify the required controls. Native Linux and Windows sandbox acceptance remains open; this runner has not passed the cross-platform security gate. Do not use it for hostile programs or assume that process separation alone isolates the host.
 
 ---
 
 ## 📊 Pareto Frontier Optimization
 
-SECE evaluates candidates across multiple competing objectives:
-1. **Execution Time (Speedup):** Measured via high-resolution monotonic clocks.
-2. **Peak Memory Consumption:** Measured via max resident set size (RSS).
-3. **Binary Code Size:** Measured in bytes of compiled machine code.
+SECE currently records:
+1. **Execution time:** Per-candidate mean, minimum, p95, and standard deviation across samples. Benchmark samples must match the verified run's exit status, stdout, and stderr.
+2. **Binary size:** Compiled executable size in bytes.
+3. **Compile time:** Compilation duration in milliseconds.
 
-A candidate $A$ dominates candidate $B$ if $A$ is better than or equal to $B$ in all metrics and strictly better in at least one. SECE extracts the **Pareto frontier** of non-dominated candidates and recommends the optimal candidate based on target deployment profiles (`performance`, `embedded`, or `balanced`).
+A candidate $A$ dominates candidate $B$ if it is no worse in mean execution time, binary size, and compile time, and strictly better in at least one. SECE marks the non-dominated candidates as Pareto optimal. It does not measure peak memory or energy, and it does not select using deployment profiles.
 
 ---
 
@@ -65,14 +63,4 @@ To run autonomous experimentation on any source file:
 syn experiment examples/hello.syn
 ```
 
-**Sample Output:**
-```
-🔬 Running Syntra Experimental Compilation Engine (SECE)...
-Generated 4 candidate variants.
-[1/4] Candidate 'baseline' ................. OK (speedup: 1.00x, mem: 4.2 MB)
-[2/4] Candidate 'inline_aggressive' ........ OK (speedup: 1.18x, mem: 4.4 MB)
-[3/4] Candidate 'arena_domains' ............ OK (speedup: 1.34x, mem: 3.8 MB)
-[4/4] Candidate 'unroll_max' ............... OK (speedup: 1.12x, mem: 4.9 MB)
-
-🏆 Selected Pareto-optimal candidate: 'arena_domains' (+34% speedup, -10% memory)
-```
+The report lists each candidate ID and strategy, verification status, mean latency, relative speedup, binary size, and Pareto status. It recommends a candidate only from measured Pareto results; this recommendation is experimental evidence, not a deployment approval. The CLI's `--iterations` option controls benchmark sample count (minimum three in the experiment path).

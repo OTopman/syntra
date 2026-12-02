@@ -1,5 +1,5 @@
 // Syntra Standard Library: Type Checker & Semantic Analyzer (Specification 01 & 02)
-// Provides a zero-GC self-hosting Type Checker, Symbol Table, and Scope Analyzer in Syntra.
+// Experimental Syntra source for type-checking and scope-analysis components.
 
 import "../stdlib/syntax.syn";
 
@@ -302,6 +302,12 @@ class ClassSymbol {
     /// Member method symbols list.
     public FnSymbol[] methods;
 
+    /// True if class declares an explicit `new(...)` constructor.
+    public bool hasExplicitCtor;
+
+    /// Explicit constructor signature if `hasExplicitCtor` is true.
+    public FnSymbol ctor;
+
     /// Class declaration source span.
     public Span span;
 
@@ -315,7 +321,29 @@ class ClassSymbol {
         this.fieldNames = [];
         this.fieldTypes = [];
         this.methods = [];
+        this.hasExplicitCtor = false;
+        this.ctor = new FnSymbol("new", Type.Class(name), span);
         this.span = span;
+    }
+
+    /// Computes the 8-byte slot byte offset of `name`, or `-1` if absent.
+    func getFieldOffset(string name): int {
+        int i = 0;
+        while (i < this.fieldNames.length()) {
+            if (this.fieldNames[i] == name) {
+                return i * 8;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    /// Returns the allocation size in bytes for instances of this class (minimum 8 bytes).
+    func byteSize(): int {
+        if (this.fieldNames.length() == 0) {
+            return 8;
+        }
+        return this.fieldNames.length() * 8;
     }
 
     /// Adds a typed field member to the class.
@@ -458,7 +486,7 @@ class Scope {
     }
 }
 
-/// Syntra Self-Hosting Type Checker and Semantic Analyzer (Specification 01: LANG-020).
+/// Experimental Syntra type-checker and semantic-analysis components.
 ///
 /// Executes two-pass semantic analysis:
 /// - Pass 1 (`collectSymbols`): Discovers and registers global functions, classes, and fields.
@@ -794,6 +822,23 @@ class TypeChecker {
                             fType = this.parseType(member.getChild(0).name);
                         }
                         clsSym.addField(fName, fType);
+                    } else if (member.kind == "Constructor") {
+                        FnSymbol ctorSym = new FnSymbol("new", Type.Class(clsName), member.span);
+                        if (member.childCount() > 0 && member.getChild(0).kind == "Params") {
+                            AstNode cpList = member.getChild(0);
+                            int cpi = 0;
+                            while (cpi < cpList.childCount()) {
+                                AstNode cpNode = cpList.getChild(cpi);
+                                Type cpTy = Type.Unknown();
+                                if (cpNode.childCount() > 0 && cpNode.getChild(0).kind == "Type") {
+                                    cpTy = this.parseType(cpNode.getChild(0).name);
+                                }
+                                ctorSym.addParam(cpNode.name, cpTy);
+                                cpi = cpi + 1;
+                            }
+                        }
+                        clsSym.hasExplicitCtor = true;
+                        clsSym.ctor = ctorSym;
                     } else if (member.kind == "FunctionDecl") {
                         string mName = member.name;
                         Type mRet = Type.Void();
@@ -980,7 +1025,39 @@ class TypeChecker {
             if (stmt.childCount() > 0) {
                 this.checkExpression(stmt.getChild(0));
             }
+        } else if (stmt.kind == "ImportDecl") {
+            // Spliced by ModuleLoader prior to checking
+        } else {
+            this.error("Invalid or unsupported statement '" + stmt.kind + "'", stmt.span);
         }
+    }
+
+    /// Validates argument count and parameter types for a function, method, or constructor call.
+    func validateCallArgsFrom(FnSymbol fnSym, string displayName, AstNode callNode, int startIdx): Type {
+        int argCount = callNode.childCount() - startIdx;
+        Type firstArgTy = Type.Unknown();
+        int a = 0;
+        while (a < argCount) {
+            Type argTy = this.checkExpression(callNode.getChild(startIdx + a));
+            if (a == 0) {
+                firstArgTy = argTy;
+            }
+            if (a < fnSym.paramCount() && fnSym.name != "print" && fnSym.name != "println") {
+                Type expectedTy = fnSym.paramTypes[a];
+                if (argTy.isAssignableTo(expectedTy) == false) {
+                    this.error("Argument " + (a + 1) + " of '" + displayName + "' expects '" + expectedTy.toString() + "', found '" + argTy.toString() + "'", callNode.span);
+                }
+            }
+            a = a + 1;
+        }
+        if (fnSym.name == "print" || fnSym.name == "println") {
+            if (argCount != 1) {
+                this.error("Function '" + displayName + "' expects 1 argument, got " + argCount, callNode.span);
+            }
+        } else if (fnSym.paramCount() != argCount) {
+            this.error("Callable '" + displayName + "' expects " + fnSym.paramCount() + " argument(s), got " + argCount, callNode.span);
+        }
+        return firstArgTy;
     }
 
     /// Checks a variable declaration, ensuring initial value is assignable to declared type.
@@ -1073,9 +1150,20 @@ class TypeChecker {
             return Type.Bool();
         }
 
+        if (expr.kind == "ErrorNode") {
+            this.error("Invalid syntax expression '" + expr.name + "'", expr.span);
+            return Type.Unknown();
+        }
+
         if (expr.kind == "Identifier") {
             if (this.hasVar(expr.name)) {
                 return this.lookupVar(expr.name).ty;
+            }
+            if (this.currentClassName.length() > 0) {
+                ClassSymbol curCls = this.getClass(this.currentClassName);
+                if (curCls.hasField(expr.name)) {
+                    return curCls.getFieldType(expr.name);
+                }
             }
             if (this.hasFunction(expr.name)) {
                 return this.getFunction(expr.name).returnType;
@@ -1180,62 +1268,112 @@ class TypeChecker {
                     string fnName = callee.name;
                     if (this.hasFunction(fnName)) {
                         FnSymbol fnSym = this.getFunction(fnName);
-                        int argCount = expr.childCount() - 1;
-                        if (fnSym.paramCount() != argCount && fnSym.name != "print" && fnSym.name != "println") {
-                            this.error("Function '" + fnName + "' expects " + fnSym.paramCount() + " argument(s), got " + argCount, expr.span);
-                        } else {
-                            int a = 0;
-                            while (a < argCount && a < fnSym.paramCount()) {
-                                Type argTy = this.checkExpression(expr.getChild(a + 1));
-                                Type expectedTy = fnSym.paramTypes[a];
-                                if (argTy.isAssignableTo(expectedTy) == false) {
-                                    this.error("Argument " + (a + 1) + " of function '" + fnName + "' expects '" + expectedTy.toString() + "', found '" + argTy.toString() + "'", expr.span);
-                                }
-                                a = a + 1;
-                            }
-                        }
+                        this.validateCallArgsFrom(fnSym, fnName, expr, 1);
                         return fnSym.returnType;
                     }
+                    int ua = 1;
+                    while (ua < expr.childCount()) {
+                        this.checkExpression(expr.getChild(ua));
+                        ua = ua + 1;
+                    }
+                    this.error("Undefined function '" + fnName + "'", expr.span);
+                    return Type.Unknown();
                 } else if (callee.kind == "MemberAccess") {
                     AstNode objNode = callee.getChild(0);
                     string memberName = callee.name;
 
-                    if (objNode.kind == "Identifier") {
+                    if (objNode.kind == "Identifier" && this.hasVar(objNode.name) == false) {
                         string prefix = objNode.name;
                         string nsFn = prefix + "_" + memberName;
                         if (this.hasFunction(nsFn)) {
                             FnSymbol m = this.getFunction(nsFn);
+                            this.validateCallArgsFrom(m, prefix + "." + memberName, expr, 1);
                             return m.returnType;
                         }
-                        if (this.hasFunction(memberName) && this.hasClass(prefix) == false) {
-                            FnSymbol m = this.getFunction(memberName);
-                            return m.returnType;
+                        if (prefix == "Arena") {
+                            int ka = 1;
+                            while (ka < expr.childCount()) {
+                                this.checkExpression(expr.getChild(ka));
+                                ka = ka + 1;
+                            }
+                            if (memberName == "create") {
+                                return Type.Class("Arena");
+                            }
+                            this.error("Unknown static method 'Arena." + memberName + "'", expr.span);
+                            return Type.Unknown();
                         }
                         if (prefix == "Math") {
-                            return Type.Int();
+                            int ma = 1;
+                            while (ma < expr.childCount()) {
+                                this.checkExpression(expr.getChild(ma));
+                                ma = ma + 1;
+                            }
+                            if (memberName == "abs" || memberName == "min" || memberName == "max" || memberName == "clamp" || memberName == "pow" || memberName == "sqrt") {
+                                return Type.Int();
+                            }
+                            this.error("Unknown static method 'Math." + memberName + "'", expr.span);
+                            return Type.Unknown();
                         }
                         if (prefix == "File") {
-                            if (memberName == "exists" || memberName == "writeText" || memberName == "delete") {
+                            int fa = 1;
+                            while (fa < expr.childCount()) {
+                                this.checkExpression(expr.getChild(fa));
+                                fa = fa + 1;
+                            }
+                            if (memberName == "exists" || memberName == "writeText" || memberName == "appendText" || memberName == "delete") {
                                 return Type.Bool();
                             }
                             if (memberName == "size") {
                                 return Type.Int();
                             }
-                            return Type.String();
+                            if (memberName == "readText" || memberName == "canonicalPath") {
+                                return Type.String();
+                            }
+                            this.error("Unknown static method 'File." + memberName + "'", expr.span);
+                            return Type.Unknown();
                         }
                         if (prefix == "System") {
+                            int sa = 1;
+                            while (sa < expr.childCount()) {
+                                this.checkExpression(expr.getChild(sa));
+                                sa = sa + 1;
+                            }
                             if (memberName == "args") {
                                 Type arr = Type.String();
                                 arr.isArray = true;
                                 return arr;
                             }
-                            if (memberName == "timeMs" || memberName == "exec") {
+                            if (memberName == "timeMs" || memberName == "monotonicMs" || memberName == "exec" || memberName == "execArgs") {
                                 return Type.Int();
                             }
                             if (memberName == "getEnv") {
                                 return Type.String();
                             }
-                            return Type.Void();
+                            if (memberName == "exit" || memberName == "print" || memberName == "println") {
+                                return Type.Void();
+                            }
+                            this.error("Unknown static method 'System." + memberName + "'", expr.span);
+                            return Type.Unknown();
+                        }
+                        if (this.hasClass(prefix)) {
+                            ClassSymbol stCls = this.getClass(prefix);
+                            if (stCls.hasMethod(memberName)) {
+                                FnSymbol stM = stCls.getMethod(memberName);
+                                this.validateCallArgsFrom(stM, prefix + "." + memberName, expr, 1);
+                                return stM.returnType;
+                            }
+                            int sca = 1;
+                            while (sca < expr.childCount()) {
+                                this.checkExpression(expr.getChild(sca));
+                                sca = sca + 1;
+                            }
+                            this.error("Unknown static method '" + memberName + "' on class '" + prefix + "'", expr.span);
+                            return Type.Unknown();
+                        }
+                        if (this.hasFunction(memberName)) {
+                            FnSymbol m = this.getFunction(memberName);
+                            this.validateCallArgsFrom(m, prefix + "." + memberName, expr, 1);
+                            return m.returnType;
                         }
                     }
 
@@ -1245,23 +1383,64 @@ class TypeChecker {
                         ClassSymbol cls = this.getClass(objTy.name);
                         if (cls.hasMethod(memberName)) {
                             FnSymbol m = cls.getMethod(memberName);
+                            Type firstArgTy = this.validateCallArgsFrom(m, objTy.name + "." + memberName, expr, 1);
+                            if (objTy.name == "Arena" && memberName == "alloc") {
+                                return firstArgTy;
+                            }
                             return m.returnType;
                         }
+                        int ca = 1;
+                        while (ca < expr.childCount()) {
+                            this.checkExpression(expr.getChild(ca));
+                            ca = ca + 1;
+                        }
+                        this.error("Unknown method '" + memberName + "' on class '" + objTy.name + "'", expr.span);
+                        return Type.Unknown();
                     } else if (objTy.isString()) {
-                        if (memberName == "length" || memberName == "len" || memberName == "indexOf" || memberName == "charCodeAt") {
+                        int sa2 = 1;
+                        while (sa2 < expr.childCount()) {
+                            this.checkExpression(expr.getChild(sa2));
+                            sa2 = sa2 + 1;
+                        }
+                        if (memberName == "length" || memberName == "len" || memberName == "indexOf" || memberName == "charCodeAt" || memberName == "toInt") {
                             return Type.Int();
                         }
-                        if (memberName == "substring" || memberName == "slice" || memberName == "trim" || memberName == "charAt") {
+                        if (memberName == "substring" || memberName == "slice" || memberName == "trim" || memberName == "charAt" || memberName == "toUpper" || memberName == "toLower") {
                             return Type.String();
                         }
-                        if (memberName == "contains" || memberName == "startsWith" || memberName == "endsWith") {
+                        if (memberName == "contains" || memberName == "startsWith" || memberName == "endsWith" || memberName == "isEmpty") {
                             return Type.Bool();
                         }
+                        this.error("Unknown method '" + memberName + "' on string", expr.span);
+                        return Type.Unknown();
                     } else if (objTy.isArray) {
+                        int aa = 1;
+                        while (aa < expr.childCount()) {
+                            this.checkExpression(expr.getChild(aa));
+                            aa = aa + 1;
+                        }
                         if (memberName == "length" || memberName == "len" || memberName == "push") {
                             return Type.Int();
                         }
+                        if (memberName == "isEmpty") {
+                            return Type.Bool();
+                        }
+                        if (memberName == "join") {
+                            return Type.String();
+                        }
+                        if (memberName == "pop") {
+                            return new Type(objTy.kind, objTy.name, false);
+                        }
+                        this.error("Unknown method '" + memberName + "' on array '" + objTy.toString() + "'", expr.span);
+                        return Type.Unknown();
+                    } else if (objTy.kind != "unknown") {
+                        this.error("Cannot invoke method '" + memberName + "' on type '" + objTy.toString() + "'", expr.span);
+                        return Type.Unknown();
                     }
+                    return Type.Unknown();
+                } else {
+                    this.error("Unsupported callee expression", expr.span);
+                    return Type.Unknown();
                 }
             }
             return Type.Unknown();
@@ -1287,6 +1466,11 @@ class TypeChecker {
                     if (cls.hasMethod(member)) {
                         return cls.getMethod(member).returnType;
                     }
+                    this.error("Unknown field or member '" + member + "' on class '" + objTy.name + "'", expr.span);
+                    return Type.Unknown();
+                }
+                if (objTy.kind != "unknown") {
+                    this.error("Unknown property '" + member + "' on type '" + objTy.toString() + "'", expr.span);
                 }
             }
             return Type.Unknown();
@@ -1310,8 +1494,33 @@ class TypeChecker {
 
         if (expr.kind == "NewExpr") {
             string clsName = expr.name;
-            if (this.hasClass(clsName) == false && clsName != "Arena") {
+            if (clsName == "Arena") {
+                int ai = 0;
+                while (ai < expr.childCount()) {
+                    this.checkExpression(expr.getChild(ai));
+                    ai = ai + 1;
+                }
+                return Type.Class("Arena");
+            }
+            if (this.hasClass(clsName) == false) {
+                int ui = 0;
+                while (ui < expr.childCount()) {
+                    this.checkExpression(expr.getChild(ui));
+                    ui = ui + 1;
+                }
                 this.error("Cannot instantiate undeclared class '" + clsName + "'", expr.span);
+                return Type.Unknown();
+            }
+            ClassSymbol cls = this.getClass(clsName);
+            if (cls.hasExplicitCtor) {
+                this.validateCallArgsFrom(cls.ctor, clsName + ".new", expr, 0);
+            } else if (expr.childCount() > 0) {
+                int ei = 0;
+                while (ei < expr.childCount()) {
+                    this.checkExpression(expr.getChild(ei));
+                    ei = ei + 1;
+                }
+                this.error("Constructor for '" + clsName + "' expects 0 arguments, got " + expr.childCount(), expr.span);
             }
             return Type.Class(clsName);
         }
@@ -1329,6 +1538,7 @@ class TypeChecker {
             return Type.Array(elemTy);
         }
 
+        this.error("Unsupported expression kind '" + expr.kind + "'", expr.span);
         return Type.Unknown();
     }
 }

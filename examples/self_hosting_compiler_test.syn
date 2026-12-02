@@ -1,6 +1,6 @@
 // Syntra Self-Hosting Compiler Milestone 1 Test
 // Demonstrates self-hosting Lexer, AST, and Parser written purely in Syntra,
-// allocating all AST nodes within the Arena memory domain for zero-GC compilation.
+// using the runtime Arena API to allocate AST nodes during compilation.
 
 import "../stdlib/syntax.syn";
 

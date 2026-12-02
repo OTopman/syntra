@@ -1,7 +1,7 @@
 /// @fileoverview Syntra Web Framework, Radix Router, and OpenAPI 3.0 Integration.
 ///
 /// Demonstrates:
-/// - Asynchronous HTTP routing with Radix Trie matching (`app.get`, `app.post`)
+/// - HTTP routing with Radix Trie matching (`app.get`, `app.post`)
 /// - Route middleware chaining with fluent `.with(...)`
 /// - Path parameter extraction (`:id`) and query string parsing
 /// - Automatic OpenAPI 3.0.3 specification emission (`/openapi.json`)
@@ -34,6 +34,15 @@ func loggingMiddleware(Context ctx): void {
 }
 
 func main(): int {
+    HttpResponse responseHeaderProbe = new HttpResponse();
+    responseHeaderProbe.headers = new Map<string, string>();
+    responseHeaderProbe.setHeader("X-Request-ID", "request-42");
+    if (responseHeaderProbe.getHeader("x-request-id") != "request-42" ||
+        responseHeaderProbe.getHeader("X-REQUEST-ID") != "request-42") {
+        println("HTTP response header casing assertion failed");
+        return 1;
+    }
+
     App app = new App();
 
     // 1. Emits the raw OpenAPI 3.0 specification
@@ -77,6 +86,14 @@ func main(): int {
     println("Contains 'User' schema: " + openApiRes.body.contains("\"User\":"));
     println("Contains 'age': " + openApiRes.body.contains("\"age\""));
     println("Contains 'name': " + openApiRes.body.contains("\"name\""));
+    if (openApiRes.statusCode != 200 ||
+        openApiRes.getHeader("Content-Type") != "application/json" ||
+        openApiRes.body.contains("\"User\":") == false ||
+        openApiRes.body.contains("\"age\"") == false ||
+        openApiRes.body.contains("\"name\"") == false) {
+        println("OpenAPI assertions failed");
+        return 1;
+    }
 
     // Test 2: GET /docs (Swagger UI)
     HttpRequest swaggerReq = new HttpRequest();
@@ -89,6 +106,12 @@ func main(): int {
     println("Status: " + swaggerRes.statusCode);
     println("Contains SwaggerUIBundle: " + swaggerRes.body.contains("SwaggerUIBundle"));
     println("Points to /openapi.json: " + swaggerRes.body.contains("/openapi.json"));
+    if (swaggerRes.statusCode != 200 ||
+        swaggerRes.body.contains("SwaggerUIBundle") == false ||
+        swaggerRes.body.contains("/openapi.json") == false) {
+        println("Swagger UI assertions failed");
+        return 1;
+    }
 
     // Test 3: Middleware Auth rejection (missing auth header)
     HttpRequest unauthReq = new HttpRequest();
@@ -101,19 +124,27 @@ func main(): int {
     println("=== Test 3: Unified .with(...) Middleware Auth Guard ===");
     println("Unauthenticated Status: " + unauthRes.statusCode);
     println("Body: " + unauthRes.body);
+    if (unauthRes.statusCode != 401 || unauthRes.body.contains("Unauthorized") == false) {
+        println("Route middleware rejection assertion failed");
+        return 1;
+    }
 
     // Test 4: Middleware Auth pass with Authorization header
     HttpRequest authReq = new HttpRequest();
     authReq.method = "POST";
     authReq.path = "/users";
     authReq.headers = new Map<string, string>();
-    authReq.headers.set("Authorization", "Bearer valid_token_123");
+    authReq.headers.set("authorization", "Bearer valid_token_123");
     authReq.body = "{\"name\":\"Alex\",\"age\":28}";
     HttpResponse authRes = app.handleRequest(authReq);
 
     println("=== Test 4: Authorized Request ===");
     println("Authorized Status: " + authRes.statusCode);
     println("Echoed Body: " + authRes.body);
+    if (authRes.statusCode != 201 || authRes.body != unauthReq.body) {
+        println("Route middleware authorization assertion failed");
+        return 1;
+    }
 
     // Test 5: Parameterized path and query string parsing
     HttpRequest paramReq = new HttpRequest();
@@ -125,6 +156,47 @@ func main(): int {
     println("=== Test 5: Route Params & Query Parsing ===");
     println("Status: " + paramRes.statusCode);
     println("Response: " + paramRes.body);
+    if (paramRes.statusCode != 200 ||
+        paramRes.body.contains("\"id\": \"42\"") == false ||
+        paramRes.body.contains("\"filter\": \"active\"") == false) {
+        println("Route parameter/query assertions failed");
+        return 1;
+    }
+
+    // Test 6: Standards-compliant percent-decoding & malformed escape rejection (TOOL-029)
+    HttpRequest encodedReq = new HttpRequest();
+    encodedReq.method = "GET";
+    encodedReq.path = "/users/team%2Fcore+v1%20%C3%A9?filter=old&filter=hello+world%21%20%F0%9F%9A%80";
+    encodedReq.headers = new Map<string, string>();
+    HttpResponse encodedRes = app.handleRequest(encodedReq);
+    if (encodedRes.statusCode != 200 ||
+        encodedRes.body.contains("\"id\": \"team/core+v1 é\"") == false ||
+        encodedRes.body.contains("\"filter\": \"hello world! 🚀\"") == false) {
+        println("Percent-decoded route/query assertion failed: " + encodedRes.body);
+        return 1;
+    }
+
+    string[] badPaths = [
+        "/users/bad%2",
+        "/users/bad%ZZ",
+        "/users/null%00byte",
+        "/users/overlong%C0%AF",
+        "/users/42?filter=bad%2",
+        "/users/42?filter=%ED%A0%80"
+    ];
+    int bp = 0;
+    while (bp < badPaths.length()) {
+        HttpRequest badReq = new HttpRequest();
+        badReq.method = "GET";
+        badReq.path = badPaths[bp];
+        badReq.headers = new Map<string, string>();
+        HttpResponse badRes = app.handleRequest(badReq);
+        if (badRes.statusCode != 400) {
+            println("Malformed percent-encoding was not rejected with 400: " + badPaths[bp]);
+            return 1;
+        }
+        bp = bp + 1;
+    }
 
     println("ALL_WEB_FRAMEWORK_TESTS_PASSED");
     return 0;

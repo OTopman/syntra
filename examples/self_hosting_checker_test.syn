@@ -1,6 +1,6 @@
 // Syntra Self-Hosting Compiler Milestone 2 Test
 // Demonstrates self-hosting Type Checker, Symbol Resolution, and Semantic Diagnostics
-// written purely in Syntra, operating over AST nodes allocated in Arena memory domains.
+// written purely in Syntra, exercising the runtime Arena API with AST values.
 
 import "../stdlib/syntax.syn";
 import "../stdlib/checker.syn";
@@ -137,9 +137,9 @@ func main(): int {
     println("TEST_3_PASSED: All semantic error diagnostics caught successfully");
 
     // -------------------------------------------------------------
-    // Test 4: Zero-GC Arena Memory Domain Reclamation
+    // Test 4: Runtime Arena Reset
     // -------------------------------------------------------------
-    println("\n--- Test 4: Arena Memory Domain Verification ---");
+    println("\n--- Test 4: Runtime Arena Reset ---");
     int bytesUsed = compArena.allocatedBytes();
     println("Compiler Arena memory used during parsing & checking: " + bytesUsed + " bytes");
     if (bytesUsed <= 0) {
@@ -154,7 +154,7 @@ func main(): int {
         return 1;
     }
 
-    println("TEST_4_PASSED: Arena memory domain recycled with O(1) bulk reset");
+    println("TEST_4_PASSED: Runtime arena reset cleared the tracked allocation count");
 
     println("\n=======================================================");
     println("ALL SELF-HOSTING TYPE CHECKER TESTS PASSED (100%)");

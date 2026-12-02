@@ -7,11 +7,11 @@
 /// Built on top of the native high-speed JSON serialization engine.
 ///
 /// ```syntra
-/// let data = new Map<string, string>();
+/// Map<string, string> data = new Map<string, string>();
 /// data.set("name", "syntra");
 /// data.set("version", "0.1.0");
 ///
-/// let json = JsonHelper.stringifyMap(data);
+/// string json = JsonHelper.stringifyMap(data);
 /// System.println("JSON: " + json);
 /// ```
 ///
@@ -20,8 +20,8 @@ class JsonHelper {
     /// Parses a JSON formatted string into a Syntra Map representation.
     ///
     /// ```syntra
-    /// let raw = "{\"host\":\"localhost\",\"port\":\"8080\"}";
-    /// let map = JsonHelper.parseMap(raw);
+    /// string raw = "{\"host\":\"localhost\",\"port\":\"8080\"}";
+    /// Map<string, string> map = JsonHelper.parseMap(raw);
     /// System.println("Host: " + map.get("host"));
     /// ```
     ///
@@ -36,9 +36,9 @@ class JsonHelper {
     /// Serializes a Syntra key-value map into a compact JSON string.
     ///
     /// ```syntra
-    /// let map = new Map<string, string>();
+    /// Map<string, string> map = new Map<string, string>();
     /// map.set("status", "ok");
-    /// let json = JsonHelper.stringifyMap(map);
+    /// string json = JsonHelper.stringifyMap(map);
     /// ```
     ///
     /// @param map Key-value map containing string entries.

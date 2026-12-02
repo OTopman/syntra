@@ -34,7 +34,6 @@
 <div class="sidebar-section">
 <h4 class="sidebar-title">Standard Library</h4>
 <ul class="sidebar-nav">
-<li><a href="air.html">air</a></li>
 <li><a href="checker.html">checker</a></li>
 <li><a href="codegen.html">codegen</a></li>
 <li><a href="concurrency.html">concurrency</a></li>
@@ -47,6 +46,7 @@
 <li><a href="loader.html">loader</a></li>
 <li><a href="map.html">map</a></li>
 <li><a href="net.html">net</a></li>
+<li><a href="sir.html">sir</a></li>
 <li><a href="syntax.html">syntax</a></li>
 <li><a href="system.html">system</a></li>
 <li><a href="web.html">web</a></li>
@@ -65,6 +65,7 @@
 <li><a href="#class-EmailSendResult">EmailSendResult</a></li>
 <li><a href="#class-TestInboxTransport">TestInboxTransport</a></li>
 <li><a href="#class-SmtpTransport">SmtpTransport</a></li>
+<li><a href="#class-EmailJsonHelper">EmailJsonHelper</a></li>
 <li><a href="#class-ResendTransport">ResendTransport</a></li>
 <li><a href="#class-SendGridTransport">SendGridTransport</a></li>
 <li><a href="#class-PostmarkTransport">PostmarkTransport</a></li>
@@ -83,7 +84,7 @@
 <h1>email</h1>
 <span class="badge category">Email & MIME Engine</span>
 </div>
-<div class="module-lead"><p>Enterprise-grade, RFC-compliant email composition, MIME serialization, inbound parsing, DKIM canonicalization, SMTP client, Cloud REST API transports, and in-memory test runner. Standards compliant: - RFC 5321: Simple Mail Transfer Protocol (SMTP client, EHLO, AUTH LOGIN/PLAIN) - RFC 5322: Internet Message Format (Headers, Date, Message-ID, Address specs) - RFC 2045/2046/2047: MIME Multipart, Attachments, UTF-8 Encoded-Words - RFC 6376: DomainKeys Identified Mail (DKIM) Canonicalization &amp; Body Hashing - RFC 4648: Base64 Content-Transfer-Encoding for binary attachments</p>
+<div class="module-lead"><p>Email composition, MIME serialization, inbound parsing, DKIM canonicalization, verified-TLS SMTP &amp; authenticated cloud provider transports, and an in-memory test runner. Standards compliant: - RFC 5321 / 3207 / 4616: SMTP delivery over implicit TLS (465) or mandatory STARTTLS + AUTH PLAIN - RFC 5322: Internet Message Format (Headers, Date, Message-ID, Address specs) - RFC 2045/2046/2047: MIME Multipart, Attachments, UTF-8 Encoded-Words - RFC 6376: DomainKeys Identified Mail (DKIM) Canonicalization &amp; Body Hashing - RFC 4648: Base64 Content-Transfer-Encoding for binary attachments</p>
 </div>
 </header>
 <section id="class-EmailAddress" class="api-section card-section">
@@ -1472,7 +1473,7 @@ System.println(&quot;Attachments: &quot; + msg.attachments.length());</code></pr
 <span class="keyword">func</span> <span class="method-name">verifyWebhookSignature</span>(<span class="param-type">string</span> <span class="param-name">payload</span>, <span class="param-type">string</span> <span class="param-name">signature</span>, <span class="param-type">string</span> <span class="param-name">secret</span>) -&gt; <span class="return-type">bool</span>
 </div>
 <div class="doc-text"><p>Verifies the HMAC-SHA256 signature of an inbound webhook payload.</p>
-<p>Protects incoming email webhook endpoints from spoofing using constant-time comparison.</p>
+<p>Checks an inbound webhook HMAC. This comparison does not guarantee constant-time execution.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -2021,8 +2022,7 @@ assert(testInbox.containsTo(&quot;user@domain.com&quot;));</code></pre>
 <h2>SmtpTransport</h2>
 </div>
 <div class="since-badge"><span class="badge pill since">Since v0.1.0</span></div>
-<div class="doc-text"><p>High-performance RFC 5321 SMTP client transport.</p>
-<p>Connects via raw TCP sockets, negotiates <code class="inline-code">EHLO</code>, performs <code class="inline-code">AUTH LOGIN</code> or <code class="inline-code">AUTH PLAIN</code> credentials exchange, handles recipient routing, streams MIME payloads, and incorporates exponential backoff retry resiliency for transient errors.</p>
+<div class="doc-text"><p>SMTP transport placeholder. SMTP delivery is disabled until this runtime provides verified TLS with STARTTLS/implicit-TLS support. Verified-TLS SMTP transport supporting implicit TLS (port 465) and mandatory STARTTLS. Fails closed before transmitting credentials or mail payloads if TLS or STARTTLS fails.</p>
 </div>
 <div class="example-box">
 <h4 class="example-title">Example</h4>
@@ -2032,9 +2032,7 @@ assert(testInbox.containsTo(&quot;user@domain.com&quot;));</code></pre>
 <button class="copy-button" onclick="copySnippet(this)" title="Copy code to clipboard">Copy</button>
 </div>
 <pre><code class="language-syntra">let smtp = SmtpTransport.of(&quot;smtp.mailgun.org&quot;, 587, &quot;user&quot;, &quot;secret&quot;);
-if (smtp.verify()) {
-    let res = smtp.send(msg);
-}</code></pre>
+let ok = smtp.verify();</code></pre>
 </div>
 </div>
 <div class="members-group">
@@ -2053,7 +2051,7 @@ if (smtp.verify()) {
 <td><code>port</code></td>
 <td><span class="type-pill">int</span></td>
 <td><span class="badge pub">public</span></td>
-<td>Remote SMTP TCP port (conventionally 587 for submission, 465 for SMTPS, 25 for relay).</td>
+<td>Remote SMTP TCP port (conventionally 587 for STARTTLS submission, 465 for implicit SMTPS).</td>
 </tr>
 <tr>
 <td><code>username</code></td>
@@ -2066,6 +2064,12 @@ if (smtp.verify()) {
 <td><span class="type-pill">string</span></td>
 <td><span class="badge pub">public</span></td>
 <td>SMTP authentication password.</td>
+</tr>
+<tr>
+<td><code>caPemPath</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Optional custom CA PEM file path for private/test TLS verification.</td>
 </tr>
 <tr>
 <td><code>maxRetries</code></td>
@@ -2130,36 +2134,98 @@ if (smtp.verify()) {
 <h5 class="sub-title">Returns</h5><p><span class="type-pill">SmtpTransport</span> &mdash; Configured <code class="inline-code">SmtpTransport</code>.</p>
 </div>
 </div>
+<div id="method-SmtpTransport-withCa" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SmtpTransport-withCa" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">withCa</span>(<span class="param-type">string</span> <span class="param-name">caPemPath</span>) -&gt; <span class="return-type">SmtpTransport</span>
+</div>
+<div class="doc-text"><p>Configures a custom CA PEM bundle for verifying private SMTP servers.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>caPemPath</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+</tbody></table></div>
+</div>
+</div>
+<div id="method-SmtpTransport-readSmtpResponse" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge static">static</span>
+</div>
+<a href="#method-SmtpTransport-readSmtpResponse" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">readSmtpResponse</span>(<span class="param-type">TcpStream</span> <span class="param-name">stream</span>) -&gt; <span class="return-type">string</span>
+</div>
+</div>
+<div id="method-SmtpTransport-encodeSaslPlain" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge static">static</span>
+</div>
+<a href="#method-SmtpTransport-encodeSaslPlain" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">encodeSaslPlain</span>(<span class="param-type">string</span> <span class="param-name">user</span>, <span class="param-type">string</span> <span class="param-name">pass</span>) -&gt; <span class="return-type">string</span>
+</div>
+</div>
+<div id="method-SmtpTransport-openVerifiedTlsSession" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+</div>
+<a href="#method-SmtpTransport-openVerifiedTlsSession" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">openVerifiedTlsSession</span>() -&gt; <span class="return-type">TcpStream</span>
+</div>
+</div>
+<div id="method-SmtpTransport-dotStuffMime" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge static">static</span>
+</div>
+<a href="#method-SmtpTransport-dotStuffMime" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">dotStuffMime</span>(<span class="param-type">string</span> <span class="param-name">mime</span>) -&gt; <span class="return-type">string</span>
+</div>
+</div>
 <div id="method-SmtpTransport-verify" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
 <span class="badge pub">public</span>
-<span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-SmtpTransport-verify" class="anchor-link" title="Permanent link">#</a>
 </div>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">verify</span>() -&gt; <span class="return-type">bool</span>
 </div>
-<div class="doc-text"><p>Verifies connectivity and credentials against the SMTP server.</p>
-<p>Executes handshake (<code class="inline-code">EHLO</code>), performs authentication, and cleanly disconnects (<code class="inline-code">QUIT</code>).</p>
-</div>
-<div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">bool</span> &mdash; <code class="inline-code">true</code> if server accepted handshake and credentials; otherwise <code class="inline-code">false</code>.</p>
+<div class="doc-text"><p>Verifies verified-TLS / STARTTLS handshake and optional SMTP AUTH credentials.</p>
 </div>
 </div>
 <div id="method-SmtpTransport-send" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
 <span class="badge pub">public</span>
-<span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-SmtpTransport-send" class="anchor-link" title="Permanent link">#</a>
 </div>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">send</span>(<span class="param-type">EmailMessage</span> <span class="param-name">msg</span>) -&gt; <span class="return-type">EmailSendResult</span>
 </div>
-<div class="doc-text"><p>Sends an <code class="inline-code">EmailMessage</code> via SMTP with automatic exponential backoff retries.</p>
+<div class="doc-text"><p>Sends an <code class="inline-code">EmailMessage</code> over a verified TLS SMTP session with bounded retries.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -2169,26 +2235,22 @@ if (smtp.verify()) {
 <tr>
 <td><code>msg</code></td>
 <td><span class="type-pill">EmailMessage</span></td>
-<td>The message to transmit.</td>
+<td>-</td>
 </tr>
 </tbody></table></div>
-</div>
-<div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">EmailSendResult</span> &mdash; <code class="inline-code">EmailSendResult</code> indicating delivery status.</p>
 </div>
 </div>
 <div id="method-SmtpTransport-sendOnce" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
 <span class="badge pub">public</span>
-<span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-SmtpTransport-sendOnce" class="anchor-link" title="Permanent link">#</a>
 </div>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">sendOnce</span>(<span class="param-type">EmailMessage</span> <span class="param-name">msg</span>) -&gt; <span class="return-type">EmailSendResult</span>
 </div>
-<div class="doc-text"><p>Executes a single SMTP delivery transaction.</p>
+<div class="doc-text"><p>Performs one SMTP delivery transaction over implicit TLS (465) or verified STARTTLS.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -2198,12 +2260,42 @@ if (smtp.verify()) {
 <tr>
 <td><code>msg</code></td>
 <td><span class="type-pill">EmailMessage</span></td>
-<td>The message to transmit.</td>
+<td>-</td>
 </tr>
 </tbody></table></div>
 </div>
-<div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">EmailSendResult</span> &mdash; Result of the delivery transaction.</p>
+</div>
+</div>
+</section>
+<section id="class-EmailJsonHelper" class="api-section card-section">
+<div class="section-title-bar">
+<span class="kind-tag class">class</span>
+<h2>EmailJsonHelper</h2>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Methods</h3>
+<div id="method-EmailJsonHelper-escape" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge static">static</span>
+</div>
+<a href="#method-EmailJsonHelper-escape" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">escape</span>(<span class="param-type">string</span> <span class="param-name">s</span>) -&gt; <span class="return-type">string</span>
+</div>
+</div>
+<div id="method-EmailJsonHelper-urlEncodeBasic" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge static">static</span>
+</div>
+<a href="#method-EmailJsonHelper-urlEncodeBasic" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">urlEncodeBasic</span>(<span class="param-type">string</span> <span class="param-name">s</span>) -&gt; <span class="return-type">string</span>
 </div>
 </div>
 </div>
@@ -2214,8 +2306,7 @@ if (smtp.verify()) {
 <h2>ResendTransport</h2>
 </div>
 <div class="since-badge"><span class="badge pill since">Since v0.1.0</span></div>
-<div class="doc-text"><p>Cloud REST API transport for Resend (https://resend.com).</p>
-<p>Delivers emails natively over HTTPS with zero third-party dependencies.</p>
+<div class="doc-text"><p>Resend API transport over verified HTTPS with Bearer authorization.</p>
 </div>
 <div class="example-box">
 <h4 class="example-title">Example</h4>
@@ -2239,6 +2330,24 @@ let res = resend.send(msg);</code></pre>
 <td><span class="type-pill">string</span></td>
 <td><span class="badge pub">public</span></td>
 <td>Resend API authorization token (<code class="inline-code">re_...</code>).</td>
+</tr>
+<tr>
+<td><code>caPemPath</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Optional custom CA PEM path for private/test verification.</td>
+</tr>
+<tr>
+<td><code>endpointHost</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Target host and port (default: <code class="inline-code">&quot;api.resend.com&quot;</code>, <code class="inline-code">443</code>).</td>
+</tr>
+<tr>
+<td><code>endpointPort</code></td>
+<td><span class="type-pill">int</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
 </tr>
 </tbody>
 </table>
@@ -2276,18 +2385,28 @@ let res = resend.send(msg);</code></pre>
 <h5 class="sub-title">Returns</h5><p><span class="type-pill">ResendTransport</span> &mdash; Configured <code class="inline-code">ResendTransport</code>.</p>
 </div>
 </div>
+<div id="method-ResendTransport-withEndpoint" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-ResendTransport-withEndpoint" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">withEndpoint</span>(<span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">caPemPath</span>) -&gt; <span class="return-type">ResendTransport</span>
+</div>
+</div>
 <div id="method-ResendTransport-send" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
 <span class="badge pub">public</span>
-<span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-ResendTransport-send" class="anchor-link" title="Permanent link">#</a>
 </div>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">send</span>(<span class="param-type">EmailMessage</span> <span class="param-name">msg</span>) -&gt; <span class="return-type">EmailSendResult</span>
 </div>
-<div class="doc-text"><p>Dispatches an email via Resend's REST API.</p>
+<div class="doc-text"><p>Sends an email via the Resend HTTPS API using Bearer authentication.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -2297,12 +2416,9 @@ let res = resend.send(msg);</code></pre>
 <tr>
 <td><code>msg</code></td>
 <td><span class="type-pill">EmailMessage</span></td>
-<td>Message to deliver.</td>
+<td>-</td>
 </tr>
 </tbody></table></div>
-</div>
-<div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">EmailSendResult</span> &mdash; Delivery result status.</p>
 </div>
 </div>
 </div>
@@ -2313,8 +2429,7 @@ let res = resend.send(msg);</code></pre>
 <h2>SendGridTransport</h2>
 </div>
 <div class="since-badge"><span class="badge pill since">Since v0.1.0</span></div>
-<div class="doc-text"><p>Cloud REST API transport for Twilio SendGrid v3 Mail Send API.</p>
-<p>Delivers emails natively over HTTPS with zero third-party dependencies.</p>
+<div class="doc-text"><p>SendGrid API transport over verified HTTPS with Bearer authorization.</p>
 </div>
 <div class="example-box">
 <h4 class="example-title">Example</h4>
@@ -2338,6 +2453,24 @@ let res = sendgrid.send(msg);</code></pre>
 <td><span class="type-pill">string</span></td>
 <td><span class="badge pub">public</span></td>
 <td>SendGrid API authorization token (<code class="inline-code">SG....</code>).</td>
+</tr>
+<tr>
+<td><code>caPemPath</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>endpointHost</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>endpointPort</code></td>
+<td><span class="type-pill">int</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
 </tr>
 </tbody>
 </table>
@@ -2375,18 +2508,28 @@ let res = sendgrid.send(msg);</code></pre>
 <h5 class="sub-title">Returns</h5><p><span class="type-pill">SendGridTransport</span> &mdash; Configured <code class="inline-code">SendGridTransport</code>.</p>
 </div>
 </div>
+<div id="method-SendGridTransport-withEndpoint" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SendGridTransport-withEndpoint" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">withEndpoint</span>(<span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">caPemPath</span>) -&gt; <span class="return-type">SendGridTransport</span>
+</div>
+</div>
 <div id="method-SendGridTransport-send" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
 <span class="badge pub">public</span>
-<span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-SendGridTransport-send" class="anchor-link" title="Permanent link">#</a>
 </div>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">send</span>(<span class="param-type">EmailMessage</span> <span class="param-name">msg</span>) -&gt; <span class="return-type">EmailSendResult</span>
 </div>
-<div class="doc-text"><p>Dispatches an email via the SendGrid v3 Mail Send API.</p>
+<div class="doc-text"><p>Sends an email via the SendGrid HTTPS API using Bearer authentication.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -2396,12 +2539,9 @@ let res = sendgrid.send(msg);</code></pre>
 <tr>
 <td><code>msg</code></td>
 <td><span class="type-pill">EmailMessage</span></td>
-<td>Message to deliver.</td>
+<td>-</td>
 </tr>
 </tbody></table></div>
-</div>
-<div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">EmailSendResult</span> &mdash; Delivery result status.</p>
 </div>
 </div>
 </div>
@@ -2412,8 +2552,7 @@ let res = sendgrid.send(msg);</code></pre>
 <h2>PostmarkTransport</h2>
 </div>
 <div class="since-badge"><span class="badge pill since">Since v0.1.0</span></div>
-<div class="doc-text"><p>Cloud REST API transport for Postmark (https://postmarkapp.com).</p>
-<p>Delivers transactional emails over HTTPS via the Postmark <code class="inline-code">/email</code> API.</p>
+<div class="doc-text"><p>Postmark API transport over verified HTTPS with <code class="inline-code">X-Postmark-Server-Token</code>.</p>
 </div>
 <div class="example-box">
 <h4 class="example-title">Example</h4>
@@ -2437,6 +2576,24 @@ let res = postmark.send(msg);</code></pre>
 <td><span class="type-pill">string</span></td>
 <td><span class="badge pub">public</span></td>
 <td>Postmark server API token.</td>
+</tr>
+<tr>
+<td><code>caPemPath</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>endpointHost</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>endpointPort</code></td>
+<td><span class="type-pill">int</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
 </tr>
 </tbody>
 </table>
@@ -2474,18 +2631,28 @@ let res = postmark.send(msg);</code></pre>
 <h5 class="sub-title">Returns</h5><p><span class="type-pill">PostmarkTransport</span> &mdash; Configured <code class="inline-code">PostmarkTransport</code>.</p>
 </div>
 </div>
+<div id="method-PostmarkTransport-withEndpoint" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-PostmarkTransport-withEndpoint" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">withEndpoint</span>(<span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">caPemPath</span>) -&gt; <span class="return-type">PostmarkTransport</span>
+</div>
+</div>
 <div id="method-PostmarkTransport-send" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
 <span class="badge pub">public</span>
-<span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-PostmarkTransport-send" class="anchor-link" title="Permanent link">#</a>
 </div>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">send</span>(<span class="param-type">EmailMessage</span> <span class="param-name">msg</span>) -&gt; <span class="return-type">EmailSendResult</span>
 </div>
-<div class="doc-text"><p>Dispatches an email via the Postmark REST API.</p>
+<div class="doc-text"><p>Sends an email via the Postmark HTTPS API with <code class="inline-code">X-Postmark-Server-Token</code>.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -2495,12 +2662,9 @@ let res = postmark.send(msg);</code></pre>
 <tr>
 <td><code>msg</code></td>
 <td><span class="type-pill">EmailMessage</span></td>
-<td>Message to deliver.</td>
+<td>-</td>
 </tr>
 </tbody></table></div>
-</div>
-<div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">EmailSendResult</span> &mdash; Delivery result status.</p>
 </div>
 </div>
 </div>
@@ -2511,8 +2675,7 @@ let res = postmark.send(msg);</code></pre>
 <h2>MailgunTransport</h2>
 </div>
 <div class="since-badge"><span class="badge pill since">Since v0.1.0</span></div>
-<div class="doc-text"><p>Cloud REST API transport for Mailgun (https://mailgun.com).</p>
-<p>Delivers high-volume emails over HTTPS via the Mailgun v3 Messages API.</p>
+<div class="doc-text"><p>Mailgun API transport over verified HTTPS with HTTP Basic authentication.</p>
 </div>
 <div class="example-box">
 <h4 class="example-title">Example</h4>
@@ -2542,6 +2705,24 @@ let res = mailgun.send(msg);</code></pre>
 <td><span class="type-pill">string</span></td>
 <td><span class="badge pub">public</span></td>
 <td>Mailgun API key.</td>
+</tr>
+<tr>
+<td><code>caPemPath</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>endpointHost</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>endpointPort</code></td>
+<td><span class="type-pill">int</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
 </tr>
 </tbody>
 </table>
@@ -2584,18 +2765,28 @@ let res = mailgun.send(msg);</code></pre>
 <h5 class="sub-title">Returns</h5><p><span class="type-pill">MailgunTransport</span> &mdash; Configured <code class="inline-code">MailgunTransport</code>.</p>
 </div>
 </div>
+<div id="method-MailgunTransport-withEndpoint" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-MailgunTransport-withEndpoint" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">withEndpoint</span>(<span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">caPemPath</span>) -&gt; <span class="return-type">MailgunTransport</span>
+</div>
+</div>
 <div id="method-MailgunTransport-send" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
 <span class="badge pub">public</span>
-<span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-MailgunTransport-send" class="anchor-link" title="Permanent link">#</a>
 </div>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">send</span>(<span class="param-type">EmailMessage</span> <span class="param-name">msg</span>) -&gt; <span class="return-type">EmailSendResult</span>
 </div>
-<div class="doc-text"><p>Dispatches an email via the Mailgun v3 Messages API.</p>
+<div class="doc-text"><p>Sends an email via the Mailgun HTTPS API with HTTP Basic authentication.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -2605,12 +2796,9 @@ let res = mailgun.send(msg);</code></pre>
 <tr>
 <td><code>msg</code></td>
 <td><span class="type-pill">EmailMessage</span></td>
-<td>Message to deliver.</td>
+<td>-</td>
 </tr>
 </tbody></table></div>
-</div>
-<div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">EmailSendResult</span> &mdash; Delivery result status.</p>
 </div>
 </div>
 </div>

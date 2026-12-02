@@ -8,3 +8,4 @@ license.workspace = true
 syntra_diagnostics.workspace = true
 syntra_syntax.workspace = true
 thiserror.workspace = true
+toml = { version = "1.2.2", features = ["preserve_order"] }

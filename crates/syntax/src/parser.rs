@@ -6,6 +6,7 @@ pub struct Parser<'a> {
     tokens: &'a [(Token, Span)],
     cursor: usize,
     file_end_span: Span,
+    split_greater: Option<Span>,
 }
 
 impl<'a> Parser<'a> {
@@ -14,6 +15,7 @@ impl<'a> Parser<'a> {
             tokens,
             cursor: 0,
             file_end_span,
+            split_greater: None,
         }
     }
 
@@ -244,6 +246,7 @@ impl<'a> Parser<'a> {
     fn parse_class_member(&mut self, is_custom_or_struct: bool) -> Result<ClassMember, Diagnostic> {
         let doc = self.parse_doc_comments();
         let mut is_public = is_custom_or_struct;
+        let mut has_explicit_visibility = false;
         let mut is_static = false;
         let mut is_override = false;
 
@@ -251,8 +254,10 @@ impl<'a> Parser<'a> {
         loop {
             if self.match_token(&Token::Public) {
                 is_public = true;
+                has_explicit_visibility = true;
             } else if self.match_token(&Token::Private) {
                 is_public = false;
+                has_explicit_visibility = true;
             } else if self.match_token(&Token::Static) {
                 is_static = true;
             } else if self.match_token(&Token::Override) {
@@ -293,7 +298,14 @@ impl<'a> Parser<'a> {
             let func = self.parse_function(doc, is_async)?;
             let span = fn_span.merge(func.span);
             return Ok(ClassMember::Method(MethodDecl {
-                is_public,
+                // Methods default to public in every type form. Fields retain
+                // the type-specific default: private in classes, public in
+                // custom and struct declarations.
+                is_public: if has_explicit_visibility {
+                    is_public
+                } else {
+                    true
+                },
                 is_static,
                 is_override,
                 func,
@@ -453,7 +465,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            self.expect(&Token::Greater, "Expected '>' after generic type arguments")?;
+            self.expect_generic_close("Expected '>' after generic type arguments")?;
         }
 
         let mut is_array = false;
@@ -786,18 +798,32 @@ impl<'a> Parser<'a> {
                         }
                     }
                     if *next_tok == Token::Less {
-                        let mut depth = 1;
+                        let mut depth: i32 = 1;
                         let mut idx = self.cursor + 2;
                         while idx < self.tokens.len() && depth > 0 {
                             if self.tokens[idx].0 == Token::Less {
                                 depth += 1;
                             } else if self.tokens[idx].0 == Token::Greater {
                                 depth -= 1;
+                            } else if self.tokens[idx].0 == Token::GreaterGreater {
+                                if depth >= 2 {
+                                    depth -= 2;
+                                } else {
+                                    depth = -1;
+                                    break;
+                                }
                             }
                             idx += 1;
                         }
                         if depth == 0 && idx < self.tokens.len() {
-                            return matches!(self.tokens[idx].0, Token::Ident(_));
+                            if self.tokens[idx].0 == Token::LBracket
+                                && self.tokens.get(idx + 1).map(|(t, _)| t)
+                                    == Some(&Token::RBracket)
+                            {
+                                idx += 2;
+                            }
+                            return idx < self.tokens.len()
+                                && matches!(self.tokens[idx].0, Token::Ident(_));
                         }
                     }
                 }
@@ -1013,7 +1039,7 @@ impl<'a> Parser<'a> {
                             break;
                         }
                     }
-                    self.expect(&Token::Greater, "Expected '>' after generic type arguments")?;
+                    self.expect_generic_close("Expected '>' after generic type arguments")?;
                 }
                 self.expect(&Token::LParen, "Expected '(' for constructor arguments")?;
                 let args = self.parse_arg_list()?;
@@ -1230,6 +1256,16 @@ impl<'a> Parser<'a> {
                 }
                 let mut sub_parser = Parser::new(&sub_tokens, span);
                 let expr = sub_parser.parse_expression(0)?;
+                if !sub_parser.is_at_end() {
+                    return Err(Diagnostic::error(
+                        "LANG-010",
+                        format!(
+                            "Unexpected token {:?} after interpolation expression",
+                            sub_parser.peek_token()
+                        ),
+                        span,
+                    ));
+                }
                 pieces.push(expr);
             } else {
                 current_lit.push(c);
@@ -1308,6 +1344,25 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn expect_generic_close(&mut self, err_msg: &str) -> Result<Span, Diagnostic> {
+        if let Some(sp) = self.split_greater.take() {
+            self.cursor += 1;
+            return Ok(sp);
+        }
+        if self.check(&Token::Greater) {
+            let span = self.peek_span();
+            self.advance();
+            return Ok(span);
+        }
+        if self.check(&Token::GreaterGreater) {
+            let full = self.peek_span();
+            let mid = full.start.saturating_add(1).min(full.end);
+            self.split_greater = Some(Span::new(mid, full.end));
+            return Ok(Span::new(full.start, mid));
+        }
+        Err(Diagnostic::error("LANG-010", err_msg, self.peek_span()))
+    }
+
     fn expect_ident(&mut self, err_msg: &str) -> Result<(String, Span), Diagnostic> {
         match self.peek_token() {
             Some(Token::Ident(name)) => {
@@ -1326,10 +1381,16 @@ impl<'a> Parser<'a> {
     }
 
     fn peek_token(&self) -> Option<&Token> {
+        if self.split_greater.is_some() {
+            return Some(&Token::Greater);
+        }
         self.tokens.get(self.cursor).map(|(t, _)| t)
     }
 
     fn peek_span(&self) -> Span {
+        if let Some(sp) = self.split_greater {
+            return sp;
+        }
         self.tokens
             .get(self.cursor)
             .map(|(_, s)| *s)
@@ -1337,6 +1398,10 @@ impl<'a> Parser<'a> {
     }
 
     fn prev_span(&self) -> Span {
+        if let Some(sp) = self.split_greater {
+            let start = sp.start.saturating_sub(1);
+            return Span::new(start, sp.start);
+        }
         if self.cursor > 0 {
             self.tokens[self.cursor - 1].1
         } else {
@@ -1345,6 +1410,10 @@ impl<'a> Parser<'a> {
     }
 
     fn advance(&mut self) {
+        if self.split_greater.take().is_some() {
+            self.cursor += 1;
+            return;
+        }
         if self.cursor < self.tokens.len() {
             self.cursor += 1;
         }

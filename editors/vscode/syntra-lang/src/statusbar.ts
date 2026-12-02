@@ -74,15 +74,20 @@ export class SyntraStatusBar {
                 detail: 'Execute Syntra file with interpreter (syn run)',
                 command: 'syntra.runFile',
             },
-            {
+            ...(vscode.workspace.getConfiguration('syntra').get<boolean>('sar.enabled', true) ? [{
                 label: '$(zap) Run with SAR Adaptive Governor',
                 detail: 'Execute with dynamic worker scaling and memory pacing (syn run --sar)',
                 command: 'syntra.runWithSar',
-            },
+            }] : []),
             {
                 label: '$(package) Build Native Standalone Binary',
                 detail: 'Compile to native Mach-O/ELF binary via Cranelift (syn build)',
                 command: 'syntra.buildNative',
+            },
+            {
+                label: '$(check) Check Current File',
+                detail: 'Check syntax and types (syn check)',
+                command: 'syntra.checkFile',
             },
             {
                 label: '$(beaker) Run Autonomous Experimentation (SECE)',

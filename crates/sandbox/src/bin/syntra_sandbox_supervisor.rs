@@ -1,11 +1,20 @@
 #[cfg(target_os = "linux")]
 mod linux_supervisor {
+    use std::collections::HashSet;
     use std::ffi::CString;
     use std::fs;
     use std::io::{Read, Write};
-    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::{Path, PathBuf};
+    use syntra_sandbox::security_checks::{
+        build_netlink_getlink_request, build_netlink_getroute_request, build_seccomp_bpf_filter,
+        configure_and_verify_cgroup_dir, ensure_private_sandbox_dir, parse_netlink_links,
+        parse_netlink_routes, validate_allowlist_path, validate_approved_system_library_path,
+        validate_bpf_program, validate_sandbox_identifier, verify_mountinfo_topology,
+        verify_netlink_isolation, CgroupLimitsSpec, SockFilter, TargetArch,
+    };
 
     struct Spec {
         run_id: String,
@@ -54,23 +63,56 @@ mod linux_supervisor {
         let spec_path = spec_path.ok_or_else(|| "Missing --spec argument".to_string())?;
         let spec = parse_spec(&spec_path)?;
 
-        // S1 -> S2: Pre-create and lock cgroup v2 prior to spawning Trusted PID 1.
+        // Ensure evidence starts clean; stale evidence must never be reused.
+        fs::write(&spec.evidence_out, "")
+            .map_err(|e| format!("Failed clearing evidence file: {e}"))?;
+
+        // AUD-01: Pre-create and strictly verify every mandatory cgroup v2 control.
         let cgroup_dir = resolve_cgroup_run_dir(&spec.run_id);
-        fs::create_dir_all(&cgroup_dir)
-            .map_err(|e| format!("Failed creating cgroup '{}': {e}", cgroup_dir.display()))?;
+        let cgroup_spec = CgroupLimitsSpec {
+            memory_max: spec.memory_max,
+            swap_max: 0,
+            oom_group: 1,
+            pids_max: spec.pids_max,
+            cpu_quota_us: (spec.cpu_quota as u64) * 1000,
+            cpu_period_us: 100_000,
+        };
+        let cgroup_ev = match configure_and_verify_cgroup_dir(&cgroup_dir, &cgroup_spec) {
+            Ok(ev) => ev,
+            Err(err) => {
+                let _ = fs::write(&spec.evidence_out, format!("setup_error=cgroup:{err}\n"));
+                return Err(err);
+            }
+        };
 
-        fs::write(cgroup_dir.join("memory.max"), spec.memory_max.to_string())
-            .map_err(|e| format!("Failed writing memory.max: {e}"))?;
-        let _ = fs::write(cgroup_dir.join("memory.swap.max"), "0");
-        let _ = fs::write(cgroup_dir.join("memory.oom.group"), "1");
-        fs::write(cgroup_dir.join("pids.max"), spec.pids_max.to_string())
-            .map_err(|e| format!("Failed writing pids.max: {e}"))?;
-        let quota_us = (spec.cpu_quota as u64) * 1000;
-        let _ = fs::write(cgroup_dir.join("cpu.max"), format!("{quota_us} 100000"));
+        let mut run_res = run_with_cgroup(&spec, &cgroup_dir, &cgroup_ev);
+        let cleanup_res = kill_cgroup_tree(&cgroup_dir);
+        if let Some(err) = run_res.as_ref().err().cloned() {
+            // Preserve first specific setup_error if Trusted PID 1 didn't already write one.
+            let existing = fs::read_to_string(&spec.evidence_out).unwrap_or_default();
+            if !existing.contains("setup_error=") {
+                if let Err(write_error) = fs::write(
+                    &spec.evidence_out,
+                    format!("{existing}setup_error=tier1:{err}\n"),
+                ) {
+                    run_res = Err(format!(
+                        "{err}; failed recording setup evidence: {write_error}"
+                    ));
+                }
+            }
+        }
+        match (run_res, cleanup_res) {
+            (Ok(code), Ok(())) => Ok(code),
+            (Err(run_error), Ok(())) => Err(run_error),
+            (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+            (Err(run_error), Err(cleanup_error)) => Err(format!(
+                "{run_error}; cgroup process-tree cleanup also failed: {cleanup_error}"
+            )),
+        }
+    }
 
-        let cgroup_fd = open_dir_cloexec(&cgroup_dir)?;
-
-        // S2 -> S3: Create sync_t1_p1 and probe_pipe with O_CLOEXEC.
+    fn run_with_cgroup(spec: &Spec, cgroup_dir: &Path, cgroup_ev: &str) -> Result<i32, String> {
+        let cgroup_fd = open_dir_cloexec(cgroup_dir)?;
         let (sync_r, sync_w) = create_cloexec_pipe()?;
         let (probe_r, probe_w) = create_cloexec_pipe()?;
 
@@ -85,7 +127,7 @@ mod linux_supervisor {
             drop(sync_w);
             drop(probe_r);
             drop(cgroup_fd);
-            run_trusted_pid1(&spec, sync_r, probe_w);
+            run_trusted_pid1(spec, cgroup_ev, sync_r, probe_w);
             unsafe { libc::_exit(126) };
         }
 
@@ -93,21 +135,25 @@ mod linux_supervisor {
         drop(sync_r);
         drop(probe_w);
 
-        // S3 -> S4: Write UID/GID mappings for Trusted PID 1 userns before releasing sync_t1_p1.
         write_userns_maps(pid1_host, host_uid, host_gid)?;
         write_all_fd(sync_w.as_raw_fd(), &[0x01])?;
         drop(sync_w);
 
-        // Read isolation probe status from Trusted PID 1.
         let mut probe_msg = String::new();
         let mut probe_file = unsafe { fs::File::from_raw_fd(probe_r.as_raw_fd()) };
         std::mem::forget(probe_r);
         let _ = probe_file.read_to_string(&mut probe_msg);
-        let _ = fs::write(&spec.evidence_out, &probe_msg);
+        fs::write(&spec.evidence_out, &probe_msg).map_err(|e| {
+            format!(
+                "Failed writing evidence '{}': {e}",
+                spec.evidence_out.display()
+            )
+        })?;
 
-        // Wait on pidfd_pid1 via poll; reap Trusted PID 1 cleanly.
         let status = wait_pidfd_and_reap(pidfd_pid1.as_raw_fd(), pid1_host)?;
-        let _ = kill_cgroup_tree(&cgroup_dir);
+        if probe_msg.contains("setup_error=") {
+            return Err("Trusted PID 1 / Tier 2 isolation setup failed".to_string());
+        }
         Ok(status)
     }
 
@@ -149,51 +195,62 @@ mod linux_supervisor {
         ))
     }
 
-    fn run_trusted_pid1(spec: &Spec, sync_r: OwnedFd, mut probe_w: OwnedFd) {
+    fn run_trusted_pid1(spec: &Spec, cgroup_ev: &str, sync_r: OwnedFd, probe_w: OwnedFd) {
         unsafe {
             let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             let _ = libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
         }
 
-        // Block until Tier 1 writes UID/GID maps and sends 0x01; EOF means Tier 1 died.
         let mut token = [0u8; 1];
         if read_exact_fd(sync_r.as_raw_fd(), &mut token).is_err() || token[0] != 0x01 {
             unsafe { libc::_exit(126) };
         }
         drop(sync_r);
 
-        let mut evidence = String::from("mem_cgroup=verified\n");
+        let mut evidence = format!("mem_cgroup_evidence={cgroup_ev}\n");
 
-        // S4 -> S5: Private mount propagation + allowlist rootfs + netns audit.
-        if setup_allowlist_rootfs(spec).is_ok() {
-            evidence.push_str("fs_pivot=verified\n");
-        } else {
-            let _ = fs::File::write(
-                &mut unsafe { fs::File::from_raw_fd(probe_w.as_raw_fd()) },
-                evidence.as_bytes(),
-            );
-            std::mem::forget(probe_w);
-            unsafe { libc::_exit(126) };
+        // AUD-02: Strict fail-closed rootfs allowlist construction & mountinfo verification.
+        match setup_allowlist_rootfs(spec) {
+            Ok(fs_ev) => {
+                evidence.push_str(&format!("fs_pivot_evidence={fs_ev}\n"));
+            }
+            Err(err) => {
+                evidence.push_str(&format!("setup_error=rootfs:{err}\n"));
+                let _ = write_all_fd(probe_w.as_raw_fd(), evidence.as_bytes());
+                drop(probe_w);
+                unsafe { libc::_exit(126) };
+            }
         }
 
-        if audit_netns_isolated() {
-            evidence.push_str("net_audit=verified\n");
-        } else if spec.strict {
-            unsafe { libc::_exit(126) };
+        // AUD-03: Empirical Netlink RTM_GETLINK + RTM_GETROUTE audit (never fail-open).
+        match probe_netlink_isolation() {
+            Ok(net_ev) => {
+                evidence.push_str(&format!("net_audit_evidence={net_ev}\n"));
+            }
+            Err(err) => {
+                evidence.push_str(&format!("setup_error=netlink:{err}\n"));
+                let _ = write_all_fd(probe_w.as_raw_fd(), evidence.as_bytes());
+                drop(probe_w);
+                unsafe { libc::_exit(126) };
+            }
         }
 
-        // S5 -> S6: Fork Tier 2 Trusted Bootstrap (PID 2+ inside namespace).
-        // `exec_err_pipe` has O_CLOEXEC: EOF means Seccomp + FD sweep succeeded AND execve ran.
+        // S5 -> S6: Fork Tier 2 Trusted Bootstrap (PID 2+ inside PID namespace).
         let Ok((exec_r, exec_w)) = create_cloexec_pipe() else {
+            evidence.push_str("setup_error=exec_pipe:pipe2_failed\n");
+            let _ = write_all_fd(probe_w.as_raw_fd(), evidence.as_bytes());
+            drop(probe_w);
             unsafe { libc::_exit(126) };
         };
 
         let child_pid = unsafe { libc::fork() };
         if child_pid < 0 {
+            evidence.push_str("setup_error=fork_tier2:fork_failed\n");
+            let _ = write_all_fd(probe_w.as_raw_fd(), evidence.as_bytes());
+            drop(probe_w);
             unsafe { libc::_exit(126) };
         }
         if child_pid == 0 {
-            // --- EXECUTING INSIDE TIER 2 TRUSTED BOOTSTRAP (PID 2) ---
             drop(exec_r);
             drop(probe_w);
             apply_tier2_policies_and_exec(spec, exec_w.as_raw_fd());
@@ -201,19 +258,84 @@ mod linux_supervisor {
         }
 
         drop(exec_w);
-        let mut tier2_err = [0u8; 64];
-        let err_n = unsafe {
-            libc::read(
-                exec_r.as_raw_fd(),
-                tier2_err.as_mut_ptr() as *mut libc::c_void,
-                tier2_err.len(),
-            )
-        };
+        let mut tier2_err = Vec::new();
+        let mut tmp = [0u8; 128];
+        loop {
+            let n = unsafe {
+                libc::read(
+                    exec_r.as_raw_fd(),
+                    tmp.as_mut_ptr() as *mut libc::c_void,
+                    tmp.len(),
+                )
+            };
+            if n > 0 {
+                if tier2_err.len().saturating_add(n as usize) > 4096 {
+                    tier2_err.extend_from_slice(b"tier2_status_overflow");
+                    break;
+                }
+                tier2_err.extend_from_slice(&tmp[..n as usize]);
+            } else if n == 0 {
+                break;
+            } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            } else {
+                tier2_err.extend_from_slice(b"exec_pipe_read_error");
+                break;
+            }
+        }
         drop(exec_r);
 
-        if err_n == 0 {
-            evidence.push_str("seccomp=verified\nfd_sanitized=verified\n");
+        let status_text = String::from_utf8_lossy(&tier2_err);
+        let mut fatal_status = Vec::new();
+        let mut seccomp_status = None;
+        let mut fd_status = None;
+        for line in status_text.lines() {
+            match line {
+                "seccomp=verified" => seccomp_status = Some("verified"),
+                "seccomp=unavailable" => seccomp_status = Some("unavailable"),
+                "fd_sanitized=verified" => fd_status = Some("verified"),
+                "" => {}
+                _ => fatal_status.push(line),
+            }
         }
+        if !fatal_status.is_empty() {
+            let msg = fatal_status.join(";");
+            match seccomp_status {
+                Some("verified") => evidence.push_str("seccomp=verified\n"),
+                Some("unavailable") => evidence.push_str("seccomp=unavailable\n"),
+                _ => {}
+            }
+            if fd_status == Some("verified") {
+                evidence.push_str("fd_sanitized=verified\n");
+            }
+            evidence.push_str(&format!("setup_error=tier2:{msg}\n"));
+            let _ = write_all_fd(probe_w.as_raw_fd(), evidence.as_bytes());
+            drop(probe_w);
+            let mut st: libc::c_int = 0;
+            unsafe { libc::waitpid(child_pid, &mut st, 0) };
+            unsafe { libc::_exit(126) };
+        }
+        match seccomp_status {
+            Some("verified") => evidence.push_str("seccomp=verified\n"),
+            Some("unavailable") => evidence.push_str("seccomp=unavailable\n"),
+            _ => {
+                evidence.push_str("setup_error=tier2:missing_seccomp_evidence\n");
+                let _ = write_all_fd(probe_w.as_raw_fd(), evidence.as_bytes());
+                drop(probe_w);
+                let mut st: libc::c_int = 0;
+                unsafe { libc::waitpid(child_pid, &mut st, 0) };
+                unsafe { libc::_exit(126) };
+            }
+        }
+        if fd_status != Some("verified") {
+            evidence.push_str("setup_error=tier2:missing_fd_evidence\n");
+            let _ = write_all_fd(probe_w.as_raw_fd(), evidence.as_bytes());
+            drop(probe_w);
+            let mut st: libc::c_int = 0;
+            unsafe { libc::waitpid(child_pid, &mut st, 0) };
+            unsafe { libc::_exit(126) };
+        }
+        evidence.push_str("fd_sanitized=verified\n");
         let _ = write_all_fd(probe_w.as_raw_fd(), evidence.as_bytes());
         drop(probe_w);
 
@@ -242,7 +364,7 @@ mod linux_supervisor {
         unsafe { libc::_exit(candidate_code) };
     }
 
-    fn setup_allowlist_rootfs(spec: &Spec) -> Result<(), ()> {
+    fn setup_allowlist_rootfs(spec: &Spec) -> Result<String, String> {
         unsafe {
             if libc::mount(
                 std::ptr::null(),
@@ -252,113 +374,391 @@ mod linux_supervisor {
                 std::ptr::null(),
             ) < 0
             {
-                return Err(());
+                return Err(format!(
+                    "MS_PRIVATE on / failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
+        }
 
-            let rootfs = spec.sandbox_base.join("rootfs");
-            let put_old = rootfs.join(".pivot_old");
-            let _ = fs::create_dir_all(&rootfs);
-            let opts = CString::new(format!(
-                "size={},nr_inodes=2048,mode=0755",
-                spec.max_disk_bytes
-            ))
-            .map_err(|_| ())?;
-            let root_c = CString::new(rootfs.as_os_str().as_bytes()).map_err(|_| ())?;
+        let rootfs = spec.sandbox_base.join("rootfs");
+        let put_old = rootfs.join(".pivot_old");
+        fs::create_dir_all(&rootfs)
+            .map_err(|e| format!("create rootfs '{}' failed: {e}", rootfs.display()))?;
+
+        let root_opts = CString::new(format!(
+            "size={},nr_inodes=2048,mode=0755",
+            spec.max_disk_bytes
+        ))
+        .map_err(|e| e.to_string())?;
+        let root_c = CString::new(rootfs.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        unsafe {
             if libc::mount(
                 c"tmpfs".as_ptr(),
                 root_c.as_ptr(),
                 c"tmpfs".as_ptr(),
                 libc::MS_NOSUID | libc::MS_NODEV,
-                opts.as_ptr() as *const libc::c_void,
+                root_opts.as_ptr() as *const libc::c_void,
             ) < 0
             {
-                return Err(());
+                return Err(format!(
+                    "tmpfs mount rootfs failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
+        }
 
-            let _ = fs::create_dir_all(rootfs.join("candidate"));
-            let _ = fs::create_dir_all(rootfs.join("tmp"));
-            let _ = fs::create_dir_all(rootfs.join("proc"));
-            let _ = fs::create_dir_all(rootfs.join("dev"));
-            let _ = fs::create_dir_all(&put_old);
+        for sub in ["candidate", "tmp", "proc", "dev", ".pivot_old"] {
+            let p = rootfs.join(sub);
+            fs::create_dir_all(&p)
+                .map_err(|e| format!("create_dir_all '{}' failed: {e}", p.display()))?;
+        }
 
-            // Copy/bind strictly the single allowlisted candidate binary.
-            let target_bin = rootfs.join("candidate/bin");
-            if fs::copy(&spec.binary, &target_bin).is_err() {
-                return Err(());
+        // Mount isolated bounded /tmp with noexec, nosuid, nodev.
+        let tmp_dir = rootfs.join("tmp");
+        let tmp_c = CString::new(tmp_dir.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        let tmp_opts = CString::new("size=16777216,nr_inodes=512,mode=1777").unwrap();
+        unsafe {
+            if libc::mount(
+                c"tmpfs".as_ptr(),
+                tmp_c.as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                tmp_opts.as_ptr() as *const libc::c_void,
+            ) < 0
+            {
+                return Err(format!(
+                    "mount /tmp tmpfs failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
+        }
 
-            // Bind-mount only explicitly allowlisted runtime shared object files (O_NOFOLLOW checked).
-            for lib in &spec.ro_libs {
-                if let Ok(canon) = fs::canonicalize(lib) {
-                    if let Some(rel) = canon.to_str().map(|s| s.trim_start_matches('/')) {
-                        let dst = rootfs.join(rel);
-                        if let Some(parent) = dst.parent() {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        if fs::File::create(&dst).is_ok() {
-                            let src_c = CString::new(canon.as_os_str().as_bytes()).unwrap();
-                            let dst_c = CString::new(dst.as_os_str().as_bytes()).unwrap();
-                            let _ = libc::mount(
-                                src_c.as_ptr(),
-                                dst_c.as_ptr(),
-                                std::ptr::null(),
-                                libc::MS_BIND | libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
-                                std::ptr::null(),
-                            );
-                        }
-                    }
+        // Mount minimal /dev tmpfs + bind ONLY /dev/null, /dev/zero, /dev/urandom character devices.
+        let dev_dir = rootfs.join("dev");
+        let dev_c = CString::new(dev_dir.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        unsafe {
+            if libc::mount(
+                c"tmpfs".as_ptr(),
+                dev_c.as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NOEXEC,
+                c"size=65536,nr_inodes=64,mode=0755".as_ptr() as *const libc::c_void,
+            ) < 0
+            {
+                return Err(format!(
+                    "mount /dev tmpfs failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        for dev_name in ["null", "zero", "urandom"] {
+            let host_dev = PathBuf::from(format!("/dev/{dev_name}"));
+            let meta = fs::symlink_metadata(&host_dev)
+                .map_err(|e| format!("stat '{}' failed: {e}", host_dev.display()))?;
+            if !meta.file_type().is_char_device() {
+                return Err(format!(
+                    "Host '{}' is not a char device (refusing symlink/non-char node)",
+                    host_dev.display()
+                ));
+            }
+            let target_dev = dev_dir.join(dev_name);
+            fs::File::create(&target_dev)
+                .map_err(|e| format!("create '{}' failed: {e}", target_dev.display()))?;
+            let src_c = CString::new(host_dev.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+            let dst_c =
+                CString::new(target_dev.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+            unsafe {
+                if libc::mount(
+                    src_c.as_ptr(),
+                    dst_c.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_NOSUID | libc::MS_NOEXEC,
+                    std::ptr::null(),
+                ) < 0
+                {
+                    return Err(format!(
+                        "bind mount '/dev/{dev_name}' failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
             }
+        }
+        let sysrq_mask_source = dev_dir.join("sysrq-mask");
+        fs::File::create(&sysrq_mask_source)
+            .map_err(|e| format!("create sysrq mask file failed: {e}"))?;
+        fs::set_permissions(&sysrq_mask_source, fs::Permissions::from_mode(0o444))
+            .map_err(|e| format!("restrict sysrq mask file failed: {e}"))?;
 
-            // pivot_root into isolated tmpfs and detach old host root.
-            let old_c = CString::new(put_old.as_os_str().as_bytes()).map_err(|_| ())?;
+        // Copy single allowlisted candidate binary and lock permissions to 0555.
+        let target_bin = rootfs.join("candidate/bin");
+        fs::copy(&spec.binary, &target_bin).map_err(|e| {
+            format!(
+                "copy candidate '{}' to '{}' failed: {e}",
+                spec.binary.display(),
+                target_bin.display()
+            )
+        })?;
+        fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o555))
+            .map_err(|e| format!("chmod 0555 '{}' failed: {e}", target_bin.display()))?;
+
+        // Strictly mount every requested allowlisted runtime shared object read-only.
+        let mut mounted_ro_libs: Vec<PathBuf> = Vec::new();
+        for lib in &spec.ro_libs {
+            validate_allowlist_path(lib)?;
+            let canon = fs::canonicalize(lib)
+                .map_err(|e| format!("canonicalize ro_lib '{}' failed: {e}", lib.display()))?;
+            validate_approved_system_library_path(&canon)?;
+            let lib_meta = fs::metadata(&canon)
+                .map_err(|e| format!("stat runtime library '{}' failed: {e}", canon.display()))?;
+            if !lib_meta.is_file() || lib_meta.uid() != 0 || lib_meta.mode() & 0o022 != 0 {
+                return Err(format!(
+                    "Runtime library '{}' must be a root-owned regular file not writable by group or others",
+                    canon.display()
+                ));
+            }
+            let rel = canon
+                .to_str()
+                .ok_or_else(|| format!("Non-UTF8 ro_lib path '{}'", canon.display()))?
+                .trim_start_matches('/');
+            let dst = rootfs.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir '{}' failed: {e}", parent.display()))?;
+            }
+            fs::File::create(&dst)
+                .map_err(|e| format!("create mountpoint '{}' failed: {e}", dst.display()))?;
+            let src_c = CString::new(canon.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+            let dst_c = CString::new(dst.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+            unsafe {
+                if libc::mount(
+                    src_c.as_ptr(),
+                    dst_c.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND | libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
+                    std::ptr::null(),
+                ) < 0
+                {
+                    return Err(format!(
+                        "ro_lib bind mount '{}' failed: {}",
+                        canon.display(),
+                        std::io::Error::last_os_error()
+                    ));
+                }
+            }
+            mounted_ro_libs.push(canon);
+        }
+
+        // pivot_root into isolated tmpfs and detach old host root strictly.
+        let old_c = CString::new(put_old.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        unsafe {
             if libc::syscall(libc::SYS_pivot_root, root_c.as_ptr(), old_c.as_ptr()) < 0 {
-                return Err(());
+                return Err(format!(
+                    "pivot_root failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
             if libc::chdir(c"/".as_ptr()) < 0 {
-                return Err(());
+                return Err(format!(
+                    "chdir(/) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
-            let _ = libc::umount2(c"/.pivot_old".as_ptr(), libc::MNT_DETACH);
-            let _ = fs::remove_dir("/.pivot_old");
+            if libc::umount2(c"/.pivot_old".as_ptr(), libc::MNT_DETACH) < 0 {
+                return Err(format!(
+                    "umount2(/.pivot_old) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        fs::remove_dir("/.pivot_old")
+            .map_err(|e| format!("remove_dir(/.pivot_old) failed: {e}"))?;
 
-            // Mount container-private /proc with /proc/sys over-mounted read-only.
-            let _ = libc::mount(
+        // Mount container-private /proc with /proc/sys strictly read-only.
+        unsafe {
+            if libc::mount(
                 c"proc".as_ptr(),
                 c"/proc".as_ptr(),
                 c"proc".as_ptr(),
                 libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
                 std::ptr::null(),
-            );
-            let _ = libc::mount(
+            ) < 0
+            {
+                return Err(format!(
+                    "mount /proc failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if libc::mount(
+                c"/dev/sysrq-mask".as_ptr(),
+                c"/proc/sysrq-trigger".as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            ) < 0
+            {
+                return Err(format!(
+                    "mask /proc/sysrq-trigger failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if libc::mount(
+                std::ptr::null(),
+                c"/proc/sysrq-trigger".as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND
+                    | libc::MS_REMOUNT
+                    | libc::MS_RDONLY
+                    | libc::MS_NOSUID
+                    | libc::MS_NODEV
+                    | libc::MS_NOEXEC,
+                std::ptr::null(),
+            ) < 0
+            {
+                return Err(format!(
+                    "remount /proc/sysrq-trigger mask read-only failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if libc::mount(
                 c"tmpfs".as_ptr(),
                 c"/proc/sys".as_ptr(),
                 c"tmpfs".as_ptr(),
                 libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
                 c"size=0".as_ptr() as *const libc::c_void,
-            );
-        }
-        Ok(())
-    }
-
-    fn audit_netns_isolated() -> bool {
-        let Ok(entries) = fs::read_dir("/sys/class/net") else {
-            return true; // /sys intentionally unmounted in private pivot_root
-        };
-        for entry in entries.flatten() {
-            if entry.file_name() != "lo" {
-                return false;
+            ) < 0
+            {
+                return Err(format!(
+                    "mount /proc/sys RO mask failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            // Remount root filesystem read-only after submounts are established.
+            if libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
+                std::ptr::null(),
+            ) < 0
+            {
+                return Err(format!(
+                    "MS_REMOUNT|MS_RDONLY on / failed: {}",
+                    std::io::Error::last_os_error()
+                ));
             }
         }
-        true
+
+        // Verify actual kernel /proc/self/mountinfo matches expected topology before passing.
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| format!("read /proc/self/mountinfo failed: {e}"))?;
+        let ro_refs: Vec<&Path> = mounted_ro_libs.iter().map(PathBuf::as_path).collect();
+        verify_mountinfo_topology(&mountinfo, &ro_refs)
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SockFilter {
-        code: u16,
-        jt: u8,
-        jf: u8,
-        k: u32,
+    fn probe_netlink_isolation() -> Result<String, String> {
+        let fd_raw = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                libc::NETLINK_ROUTE,
+            )
+        };
+        if fd_raw < 0 {
+            return Err(format!(
+                "socket(AF_NETLINK, NETLINK_ROUTE) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let nl_fd = unsafe { OwnedFd::from_raw_fd(fd_raw) };
+
+        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        addr.nl_pid = 0;
+        addr.nl_groups = 0;
+        if unsafe {
+            libc::bind(
+                nl_fd.as_raw_fd(),
+                &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        } < 0
+        {
+            return Err(format!(
+                "bind(AF_NETLINK) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let links_req = build_netlink_getlink_request(1);
+        let link_dump = netlink_dump_exchange(nl_fd.as_raw_fd(), &links_req)?;
+        let (links, links_done) = parse_netlink_links(&link_dump)?;
+        if !links_done {
+            return Err("Incomplete Netlink RTM_GETLINK response (missing NLMSG_DONE)".to_string());
+        }
+
+        let routes_req = build_netlink_getroute_request(2);
+        let route_dump = netlink_dump_exchange(nl_fd.as_raw_fd(), &routes_req)?;
+        let (routes, routes_done) = parse_netlink_routes(&route_dump)?;
+        if !routes_done {
+            return Err(
+                "Incomplete Netlink RTM_GETROUTE response (missing NLMSG_DONE)".to_string(),
+            );
+        }
+
+        drop(nl_fd);
+        verify_netlink_isolation(&links, &routes)
+    }
+
+    fn netlink_dump_exchange(fd: libc::c_int, req: &[u8]) -> Result<Vec<u8>, String> {
+        let sent = unsafe { libc::send(fd, req.as_ptr() as *const libc::c_void, req.len(), 0) };
+        if sent < 0 || sent as usize != req.len() {
+            return Err(format!(
+                "Netlink send failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut all = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(format!("Netlink recv failed: {err}"));
+            }
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n as usize];
+            all.extend_from_slice(chunk);
+            // Stop reading once NLMSG_DONE or NLMSG_ERROR terminates the multi-part dump.
+            if all.len() >= 16 {
+                let mut off = 0usize;
+                let mut ended = false;
+                while off + 16 <= all.len() {
+                    let msg_len =
+                        u32::from_ne_bytes(all[off..off + 4].try_into().unwrap()) as usize;
+                    let msg_type = u16::from_ne_bytes(all[off + 4..off + 6].try_into().unwrap());
+                    if msg_len < 16 || off + msg_len > all.len() {
+                        break;
+                    }
+                    if msg_type == syntra_sandbox::security_checks::NLMSG_DONE
+                        || msg_type == syntra_sandbox::security_checks::NLMSG_ERROR
+                    {
+                        ended = true;
+                        break;
+                    }
+                    off += (msg_len + 3) & !3;
+                }
+                if ended {
+                    break;
+                }
+            }
+        }
+        Ok(all)
     }
 
     #[repr(C)]
@@ -367,137 +767,129 @@ mod linux_supervisor {
         filter: *const SockFilter,
     }
 
-    unsafe fn install_seccomp_filter() -> bool {
-        const BPF_LD: u16 = 0x00;
-        const BPF_W: u16 = 0x00;
-        const BPF_ABS: u16 = 0x20;
-        const BPF_JMP: u16 = 0x05;
-        const BPF_JEQ: u16 = 0x10;
-        const BPF_K: u16 = 0x00;
-        const BPF_RET: u16 = 0x06;
-        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-        const DENY_EPERM: u32 = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
-
-        let deny_syscalls: &[u32] = if cfg!(target_arch = "x86_64") {
-            &[425, 426, 427, 101, 321, 272, 308, 165, 166, 155, 246, 323]
+    unsafe fn install_seccomp_filter() -> Result<(), String> {
+        let arch = if cfg!(target_arch = "x86_64") {
+            TargetArch::X86_64
         } else {
-            // aarch64 syscall numbers
-            &[425, 426, 427, 117, 280, 97, 268, 40, 39, 41, 104, 282]
+            TargetArch::Aarch64
         };
-        let sys_socket: u32 = if cfg!(target_arch = "x86_64") {
-            41
-        } else {
-            198
-        };
-
-        let mut prog: Vec<SockFilter> = Vec::with_capacity(64);
-        // Load seccomp_data.nr (offset 0)
-        prog.push(SockFilter {
-            code: BPF_LD | BPF_W | BPF_ABS,
-            jt: 0,
-            jf: 0,
-            k: 0,
-        });
-
-        let deny_idx_offset = deny_syscalls.len();
-        for (i, &nr) in deny_syscalls.iter().enumerate() {
-            let rem_to_socket = (deny_idx_offset - i - 1) as u8;
-            let jump_to_deny = (deny_idx_offset - i + 6) as u8;
-            let _ = rem_to_socket;
-            prog.push(SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: jump_to_deny,
-                jf: 0,
-                k: nr,
-            });
-        }
-
-        // Check SYS_socket: if equal, inspect args[0] (offset 16) for AF_INET/6/NETLINK/PACKET
-        prog.push(SockFilter {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 0,
-            jf: 6, // skip to ALLOW
-            k: sys_socket,
-        });
-        prog.push(SockFilter {
-            code: BPF_LD | BPF_W | BPF_ABS,
-            jt: 0,
-            jf: 0,
-            k: 16,
-        });
-        for (idx, domain) in [2u32, 10, 16, 17].iter().enumerate() {
-            prog.push(SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: (4 - idx) as u8, // jump to DENY
-                jf: 0,
-                k: *domain,
-            });
-        }
-
-        // ALLOW
-        prog.push(SockFilter {
-            code: BPF_RET | BPF_K,
-            jt: 0,
-            jf: 0,
-            k: SECCOMP_RET_ALLOW,
-        });
-        // DENY (EPERM)
-        prog.push(SockFilter {
-            code: BPF_RET | BPF_K,
-            jt: 0,
-            jf: 0,
-            k: DENY_EPERM,
-        });
-
+        let prog = build_seccomp_bpf_filter(arch, libc::EPERM as u32);
+        validate_bpf_program(&prog)?;
         let fprog = SockFprog {
             len: prog.len() as u16,
             filter: prog.as_ptr(),
         };
-        libc::prctl(
+        if libc::prctl(
             libc::PR_SET_SECCOMP,
             libc::SECCOMP_MODE_FILTER,
             &fprog as *const SockFprog,
-        ) == 0
+        ) < 0
+        {
+            return Err(format!(
+                "prctl(PR_SET_SECCOMP) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    unsafe fn sanitize_fds_above_stdio(exec_err_w: libc::c_int) -> Result<(), String> {
+        // Prefer Linux 5.11+ atomic close_range(3, ~0U, CLOSE_RANGE_CLOEXEC).
+        const CLOSE_RANGE_CLOEXEC: u32 = 4;
+        let rc = libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC);
+        if rc == 0 {
+            return Ok(());
+        }
+
+        // Fallback: enumerate isolated /proc/self/fd (never silently cap at 4096).
+        let dir_ptr = libc::opendir(c"/proc/self/fd".as_ptr());
+        if dir_ptr.is_null() {
+            return Err(format!(
+                "close_range unavailable and opendir(/proc/self/fd) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let dir_fd = libc::dirfd(dir_ptr);
+        loop {
+            let ent = libc::readdir(dir_ptr);
+            if ent.is_null() {
+                break;
+            }
+            let name = std::ffi::CStr::from_ptr((*ent).d_name.as_ptr());
+            if let Ok(s) = name.to_str() {
+                if let Ok(fd) = s.parse::<libc::c_int>() {
+                    if fd >= 3 && fd != dir_fd && fd != exec_err_w {
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags >= 0 {
+                            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                        }
+                    }
+                }
+            }
+        }
+        libc::closedir(dir_ptr);
+        Ok(())
     }
 
     fn apply_tier2_policies_and_exec(spec: &Spec, exec_err_w: libc::c_int) {
         unsafe {
             let _ = libc::setsid();
+
             let dev_null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-            if dev_null >= 0 {
-                let _ = libc::dup2(dev_null, 0);
-                if dev_null > 2 {
+            if dev_null < 0 {
+                let _ = write_all_fd(exec_err_w, b"open_dev_null_failed");
+                return;
+            }
+            if dev_null != 0 {
+                if libc::dup2(dev_null, 0) < 0 {
+                    let _ = write_all_fd(exec_err_w, b"dup2_stdin_failed");
                     libc::close(dev_null);
+                    return;
                 }
+                libc::close(dev_null);
             }
 
             let nofile = libc::rlimit {
                 rlim_cur: spec.max_open_fds,
                 rlim_max: spec.max_open_fds,
             };
-            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &nofile);
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &nofile) < 0 && spec.strict {
+                let _ = write_all_fd(exec_err_w, b"rlimit_nofile_failed");
+                return;
+            }
             let fsize = libc::rlimit {
                 rlim_cur: spec.max_file_size,
                 rlim_max: spec.max_file_size,
             };
-            let _ = libc::setrlimit(libc::RLIMIT_FSIZE, &fsize);
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &fsize) < 0 && spec.strict {
+                let _ = write_all_fd(exec_err_w, b"rlimit_fsize_failed");
+                return;
+            }
 
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
-                let _ = write_all_fd(exec_err_w, b"no_new_privs");
+                let _ = write_all_fd(exec_err_w, b"no_new_privs_failed");
                 return;
             }
 
-            if !install_seccomp_filter() && spec.strict {
-                let _ = write_all_fd(exec_err_w, b"seccomp");
-                return;
-            }
-
-            // Close inherited descriptors >= 3 except exec_err_w (which closes atomically via O_CLOEXEC on execve).
-            for fd in 3..spec.max_open_fds.clamp(256, 4096) as libc::c_int {
-                if fd != exec_err_w {
-                    libc::close(fd);
+            if let Err(err) = install_seccomp_filter() {
+                let _ = write_all_fd(exec_err_w, b"seccomp=unavailable\n");
+                if spec.strict {
+                    let _ = write_all_fd(
+                        exec_err_w,
+                        format!("strict_seccomp_required:{err}").as_bytes(),
+                    );
+                    return;
                 }
+            } else if write_all_fd(exec_err_w, b"seccomp=verified\n").is_err() {
+                return;
+            }
+
+            if let Err(err) = sanitize_fds_above_stdio(exec_err_w) {
+                let _ = write_all_fd(exec_err_w, err.as_bytes());
+                return;
+            }
+            if write_all_fd(exec_err_w, b"fd_sanitized=verified\n").is_err() {
+                return;
             }
 
             let bin_c = CString::new("/candidate/bin").unwrap();
@@ -520,60 +912,232 @@ mod linux_supervisor {
             env_ptrs.push(std::ptr::null());
 
             libc::execve(bin_c.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
-            let _ = write_all_fd(exec_err_w, b"execve");
+            let _ = write_all_fd(
+                exec_err_w,
+                format!("execve_failed:{}", std::io::Error::last_os_error()).as_bytes(),
+            );
         }
     }
 
+    fn parse_number<T: std::str::FromStr>(name: &str, value: &str) -> Result<T, String> {
+        value
+            .parse::<T>()
+            .map_err(|_| format!("Invalid numeric supervisor spec field '{name}'"))
+    }
+
+    fn decode_hex(value: &str, name: &str) -> Result<Vec<u8>, String> {
+        if value.len() % 2 != 0 {
+            return Err(format!(
+                "Malformed hex encoding for supervisor field '{name}'"
+            ));
+        }
+        let mut bytes = Vec::with_capacity(value.len() / 2);
+        for pair in value.as_bytes().chunks_exact(2) {
+            let digit = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            let hi = digit(pair[0])
+                .ok_or_else(|| format!("Invalid hex in supervisor field '{name}'"))?;
+            let lo = digit(pair[1])
+                .ok_or_else(|| format!("Invalid hex in supervisor field '{name}'"))?;
+            bytes.push((hi << 4) | lo);
+        }
+        Ok(bytes)
+    }
+
+    fn decode_utf8_hex(value: &str, name: &str) -> Result<String, String> {
+        String::from_utf8(decode_hex(value, name)?)
+            .map_err(|_| format!("Supervisor field '{name}' is not valid UTF-8"))
+    }
+
+    fn decode_path_hex(value: &str, name: &str) -> Result<PathBuf, String> {
+        let bytes = decode_hex(value, name)?;
+        if bytes.contains(&0) {
+            return Err(format!("NUL byte in supervisor path field '{name}'"));
+        }
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+
     fn parse_spec(path: &Path) -> Result<Spec, String> {
-        let raw = fs::read_to_string(path).map_err(|e| format!("Read spec failed: {e}"))?;
-        let mut run_id = String::new();
-        let mut binary = PathBuf::new();
-        let mut sandbox_base = PathBuf::new();
-        let mut evidence_out = PathBuf::new();
-        let mut memory_max = 128 * 1024 * 1024;
-        let mut pids_max = 32;
-        let mut cpu_quota = 100;
-        let mut max_open_fds = 64;
-        let mut max_disk_bytes = 32 * 1024 * 1024;
-        let mut max_file_size = 16 * 1024 * 1024;
-        let mut strict = true;
+        const MAX_SPEC_BYTES: u64 = 1024 * 1024;
+        const MAX_LIST_ITEMS: usize = 256;
+        let metadata =
+            fs::symlink_metadata(path).map_err(|e| format!("Inspect spec failed: {e}"))?;
+        if !metadata.file_type().is_file()
+            || metadata.len() > MAX_SPEC_BYTES
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err("Supervisor spec must be a regular file no larger than 1 MiB".to_string());
+        }
+        let mut raw = String::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(MAX_SPEC_BYTES + 1).read_to_string(&mut raw))
+            .map_err(|e| format!("Read spec failed: {e}"))?;
+        if raw.len() as u64 > MAX_SPEC_BYTES {
+            return Err("Supervisor spec exceeds the 1 MiB limit".to_string());
+        }
+
+        let mut singleton = HashSet::new();
+        let mut protocol_version = None;
+        let mut run_id = None;
+        let mut binary = None;
+        let mut sandbox_base = None;
+        let mut evidence_out = None;
+        let mut memory_max = None;
+        let mut pids_max = None;
+        let mut cpu_quota = None;
+        let mut max_open_fds = None;
+        let mut max_disk_bytes = None;
+        let mut max_file_size = None;
+        let mut strict = None;
         let mut ro_libs = Vec::new();
         let mut envs = Vec::new();
         let mut args = Vec::new();
+        let mut unique_ro_libs = HashSet::new();
+        let mut unique_env_keys = HashSet::new();
 
-        for line in raw.lines() {
-            if let Some((k, v)) = line.split_once('=') {
-                match k {
-                    "run_id" => run_id = v.to_string(),
-                    "binary" => binary = PathBuf::from(v),
-                    "sandbox_base" => sandbox_base = PathBuf::from(v),
-                    "evidence_out" => evidence_out = PathBuf::from(v),
-                    "memory_max" => memory_max = v.parse().unwrap_or(memory_max),
-                    "pids_max" => pids_max = v.parse().unwrap_or(pids_max),
-                    "cpu_quota" => cpu_quota = v.parse().unwrap_or(cpu_quota),
-                    "max_open_fds" => max_open_fds = v.parse().unwrap_or(max_open_fds),
-                    "max_disk_bytes" => max_disk_bytes = v.parse().unwrap_or(max_disk_bytes),
-                    "max_file_size" => max_file_size = v.parse().unwrap_or(max_file_size),
-                    "strict" => strict = v == "true",
-                    "ro_lib" => ro_libs.push(PathBuf::from(v)),
-                    "env" => envs.push(v.to_string()),
-                    "arg" => args.push(v.to_string()),
-                    _ => {}
+        for (line_no, line) in raw.lines().enumerate() {
+            let (key, value) = line.split_once('=').ok_or_else(|| {
+                format!("Malformed supervisor spec record on line {}", line_no + 1)
+            })?;
+            match key {
+                "protocol_version" | "run_id_hex" | "binary_hex" | "sandbox_base_hex"
+                | "evidence_out_hex" | "memory_max" | "pids_max" | "cpu_quota" | "max_open_fds"
+                | "max_disk_bytes" | "max_file_size" | "strict" => {
+                    if !singleton.insert(key) {
+                        return Err(format!("Duplicate supervisor spec field '{key}'"));
+                    }
                 }
+                "ro_lib_hex" | "env_hex" | "arg_hex" => {}
+                _ => return Err(format!("Unknown supervisor spec field '{key}'")),
             }
+            match key {
+                "protocol_version" => protocol_version = Some(parse_number::<u32>(key, value)?),
+                "run_id_hex" => run_id = Some(decode_utf8_hex(value, key)?),
+                "binary_hex" => binary = Some(decode_path_hex(value, key)?),
+                "sandbox_base_hex" => sandbox_base = Some(decode_path_hex(value, key)?),
+                "evidence_out_hex" => evidence_out = Some(decode_path_hex(value, key)?),
+                "memory_max" => memory_max = Some(parse_number::<usize>(key, value)?),
+                "pids_max" => pids_max = Some(parse_number::<u32>(key, value)?),
+                "cpu_quota" => cpu_quota = Some(parse_number::<u32>(key, value)?),
+                "max_open_fds" => max_open_fds = Some(parse_number::<u64>(key, value)?),
+                "max_disk_bytes" => max_disk_bytes = Some(parse_number::<usize>(key, value)?),
+                "max_file_size" => max_file_size = Some(parse_number::<u64>(key, value)?),
+                "strict" => {
+                    strict = Some(match value {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err("Spec field 'strict' must be true or false".to_string()),
+                    });
+                }
+                "ro_lib_hex" => {
+                    if ro_libs.len() >= MAX_LIST_ITEMS {
+                        return Err(
+                            "Too many read-only library entries in supervisor spec".to_string()
+                        );
+                    }
+                    let path = decode_path_hex(value, key)?;
+                    if !unique_ro_libs.insert(path.clone()) {
+                        return Err(
+                            "Duplicate read-only library path in supervisor spec".to_string()
+                        );
+                    }
+                    ro_libs.push(path);
+                }
+                "env_hex" => {
+                    if envs.len() >= MAX_LIST_ITEMS {
+                        return Err("Too many environment entries in supervisor spec".to_string());
+                    }
+                    let (key_hex, value_hex) = value.split_once(':').ok_or_else(|| {
+                        "Malformed environment entry in supervisor spec".to_string()
+                    })?;
+                    let env_key = decode_utf8_hex(key_hex, "environment key")?;
+                    let env_value = decode_utf8_hex(value_hex, "environment value")?;
+                    if env_key.is_empty()
+                        || env_key.contains('=')
+                        || env_key.contains('\0')
+                        || env_value.contains('\0')
+                    {
+                        return Err("Invalid environment key/value in supervisor spec".to_string());
+                    }
+                    if !unique_env_keys.insert(env_key.clone()) {
+                        return Err(format!(
+                            "Duplicate environment key '{env_key}' in supervisor spec"
+                        ));
+                    }
+                    envs.push(format!("{env_key}={env_value}"));
+                }
+                "arg_hex" => {
+                    if args.len() >= MAX_LIST_ITEMS {
+                        return Err("Too many argument entries in supervisor spec".to_string());
+                    }
+                    let arg = decode_utf8_hex(value, key)?;
+                    if arg.contains('\0') {
+                        return Err("NUL byte in supervisor argument".to_string());
+                    }
+                    args.push(arg);
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        let protocol_version =
+            protocol_version.ok_or_else(|| "Missing protocol_version".to_string())?;
+        if protocol_version != 1 {
+            return Err(format!(
+                "Unsupported supervisor protocol version {protocol_version}"
+            ));
+        }
+        let run_id = run_id.ok_or_else(|| "Missing run_id_hex".to_string())?;
+        validate_sandbox_identifier(&run_id)?;
+        let binary = binary.ok_or_else(|| "Missing binary_hex".to_string())?;
+        let sandbox_base = sandbox_base.ok_or_else(|| "Missing sandbox_base_hex".to_string())?;
+        let evidence_out = evidence_out.ok_or_else(|| "Missing evidence_out_hex".to_string())?;
+        if !binary.is_absolute() || !sandbox_base.is_absolute() || !evidence_out.is_absolute() {
+            return Err("Supervisor spec paths must be absolute".to_string());
+        }
+        let expected_base = ensure_private_sandbox_dir(&run_id)?;
+        if sandbox_base != expected_base
+            || path != expected_base.join("tier1_spec.txt")
+            || evidence_out != expected_base.join("tier1_evidence.txt")
+        {
+            return Err(
+                "Supervisor spec paths do not match the validated run directory".to_string(),
+            );
+        }
+        let binary_meta = fs::symlink_metadata(&binary)
+            .map_err(|e| format!("Inspect candidate binary failed: {e}"))?;
+        if !binary_meta.file_type().is_file() {
+            return Err(
+                "Candidate binary must be a regular file, not a symlink or special file"
+                    .to_string(),
+            );
+        }
+        let canonical_base = fs::canonicalize(&sandbox_base)
+            .map_err(|e| format!("Resolve sandbox run directory failed: {e}"))?;
+        let canonical_binary = fs::canonicalize(&binary)
+            .map_err(|e| format!("Resolve candidate binary failed: {e}"))?;
+        if !canonical_binary.starts_with(&canonical_base) {
+            return Err(
+                "Candidate binary resolves outside the validated run directory".to_string(),
+            );
         }
         Ok(Spec {
             run_id,
             binary,
             sandbox_base,
             evidence_out,
-            memory_max,
-            pids_max,
-            cpu_quota,
-            max_open_fds,
-            max_disk_bytes,
-            max_file_size,
-            strict,
+            memory_max: memory_max.ok_or_else(|| "Missing memory_max".to_string())?,
+            pids_max: pids_max.ok_or_else(|| "Missing pids_max".to_string())?,
+            cpu_quota: cpu_quota.ok_or_else(|| "Missing cpu_quota".to_string())?,
+            max_open_fds: max_open_fds.ok_or_else(|| "Missing max_open_fds".to_string())?,
+            max_disk_bytes: max_disk_bytes.ok_or_else(|| "Missing max_disk_bytes".to_string())?,
+            max_file_size: max_file_size.ok_or_else(|| "Missing max_file_size".to_string())?,
+            strict: strict.ok_or_else(|| "Missing strict".to_string())?,
             ro_libs,
             envs,
             args,
@@ -674,9 +1238,53 @@ mod linux_supervisor {
     }
 
     fn kill_cgroup_tree(cgroup_dir: &Path) -> Result<(), String> {
+        if !cgroup_dir.exists() {
+            return Ok(());
+        }
         let kill_file = cgroup_dir.join("cgroup.kill");
         if kill_file.exists() {
-            let _ = fs::write(kill_file, "1");
+            fs::write(&kill_file, "1").map_err(|e| format!("Failed writing cgroup.kill: {e}"))?;
+            let procs_file = cgroup_dir.join("cgroup.procs");
+            for _ in 0..8 {
+                let procs = fs::read_to_string(&procs_file)
+                    .map_err(|e| format!("Failed verifying cgroup.procs after kill: {e}"))?;
+                if procs.lines().all(|line| line.trim().is_empty()) {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            return Err("cgroup still contains processes after cgroup.kill".to_string());
+        }
+
+        let procs_file = cgroup_dir.join("cgroup.procs");
+        for _ in 0..8 {
+            let procs = fs::read_to_string(&procs_file)
+                .map_err(|e| format!("Failed reading cgroup.procs during cleanup: {e}"))?;
+            let pids: Vec<libc::pid_t> = procs
+                .lines()
+                .map(|line| {
+                    line.trim()
+                        .parse::<libc::pid_t>()
+                        .map_err(|e| format!("Invalid PID in cgroup.procs during cleanup: {e}"))
+                })
+                .collect::<Result<_, _>>()?;
+            if pids.is_empty() {
+                return Ok(());
+            }
+            for pid in pids {
+                if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(format!("Failed to kill cgroup process {pid}: {error}"));
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let remaining = fs::read_to_string(procs_file)
+            .map_err(|e| format!("Failed verifying cgroup.procs after cleanup: {e}"))?;
+        if remaining.lines().any(|line| !line.trim().is_empty()) {
+            return Err("cgroup still contains processes after bounded cleanup".to_string());
         }
         Ok(())
     }

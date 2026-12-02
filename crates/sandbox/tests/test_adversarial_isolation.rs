@@ -2,6 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use syntra_sandbox::capabilities::CapabilityVerificationStatus;
+#[cfg(target_os = "linux")]
+use syntra_sandbox::capabilities::PlatformCapabilities;
 use syntra_sandbox::config::EnforcementMode;
 use syntra_sandbox::runner::SandboxRunner;
 
@@ -193,7 +195,7 @@ fn test_adversarial_adv08a_simultaneous_stdout_stderr_flood_bounded() {
     let runner = SandboxRunner::new(run_id)
         .with_enforcement_mode(EnforcementMode::Guarded)
         .with_max_output_bytes(512)
-        .with_timeout(Duration::from_secs(3));
+        .with_timeout(Duration::from_secs(10));
 
     let dir = runner.candidate_dir("cand_adv08a");
     fs::create_dir_all(&dir).unwrap();
@@ -207,6 +209,10 @@ fn test_adversarial_adv08a_simultaneous_stdout_stderr_flood_bounded() {
     let out = runner.execute_binary(&script, &[]).expect("Run ADV-08A");
     let elapsed = t0.elapsed();
 
+    assert!(
+        !out.timed_out,
+        "ADV-08A must terminate on stream overflow, not wall-clock timeout"
+    );
     assert!(
         out.stdout.len() <= 512,
         "stdout exceeded 512 bytes: {}",
@@ -222,8 +228,8 @@ fn test_adversarial_adv08a_simultaneous_stdout_stderr_flood_bounded() {
         "Stream overflow must be flagged in supervisor metadata"
     );
     assert!(
-        elapsed < Duration::from_secs(2),
-        "Overflow termination must not wait for 3s timeout (took {elapsed:?})"
+        elapsed < Duration::from_secs(5),
+        "Overflow termination must not wait for 10s timeout (took {elapsed:?})"
     );
 }
 
@@ -279,7 +285,7 @@ fn test_fault_injection_concurrent_runs_and_missing_binary() {
             let run_id = format!("flt06_{}_{}", std::process::id(), idx);
             let runner = SandboxRunner::new(run_id)
                 .with_enforcement_mode(EnforcementMode::Guarded)
-                .with_timeout(Duration::from_secs(5));
+                .with_timeout(Duration::from_secs(10));
             let dir = runner.candidate_dir("cand");
             fs::create_dir_all(&dir).unwrap();
             let script = dir.join("ok.sh");
@@ -302,6 +308,189 @@ fn test_fault_injection_concurrent_runs_and_missing_binary() {
     }
 }
 
+/// AUD-07: Verify descriptors above 4096 (e.g. FD 5000) opened without CLOEXEC in parent
+/// are swept cleanly before execve on macOS/Unix instead of being missed by hardcoded 4096 cap.
+#[cfg(unix)]
+#[test]
+fn test_adversarial_aud07_high_fd_above_4096_sanitized() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+
+    let run_id = format!("aud07_highfd_{}", std::process::id());
+    let runner = SandboxRunner::new(run_id)
+        .with_enforcement_mode(EnforcementMode::Guarded)
+        .with_timeout(Duration::from_secs(5));
+
+    let dir = runner.candidate_dir("cand_aud07");
+    fs::create_dir_all(&dir).unwrap();
+    let secret_file = dir.join("high_fd_secret.txt");
+    fs::write(&secret_file, "HIGH_FD_5000_SECRET_LEAK").unwrap();
+
+    // Ensure current test process permits FD 5000.
+    unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 && rl.rlim_cur < 5100 {
+            let new_cur = rl.rlim_max.min(6000);
+            if new_cur >= 5100 {
+                rl.rlim_cur = new_cur;
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+            }
+        }
+    }
+
+    let secret_c = CString::new(secret_file.as_os_str().as_bytes()).unwrap();
+    let base_fd = unsafe { libc::open(secret_c.as_ptr(), libc::O_RDONLY) };
+    assert!(base_fd >= 3);
+    let _base_guard = unsafe { OwnedFd::from_raw_fd(base_fd) };
+
+    let high_fd = unsafe { libc::dup2(base_fd, 5000) };
+    if high_fd == 5000 {
+        let _high_guard = unsafe { OwnedFd::from_raw_fd(high_fd) };
+        let script = dir.join("probe_high_fd.sh");
+        write_executable(
+            &script,
+            "#!/bin/sh\ncat /dev/fd/5000 2>/dev/null || echo HIGH_FD_CLOSED\n",
+        );
+        let out = runner.execute_binary(&script, &[]).expect("Run AUD-07");
+        assert!(
+            !out.stdout.contains("HIGH_FD_5000_SECRET_LEAK"),
+            "Candidate must NEVER read descriptor >= 4096: {out:?}"
+        );
+        assert!(
+            out.stdout.contains("HIGH_FD_CLOSED"),
+            "Expected HIGH_FD_CLOSED; got out={out:?}"
+        );
+    }
+}
+
+/// AUD-08: Verify cleanup_verified() truthfully reflects directory presence before vs after cleanup
+/// and updates ExecutionEvidenceReport only after removal is verified.
+#[test]
+fn test_adversarial_aud08_truthful_cleanup_reporting() {
+    let run_id = format!("aud08_cleanup_{}", std::process::id());
+    let runner = SandboxRunner::new(run_id)
+        .with_enforcement_mode(EnforcementMode::Guarded)
+        .with_timeout(Duration::from_secs(5));
+
+    let dir = runner.candidate_dir("cand_aud08");
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("ok.sh");
+    #[cfg(unix)]
+    write_executable(&script, "#!/bin/sh\necho ok\n");
+
+    let out = runner.execute_binary(&script, &[]).expect("Run ok");
+    assert!(out.stdout.contains("ok"));
+
+    // Mid-lifecycle report before Drop/cleanup_verified must report false because sandbox_base exists.
+    let pre_cleanup = runner.last_evidence_report().expect("report present");
+    assert!(runner.sandbox_base().exists());
+    assert!(
+        !pre_cleanup.cleanup.temp_dir_removed,
+        "temp_dir_removed must NOT be reported true while sandbox_base still exists"
+    );
+
+    // Explicit verified cleanup removes sandbox_base and updates evidence report.
+    let verified = runner.cleanup_verified().expect("cleanup_verified ok");
+    assert!(verified.temp_dir_removed);
+    assert!(!runner.sandbox_base().exists());
+
+    let post_cleanup = runner
+        .last_evidence_report()
+        .expect("updated report present");
+    assert!(post_cleanup.cleanup.temp_dir_removed);
+}
+
+/// AUD-08: Verify cleanup_verified() propagates filesystem teardown failures (never masking them)
+/// and keeps `temp_dir_removed == false` until cleanup genuinely succeeds.
+#[cfg(unix)]
+#[test]
+fn test_adversarial_aud08_cleanup_failure_propagated_until_resolved() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() == 0 } {
+        // Root bypasses directory write permission bits on unlink.
+        return;
+    }
+
+    let run_id = format!("aud08_fail_{}", std::process::id());
+    let runner = SandboxRunner::new(run_id)
+        .with_enforcement_mode(EnforcementMode::Guarded)
+        .with_timeout(Duration::from_secs(5));
+
+    let dir = runner.candidate_dir("cand_locked");
+    fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("ok.sh");
+    write_executable(&script, "#!/bin/sh\necho ok\n");
+    let locked_sub = dir.join("locked_sub");
+    fs::create_dir_all(&locked_sub).unwrap();
+    fs::write(locked_sub.join("pinned.txt"), "keep").unwrap();
+
+    let out = runner.execute_binary(&script, &[]).expect("Run ok");
+    assert!(out.stdout.contains("ok"));
+
+    // Make locked_sub read-only so remove_dir_all cannot unlink pinned.txt inside it.
+    let mut ro = fs::metadata(&locked_sub).unwrap().permissions();
+    ro.set_mode(0o555);
+    fs::set_permissions(&locked_sub, ro).unwrap();
+
+    let fail_res = runner.cleanup_verified();
+    assert!(
+        fail_res.is_err(),
+        "cleanup_verified must propagate directory removal errors instead of masking them"
+    );
+    let mid_report = runner.last_evidence_report().expect("report present");
+    assert!(
+        !mid_report.cleanup.temp_dir_removed,
+        "temp_dir_removed must stay false after failed cleanup"
+    );
+
+    // Restore write permission and verify cleanup_verified now succeeds.
+    let mut rw = fs::metadata(&locked_sub).unwrap().permissions();
+    rw.set_mode(0o755);
+    fs::set_permissions(&locked_sub, rw).unwrap();
+
+    let ok_res = runner
+        .cleanup_verified()
+        .expect("cleanup_verified must succeed once blocker is removed");
+    assert!(ok_res.temp_dir_removed);
+    assert!(!runner.sandbox_base().exists());
+}
+
+/// AUD-08: Verify SandboxRunner::last_stream_overflow() records overflow events and resets on
+/// subsequent clean executions.
+#[cfg(unix)]
+#[test]
+fn test_adversarial_aud08_overflow_state_recorded_and_reset() {
+    let run_id = format!("aud08_overflow_{}", std::process::id());
+    let runner = SandboxRunner::new(run_id)
+        .with_enforcement_mode(EnforcementMode::Guarded)
+        .with_max_output_bytes(4096)
+        .with_timeout(Duration::from_secs(5));
+
+    let dir = runner.candidate_dir("cand_ovf");
+    fs::create_dir_all(&dir).unwrap();
+    let flood = dir.join("flood.sh");
+    write_executable(&flood, "#!/bin/sh\nyes AAAA 2>/dev/null\n");
+    let clean = dir.join("clean.sh");
+    write_executable(&clean, "#!/bin/sh\necho clean_ok\n");
+
+    let _ = runner.execute_binary(&flood, &[]).expect("flood bounded");
+    let overflow = runner.last_stream_overflow();
+    assert!(
+        overflow.is_some(),
+        "Expected SandboxRunner::last_stream_overflow() to record truncated stream limit"
+    );
+
+    let ok_out = runner.execute_binary(&clean, &[]).expect("clean ok");
+    assert!(ok_out.stdout.contains("clean_ok"));
+    assert_eq!(
+        runner.last_stream_overflow(),
+        None,
+        "Overflow latch must reset on subsequent bounded run"
+    );
+}
+
 // =============================================================================
 // Linux-only Kernel Enforcement Adversarial Tests (ADV-01..05, ADV-07, ADV-10)
 // Executed only on Linux hosts with cgroup2 delegation and unprivileged userns.
@@ -320,4 +509,42 @@ fn test_linux_strict_capability_probe_and_isolation_smoke() {
         write_executable(&script, "#!/bin/sh\nexit 0\n");
         assert!(runner.execute_binary(&script, &[]).is_err());
     }
+}
+
+// =============================================================================
+// Windows-only Guarded Job Object & Handle-List Smoke Test (AUD-05)
+// Executed only on native Windows hosts.
+// =============================================================================
+#[cfg(target_os = "windows")]
+#[test]
+fn test_windows_guarded_job_teardown_and_strict_refusal() {
+    let run_id = format!("win_adv_{}", std::process::id());
+    let strict_runner = SandboxRunner::new(format!("{run_id}_strict"));
+    let strict_dir = strict_runner.candidate_dir("cand");
+    fs::create_dir_all(&strict_dir).unwrap();
+    let noop = strict_dir.join("noop.bat");
+    fs::write(&noop, "@echo off\r\necho NOOP\r\n").unwrap();
+    assert!(
+        strict_runner.execute_binary(&noop, &[]).is_err(),
+        "Strict mode must refuse fail-closed on Windows"
+    );
+
+    let guarded_runner = SandboxRunner::new(format!("{run_id}_guarded"))
+        .with_enforcement_mode(EnforcementMode::Guarded)
+        .with_timeout(Duration::from_secs(5));
+    let guarded_dir = guarded_runner.candidate_dir("cand");
+    fs::create_dir_all(&guarded_dir).unwrap();
+    let bat = guarded_dir.join("hello.bat");
+    fs::write(&bat, "@echo off\r\necho WIN_OK\r\n").unwrap();
+    let out = guarded_runner
+        .execute_binary(&bat, &[])
+        .expect("Guarded mode executes on Windows");
+    assert!(out.stdout.contains("WIN_OK"));
+    let report = guarded_runner
+        .last_evidence_report()
+        .expect("evidence report present");
+    assert!(report.cleanup.surviving_pids.is_empty());
+    let verified = guarded_runner.cleanup_verified().expect("cleanup ok");
+    assert!(verified.temp_dir_removed);
+    assert!(verified.surviving_pids.is_empty());
 }

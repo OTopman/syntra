@@ -1,17 +1,17 @@
-# 5. Aether Experimental Compilation Specification
+# 5. Syntra Experimental Compilation Specification
 ## Search, candidate evaluation and benchmarking
 
 **Status:** Normative candidate experimentation contract
 
 ## 1. Purpose
 
-The Aether Experimental Compilation Engine (ACE) creates isolated alternative compilation plans and evaluates them against a baseline. It is the evidence-producing mechanism for adaptive optimisation. It MUST NOT experiment directly on production state or silently replace production binaries.
+The Syntra Experimental Compilation Engine (ACE) creates isolated alternative compilation plans and evaluates them against a baseline. It is the evidence-producing mechanism for adaptive optimisation. It MUST NOT experiment directly on production state or silently replace production binaries.
 
 ## 2. Candidate model
 
 A Candidate MUST identify:
 - ProgrammeIdentity and source/dependency digests.
-- AIR schema and digest.
+- SIR schema and digest.
 - Compiler/backend versions.
 - Target architecture and enabled features.
 - Strategy IDs and versions.
@@ -41,7 +41,7 @@ Search SHOULD combine deterministic pruning, analytical cost models, profile-gui
 1. Opportunity identification.
 2. Strategy composition.
 3. Preconditions and compatibility validation.
-4. AIR transformation and verification.
+4. SIR transformation and verification.
 5. Isolated native compilation.
 6. Correctness tests and workload validation.
 7. Benchmark execution.

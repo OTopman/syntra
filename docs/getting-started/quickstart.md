@@ -22,7 +22,7 @@ my_first_app/
     └── main.syn     # Application entrypoint
 ```
 
-Let's examine [`Package.syn`](file:///Users/Topman/Documents/Projects/aether/Package.syn):
+Let's examine the generated `Package.syn` manifest:
 
 ```syntra
 // Package.syn - Syntra Package Manifest
@@ -38,11 +38,6 @@ package Config {
 
     build {
         mode = "native"
-        memory_domains = "strict"
-    }
-
-    network {
-        tls_provider = "pure"
     }
 
     dependencies = [
@@ -97,7 +92,7 @@ Fibonacci(10) = 55
 To enable the dynamic machine learning governor, dynamic guard tracking, and worker thread pool scaling, pass the `--sar` flag:
 
 ```bash
-syn run src/main.syn --sar
+syn run --sar src/main.syn
 ```
 
 The runtime will monitor memory pressure, dynamically deoptimize guarded speculative code paths if invariants are violated, and scale workers automatically.
@@ -106,7 +101,7 @@ The runtime will monitor memory pressure, dynamically deoptimize guarded specula
 
 ## 5. Type-Checking & Verification
 
-To verify that your code adheres to all static type rules and ownership constraints without executing it:
+To check static types without executing the program:
 
 ```bash
 syn check src/main.syn

@@ -1,48 +1,20 @@
 # Memory Domains & Safety
 
-Syntra guarantees memory safety through explicit memory domains and linear ownership semantics enforced at compile time via the Intermediate Representation verifier (`syntra_air`).
+Syntra supports optional compile-time memory-domain and ownership verification controlled by `build.memory_domains` in `Package.syn` or `syntra.toml`:
 
----
+- `"strict"`: Enforces compile-time checks across `syn check`, `syn run`, `syn build`, `syn sir`, and `syn opt`:
+  - **`MEM-014` (Lifetime / Use-After-Release):** Rejects use of values allocated from an `Arena` after `.reset()` or `.destroy()`, use of closed `Channel`/`TcpStream` handles, and double-`destroy()` / double-`close()`.
+  - **`MEM-023` (Arena Escape):** Rejects escaping arena-allocated or `Arena.scoped(...)` references via `return`, outer variable/field assignments, arrays, or container inserts.
+  - **`MEM-002` (Cross-Thread Isolation):** Rejects capturing arena handles or arena-allocated references inside `Task.spawn(...)` or `ThreadPool.submit(...)` lambdas.
+- `"off"` (or omitted): Disables strict compile-time domain checks (runtime arena/channel bounds and handle checks still apply).
 
-## 🛡️ Invariant Specifications (MEM-001..004)
+Unknown `build.memory_domains` values fail closed at manifest load time. Both AST dataflow verification (`syntra_frontend::verify_strict_memory_domains`) and SIR allocation/escape verification (`syntra_analysis::EscapeAnalyzer::verify_strict_domains`) must pass cleanly when `"strict"` is active.
 
-Syntra eliminates entire categories of systems vulnerabilities without garbage collection pauses:
+The `MEM-001..004` properties below are design goals, not implemented language modes or guarantees:
 
-* **MEM-001 (Zero-Leak Ownership):** Every allocated resource has a single unique owner. When the owner scope exits, resources are deallocated immediately and deterministically.
-* **MEM-002 (Domain Isolation):** Pointers allocated in one memory domain cannot cross boundaries into another domain without explicit transfer or cloning.
-* **MEM-003 (No Use-After-Free):** The compiler tracks the lifetime of borrowed references. Borrowed references cannot outlive their parent allocation.
-* **MEM-004 (Linear Exclusive Mutation):** A variable may have either multiple immutable borrows or exactly one mutable borrow at any given time.
+- **MEM-001 — Ownership:** resource ownership and deterministic cleanup need conformance evidence.
+- **MEM-002 — Domain isolation:** cross-domain access restrictions need implementation and negative-test evidence.
+- **MEM-003 — Borrow lifetimes:** use-after-free prevention needs compiler and runtime coverage.
+- **MEM-004 — Exclusive mutation:** borrow and mutation rules need language conformance coverage.
 
----
-
-## 🏛️ Memory Domain Types
-
-Configured in [`Package.syn`](file:///Users/Topman/Documents/Projects/aether/Package.syn) under `build { memory_domains = "..." }`:
-
-### 1. Strict Domains (`memory_domains = "strict"`)
-Default mode for high-security, mission-critical systems:
-* Every memory allocation, move, and borrow is verified by the AIR invariant checker at compile time.
-* Prohibits cyclic references unless wrapped in explicit weak handles.
-* Zero runtime garbage collection overhead.
-
-### 2. Permissive Domains (`memory_domains = "permissive"`)
-Designed for rapid prototyping and legacy script migration:
-* Allows dynamic reference graphs.
-* Cross-domain boundary safety is enforced with lightweight runtime guard assertions.
-
-### 3. Arena Domains (`memory_domains = "arena"`)
-Optimized for high-throughput batch compilers and game loops:
-* Objects are allocated into high-speed bump-allocated memory arenas.
-* Individual objects do not incur deallocation overhead; the entire arena is reclaimed in a single operation upon loop or frame completion.
-
-```syntra
-// High-throughput arena allocation example
-func process_batch(int count): void {
-    let arena = new ArenaDomain();
-    for i in 0..count {
-        let node = arena.allocate(new Node(i));
-        node.compute();
-    }
-    // Entire arena memory reclaimed instantly here
-}
-```
+See the [package manifest reference](../tools/package-manifest.md) for supported build settings. Do not rely on runtime arena allocation for ownership or isolation. Use the separate OS sandbox only for untrusted workloads; its cross-platform acceptance remains open.

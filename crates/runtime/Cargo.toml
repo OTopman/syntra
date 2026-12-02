@@ -8,3 +8,7 @@ license.workspace = true
 syntra_diagnostics.workspace = true
 syntra_syntax.workspace = true
 thiserror.workspace = true
+sha2 = "0.11.1"
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-native.workspace = true

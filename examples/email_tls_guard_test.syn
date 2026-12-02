@@ -1,0 +1,55 @@
+// Verify offline fail-closed guards for HTTPS CRLF injection, empty cloud email keys, and unverified TLS.
+import "http";
+import "email";
+
+func main(): int {
+    int caught = 0;
+
+    // 1. CRLF header injection must fail closed before network transmission
+    try {
+        Map<string, string> badHeaders = new Map<string, string>();
+        badHeaders.set("X-Test", "value\r\nAuthorization: leaked");
+        HttpClient.requestTlsWithHeaders("GET", "localhost", 443, "/health", "", "", badHeaders);
+    } catch (e) {
+        caught = caught + 1;
+    }
+
+    // 2. Port 443 with no listener / untrusted cert must fail closed cleanly (catchable)
+    try {
+        HttpClient.get("localhost", 443, "/health");
+    } catch (e) {
+        caught = caught + 1;
+    }
+
+    if (caught != 2) {
+        println("FAILED: TLS/CRLF fail-closed guard missed failure case");
+        return 1;
+    }
+
+    // 3. Empty cloud provider keys fail closed with 401 before touching network
+    EmailMessage msg = EmailMessage.create()
+        .from("sender@syntra.dev", "Syntra")
+        .to("user@syntra.dev", "User")
+        .subject("Guard check")
+        .text("Hello");
+
+    ResendTransport r = ResendTransport.of("");
+    if (r.send(msg).statusCode != 401) {
+        return 2;
+    }
+    SendGridTransport sg = SendGridTransport.of("");
+    if (sg.send(msg).statusCode != 401) {
+        return 3;
+    }
+    PostmarkTransport pm = PostmarkTransport.of("");
+    if (pm.send(msg).statusCode != 401) {
+        return 4;
+    }
+    MailgunTransport mg = MailgunTransport.of("mg.syntra.dev", "");
+    if (mg.send(msg).statusCode != 401) {
+        return 5;
+    }
+
+    println("HTTPS_EMAIL_TLS_GUARD_PASSED");
+    return 42;
+}

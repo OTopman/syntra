@@ -46,6 +46,10 @@ func main(): int {
     // Escaping allocation test
     Node root = create_persistent_node(42, 999);
     println("Root Node ID: " + root.id + ", Value: " + root.value);
-    println("--- Test Completed Deterministically ---");
+    if (total_dist != 57000 || root.id != 42 || root.value != 999) {
+        println("FAILED: Unexpected arithmetic/object result");
+        return 1;
+    }
+    println("--- Workload Completed Deterministically (static escape/SECE runs in optimizer/CLI) ---");
     return 0;
 }

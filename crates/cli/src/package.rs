@@ -389,7 +389,10 @@ pub fn protect_package_store_readonly(dir: &Path) -> Result<(), String> {
 /// Flushes and syncs file contents to disk before atomic replacement, preventing partial
 /// writes or corruption during process termination or concurrent inspection.
 pub fn atomic_write_file(target_path: &Path, content: &str) -> Result<(), io::Error> {
-    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = target_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
     let file_name = target_path
@@ -407,13 +410,18 @@ pub fn atomic_write_file(target_path: &Path, content: &str) -> Result<(), io::Er
     );
     let tmp_path = parent.join(tmp_name);
 
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    let write_result = (|| {
         file.write_all(content.as_bytes())?;
-        file.sync_all()?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
     }
 
     if let Err(e) = fs::rename(&tmp_path, target_path) {
@@ -943,38 +951,50 @@ pub fn find_lockfile(manifest_dir: &Path) -> Option<PathBuf> {
 /// Ensures that if a package manifest declares dependencies, a valid lockfile exists
 /// and every dependency on disk matches its recorded content hash and identity.
 pub fn verify_package_consumption(file: &Path) -> Result<(), Vec<String>> {
-    if let Some(manifest_path) = syntra_frontend::find_package_manifest(file) {
-        let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-        if let Ok(manifest_content) = fs::read_to_string(&manifest_path) {
-            let manifest = syntra_frontend::PackageManifest::parse(&manifest_content);
-            if !manifest.dependencies.is_empty() {
-                let lock_opt = find_lockfile(manifest_dir);
-                match lock_opt {
-                    Some(lock_path) => {
-                        let lock_content = fs::read_to_string(&lock_path).map_err(|e| {
-                            vec![format!(
-                                "Failed to read lockfile '{}': {e}",
-                                lock_path.display()
-                            )]
-                        })?;
-                        verify_locked_dependencies(manifest_dir, &manifest, &lock_content)?;
-                    }
-                    None => {
-                        return Err(vec![format!(
-                            "Package manifest declares {} dependenc{} but no lockfile ('Package.lock' or 'syntra.lock') was found. Run 'syn install' or 'syn lock' first.",
-                            manifest.dependencies.len(),
-                            if manifest.dependencies.len() == 1 {
-                                "y"
-                            } else {
-                                "ies"
-                            }
-                        )]);
-                    }
-                }
+    load_verified_package_manifest(file).map(|_| ())
+}
+
+fn parse_manifest_or_exit(content: &str, manifest_path: &Path) -> syntra_frontend::PackageManifest {
+    match syntra_frontend::PackageManifest::parse_checked(content) {
+        Ok(manifest) => manifest,
+        Err(errors) => {
+            for error in errors {
+                eprintln!(
+                    "❌ Invalid package manifest '{}': {error}",
+                    manifest_path.display()
+                );
             }
+            exit(1);
         }
     }
-    Ok(())
+}
+
+/// Loads the same strictly parsed manifest used by module resolution and
+/// verifies its lock before returning that representation to the caller.
+pub fn load_verified_package_manifest(
+    file: &Path,
+) -> Result<Option<(PathBuf, syntra_frontend::PackageManifest)>, Vec<String>> {
+    let Some((manifest_path, manifest)) = syntra_frontend::read_package_manifest(file)? else {
+        return Ok(None);
+    };
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    if !manifest.dependencies.is_empty() {
+        let lock_path = find_lockfile(manifest_dir).ok_or_else(|| {
+            vec![format!(
+                "Package manifest declares {} dependenc{} but no lockfile ('Package.lock' or 'syntra.lock') was found. Run 'syn install' or 'syn lock' first.",
+                manifest.dependencies.len(),
+                if manifest.dependencies.len() == 1 { "y" } else { "ies" }
+            )]
+        })?;
+        let lock_content = fs::read_to_string(&lock_path).map_err(|error| {
+            vec![format!(
+                "Failed to read lockfile '{}': {error}",
+                lock_path.display()
+            )]
+        })?;
+        verify_locked_dependencies(manifest_dir, &manifest, &lock_content)?;
+    }
+    Ok(Some((manifest_path, manifest)))
 }
 
 /// Freeze and verify dependencies (syn lock [--check])
@@ -998,7 +1018,7 @@ pub fn lock_dependencies(check: bool) {
         }
     };
 
-    let manifest = syntra_frontend::PackageManifest::parse(&content);
+    let manifest = parse_manifest_or_exit(&content, &manifest_path);
     let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
 
     let is_syn = manifest_path
@@ -1099,7 +1119,7 @@ pub fn pack_project(out: Option<PathBuf>, vendor: bool) {
         }
     };
 
-    let manifest = syntra_frontend::PackageManifest::parse(&content);
+    let manifest = parse_manifest_or_exit(&content, &manifest_path);
     let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
 
     let is_syn = manifest_path

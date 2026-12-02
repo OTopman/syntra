@@ -33,11 +33,14 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         token: vscode.CancellationToken,
         context: vscode.CompletionContext
     ): Promise<vscode.CompletionItem[] | vscode.CompletionList> {
+        const clientCompletionsEnabled = vscode.workspace
+            .getConfiguration('syntra')
+            .get<boolean>('intellisense.clientSideCompletions', true);
         const linePrefix = document.lineAt(position).text.substring(0, position.character);
         const trimmed = linePrefix.trim();
 
         // 1. Manifest Document IntelliSense (Package.syn / syntra.toml)
-        if (isManifestDocument(document)) {
+        if (clientCompletionsEnabled && isManifestDocument(document)) {
             const manifestCompletions = getManifestCompletions(document, position, linePrefix);
             if (manifestCompletions.length > 0) {
                 return manifestCompletions;
@@ -45,7 +48,7 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         }
 
         // 2. Member Access completions triggered by '.'
-        if (linePrefix.endsWith('.')) {
+        if (clientCompletionsEnabled && linePrefix.endsWith('.')) {
             const memberItems = this.getMemberAccessCompletions(linePrefix);
             if (memberItems.length > 0) {
                 return memberItems;
@@ -53,7 +56,8 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         }
 
         // 3. Type annotation completions triggered by ':'
-        if (linePrefix.endsWith(':') || trimmed.endsWith(':') || /:\s*$/.test(linePrefix)) {
+        if (clientCompletionsEnabled &&
+            (linePrefix.endsWith(':') || trimmed.endsWith(':') || /:\s*$/.test(linePrefix))) {
             return this.getTypeCompletions();
         }
 
@@ -96,7 +100,7 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         }
 
         // 4. Merge LSP items with full client-side standard library & syntax knowledge base
-        const localItems = this.getAllLanguageCompletions();
+        const localItems = clientCompletionsEnabled ? this.getAllLanguageCompletions() : [];
         const existingLabels = new Set(lspItems.map((i) => (typeof i.label === 'string' ? i.label : i.label.label)));
 
         const merged: vscode.CompletionItem[] = [...lspItems];
@@ -152,8 +156,7 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             this.createMethod('send(msg)', 'void', 'Sends message through channel.', 'send(${1:msg})'),
             this.createMethod('recv()', 'msg', 'Receives message from channel (blocking/async).', 'recv()'),
             this.createMethod('join()', 'result', 'Awaits task completion and returns result.', 'join()'),
-            this.createMethod('is_done()', 'bool', 'Returns true if task execution has finished.', 'is_done()'),
-            this.createMethod('cancel()', 'void', 'Signals task cancellation.', 'cancel()'),
+            this.createMethod('isDone()', 'bool', 'Returns true if task execution has finished.', 'isDone()'),
         ];
     }
 
@@ -163,8 +166,9 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             this.createMethod('print(msg)', 'void', 'Prints message to standard output without newline.', 'print(${1:\"message\"});'),
             this.createMethod('args()', 'Array<string>', 'Returns CLI command-line arguments.', 'args()'),
             this.createMethod('exit(code)', 'void', 'Terminates the process with exit code.', 'exit(${1:0});'),
-            this.createMethod('time_now_ms()', 'int', 'Returns current Unix epoch time in milliseconds.', 'time_now_ms()'),
-            this.createMethod('env(key)', 'string', 'Reads environment variable value.', 'env(${1:\"VAR_NAME\"})'),
+            this.createMethod('timeMs()', 'int', 'Returns current Unix epoch time in milliseconds.', 'timeMs()'),
+            this.createMethod('monotonicMs()', 'int', 'Returns milliseconds from a monotonic clock origin.', 'monotonicMs()'),
+            this.createMethod('getEnv(key)', 'string', 'Reads an environment variable value.', 'getEnv(${1:\"VAR_NAME\"})'),
         ];
     }
 
@@ -187,8 +191,8 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
 
     private getFileMembers(): vscode.CompletionItem[] {
         return [
-            this.createMethod('read_to_string(path)', 'string', 'Reads entire file into a UTF-8 string.', 'read_to_string(${1:\"path/to/file\"})'),
-            this.createMethod('write_string(path, content)', 'void', 'Writes string content to target file path.', 'write_string(${1:\"path/to/file\"}, ${2:content})'),
+            this.createMethod('readText(path)', 'string', 'Reads entire file into a UTF-8 string; runtime errors are catchable.', 'readText(${1:\"path/to/file\"})'),
+            this.createMethod('writeText(path, content)', 'bool', 'Writes string content to target file path.', 'writeText(${1:\"path/to/file\"}, ${2:content})'),
             this.createMethod('exists(path)', 'bool', 'Checks if target file exists.', 'exists(${1:\"path/to/file\"})'),
             this.createMethod('delete(path)', 'void', 'Deletes file at path.', 'delete(${1:\"path/to/file\"})'),
         ];
@@ -203,8 +207,8 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
 
     private getTaskMembers(): vscode.CompletionItem[] {
         return [
-            this.createMethod('spawn(func)', 'Task<T>', 'Spawns an asynchronous concurrent worker task.', 'spawn(fn() {\n\t$0\n})'),
-            this.createMethod('sleep_ms(ms)', 'void', 'Suspends execution for specified milliseconds.', 'sleep_ms(${1:100})'),
+            this.createMethod('spawn(func)', 'Task', 'Starts a task on a separate OS thread; each task creates a thread.', 'spawn(() => {\n\t$0\n})'),
+            this.createMethod('sleep(ms)', 'void', 'Blocks the current thread for the specified milliseconds.', 'sleep(${1:100})'),
         ];
     }
 
@@ -215,9 +219,7 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
     }
 
     private getThreadPoolMembers(): vscode.CompletionItem[] {
-        return [
-            this.createMethod('new(workers)', 'ThreadPool', 'Creates a bounded worker thread pool.', 'new(${1:4})'),
-        ];
+        return [];
     }
 
     private getTypeCompletions(): vscode.CompletionItem[] {

@@ -103,7 +103,7 @@ export function getManifestCompletions(
         return getDependencyStaticMethods();
     }
 
-    // 2. Value completions after '=' (e.g. pgo = "|", mode = "|", memory_domains = "|")
+    // 2. Value completions after '=' (e.g. pgo = "|", mode = "|")
     if (ctx.currentKey) {
         const valueItems = getValueCompletions(ctx.currentKey, ctx.inQuotes);
         if (valueItems.length > 0) {
@@ -174,8 +174,8 @@ function getPackageSectionCompletions(): vscode.CompletionItem[] {
 
     items.push(createBlockSnippet(
         'build',
-        'Compilation & Native Target Configuration block',
-        'build {\n\tmode = "${1|native,interpreter,jit|}";\n\tmemory_domains = "${2|strict,permissive,arena|}";\n}'
+        'Compilation target configuration block',
+        'build {\n\tmode = "${1|native,interpreter,jit|}";\n}'
     ));
 
     items.push(createBlockSnippet(
@@ -194,7 +194,7 @@ function getPackageSectionCompletions(): vscode.CompletionItem[] {
     items.push(createBlockSnippet(
         'package Config',
         'Complete Syntra Package Manifest Boilerplate',
-        'package Config {\n\tname = "${1:my_package}"\n\tversion = "${2:0.1.0}"\n\tedition = "2026"\n\n\toptimization {\n\t\tpgo = "locked"\n\t\ttelemetry_mode = "sampling"\n\t}\n\n\tbuild {\n\t\tmode = "native"\n\t\tmemory_domains = "strict"\n\t}\n\n\tnetwork {\n\t\ttls_provider = "pure"\n\t}\n\n\tdependencies = [\n\t\t$0\n\t]\n}'
+        'package Config {\n\tname = "${1:my_package}"\n\tversion = "${2:0.1.0}"\n\tedition = "2026"\n\n\toptimization {\n\t\tpgo = "locked"\n\t\ttelemetry_mode = "sampling"\n\t}\n\n\tbuild {\n\t\tmode = "native"\n\t}\n\n\tnetwork {\n\t\ttls_provider = "pure"\n\t}\n\n\tdependencies = [\n\t\t$0\n\t]\n}'
     ));
 
     return items;
@@ -227,9 +227,9 @@ function getBuildSectionCompletions(): vscode.CompletionItem[] {
         ),
         createFieldSnippet(
             'memory_domains',
-            '"strict" | "permissive" | "arena"',
-            'Memory domain isolation and ownership safety level. "strict" enforces zero-leak linear ownership semantics (MEM-001..004).',
-            'memory_domains = "${1|strict,permissive,arena|}"'
+            '"strict" | "off"',
+            'Compile-time memory-domain verification mode ("strict" enforces MEM-014/MEM-023/MEM-002; "off" disables strict domain checks).',
+            'memory_domains = "${1|strict,off|}"'
         ),
     ];
 }
@@ -372,9 +372,8 @@ function getValueCompletions(key: string, inQuotes: boolean): vscode.CompletionI
             ];
         case 'memory_domains':
             return [
-                createValueItem('strict', wrap('strict'), 'Strict zero-leak linear ownership and memory domain boundary verification (MEM-001..004).'),
-                createValueItem('permissive', wrap('permissive'), 'Permissive domain boundary checks with runtime fallback assertions.'),
-                createValueItem('arena', wrap('arena'), 'Fast arena-allocated memory domain with bulk region deallocation.'),
+                createValueItem('strict', wrap('strict'), 'Enforce compile-time memory-domain lifetime and ownership checks across check, run, and build.'),
+                createValueItem('off', wrap('off'), 'Disable strict compile-time memory-domain verification (runtime checks still apply).'),
             ];
         case 'tls_provider':
             return [
@@ -385,7 +384,7 @@ function getValueCompletions(key: string, inQuotes: boolean): vscode.CompletionI
             ];
         case 'edition':
             return [
-                createValueItem('2026', wrap('2026'), 'Syntra 2026 Edition: AIR invariants, SAR adaptive runtime, strict memory domains.'),
+                createValueItem('2026', wrap('2026'), 'Syntra 2026 Edition. Supports strict compile-time memory-domain checks via build.memory_domains = "strict".'),
                 createValueItem('2025', wrap('2025'), 'Syntra 2025 Edition: Baseline language specification.'),
             ];
         default:
@@ -415,13 +414,13 @@ const MANIFEST_HOVER_DICTIONARY: Record<string, string> = {
     'Config': 'Root configuration container block for `Package.syn`.',
     'name': '```syntra\nname = "package_name"\n```\nUnique identifier for this package. Used for imports, binary artifact naming, and package registry publication.',
     'version': '```syntra\nversion = "x.y.z"\n```\nSemantic versioning string (SemVer 2.0.0) describing the package release state.',
-    'edition': '```syntra\nedition = "2026"\n```\nSpecifies the Syntra compiler edition. `"2026"` enables strict ownership domains, AIR invariant enforcement, and the Self-Adapting Runtime (SAR).',
+    'edition': '```syntra\nedition = "2026"\n```\nSpecifies the Syntra compiler edition.',
     'optimization': '```syntra\noptimization {\n    pgo = "locked"\n    telemetry_mode = "sampling"\n}\n```\nControls Profile-Guided Optimization (PGO) and runtime telemetry sampling policies.',
     'pgo': '```syntra\npgo = "locked" | "profile" | "adaptive" | "off"\n```\nProfile-Guided Optimization state.\n* `"locked"`: Re-uses frozen `profile.synlock` profiles for deterministic optimization.\n* `"profile"`: Collects and records branch/call execution counts to update profiles.\n* `"adaptive"`: Real-time dynamic tiering with SAR.\n* `"off"`: Standard baseline compilation without PGO.',
     'telemetry_mode': '```syntra\ntelemetry_mode = "sampling" | "continuous" | "off"\n```\nConfigures execution profiling sampling frequency for learning and optimization pipelines.',
-    'build': '```syntra\nbuild {\n    mode = "native"\n    memory_domains = "strict"\n}\n```\nConfigures compilation backend targets and memory ownership checking rules.',
+    'build': '```syntra\nbuild {\n    mode = "native"\n    memory_domains = "strict"\n}\n```\nSelects the compilation target mode and strict memory-domain verification policy.',
     'mode': '```syntra\nmode = "native" | "interpreter" | "jit"\n```\nCompilation target format.\n* `"native"`: Generates fast standalone machine binaries via Cranelift.\n* `"interpreter"`: High-speed AST bytecode execution.\n* `"jit"`: Just-In-Time machine compilation.',
-    'memory_domains': '```syntra\nmemory_domains = "strict" | "permissive" | "arena"\n```\nEnforces memory ownership verification (MEM-001..004).\n* `"strict"`: Verifies compile-time exclusive borrow and domain isolation.\n* `"permissive"`: Allows dynamic domain crossing with assertions.\n* `"arena"`: Region-based allocation and reclamation.',
+    'memory_domains': '```syntra\nmemory_domains = "strict" | "off"\n```\nControls compile-time memory-domain and ownership verification (`MEM-014` use-after-reset/destroy/close, `MEM-023` arena escape, `MEM-002` cross-thread arena capture).',
     'network': '```syntra\nnetwork {\n    tls_provider = "pure"\n}\n```\nNetwork protocol and cryptography subsystem configuration.',
     'tls_provider': '```syntra\ntls_provider = "pure" | "native" | "rustls" | "openssl"\n```\nTLS 1.3 encryption provider used for HTTPS, WSS, and secure socket connections.',
     'dependencies': '```syntra\ndependencies = [\n    Dependency.version("math", "1.0.0"),\n    Dependency.path("utils", "./libs/utils"),\n    Dependency.git("net", "https://github.com/syntra-lang/net")\n]\n```\nList of external package dependencies resolved and locked in `Package.lock`.',

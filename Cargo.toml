@@ -3,7 +3,7 @@ members = [
     "crates/diagnostics",
     "crates/syntax",
     "crates/frontend",
-    "crates/air",
+    "crates/sir",
     "crates/opt",
     "crates/backend_cranelift",
     "crates/runtime",
@@ -39,7 +39,7 @@ target-lexicon = "0.13"
 syntra_diagnostics = { path = "crates/diagnostics" }
 syntra_syntax = { path = "crates/syntax" }
 syntra_frontend = { path = "crates/frontend" }
-syntra_air = { path = "crates/air" }
+syntra_sir = { path = "crates/sir" }
 syntra_opt = { path = "crates/opt" }
 syntra_backend_cranelift = { path = "crates/backend_cranelift" }
 syntra_runtime = { path = "crates/runtime" }

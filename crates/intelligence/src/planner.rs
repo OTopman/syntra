@@ -1,4 +1,4 @@
-use crate::strategy::{StrategyContract, StrategyStatus};
+use crate::strategy::{PreconditionResult, StrategyContract, StrategyStatus};
 use std::collections::HashSet;
 
 /// A composite, compatible plan combining multiple strategies (Specification 04)
@@ -32,8 +32,16 @@ impl StrategyPlanner {
 
     /// Compose candidate plans, prune conflicts, and rank by Pareto optimality
     pub fn plan(&self, mut candidates: Vec<StrategyContract>) -> Vec<CompositePlan> {
-        // 1. Filter candidates whose preconditions cannot be satisfied
-        candidates.retain(|c| c.status != StrategyStatus::Revoked);
+        // Keep unknown candidates visible for review, but discard revoked
+        // strategies and any strategy with a known-false precondition. Policy
+        // authorization separately rejects unresolved conditions.
+        candidates.retain(|c| {
+            c.status() != StrategyStatus::Revoked
+                && !c
+                    .preconditions
+                    .iter()
+                    .any(|p| p.result == PreconditionResult::Unsatisfied)
+        });
 
         // Sort candidates by speedup descending
         candidates.sort_by(|a, b| {
@@ -62,23 +70,44 @@ impl StrategyPlanner {
             }
         }
 
-        // 3. Assemble composite plans (Baseline, Recommended, Aggressive)
+        // 3. Assemble composite plans (Verified first when present, then Recommended Advisory, Conservative, MemoryOptimized)
         let mut plans = Vec::new();
+        let mut next_rank = 1;
 
-        // Plan 1: All compatible strategies (Full Recommended Plan)
-        if !compatible.is_empty() {
+        let verified_only: Vec<_> = compatible
+            .iter()
+            .filter(|c| c.status() == StrategyStatus::Verified && c.preconditions_satisfied())
+            .cloned()
+            .collect();
+
+        if !verified_only.is_empty() {
+            let speedup = Self::calculate_composite_speedup(&verified_only);
+            plans.push(CompositePlan {
+                plan_id: "Plan-Verified".to_string(),
+                strategies: verified_only.clone(),
+                composite_speedup_pct: speedup,
+                compile_cost_rating: "Moderate",
+                memory_impact_rating: "Verified against SIR invariants",
+                pareto_rank: next_rank,
+            });
+            next_rank += 1;
+        }
+
+        // Full Recommended Advisory Plan (includes verified strategies plus any unverified ML priors)
+        if !compatible.is_empty() && verified_only.len() != compatible.len() {
             let speedup = Self::calculate_composite_speedup(&compatible);
             plans.push(CompositePlan {
                 plan_id: "Plan-Recommended".to_string(),
                 strategies: compatible.clone(),
                 composite_speedup_pct: speedup,
                 compile_cost_rating: "Moderate",
-                memory_impact_rating: "Net Positive (Stack & Arena Optimized)",
-                pareto_rank: 1,
+                memory_impact_rating: "Candidate estimate; not measured",
+                pareto_rank: next_rank,
             });
+            next_rank += 1;
         }
 
-        // Plan 2: Conservative Safe Core (DCE + Constant Folding + ISA)
+        // Conservative Safe Core (DCE + Constant Folding + ISA)
         let conservative: Vec<_> = compatible
             .iter()
             .filter(|c| c.id.contains("PROG") || c.id.contains("HW"))
@@ -93,11 +122,12 @@ impl StrategyPlanner {
                 composite_speedup_pct: speedup,
                 compile_cost_rating: "Low",
                 memory_impact_rating: "Neutral",
-                pareto_rank: 2,
+                pareto_rank: next_rank,
             });
+            next_rank += 1;
         }
 
-        // Plan 3: Memory Optimized Only (Stack Promotion + Arena Recycle)
+        // Memory-related candidate strategies
         let memory_focused: Vec<_> = compatible
             .iter()
             .filter(|c| c.id.contains("MEM"))
@@ -111,8 +141,8 @@ impl StrategyPlanner {
                 strategies: memory_focused,
                 composite_speedup_pct: speedup,
                 compile_cost_rating: "Low",
-                memory_impact_rating: "Highest Efficiency (-80% Heap Allocations)",
-                pareto_rank: 3,
+                memory_impact_rating: "Candidate estimate; not measured",
+                pareto_rank: next_rank,
             });
         }
 

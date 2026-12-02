@@ -1,9 +1,12 @@
 use crate::code_cache::{CodeCache, CodeCacheEntry, SpecialisationIdentity};
 use crate::deopt::{ContinuationFrame, DeoptManager, DeoptReason};
-use crate::guards::{DynamicGuard, GuardEvaluationResult, GuardManager};
+use crate::guards::{DynamicGuard, GuardEvaluationResult, GuardManager, TypeTag};
+use crate::jit::CompiledJitFunction;
 use crate::value::Value;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use syntra_syntax::ast::FunctionDecl;
 
 /// Actions taken by the Self-Adapting Runtime (SAR) Engine
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,9 +24,14 @@ pub enum AdaptationAction {
         delay_micros: u64,
         reason: String,
     },
-    ActivateSpecialisation {
+    SpecialisationActivated {
         function: String,
-        strategy: String,
+        strategy_id: String,
+        code_bytes: usize,
+    },
+    SpecialisationUnavailable {
+        function: String,
+        reason: String,
     },
     Deoptimise {
         function: String,
@@ -64,7 +72,7 @@ impl Default for SarTelemetry {
 pub struct SpecialisationRequest {
     pub function_name: String,
     pub strategy_id: String,
-    pub air_digest: String,
+    pub sir_digest: String,
     pub estimated_speedup_pct: f64,
     pub guards: Vec<DynamicGuard>,
 }
@@ -75,14 +83,32 @@ pub struct SarEngine {
     pub enabled: bool,
     pub telemetry: SarTelemetry,
     pub code_cache: CodeCache,
-    pub guard_manager: GuardManager,
+    specialisation_guards: HashMap<SpecialisationIdentity, GuardManager>,
+    compiled_jits: HashMap<SpecialisationIdentity, CompiledJitFunction>,
+    jit_by_function: HashMap<String, SpecialisationIdentity>,
+    hot_call_counts: HashMap<String, u64>,
+    failed_jit_functions: HashSet<String>,
     pub deopt_manager: DeoptManager,
-    pub background_queue: Vec<SpecialisationRequest>,
+    pub background_queue: VecDeque<SpecialisationRequest>,
     pub history: Vec<AdaptationAction>,
     pub max_workers: usize,
     pub min_workers: usize,
     pub current_workers: usize,
     pub recycle_pacing_ops: u64,
+}
+
+fn value_type_tag(value: &Value) -> Option<TypeTag> {
+    match value {
+        Value::Int(_) => Some(TypeTag::Int),
+        Value::Float(_) => Some(TypeTag::Float),
+        Value::Bool(_) => Some(TypeTag::Bool),
+        Value::String(_) => Some(TypeTag::String),
+        Value::Object(_) => Some(TypeTag::Object),
+        Value::Array(_) => Some(TypeTag::Array),
+        Value::Map(_) => Some(TypeTag::Map),
+        Value::Void => Some(TypeTag::Null),
+        _ => None,
+    }
 }
 
 impl Default for SarEngine {
@@ -94,9 +120,13 @@ impl Default for SarEngine {
             enabled: false, // RUN-020: Disabled by default
             telemetry: SarTelemetry::default(),
             code_cache: CodeCache::new(64, 32 * 1024 * 1024), // 64 entries, 32MB max
-            guard_manager: GuardManager::new(),
+            specialisation_guards: HashMap::new(),
+            compiled_jits: HashMap::new(),
+            jit_by_function: HashMap::new(),
+            hot_call_counts: HashMap::new(),
+            failed_jit_functions: HashSet::new(),
             deopt_manager: DeoptManager::new(3),
-            background_queue: Vec::new(),
+            background_queue: VecDeque::new(),
             history: Vec::new(),
             max_workers: cpus * 2,
             min_workers: 1,
@@ -107,6 +137,8 @@ impl Default for SarEngine {
 }
 
 impl SarEngine {
+    const MAX_PENDING_SPECIALISATIONS: usize = 256;
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -145,42 +177,30 @@ impl SarEngine {
     }
 
     /// Submits a candidate specialization for asynchronous compilation (RUN-021)
-    pub fn request_specialisation(&mut self, req: SpecialisationRequest) {
-        if !self.enabled || self.deopt_manager.is_blacklisted(&req.function_name) {
-            return;
+    pub fn request_specialisation(&mut self, req: SpecialisationRequest) -> bool {
+        if !self.enabled
+            || self.deopt_manager.is_blacklisted(&req.function_name)
+            || !req.estimated_speedup_pct.is_finite()
+            || req.estimated_speedup_pct <= 0.0
+            || self.background_queue.len() >= Self::MAX_PENDING_SPECIALISATIONS
+            || self.background_queue.try_reserve(1).is_err()
+        {
+            return false;
         }
-        self.background_queue.push(req);
+        self.background_queue.push_back(req);
+        true
     }
 
-    /// Polls background compilation queue, activates completed specializations (RUN-021, RUN-024)
+    /// Rejects queued requests until a compiler supplies a built and validated artifact.
     pub fn poll_background_compilation(&mut self) -> Option<AdaptationAction> {
         if !self.enabled || self.background_queue.is_empty() {
             return None;
         }
 
-        let req = self.background_queue.remove(0);
-        let guard_fp = GuardManager::with_guards(req.guards.clone()).fingerprint();
-        let target = std::env::consts::ARCH;
-
-        let identity = SpecialisationIdentity::new(
-            &req.function_name,
-            &req.strategy_id,
-            &req.air_digest,
-            target,
-            &guard_fp,
-        );
-
-        // Register code in bounded cache
-        let entry = CodeCacheEntry::new(identity, 4096);
-        let _ = self.code_cache.insert(entry);
-
-        for g in req.guards {
-            self.guard_manager.add_guard(g);
-        }
-
-        let action = AdaptationAction::ActivateSpecialisation {
+        let req = self.background_queue.pop_front()?;
+        let action = AdaptationAction::SpecialisationUnavailable {
             function: req.function_name.clone(),
-            strategy: req.strategy_id.clone(),
+            reason: "no compiled artifact with successful validation was supplied".to_string(),
         };
         self.history.push(action.clone());
         Some(action)
@@ -189,8 +209,7 @@ impl SarEngine {
     /// Verifies guards before entering specialized code; triggers deopt on assumption violation (RUN-022, RUN-023)
     pub fn verify_call_guards(
         &mut self,
-        function: &str,
-        strategy: &str,
+        identity: &SpecialisationIdentity,
         receiver_class: Option<&str>,
         args: &[Value],
         resume_pc: usize,
@@ -198,36 +217,74 @@ impl SarEngine {
         if !self.enabled {
             return Ok(());
         }
+        if !self.code_cache.contains_active(identity) {
+            return Ok(());
+        }
+        let Some(manager) = self.specialisation_guards.get(identity).cloned() else {
+            let reason = DeoptReason::GuardViolation(
+                "active specialization has no registered guard set".to_string(),
+            );
+            self.trigger_deopt(
+                &identity.function_name,
+                &identity.strategy_id,
+                reason.clone(),
+                resume_pc,
+            );
+            return Err(reason);
+        };
 
-        // Check monomorphic receiver guard
-        if let Some(actual_cls) = receiver_class {
+        for guard in manager.guards() {
+            let result = match guard {
+                DynamicGuard::TypeGuard {
+                    param_idx,
+                    expected_tag: _,
+                } => manager.check_type(*param_idx, args.get(*param_idx).and_then(value_type_tag)),
+                DynamicGuard::RangeGuard { param_idx, .. } => match args.get(*param_idx) {
+                    Some(Value::Int(value)) => manager.check_range(*param_idx, *value),
+                    Some(value) => GuardEvaluationResult::Violated {
+                        guard: guard.clone(),
+                        observed_value: format!("expected int, received {value:?}"),
+                    },
+                    None => GuardEvaluationResult::Violated {
+                        guard: guard.clone(),
+                        observed_value: "missing argument".to_string(),
+                    },
+                },
+                DynamicGuard::NonNullGuard { param_idx } => manager.check_non_null(
+                    *param_idx,
+                    args.get(*param_idx)
+                        .map(|value| matches!(value, Value::Void))
+                        .unwrap_or(true),
+                ),
+                DynamicGuard::MonomorphicReceiverGuard { .. } => match receiver_class {
+                    Some(class_name) => manager.check_receiver(class_name),
+                    None => GuardEvaluationResult::Violated {
+                        guard: guard.clone(),
+                        observed_value: "missing receiver".to_string(),
+                    },
+                },
+                DynamicGuard::LoopBoundGuard { .. } | DynamicGuard::InvariantGuard { .. } => {
+                    GuardEvaluationResult::Violated {
+                        guard: guard.clone(),
+                        observed_value: "guard kind is not evaluable at function entry".to_string(),
+                    }
+                }
+            };
             if let GuardEvaluationResult::Violated {
                 guard,
                 observed_value,
-            } = self.guard_manager.check_receiver(actual_cls)
+            } = result
             {
                 let reason = DeoptReason::GuardViolation(format!(
-                    "Expected receiver guard {guard:?}, observed '{observed_value}'"
+                    "Guard {guard:?} violated with value '{observed_value}'"
                 ));
-                self.trigger_deopt(function, strategy, reason.clone(), resume_pc);
+                self.trigger_deopt(
+                    &identity.function_name,
+                    &identity.strategy_id,
+                    reason.clone(),
+                    resume_pc,
+                );
                 return Err(reason);
-            }
-        }
-
-        // Check range guards for integer arguments
-        for (idx, arg) in args.iter().enumerate() {
-            if let Value::Int(n) = arg {
-                if let GuardEvaluationResult::Violated {
-                    guard,
-                    observed_value,
-                } = self.guard_manager.check_range(idx, *n)
-                {
-                    let reason = DeoptReason::GuardViolation(format!(
-                        "Range guard {guard:?} violated with value '{observed_value}'"
-                    ));
-                    self.trigger_deopt(function, strategy, reason.clone(), resume_pc);
-                    return Err(reason);
-                }
             }
         }
 
@@ -254,6 +311,16 @@ impl SarEngine {
         self.history.push(deopt_action);
 
         if should_retire {
+            self.code_cache.retire_function_strategy(function, strategy);
+            self.specialisation_guards.retain(|identity, _| {
+                identity.function_name != function || identity.strategy_id != strategy
+            });
+            self.compiled_jits.retain(|identity, _| {
+                identity.function_name != function || identity.strategy_id != strategy
+            });
+            self.jit_by_function.retain(|_, identity| {
+                identity.function_name != function || identity.strategy_id != strategy
+            });
             let retire_action = AdaptationAction::RetireSpecialisation {
                 function: function.to_string(),
                 reason: "Repeated deopts triggered anti-thrashing retirement".to_string(),
@@ -265,6 +332,92 @@ impl SarEngine {
     /// Injects a simulated fault to verify safe recovery and baseline fallback (Phase 8 Gate)
     pub fn inject_fault(&mut self, function: &str, strategy: &str) {
         self.trigger_deopt(function, strategy, DeoptReason::SimulatedFaultInjection, 0);
+    }
+
+    pub fn install_compiled_jit(&mut self, compiled: CompiledJitFunction) -> Result<(), String> {
+        if !self.enabled {
+            return Err("SAR engine is disabled".to_string());
+        }
+        let identity = compiled.identity.clone();
+        if self.deopt_manager.is_blacklisted(&identity.function_name) {
+            return Err(format!(
+                "Function '{}' is blacklisted due to prior deoptimizations",
+                identity.function_name
+            ));
+        }
+        let code_bytes = compiled.code_size_bytes;
+        let guards = compiled.guards.clone();
+        self.code_cache
+            .insert(CodeCacheEntry::new(identity.clone(), code_bytes))
+            .map_err(|e| format!("CodeCache insert failed: {e:?}"))?;
+        self.specialisation_guards
+            .insert(identity.clone(), GuardManager::with_guards(guards));
+        self.jit_by_function
+            .insert(identity.function_name.clone(), identity.clone());
+        self.compiled_jits.insert(identity.clone(), compiled);
+        self.history
+            .push(AdaptationAction::SpecialisationActivated {
+                function: identity.function_name,
+                strategy_id: identity.strategy_id,
+                code_bytes,
+            });
+        Ok(())
+    }
+
+    /// Compiles hot pure/scalar functions on demand via Cranelift JIT and executes
+    /// guard-checked native machine code with automatic deopt fallback.
+    pub fn execute_or_specialise(&mut self, func: &FunctionDecl, args: &[Value]) -> Option<Value> {
+        if !self.enabled || func.name == "main" || self.deopt_manager.is_blacklisted(&func.name) {
+            return None;
+        }
+        self.telemetry.total_ops = self.telemetry.total_ops.saturating_add(1);
+        let calls = self.hot_call_counts.entry(func.name.clone()).or_insert(0);
+        *calls = calls.saturating_add(1);
+        let call_count = *calls;
+
+        let active_id = self
+            .jit_by_function
+            .get(&func.name)
+            .filter(|id| self.code_cache.contains_active(id))
+            .cloned();
+
+        let id = if let Some(id) = active_id {
+            id
+        } else if call_count >= 4 && !self.failed_jit_functions.contains(&func.name) {
+            if let Some(compiled) = crate::jit::try_compile_function(func) {
+                let id = compiled.identity.clone();
+                if self.install_compiled_jit(compiled).is_err() {
+                    self.failed_jit_functions.insert(func.name.clone());
+                    return None;
+                }
+                id
+            } else {
+                self.failed_jit_functions.insert(func.name.clone());
+                return None;
+            }
+        } else {
+            return None;
+        };
+
+        if self.verify_call_guards(&id, None, args, 0).is_err() {
+            return None;
+        }
+
+        let _ = self.code_cache.lookup(&id);
+        let jit = self.compiled_jits.get(&id).cloned()?;
+        let _ = self.code_cache.pin(&id);
+        let result = jit.execute(args);
+        self.code_cache.unpin(&id);
+
+        if result.is_none() {
+            self.trigger_deopt(
+                &func.name,
+                &id.strategy_id,
+                DeoptReason::GuardViolation("runtime arithmetic guard deopt".to_string()),
+                0,
+            );
+        }
+        result
     }
 
     /// Evaluates current telemetry against safety and performance bounds
@@ -382,6 +535,7 @@ pub fn create_sar_engine() -> (SarEngine, SharedSarEngine) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::code_cache::CodeCacheEntry;
 
     #[test]
     fn test_sar_disabled_by_default_run020() {
@@ -454,49 +608,55 @@ mod tests {
         let mut sar = SarEngine::new_active();
 
         // 1. Background compilation request
+        let guards = vec![
+            DynamicGuard::RangeGuard {
+                param_idx: 0,
+                min_val: 0,
+                max_val: 50_000,
+            },
+            DynamicGuard::MonomorphicReceiverGuard {
+                expected_class: "CorporateTax".to_string(),
+            },
+        ];
         sar.request_specialisation(SpecialisationRequest {
             function_name: "calculate_tax".to_string(),
             strategy_id: "VectorizedTax".to_string(),
-            air_digest: "air_hash_tax".to_string(),
+            sir_digest: "sir_hash_tax".to_string(),
             estimated_speedup_pct: 25.0,
-            guards: vec![
-                DynamicGuard::RangeGuard {
-                    param_idx: 0,
-                    min_val: 0,
-                    max_val: 50_000,
-                },
-                DynamicGuard::MonomorphicReceiverGuard {
-                    expected_class: "CorporateTax".to_string(),
-                },
-            ],
+            guards: guards.clone(),
         });
 
-        // 2. Poll and activate
+        // 2. Without a compiler artifact, polling must not report activation.
         let action = sar.evaluate();
         assert!(matches!(
             action,
-            AdaptationAction::ActivateSpecialisation { .. }
+            AdaptationAction::SpecialisationUnavailable { .. }
         ));
-        assert_eq!(sar.code_cache.len(), 1);
+        assert_eq!(sar.code_cache.len(), 0);
 
-        // 3. In-bounds call passes guards
-        let pass_res = sar.verify_call_guards(
+        // Set up a cache identity to exercise function-scoped guards.
+        let guard_fingerprint = GuardManager::with_guards(guards.clone()).fingerprint();
+        let identity = SpecialisationIdentity::new(
             "calculate_tax",
             "VectorizedTax",
-            Some("CorporateTax"),
-            &[Value::Int(10_000)],
-            0,
+            "sir_hash_tax",
+            std::env::consts::ARCH,
+            &guard_fingerprint,
         );
+        sar.code_cache
+            .insert(CodeCacheEntry::new(identity.clone(), 4096))
+            .unwrap();
+        sar.specialisation_guards
+            .insert(identity.clone(), GuardManager::with_guards(guards));
+
+        // 3. In-bounds call passes guards
+        let pass_res =
+            sar.verify_call_guards(&identity, Some("CorporateTax"), &[Value::Int(10_000)], 0);
         assert!(pass_res.is_ok());
 
         // 4. Out-of-bounds call violates range guard -> triggers safe deopt
-        let fail_res = sar.verify_call_guards(
-            "calculate_tax",
-            "VectorizedTax",
-            Some("CorporateTax"),
-            &[Value::Int(999_999)],
-            4,
-        );
+        let fail_res =
+            sar.verify_call_guards(&identity, Some("CorporateTax"), &[Value::Int(999_999)], 4);
         assert!(fail_res.is_err());
         assert_eq!(sar.deopt_manager.events().len(), 1);
 
@@ -509,5 +669,439 @@ mod tests {
             .history
             .iter()
             .any(|a| matches!(a, AdaptationAction::RetireSpecialisation { .. })));
+    }
+
+    #[test]
+    fn test_sar_request_validation_queue_bounds_and_no_synthetic_activation() {
+        let mut disabled = SarEngine::new();
+        assert!(!disabled.request_specialisation(SpecialisationRequest {
+            function_name: "hot_fn".to_string(),
+            strategy_id: "SpecA".to_string(),
+            sir_digest: "sir_1".to_string(),
+            estimated_speedup_pct: 15.0,
+            guards: Vec::new(),
+        }));
+        assert!(disabled.background_queue.is_empty());
+
+        let mut sar = SarEngine::new_active();
+        for invalid_speedup in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                !sar.request_specialisation(SpecialisationRequest {
+                    function_name: "hot_fn".to_string(),
+                    strategy_id: "SpecInvalid".to_string(),
+                    sir_digest: "sir_invalid".to_string(),
+                    estimated_speedup_pct: invalid_speedup,
+                    guards: Vec::new(),
+                }),
+                "non-positive or non-finite speedup {invalid_speedup:?} must be rejected"
+            );
+        }
+
+        // Fill queue to MAX_PENDING_SPECIALISATIONS and ensure overflow is rejected.
+        for idx in 0..SarEngine::MAX_PENDING_SPECIALISATIONS {
+            assert!(sar.request_specialisation(SpecialisationRequest {
+                function_name: format!("fn_{idx}"),
+                strategy_id: "SpecValid".to_string(),
+                sir_digest: format!("sir_{idx}"),
+                estimated_speedup_pct: 10.0,
+                guards: vec![DynamicGuard::NonNullGuard { param_idx: 0 }],
+            }));
+        }
+        assert!(!sar.request_specialisation(SpecialisationRequest {
+            function_name: "overflow_fn".to_string(),
+            strategy_id: "SpecOverflow".to_string(),
+            sir_digest: "sir_overflow".to_string(),
+            estimated_speedup_pct: 10.0,
+            guards: Vec::new(),
+        }));
+
+        // Polling queued requests without a compiled artifact must never activate or cache code.
+        let action = sar.poll_background_compilation();
+        assert!(matches!(
+            action,
+            Some(AdaptationAction::SpecialisationUnavailable { ref function, .. }) if function == "fn_0"
+        ));
+        assert_eq!(sar.code_cache.len(), 0);
+        assert_eq!(sar.code_cache.current_memory(), 0);
+        assert!(sar.specialisation_guards.is_empty());
+    }
+
+    #[test]
+    fn test_sar_guards_type_nonnull_range_receiver_and_fail_closed_kinds() {
+        let mut sar = SarEngine::new_active();
+
+        let register_active = |sar: &mut SarEngine,
+                               func: &str,
+                               strat: &str,
+                               guards: Vec<DynamicGuard>| {
+            let fp = GuardManager::with_guards(guards.clone()).fingerprint();
+            let id =
+                SpecialisationIdentity::new(func, strat, "sir_digest", std::env::consts::ARCH, &fp);
+            sar.code_cache
+                .insert(CodeCacheEntry::new(id.clone(), 1024))
+                .expect("cache insert should succeed");
+            sar.specialisation_guards
+                .insert(id.clone(), GuardManager::with_guards(guards));
+            id
+        };
+
+        // 1. TypeGuard + NonNullGuard + RangeGuard + MonomorphicReceiverGuard happy and failure paths
+        let id_typed = register_active(
+            &mut sar,
+            "typed_fn",
+            "TypedSpec",
+            vec![
+                DynamicGuard::TypeGuard {
+                    param_idx: 0,
+                    expected_tag: TypeTag::Int,
+                },
+                DynamicGuard::NonNullGuard { param_idx: 1 },
+                DynamicGuard::RangeGuard {
+                    param_idx: 0,
+                    min_val: 1,
+                    max_val: 10,
+                },
+                DynamicGuard::MonomorphicReceiverGuard {
+                    expected_class: "Order".to_string(),
+                },
+            ],
+        );
+        assert!(sar
+            .verify_call_guards(
+                &id_typed,
+                Some("Order"),
+                &[Value::Int(5), Value::String("ok".to_string())],
+                0
+            )
+            .is_ok());
+
+        // TypeGuard violation (wrong type)
+        assert!(sar
+            .verify_call_guards(
+                &id_typed,
+                Some("Order"),
+                &[Value::Float(5.0), Value::String("ok".to_string())],
+                1
+            )
+            .is_err());
+
+        // NonNullGuard violation (Value::Void)
+        assert!(sar
+            .verify_call_guards(&id_typed, Some("Order"), &[Value::Int(5), Value::Void], 2)
+            .is_err());
+
+        // Missing receiver violates MonomorphicReceiverGuard (3rd deopt retires typed_fn/TypedSpec)
+        assert!(sar
+            .verify_call_guards(
+                &id_typed,
+                None,
+                &[Value::Int(5), Value::String("ok".to_string())],
+                3
+            )
+            .is_err());
+        assert!(!sar.code_cache.contains_active(&id_typed));
+
+        // 2. Missing argument violates NonNullGuard / TypeGuard / RangeGuard
+        let id_missing = register_active(
+            &mut sar,
+            "missing_arg_fn",
+            "ArgSpec",
+            vec![
+                DynamicGuard::TypeGuard {
+                    param_idx: 0,
+                    expected_tag: TypeTag::Bool,
+                },
+                DynamicGuard::NonNullGuard { param_idx: 1 },
+            ],
+        );
+        assert!(sar
+            .verify_call_guards(&id_missing, None, &[Value::Bool(true)], 4)
+            .is_err());
+
+        // 3. LoopBoundGuard fails closed at function entry
+        let id_loop = register_active(
+            &mut sar,
+            "loop_fn",
+            "LoopSpec",
+            vec![DynamicGuard::LoopBoundGuard {
+                max_iterations: 1000,
+            }],
+        );
+        assert!(sar
+            .verify_call_guards(&id_loop, None, &[Value::Int(1)], 5)
+            .is_err());
+
+        // 4. InvariantGuard fails closed at function entry
+        let id_inv = register_active(
+            &mut sar,
+            "inv_fn",
+            "InvSpec",
+            vec![DynamicGuard::InvariantGuard {
+                name: "non_aliased_slice".to_string(),
+                expected_boolean: true,
+            }],
+        );
+        assert!(sar
+            .verify_call_guards(&id_inv, None, &[Value::Int(1)], 6)
+            .is_err());
+
+        // 5. Active cache entry with no registered guard set fails closed
+        let id_orphan = SpecialisationIdentity::new(
+            "orphan_fn",
+            "OrphanSpec",
+            "sir_orphan",
+            std::env::consts::ARCH,
+            "fp_orphan",
+        );
+        sar.code_cache
+            .insert(CodeCacheEntry::new(id_orphan.clone(), 512))
+            .expect("orphan insert should succeed");
+        assert!(sar.verify_call_guards(&id_orphan, None, &[], 7).is_err());
+    }
+
+    #[test]
+    fn test_sar_guards_are_strictly_scoped_per_specialisation() {
+        let mut sar = SarEngine::new_active();
+
+        let guards_a = vec![
+            DynamicGuard::RangeGuard {
+                param_idx: 0,
+                min_val: 0,
+                max_val: 10,
+            },
+            DynamicGuard::MonomorphicReceiverGuard {
+                expected_class: "SmallAccount".to_string(),
+            },
+        ];
+        let guards_b = vec![
+            DynamicGuard::RangeGuard {
+                param_idx: 0,
+                min_val: 100,
+                max_val: 200,
+            },
+            DynamicGuard::MonomorphicReceiverGuard {
+                expected_class: "LargeAccount".to_string(),
+            },
+        ];
+
+        let id_a = SpecialisationIdentity::new(
+            "compute_fee",
+            "SmallTier",
+            "sir_fee",
+            std::env::consts::ARCH,
+            &GuardManager::with_guards(guards_a.clone()).fingerprint(),
+        );
+        let id_b = SpecialisationIdentity::new(
+            "compute_fee",
+            "LargeTier",
+            "sir_fee",
+            std::env::consts::ARCH,
+            &GuardManager::with_guards(guards_b.clone()).fingerprint(),
+        );
+
+        sar.code_cache
+            .insert(CodeCacheEntry::new(id_a.clone(), 1024))
+            .expect("insert spec A");
+        sar.specialisation_guards
+            .insert(id_a.clone(), GuardManager::with_guards(guards_a));
+
+        sar.code_cache
+            .insert(CodeCacheEntry::new(id_b.clone(), 1024))
+            .expect("insert spec B");
+        sar.specialisation_guards
+            .insert(id_b.clone(), GuardManager::with_guards(guards_b));
+
+        // Each specialisation validates strictly against its own guards.
+        assert!(sar
+            .verify_call_guards(&id_a, Some("SmallAccount"), &[Value::Int(5)], 0)
+            .is_ok());
+        assert!(sar
+            .verify_call_guards(&id_b, Some("LargeAccount"), &[Value::Int(150)], 0)
+            .is_ok());
+
+        // Cross-inputs fail without corrupting the sibling specialisation.
+        assert!(sar
+            .verify_call_guards(&id_a, Some("LargeAccount"), &[Value::Int(150)], 1)
+            .is_err());
+        assert!(sar
+            .verify_call_guards(&id_b, Some("SmallAccount"), &[Value::Int(5)], 2)
+            .is_err());
+
+        // Add an unrelated function specialisation with conflicting guards to confirm zero cross-function interference.
+        let guards_other = vec![DynamicGuard::RangeGuard {
+            param_idx: 0,
+            min_val: -10,
+            max_val: -1,
+        }];
+        let id_other = SpecialisationIdentity::new(
+            "discount_calc",
+            "NegRange",
+            "sir_discount",
+            std::env::consts::ARCH,
+            &GuardManager::with_guards(guards_other.clone()).fingerprint(),
+        );
+        sar.code_cache
+            .insert(CodeCacheEntry::new(id_other.clone(), 512))
+            .expect("insert unrelated spec");
+        sar.specialisation_guards
+            .insert(id_other.clone(), GuardManager::with_guards(guards_other));
+        assert!(sar
+            .verify_call_guards(&id_other, None, &[Value::Int(-5)], 0)
+            .is_ok());
+
+        // One more deopt on spec A reaches compute_fee's threshold of 3, retiring ONLY spec A.
+        assert!(sar
+            .verify_call_guards(&id_a, Some("SmallAccount"), &[Value::Int(999)], 3)
+            .is_err());
+        assert!(!sar.code_cache.contains_active(&id_a));
+        assert!(!sar.specialisation_guards.contains_key(&id_a));
+        assert!(sar.code_cache.contains_active(&id_b));
+        assert!(sar.specialisation_guards.contains_key(&id_b));
+        assert!(sar
+            .verify_call_guards(&id_b, Some("LargeAccount"), &[Value::Int(175)], 4)
+            .is_ok());
+        assert!(!sar.deopt_manager.is_blacklisted("discount_calc"));
+        assert!(sar
+            .verify_call_guards(&id_other, None, &[Value::Int(-2)], 5)
+            .is_ok());
+    }
+
+    #[test]
+    fn test_sar_live_cranelift_jit_executes_hot_loops_and_guards() {
+        let src = r#"
+            func sum_to(int n): int {
+                var acc = 0;
+                var i = 1;
+                while i <= n {
+                    acc = acc + i;
+                    i = i + 1;
+                }
+                return acc;
+            }
+
+            func weighted(float x, float y): float {
+                if x > y {
+                    return x * 2.0 + y;
+                } else {
+                    return y * 3.0 - x;
+                }
+            }
+
+            func main(): int {
+                var total = 0;
+                var iter = 0;
+                while iter < 8 {
+                    total = total + sum_to(10);
+                    iter = iter + 1;
+                }
+                var w = 0.0;
+                var j = 0;
+                while j < 6 {
+                    w = weighted(2.5, 4.0);
+                    j = j + 1;
+                }
+                if w > 9.0 {
+                    return total + 19;
+                }
+                return total;
+            }
+        "#;
+
+        let program = syntra_syntax::parse(src).expect("valid test program");
+        let baseline = crate::run(&program).expect("interpreter baseline must succeed");
+
+        let (_unused, shared_sar) = create_sar_engine();
+        let sar_result = crate::run_with_sar(&program, vec![], shared_sar.clone())
+            .expect("SAR-accelerated run must succeed");
+        assert_eq!(
+            sar_result, baseline,
+            "SAR JIT result must match interpreter"
+        );
+
+        let guard = shared_sar.lock().unwrap();
+        assert!(
+            guard.jit_by_function.contains_key("sum_to"),
+            "sum_to should be JIT compiled; keys={:?}",
+            guard.jit_by_function.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            guard.jit_by_function.contains_key("weighted"),
+            "weighted should be JIT compiled; keys={:?}; failed={:?}",
+            guard.jit_by_function.keys().collect::<Vec<_>>(),
+            guard.failed_jit_functions
+        );
+        assert!(guard.code_cache.len() >= 2);
+        assert!(guard.code_cache.current_memory() > 0);
+        assert!(guard.deopt_manager.events().is_empty());
+        assert!(guard
+            .history
+            .iter()
+            .any(|a| matches!(a, AdaptationAction::SpecialisationActivated { .. })));
+        assert!(guard.report_summary().contains("SpecialisationActivated"));
+    }
+
+    #[test]
+    fn test_sar_jit_runtime_div_zero_and_type_mismatch_deopt_safely() {
+        let src = r#"
+            func div_calc(int a, int b): int {
+                return a / b;
+            }
+
+            func main(): int {
+                var k = 0;
+                while k < 6 {
+                    div_calc(100, 2);
+                    k = k + 1;
+                }
+                return div_calc(100, 0);
+            }
+        "#;
+        let program = syntra_syntax::parse(src).expect("valid div program");
+        let (_unused, shared_sar) = create_sar_engine();
+        let err = crate::run_with_sar(&program, vec![], shared_sar.clone())
+            .expect_err("division by zero must still raise RuntimeError after JIT deopt");
+        let err_msg = err.to_string();
+        assert!(
+            err_msg.to_lowercase().contains("zero"),
+            "unexpected error after deopt: {err_msg}"
+        );
+
+        let guard = shared_sar.lock().unwrap();
+        assert!(
+            !guard.deopt_manager.events().is_empty(),
+            "runtime div-by-zero deopt should record a deopt event"
+        );
+        drop(guard);
+
+        // Also test TypeGuard mismatch on an installed Cranelift JIT specialization directly.
+        let func = program
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syntra_syntax::ast::Item::Function(f) if f.name == "div_calc" => Some(f),
+                _ => None,
+            })
+            .expect("div_calc AST function");
+
+        let mut sar = SarEngine::new_active();
+        let compiled = crate::jit::try_compile_function(func).expect("div_calc compiles to JIT");
+        let spec_id = compiled.identity.clone();
+        sar.install_compiled_jit(compiled).expect("install JIT");
+        assert!(sar.code_cache.contains_active(&spec_id));
+
+        for _ in 0..3 {
+            let res = sar.execute_or_specialise(
+                func,
+                &[Value::String("not-an-int".to_string()), Value::Int(2)],
+            );
+            assert!(
+                res.is_none(),
+                "TypeGuard mismatch must deopt to interpreter"
+            );
+        }
+        assert!(
+            !sar.code_cache.contains_active(&spec_id),
+            "3 guard faults must retire the JIT specialization from CodeCache"
+        );
     }
 }

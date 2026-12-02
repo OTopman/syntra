@@ -71,17 +71,16 @@ enum Commands {
         /// Print the parsed Abstract Syntax Tree
         #[arg(long)]
         dump_ast: bool,
-        /// Lower to AIR/SIR and print the intermediate representation
-        #[arg(long, visible_alias = "dump-sir")]
-        dump_air: bool,
+        /// Lower to SIR and print the intermediate representation
+        #[arg(long)]
+        dump_sir: bool,
     },
-    /// Lower to AIR / SIR (Syntra Intermediate Representation) and verify
-    #[command(alias = "sir")]
-    Air {
+    /// Lower to SIR (Syntra Intermediate Representation) and verify
+    Sir {
         /// Path to the .syn source file
         file: PathBuf,
     },
-    /// Optimize a Syntra source file (Constant Folding, DCE) and dump AIR
+    /// Optimize a Syntra source file (Constant Folding, DCE) and dump SIR
     Opt {
         /// Path to the .syn source file
         file: PathBuf,
@@ -91,10 +90,34 @@ enum Commands {
         /// Path to the .syn source file
         file: PathBuf,
     },
-    /// Inspect cryptographic BuildIdentity manifest for reproducible builds
+    /// Inspect or verify cryptographic BuildIdentity manifests for reproducible builds
     Manifest {
-        /// Path to the .syn source file
-        file: PathBuf,
+        /// Path to the .syn source file (required unless --verify-manifest is supplied)
+        file: Option<PathBuf>,
+        /// Target triple (defaults to host target triple)
+        #[arg(long)]
+        target: Option<String>,
+        /// Enable Profile-Guided Optimization (PGO) using profile.synlock
+        #[arg(long)]
+        pgo: bool,
+        /// Path to custom profile snapshot or lockfile for PGO
+        #[arg(long)]
+        profile: Option<PathBuf>,
+        /// Emit canonical machine-verifiable JSON manifest
+        #[arg(long)]
+        json: bool,
+        /// Sign the generated manifest using an Ed25519 64-hex seed stored in KEY_FILE
+        #[arg(long)]
+        sign_key: Option<PathBuf>,
+        /// Verify an existing JSON manifest file instead of generating a new one
+        #[arg(long)]
+        verify_manifest: Option<PathBuf>,
+        /// Expected Ed25519 public key (64-hex) when verifying a signed manifest
+        #[arg(long)]
+        expected_signer: Option<String>,
+        /// Reject unsigned manifests during --verify-manifest verification
+        #[arg(long)]
+        require_signature: bool,
     },
     /// Generate API documentation from AST doc-comments (///)
     Doc {
@@ -166,6 +189,9 @@ enum Commands {
     Fmt {
         /// Path to specific .syn file or directory to format (defaults to current project)
         file: Option<PathBuf>,
+        /// Read one source buffer from stdin and write formatted source to stdout
+        #[arg(long, conflicts_with = "file")]
+        stdin: bool,
         /// Check if files are formatted without writing changes
         #[arg(long)]
         check: bool,
@@ -187,11 +213,14 @@ enum Commands {
     },
     /// Commit an approved optimization candidate strategy for production builds
     Approve {
-        /// Candidate identifier (e.g. cand_1_...)
+        /// Candidate identifier from a verified experiment run (e.g. cand_1_...)
         candidate_id: String,
         /// Target package or project directory (defaults to current dir)
         #[arg(short, long)]
         dir: Option<PathBuf>,
+        /// Optional source file path to bind or disambiguate approval evidence
+        #[arg(short, long)]
+        source: Option<PathBuf>,
     },
     /// Profile runtime execution telemetry, function call heatmaps, and memory allocation rates
     Profile {
@@ -244,27 +273,104 @@ enum Commands {
     },
 }
 
-fn load_program_or_exit(file: &PathBuf) -> (syntra_syntax::ast::Program, String) {
+struct LoadedProgram {
+    program: syntra_syntax::ast::Program,
+    source: String,
+    sources: Vec<(String, String)>,
+    manifest: Option<syntra_frontend::PackageManifest>,
+    dependency_lock_digest: Option<String>,
+    policy_digest: Option<String>,
+}
+
+fn normalize_logical_source_path(path: &Path, base_dir: Option<&Path>) -> String {
+    if let Some(base) = base_dir {
+        if let Ok(rel) = path.strip_prefix(base) {
+            let normalized = rel
+                .components()
+                .filter_map(|comp| match comp {
+                    std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            if !normalized.is_empty() {
+                return normalized;
+            }
+        }
+    }
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn load_program_full_or_exit(file: &PathBuf) -> LoadedProgram {
     let filename = file.display().to_string();
 
-    // Verify package integrity at compiler consumption time before loading AST
-    if let Err(mismatches) = package::verify_package_consumption(file) {
-        eprintln!(
-            "❌ Security Error: Dependency verification failed at compiler consumption time:\n"
-        );
-        for m in mismatches {
-            eprintln!("   • {m}");
+    // Parse once, verify this representation's lock, then pass it to module
+    // resolution so both gates use the same manifest snapshot.
+    let loaded_manifest = match package::load_verified_package_manifest(file) {
+        Ok(manifest) => manifest,
+        Err(errors) => {
+            eprintln!("❌ Security Error: Package manifest or dependency verification failed:\n");
+            for error in errors {
+                eprintln!("   • {error}");
+            }
+            eprintln!(
+                "\nRefusing to compile or execute until the package manifest and lock verify."
+            );
+            exit(1);
         }
-        eprintln!("\nRefusing to compile or execute tampered dependencies. Run 'syn install' or investigate tampering.");
-        exit(1);
-    }
+    };
 
-    let mut loader = syntra_frontend::ModuleLoader::new();
+    let (policy_digest, dependency_lock_digest, manifest_dir_opt) = match loaded_manifest.as_ref() {
+        Some((manifest_path, _)) => {
+            let policy = fs::read(manifest_path)
+                .ok()
+                .map(|bytes| syntra_provenance::sha256_hex(&bytes));
+            let manifest_dir = manifest_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            let lock = package::find_lockfile(&manifest_dir)
+                .and_then(|lock_path| fs::read(&lock_path).ok())
+                .map(|bytes| syntra_provenance::sha256_hex(&bytes));
+            (policy, lock, Some(manifest_dir))
+        }
+        None => (None, None, None),
+    };
+
+    let loader = match loaded_manifest.as_ref() {
+        Some((manifest_path, manifest)) => syntra_frontend::ModuleLoader::new()
+            .with_package_manifest(manifest_path.clone(), manifest.clone()),
+        None => syntra_frontend::ModuleLoader::new(),
+    };
+    let mut loader = loader;
     match loader.load_program(file) {
-        Ok(prog) => {
+        Ok(program) => {
             let canonical = file.canonicalize().unwrap_or_else(|_| file.clone());
             let source = loader.sources.get(&canonical).cloned().unwrap_or_default();
-            (prog, source)
+            let base_dir = manifest_dir_opt
+                .as_deref()
+                .and_then(|dir| dir.canonicalize().ok())
+                .or_else(|| canonical.parent().map(Path::to_path_buf));
+            let mut sources: Vec<(String, String)> = loader
+                .sources
+                .into_iter()
+                .map(|(path, content)| {
+                    (
+                        normalize_logical_source_path(&path, base_dir.as_deref()),
+                        content,
+                    )
+                })
+                .collect();
+            sources.sort();
+            let manifest = loaded_manifest.map(|(_, manifest)| manifest);
+            LoadedProgram {
+                program,
+                source,
+                sources,
+                manifest,
+                dependency_lock_digest,
+                policy_digest,
+            }
         }
         Err(diagnostics) => {
             eprintln!("❌ Error loading '{filename}':\n");
@@ -277,35 +383,55 @@ fn load_program_or_exit(file: &PathBuf) -> (syntra_syntax::ast::Program, String)
     }
 }
 
+fn load_program_or_exit(
+    file: &PathBuf,
+) -> (
+    syntra_syntax::ast::Program,
+    String,
+    Option<syntra_frontend::PackageManifest>,
+) {
+    let loaded = load_program_full_or_exit(file);
+    (loaded.program, loaded.source, loaded.manifest)
+}
+
 fn execute_file(file: &PathBuf, args: Vec<String>, sar: bool) {
     let filename = file.display().to_string();
-    let (program, source) = load_program_or_exit(file);
+    let (program, source, manifest) = load_program_or_exit(file);
+    let strict_domains = manifest
+        .as_ref()
+        .is_some_and(syntra_frontend::PackageManifest::strict_memory_domains);
 
-    // Stage 2: Type Checking
-    if let Err(diagnostics) = syntra_frontend::check(&program) {
-        eprintln!("❌ Type Error:\n");
+    // Stage 2: Type Checking & Strict Memory Domain Verification
+    if let Err(diagnostics) = syntra_frontend::check_with_domains(&program, strict_domains) {
+        eprintln!("❌ Type / Memory-Domain Error:\n");
         for diag in diagnostics {
             diag.emit(&filename, &source);
         }
         exit(1);
     }
 
-    let mut sar_engine = if sar {
-        println!("⚡ [SAR] Initializing Self-Adapting Runtime Governor (Specification 06)...");
+    let sar_engine = if sar {
+        println!(
+            "⚡ [SAR] Initializing Self-Adapting Runtime Governor (live guard-checked Cranelift JIT specialization)..."
+        );
         let mut engine = syntra_runtime::SarEngine::new_active();
         engine.record_task_queue(1, 0);
-        Some(engine)
+        Some(std::sync::Arc::new(std::sync::Mutex::new(engine)))
     } else {
         None
     };
 
     // Stage 3: Fast Execution
-    let result = syntra_runtime::run_with_args(&program, args);
+    let result = if let Some(ref shared_sar) = sar_engine {
+        syntra_runtime::run_with_sar(&program, args, std::sync::Arc::clone(shared_sar))
+    } else {
+        syntra_runtime::run_with_args(&program, args)
+    };
 
-    if let Some(ref mut engine) = sar_engine {
-        engine.record_allocation(1024 * 64);
+    if let Some(ref shared_sar) = sar_engine {
+        let mut engine = shared_sar.lock().unwrap();
         let action = engine.evaluate();
-        println!("⚡ [SAR] Evaluated runtime adaptation: {action:?}");
+        println!("⚡ [SAR] Evaluated governor state: {action:?}");
         println!("\n{}", engine.report_summary());
     }
 
@@ -326,13 +452,320 @@ fn execute_file(file: &PathBuf, args: Vec<String>, sar: bool) {
     }
 }
 
+fn host_target_triple() -> &'static str {
+    if cfg!(target_arch = "aarch64") && cfg!(target_os = "macos") {
+        "aarch64-apple-darwin"
+    } else if cfg!(target_arch = "x86_64") && cfg!(target_os = "macos") {
+        "x86_64-apple-darwin"
+    } else if cfg!(target_arch = "x86_64") && cfg!(target_os = "linux") {
+        "x86_64-unknown-linux-gnu"
+    } else if cfg!(target_arch = "aarch64") && cfg!(target_os = "linux") {
+        "aarch64-unknown-linux-gnu"
+    } else if cfg!(target_arch = "x86_64") && cfg!(target_os = "windows") {
+        "x86_64-pc-windows-msvc"
+    } else if cfg!(target_arch = "aarch64") && cfg!(target_os = "windows") {
+        "aarch64-pc-windows-msvc"
+    } else {
+        "unknown-unknown-unknown"
+    }
+}
+
+struct PreparedBuild {
+    sir_module: syntra_sir::ir::SirModule,
+    effective_target: String,
+    manifest: syntra_provenance::BuildIdentity,
+    passes_applied: usize,
+    pgo_applied: bool,
+}
+
+fn resolve_matching_approved_strategy(
+    file: &Path,
+    effective_target: &str,
+) -> Option<syntra_sandbox::ApprovedStrategy> {
+    let mut candidate_dirs = vec![PathBuf::from(".")];
+    if let Some(parent) = file.parent() {
+        if !parent.as_os_str().is_empty() {
+            let cwd_canon = fs::canonicalize(".").ok();
+            let parent_canon = fs::canonicalize(parent).ok();
+            if cwd_canon != parent_canon {
+                candidate_dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+
+    for dir in candidate_dirs {
+        match syntra_sandbox::ApprovedStrategy::load_from_dir_checked(&dir) {
+            Ok(Some(approved)) => match approved.matches_source_in_dir(file, &dir) {
+                Ok(true) => {
+                    if !approved.matches_target_triple(effective_target) {
+                        eprintln!(
+                            "❌ Approved strategy '{}' targets {}/{}, which does not match build target '{}'",
+                            approved.approved_candidate_id,
+                            approved.target_os,
+                            approved.target_arch,
+                            effective_target
+                        );
+                        exit(1);
+                    }
+                    return Some(approved);
+                }
+                Ok(false) => continue,
+                Err(err) => {
+                    eprintln!(
+                        "❌ Failed to verify source binding for '.syntra/approved_strategy.json': {err}"
+                    );
+                    exit(1);
+                }
+            },
+            Ok(None) => continue,
+            Err(err) => {
+                eprintln!(
+                    "❌ Invalid or unverified '.syntra/approved_strategy.json' in '{}': {err}",
+                    dir.display()
+                );
+                eprintln!(
+                    "   Remove the stale/tampered manifest or re-run 'syn experiment <file>' and 'syn approve <candidate_id>'."
+                );
+                exit(1);
+            }
+        }
+    }
+
+    None
+}
+
+fn prepare_build_artifact(
+    file: &PathBuf,
+    target: Option<String>,
+    pgo: bool,
+    profile_override: Option<PathBuf>,
+    quiet: bool,
+) -> PreparedBuild {
+    let filename = file.display().to_string();
+    let effective_target = target.unwrap_or_else(|| host_target_triple().to_string());
+
+    let loaded = load_program_full_or_exit(file);
+    let strict_domains = loaded
+        .manifest
+        .as_ref()
+        .is_some_and(syntra_frontend::PackageManifest::strict_memory_domains);
+
+    // 2. Semantic Analysis & Strict Memory-Domain Verification
+    if let Err(diagnostics) = syntra_frontend::check_with_domains(&loaded.program, strict_domains) {
+        eprintln!("❌ Type / Memory-Domain Error:\n");
+        for diag in diagnostics {
+            diag.emit(&filename, &loaded.source);
+        }
+        exit(1);
+    }
+
+    // 3. SIR Lowering & Invariant Verification
+    let mut sir_module = match syntra_sir::lower_and_verify(&loaded.program) {
+        Ok(m) => m,
+        Err(diagnostics) => {
+            eprintln!("❌ SIR Verification Error:\n");
+            for diag in diagnostics {
+                eprintln!("[{}] {}", diag.code, diag.message);
+            }
+            exit(1);
+        }
+    };
+    if strict_domains {
+        if let Err(errs) = syntra_analysis::EscapeAnalyzer::verify_strict_domains(&sir_module) {
+            eprintln!("❌ Strict SIR Memory-Domain Error:\n");
+            for err in errs {
+                eprintln!("  {err}");
+            }
+            exit(1);
+        }
+    }
+
+    // Check PackageManifest for optimization settings
+    let explicit_pgo = pgo || profile_override.is_some();
+    let should_pgo = explicit_pgo
+        || loaded
+            .manifest
+            .as_ref()
+            .and_then(|m| m.optimization.pgo.as_deref())
+            == Some("locked");
+
+    // Check for verified developer-approved SECE strategy (.syntra/approved_strategy.json)
+    // unless the caller explicitly requested a PGO build via CLI flags.
+    let approved_strategy_opt = if explicit_pgo {
+        None
+    } else {
+        resolve_matching_approved_strategy(file, &effective_target)
+    };
+
+    let mut build_mode = "standard";
+    let mut approval_digest = None;
+    let mut profile_digest = None;
+    let mut pgo_applied = false;
+
+    // 4. Optimization Pipeline (Developer Approved Strategy, PGO, or Default Pipeline)
+    let pipeline = if let Some(ref approved) = approved_strategy_opt {
+        if !quiet {
+            println!(
+                "🎯 Approved Strategy: Consuming '.syntra/approved_strategy.json' (Candidate: '{}', Policy: '{}')",
+                approved.approved_candidate_id, approved.policy
+            );
+        }
+        build_mode = "approved-strategy";
+        approval_digest = Some(approved.integrity_hash.clone());
+        let strategy_kind = match approved.to_strategy_kind() {
+            Ok(kind) => kind,
+            Err(err) => {
+                eprintln!("❌ Approved strategy error: {err}");
+                exit(1);
+            }
+        };
+        match strategy_kind {
+            syntra_sandbox::candidate::StrategyKind::Baseline => {
+                syntra_opt::OptimizationPipeline::empty()
+            }
+            syntra_sandbox::candidate::StrategyKind::EscapePromoted => {
+                syntra_opt::OptimizationPipeline::escape_promotion_only()
+            }
+            syntra_sandbox::candidate::StrategyKind::ConstantFolded => {
+                syntra_opt::OptimizationPipeline::constant_folding_dce()
+            }
+            syntra_sandbox::candidate::StrategyKind::AggressiveCombined => {
+                syntra_opt::OptimizationPipeline::aggressive_combined()
+            }
+        }
+    } else if should_pgo {
+        let mut resolved_profile = None;
+        if let Some(ref custom_p) = profile_override {
+            if custom_p.is_file() {
+                resolved_profile = Some(custom_p.clone());
+            }
+        }
+        if resolved_profile.is_none() {
+            let synlock = Path::new("profile.synlock");
+            if synlock.is_file() {
+                resolved_profile = Some(synlock.to_path_buf());
+            } else if let Some(parent) = file.parent() {
+                let parent_synlock = parent.join("profile.synlock");
+                if parent_synlock.is_file() {
+                    resolved_profile = Some(parent_synlock);
+                }
+            }
+        }
+        if resolved_profile.is_none() {
+            let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
+            let json_cand = Path::new(".syntra")
+                .join("profiles")
+                .join(format!("{stem}.profile.json"));
+            if json_cand.is_file() {
+                resolved_profile = Some(json_cand);
+            }
+        }
+
+        if let Some(prof_path) = resolved_profile {
+            if let Ok(content) = fs::read_to_string(&prof_path) {
+                if let Some(lockfile) = syntra_runtime::RuntimeProfileData::from_synlock(&content) {
+                    if !lockfile.matches_target_triple(&effective_target) {
+                        eprintln!(
+                            "❌ PGO profile architecture '{}' does not match build target '{}'",
+                            lockfile.target_arch, effective_target
+                        );
+                        exit(1);
+                    }
+                    if !quiet {
+                        println!(
+                            "🎯 PGO: Consuming profile lockfile '{}' (Integrity: {})",
+                            prof_path.display(),
+                            lockfile.integrity_hash
+                        );
+                    }
+                    let mut hot_set = std::collections::HashSet::new();
+                    let mut call_counts = std::collections::HashMap::new();
+                    for (k, v) in &lockfile.functions {
+                        if v.is_hot {
+                            hot_set.insert(k.clone());
+                        }
+                        call_counts.insert(k.clone(), v.call_count);
+                    }
+                    build_mode = "pgo";
+                    profile_digest = Some(lockfile.integrity_hash.clone());
+                    pgo_applied = true;
+                    syntra_opt::OptimizationPipeline::with_pgo(
+                        syntra_opt::PgoOptimizationPass::new(hot_set, call_counts),
+                    )
+                } else {
+                    syntra_opt::OptimizationPipeline::default_pipeline()
+                }
+            } else {
+                syntra_opt::OptimizationPipeline::default_pipeline()
+            }
+        } else {
+            if pgo && !quiet {
+                println!("ℹ️ PGO: No profile.synlock found. Build proceeding with standard static optimization.");
+            }
+            syntra_opt::OptimizationPipeline::default_pipeline()
+        }
+    } else {
+        syntra_opt::OptimizationPipeline::default_pipeline()
+    };
+
+    let opt_report = match pipeline.optimize_with_report(&mut sir_module) {
+        Ok(report) => report,
+        Err(diagnostics) => {
+            eprintln!("❌ Optimization invariant check failed:");
+            for diagnostic in diagnostics {
+                eprintln!("[{}] {}", diagnostic.code, diagnostic.message);
+            }
+            exit(1);
+        }
+    };
+
+    if let Some(ref approved) = approved_strategy_opt {
+        if let Err(err) = approved.verify_candidate_sir(&sir_module) {
+            eprintln!(
+                "❌ Approved strategy '{}' is stale or does not match compiled SIR: {err}",
+                approved.approved_candidate_id
+            );
+            eprintln!(
+                "   Re-run 'syn experiment {}' and 'syn approve {}' to refresh approval evidence.",
+                file.display(),
+                approved.approved_candidate_id
+            );
+            exit(1);
+        }
+    }
+
+    // 5. Cryptographic Build Identity (Specification 09)
+    let manifest = syntra_provenance::BuildIdentity::compute_from_inputs(
+        &syntra_provenance::BuildIdentityInputs {
+            sources: &loaded.sources,
+            module: &sir_module,
+            target_triple: &effective_target,
+            compiler_version: env!("CARGO_PKG_VERSION"),
+            build_mode,
+            applied_strategies: &opt_report.executed_passes,
+            dependency_lock_digest: loaded.dependency_lock_digest.as_deref(),
+            approval_digest: approval_digest.as_deref(),
+            profile_digest: profile_digest.as_deref(),
+            policy_digest: loaded.policy_digest.as_deref(),
+        },
+    );
+
+    PreparedBuild {
+        sir_module,
+        effective_target,
+        manifest,
+        passes_applied: opt_report.mutated_passes.len(),
+        pgo_applied,
+    }
+}
+
 fn build_native_binary(
     file: &PathBuf,
     output: Option<PathBuf>,
     target: Option<String>,
     pgo: bool,
     profile_override: Option<PathBuf>,
-) {
+) -> bool {
     let filename = file.display().to_string();
     let target_name = output.unwrap_or_else(|| {
         let stem = file
@@ -342,189 +775,27 @@ fn build_native_binary(
         PathBuf::from(stem)
     });
 
-    let host_triple = if cfg!(target_arch = "aarch64") && cfg!(target_os = "macos") {
-        "aarch64-apple-darwin"
-    } else if cfg!(target_arch = "x86_64") && cfg!(target_os = "macos") {
-        "x86_64-apple-darwin"
-    } else if cfg!(target_arch = "x86_64") && cfg!(target_os = "linux") {
-        "x86_64-unknown-linux-gnu"
-    } else if cfg!(target_arch = "aarch64") && cfg!(target_os = "linux") {
-        "aarch64-unknown-linux-gnu"
-    } else {
-        "x86_64-apple-darwin"
-    };
-
-    let effective_target = target.as_deref().unwrap_or(host_triple);
-
-    println!("🔨 Building native binary for '{filename}' (target: {effective_target})...");
-
-    let (program, source) = load_program_or_exit(file);
-
-    // 2. Semantic Analysis
-    if let Err(diagnostics) = syntra_frontend::check(&program) {
-        eprintln!("❌ Type Error:\n");
-        for diag in diagnostics {
-            diag.emit(&filename, &source);
-        }
-        exit(1);
-    }
-
-    // 3. AIR Lowering & Invariant Verification
-    let mut air_module = match syntra_air::lower_and_verify(&program) {
-        Ok(m) => m,
-        Err(diagnostics) => {
-            eprintln!("❌ AIR Verification Error:\n");
-            for diag in diagnostics {
-                eprintln!("[{}] {}", diag.code, diag.message);
-            }
-            exit(1);
-        }
-    };
-
-    // Check PackageManifest for optimization settings
-    let manifest_opt = syntra_frontend::find_package_manifest(file)
-        .and_then(|p| fs::read_to_string(&p).ok())
-        .map(|c| syntra_frontend::PackageManifest::parse(&c));
-
-    let should_pgo = pgo
-        || profile_override.is_some()
-        || manifest_opt
-            .as_ref()
-            .and_then(|m| m.optimization.pgo.as_deref())
-            == Some("locked");
-
-    // Check for developer-approved SECE strategy (.syntra/approved_strategy.json)
-    let approved_strategy_opt = syntra_sandbox::ApprovedStrategy::load_from_dir(Path::new("."))
-        .or_else(|| {
-            file.parent()
-                .and_then(syntra_sandbox::ApprovedStrategy::load_from_dir)
-        });
-
-    let mut applied_strategies = Vec::new();
-
-    // 4. Optimization Pipeline (Developer Approved Strategy, PGO, or Default Pipeline)
-    let pipeline = if let Some(approved) = approved_strategy_opt {
-        println!("🎯 Approved Strategy: Consuming '.syntra/approved_strategy.json' (Candidate: '{}', Policy: '{}')", approved.approved_candidate_id, approved.policy);
-        match approved.to_strategy_kind() {
-            syntra_sandbox::candidate::StrategyKind::Baseline => {
-                applied_strategies.push(format!("Approved({})", approved.approved_candidate_id));
-                syntra_opt::OptimizationPipeline::empty()
-            }
-            syntra_sandbox::candidate::StrategyKind::EscapePromoted => {
-                applied_strategies.push(format!("Approved({})", approved.approved_candidate_id));
-                applied_strategies.push("EscapePromotion".to_string());
-                syntra_opt::OptimizationPipeline::escape_promotion_only()
-            }
-            syntra_sandbox::candidate::StrategyKind::ConstantFolded => {
-                applied_strategies.push(format!("Approved({})", approved.approved_candidate_id));
-                applied_strategies.push("ConstantFolding".to_string());
-                applied_strategies.push("DeadCodeElimination".to_string());
-                syntra_opt::OptimizationPipeline::constant_folding_dce()
-            }
-            syntra_sandbox::candidate::StrategyKind::AggressiveCombined => {
-                applied_strategies.push(format!("Approved({})", approved.approved_candidate_id));
-                applied_strategies.push("EscapePromotion".to_string());
-                applied_strategies.push("ConstantFolding".to_string());
-                applied_strategies.push("DeadCodeElimination".to_string());
-                syntra_opt::OptimizationPipeline::aggressive_combined()
-            }
-        }
-    } else {
-        applied_strategies.extend(vec![
-            "ConstantFolding".to_string(),
-            "DeadCodeElimination".to_string(),
-            "EscapePromotion".to_string(),
-        ]);
-        if should_pgo {
-            let mut resolved_profile = None;
-            if let Some(ref custom_p) = profile_override {
-                if custom_p.is_file() {
-                    resolved_profile = Some(custom_p.clone());
-                }
-            }
-            if resolved_profile.is_none() {
-                let synlock = Path::new("profile.synlock");
-                if synlock.is_file() {
-                    resolved_profile = Some(synlock.to_path_buf());
-                } else if let Some(parent) = file.parent() {
-                    let parent_synlock = parent.join("profile.synlock");
-                    if parent_synlock.is_file() {
-                        resolved_profile = Some(parent_synlock);
-                    }
-                }
-            }
-            if resolved_profile.is_none() {
-                let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
-                let json_cand = Path::new(".syntra")
-                    .join("profiles")
-                    .join(format!("{stem}.profile.json"));
-                if json_cand.is_file() {
-                    resolved_profile = Some(json_cand);
-                }
-            }
-
-            if let Some(prof_path) = resolved_profile {
-                if let Ok(content) = fs::read_to_string(&prof_path) {
-                    if let Some(lockfile) =
-                        syntra_runtime::RuntimeProfileData::from_synlock(&content)
-                    {
-                        println!(
-                            "🎯 PGO: Consuming profile lockfile '{}' (Integrity: {})",
-                            prof_path.display(),
-                            lockfile.integrity_hash
-                        );
-                        let mut hot_set = std::collections::HashSet::new();
-                        let mut call_counts = std::collections::HashMap::new();
-                        for (k, v) in &lockfile.functions {
-                            if v.is_hot {
-                                hot_set.insert(k.clone());
-                            }
-                            call_counts.insert(k.clone(), v.call_count);
-                        }
-                        applied_strategies.push(format!("PGO({})", lockfile.integrity_hash));
-                        syntra_opt::OptimizationPipeline::with_pgo(
-                            syntra_opt::PgoOptimizationPass::new(hot_set, call_counts),
-                        )
-                    } else {
-                        syntra_opt::OptimizationPipeline::default_pipeline()
-                    }
-                } else {
-                    syntra_opt::OptimizationPipeline::default_pipeline()
-                }
-            } else {
-                if pgo {
-                    println!("ℹ️ PGO: No profile.synlock found. Build proceeding with standard static optimization.");
-                }
-                syntra_opt::OptimizationPipeline::default_pipeline()
-            }
-        } else {
-            syntra_opt::OptimizationPipeline::default_pipeline()
-        }
-    };
-
-    let passes_applied = pipeline.optimize(&mut air_module).unwrap_or(0);
     println!(
-        "⚡ Optimization pipeline applied {passes_applied} pass(es) with verified invariants."
+        "🔨 Building native binary for '{filename}' (target: {})...",
+        target.as_deref().unwrap_or(host_target_triple())
     );
 
-    // 5. Cryptographic Build Identity (Specification 09)
-    let manifest = syntra_provenance::BuildIdentity::compute(
-        &source,
-        &air_module,
-        effective_target,
-        &applied_strategies,
+    let prepared = prepare_build_artifact(file, target, pgo, profile_override, false);
+    println!(
+        "⚡ Optimization pipeline applied {} pass(es) with verified invariants.",
+        prepared.passes_applied
     );
     println!(
         "🔒 Build Identity Manifest: {}",
-        manifest.composite_manifest_id
+        prepared.manifest.composite_manifest_id
     );
 
     // 6. Cranelift Native Machine Code Emission
     let temp_obj = target_name.with_extension("o");
     if let Err(err) = syntra_backend_cranelift::compile_module_to_object_target(
-        &air_module,
+        &prepared.sir_module,
         &temp_obj,
-        Some(effective_target),
+        Some(&prepared.effective_target),
     ) {
         eprintln!("❌ Native Compilation Error: {err}");
         exit(1);
@@ -534,7 +805,7 @@ fn build_native_binary(
     if let Err(err) = syntra_backend_cranelift::link_executable_target(
         &temp_obj,
         &target_name,
-        Some(effective_target),
+        Some(&prepared.effective_target),
     ) {
         eprintln!("❌ Linker Error: {err}");
         let _ = fs::remove_file(&temp_obj);
@@ -549,12 +820,24 @@ fn build_native_binary(
         target_name.display()
     );
     println!("🚀 Run it directly: ./{}", target_name.display());
+    prepared.pgo_applied
 }
 
 fn optimize_file(file: &PathBuf) {
-    let (program, _source) = load_program_or_exit(file);
+    let filename = file.display().to_string();
+    let (program, source, manifest) = load_program_or_exit(file);
+    let strict_domains = manifest
+        .as_ref()
+        .is_some_and(syntra_frontend::PackageManifest::strict_memory_domains);
+    if let Err(diagnostics) = syntra_frontend::check_with_domains(&program, strict_domains) {
+        eprintln!("❌ Check failed:\n");
+        for diag in diagnostics {
+            diag.emit(&filename, &source);
+        }
+        exit(1);
+    }
 
-    let mut air_module = match syntra_air::lower_and_verify(&program) {
+    let mut sir_module = match syntra_sir::lower_and_verify(&program) {
         Ok(m) => m,
         Err(diags) => {
             for d in diags {
@@ -566,13 +849,13 @@ fn optimize_file(file: &PathBuf) {
 
     println!("⚡ Running Syntra Canonical Optimization Pipeline...");
     let pipeline = syntra_opt::OptimizationPipeline::default_pipeline();
-    match pipeline.optimize(&mut air_module) {
+    match pipeline.optimize(&mut sir_module) {
         Ok(passes) => {
             println!(
-                "✅ Optimizations applied ({passes} passes executed). All AIR invariants verified!"
+                "✅ Optimizations applied ({passes} passes executed). All SIR invariants verified!"
             );
-            println!("\n--- Optimized AIR ---");
-            println!("{}", syntra_air::print_air_module(&air_module));
+            println!("\n--- Optimized SIR ---");
+            println!("{}", syntra_sir::print_sir_module(&sir_module));
         }
         Err(diags) => {
             eprintln!("❌ Optimization invariant check failed:");
@@ -585,9 +868,9 @@ fn optimize_file(file: &PathBuf) {
 }
 
 fn plan_file(file: &PathBuf) {
-    let (program, _source) = load_program_or_exit(file);
+    let (program, _source, _) = load_program_or_exit(file);
 
-    let air_module = match syntra_air::lower_and_verify(&program) {
+    let sir_module = match syntra_sir::lower_and_verify(&program) {
         Ok(m) => m,
         Err(diags) => {
             for d in diags {
@@ -597,7 +880,7 @@ fn plan_file(file: &PathBuf) {
         }
     };
 
-    let analysis = syntra_analysis::analyze_module(&air_module);
+    let analysis = syntra_analysis::analyze_module(&sir_module);
 
     let profile = if Path::new("profile.synlock").is_file() {
         fs::read_to_string("profile.synlock")
@@ -612,40 +895,93 @@ fn plan_file(file: &PathBuf) {
         syntra_intelligence::IntelligenceCoordinator::new(syntra_intelligence::PolicyMode::Approve);
     println!(
         "{}",
-        coordinator.format_plan_report(&air_module, Some(&analysis), profile.as_ref())
+        coordinator.format_plan_report(&sir_module, Some(&analysis), profile.as_ref())
     );
 }
 
-fn manifest_file(file: &PathBuf) {
-    let (program, source) = load_program_or_exit(file);
+struct ManifestOptions {
+    file: Option<PathBuf>,
+    target: Option<String>,
+    pgo: bool,
+    profile_override: Option<PathBuf>,
+    json: bool,
+    sign_key: Option<PathBuf>,
+    verify_manifest: Option<PathBuf>,
+    expected_signer: Option<String>,
+    require_signature: bool,
+}
 
-    let air_module = match syntra_air::lower_and_verify(&program) {
-        Ok(m) => m,
-        Err(diags) => {
-            for d in diags {
-                eprintln!("[{}] {}", d.code, d.message);
+fn manifest_file(opts: ManifestOptions) {
+    if let Some(manifest_path) = opts.verify_manifest {
+        let raw = match fs::read_to_string(&manifest_path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!(
+                    "❌ Failed to read manifest '{}': {e}",
+                    manifest_path.display()
+                );
+                exit(1);
             }
+        };
+        let parsed = match syntra_provenance::BuildIdentity::from_manifest_json(raw.trim()) {
+            Ok(id) => id,
+            Err(err) => {
+                eprintln!("❌ Manifest verification failed: {err}");
+                exit(1);
+            }
+        };
+        if let Err(err) =
+            parsed.verify_with_signature(opts.expected_signer.as_deref(), opts.require_signature)
+        {
+            eprintln!("❌ Manifest signature verification failed: {err}");
             exit(1);
         }
+        if opts.json {
+            println!("{}", parsed.to_manifest_json());
+        } else {
+            println!("✅ Manifest verified: {}", parsed.composite_manifest_id);
+        }
+        return;
+    }
+
+    let Some(file) = opts.file else {
+        eprintln!("❌ Error: a .syn file path is required unless --verify-manifest is provided.");
+        exit(1);
     };
 
-    let manifest = syntra_provenance::BuildIdentity::compute(
-        &source,
-        &air_module,
-        "x86_64-apple-darwin",
-        &[
-            "ConstantFolding".to_string(),
-            "DeadCodeElimination".to_string(),
-        ],
-    );
-    println!("{}", manifest.to_manifest_text());
+    let mut prepared =
+        prepare_build_artifact(&file, opts.target, opts.pgo, opts.profile_override, true);
+    if let Some(key_path) = opts.sign_key {
+        let seed_hex = match fs::read_to_string(&key_path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!(
+                    "❌ Failed to read signing key file '{}': {e}",
+                    key_path.display()
+                );
+                exit(1);
+            }
+        };
+        if let Err(err) = prepared.manifest.sign_with_seed_hex(seed_hex.trim()) {
+            eprintln!("❌ Failed to sign build manifest: {err}");
+            exit(1);
+        }
+    }
+    if opts.json {
+        println!("{}", prepared.manifest.to_manifest_json());
+    } else {
+        println!("{}", prepared.manifest.to_manifest_text());
+    }
 }
 
-fn check_file(file: &PathBuf, dump_ast: bool, dump_air: bool) {
+fn check_file(file: &PathBuf, dump_ast: bool, dump_sir: bool) {
     let filename = file.display().to_string();
     println!("🔍 Checking '{filename}'...");
 
-    let (program, source) = load_program_or_exit(file);
+    let (program, source, manifest) = load_program_or_exit(file);
+    let strict_domains = manifest
+        .as_ref()
+        .is_some_and(syntra_frontend::PackageManifest::strict_memory_domains);
     println!(
         "✅ Syntax check passed! Successfully parsed {} top-level item(s).",
         program.items.len()
@@ -655,15 +991,16 @@ fn check_file(file: &PathBuf, dump_ast: bool, dump_air: bool) {
         println!("{program:#?}");
     }
 
-    match syntra_frontend::check(&program) {
+    match syntra_frontend::check_with_domains(&program, strict_domains) {
         Ok(()) => {
-            println!("✅ Type check passed! 0 semantic errors found.");
+            if strict_domains {
+                println!("✅ Type & strict memory-domain checks passed! 0 errors found.");
+            } else {
+                println!("✅ Type check passed! 0 semantic errors found.");
+            }
         }
         Err(diagnostics) => {
-            eprintln!(
-                "❌ Type check failed with {} error(s):\n",
-                diagnostics.len()
-            );
+            eprintln!("❌ Check failed with {} error(s):\n", diagnostics.len());
             for diag in diagnostics {
                 diag.emit(&filename, &source);
             }
@@ -671,21 +1008,21 @@ fn check_file(file: &PathBuf, dump_ast: bool, dump_air: bool) {
         }
     }
 
-    if dump_air {
-        emit_air(&program);
+    if dump_sir {
+        emit_sir(&program);
     }
 }
 
-fn emit_air(program: &syntra_syntax::ast::Program) {
-    match syntra_air::lower_and_verify(program) {
+fn emit_sir(program: &syntra_syntax::ast::Program) {
+    match syntra_sir::lower_and_verify(program) {
         Ok(module) => {
-            println!("✅ AIR Invariant Verification passed! (AIR-001, AIR-002, AIR-003 enforced)");
-            println!("\n--- Syntra Intermediate Representation (AIR) ---");
-            println!("{}", syntra_air::print_air_module(&module));
+            println!("✅ SIR verifier checks passed for this module.");
+            println!("\n--- Syntra Intermediate Representation (SIR) ---");
+            println!("{}", syntra_sir::print_sir_module(&module));
         }
         Err(diagnostics) => {
             eprintln!(
-                "❌ AIR Verification failed with {} error(s):\n",
+                "❌ SIR Verification failed with {} error(s):\n",
                 diagnostics.len()
             );
             for diag in diagnostics {
@@ -898,6 +1235,39 @@ fn add_dependency(
         }
     };
 
+    if !valid_package_identifier(&package) {
+        eprintln!("❌ Error: Invalid package name '{package}'. Use ASCII letters, digits, '_' or '-' and begin with a letter or digit.");
+        exit(1);
+    }
+    for (label, value) in [
+        ("path", path_opt.as_deref()),
+        ("version", ver_opt.as_deref()),
+        ("git URL", git_opt.as_deref()),
+        ("branch", branch_opt.as_deref()),
+        ("tag", tag_opt.as_deref()),
+        ("revision", rev_opt.as_deref()),
+    ] {
+        if value.is_some_and(|value| value.trim().is_empty() || value.chars().any(char::is_control))
+        {
+            eprintln!(
+                "❌ Error: Dependency {label} cannot be empty or contain control characters."
+            );
+            exit(1);
+        }
+    }
+    if (git_opt.is_some() && path_opt.is_some())
+        || (git_opt.is_some() && ver_opt.is_some())
+        || (git_opt.is_none() && (branch_opt.is_some() || tag_opt.is_some() || rev_opt.is_some()))
+        || [branch_opt.is_some(), tag_opt.is_some(), rev_opt.is_some()]
+            .into_iter()
+            .filter(|present| *present)
+            .count()
+            > 1
+    {
+        eprintln!("❌ Error: Dependency source and git revision options conflict.");
+        exit(1);
+    }
+
     let content = match fs::read_to_string(&manifest_path) {
         Ok(c) => c,
         Err(e) => {
@@ -910,6 +1280,16 @@ fn add_dependency(
         }
     };
 
+    if let Err(errors) = syntra_frontend::PackageManifest::parse_checked(&content) {
+        for error in errors {
+            eprintln!(
+                "❌ Invalid package manifest '{}': {error}",
+                manifest_path.display()
+            );
+        }
+        exit(1);
+    }
+
     let is_syn_manifest = manifest_path
         .extension()
         .map(|e| e == "syn")
@@ -920,28 +1300,64 @@ fn add_dependency(
             .unwrap_or(false);
 
     let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    let quote = |value: &str| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
 
     if is_syn_manifest {
         let dep_entry = if let Some(git) = &git_opt {
             if let Some(b) = &branch_opt {
-                format!("        Dependency.gitBranch(\"{package}\", \"{git}\", \"{b}\"),")
+                format!(
+                    "        Dependency.gitBranch({}, {}, {}),",
+                    quote(&package),
+                    quote(git),
+                    quote(b)
+                )
             } else if let Some(t) = &tag_opt {
-                format!("        Dependency.gitTag(\"{package}\", \"{git}\", \"{t}\"),")
+                format!(
+                    "        Dependency.gitTag({}, {}, {}),",
+                    quote(&package),
+                    quote(git),
+                    quote(t)
+                )
             } else if let Some(r) = &rev_opt {
-                format!("        Dependency.gitRev(\"{package}\", \"{git}\", \"{r}\"),")
+                format!(
+                    "        Dependency.gitRev({}, {}, {}),",
+                    quote(&package),
+                    quote(git),
+                    quote(r)
+                )
             } else {
-                format!("        Dependency.git(\"{package}\", \"{git}\"),")
+                format!(
+                    "        Dependency.git({}, {}),",
+                    quote(&package),
+                    quote(git)
+                )
             }
         } else if let Some(p) = &path_opt {
             if let Some(v) = &ver_opt {
-                format!("        Dependency.package(\"{package}\", \"{v}\", \"{p}\"),")
+                format!(
+                    "        Dependency.package({}, {}, {}),",
+                    quote(&package),
+                    quote(v),
+                    quote(p)
+                )
             } else {
-                format!("        Dependency.path(\"{package}\", \"{p}\"),")
+                format!(
+                    "        Dependency.path({}, {}),",
+                    quote(&package),
+                    quote(p)
+                )
             }
         } else if let Some(v) = &ver_opt {
-            format!("        Dependency.version(\"{package}\", \"{v}\"),")
+            format!(
+                "        Dependency.version({}, {}),",
+                quote(&package),
+                quote(v)
+            )
         } else {
-            format!("        Dependency.version(\"{package}\", \"0.1.0\"),")
+            format!(
+                "        Dependency.version({}, \"0.1.0\"),",
+                quote(&package)
+            )
         };
 
         let mut in_deps = false;
@@ -980,25 +1396,29 @@ fn add_dependency(
     } else {
         // TOML fallback
         let dep_entry = if let Some(git) = &git_opt {
-            let mut parts = vec![format!("git = \"{}\"", git)];
+            let mut parts = vec![format!("git = {}", quote(git))];
             if let Some(b) = &branch_opt {
-                parts.push(format!("branch = \"{b}\""));
+                parts.push(format!("branch = {}", quote(b)));
             }
             if let Some(t) = &tag_opt {
-                parts.push(format!("tag = \"{t}\""));
+                parts.push(format!("tag = {}", quote(t)));
             }
             if let Some(r) = &rev_opt {
-                parts.push(format!("rev = \"{r}\""));
+                parts.push(format!("rev = {}", quote(r)));
             }
             format!("{} = {{ {} }}", package, parts.join(", "))
         } else if let Some(p) = path_opt.as_ref() {
             if let Some(v) = ver_opt.as_ref() {
-                format!("{package} = {{ path = \"{p}\", version = \"{v}\" }}")
+                format!(
+                    "{package} = {{ path = {}, version = {} }}",
+                    quote(p),
+                    quote(v)
+                )
             } else {
-                format!("{package} = {{ path = \"{p}\" }}")
+                format!("{package} = {{ path = {} }}", quote(p))
             }
         } else if let Some(v) = ver_opt.as_ref() {
-            format!("{package} = \"{v}\"")
+            format!("{package} = {}", quote(v))
         } else {
             format!("{package} = \"0.1.0\"")
         };
@@ -1044,7 +1464,13 @@ fn add_dependency(
     }
 
     let updated = lines.join("\n") + "\n";
-    if let Err(e) = fs::write(&manifest_path, updated) {
+    if let Err(errors) = syntra_frontend::PackageManifest::parse_checked(&updated) {
+        for error in errors {
+            eprintln!("❌ Updated package manifest would be invalid: {error}");
+        }
+        exit(1);
+    }
+    if let Err(e) = package::atomic_write_file(&manifest_path, &updated) {
         eprintln!("❌ Failed to update {}: {}", manifest_path.display(), e);
         exit(1);
     }
@@ -1080,10 +1506,21 @@ fn add_dependency(
                 install_dependencies();
             }
             Err(e) => {
-                eprintln!("⚠️ Warning: git clone deferred or failed: {e}");
+                eprintln!("❌ Failed to resolve git dependency '{package}': {e}");
+                exit(1);
             }
         }
     }
+}
+
+fn valid_package_identifier(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'-'))
 }
 
 fn remove_dependency(package: String) {
@@ -1106,6 +1543,20 @@ fn remove_dependency(package: String) {
             exit(1);
         }
     };
+
+    if !valid_package_identifier(&package) {
+        eprintln!("❌ Error: Invalid package name '{package}'.");
+        exit(1);
+    }
+    if let Err(errors) = syntra_frontend::PackageManifest::parse_checked(&content) {
+        for error in errors {
+            eprintln!(
+                "❌ Invalid package manifest '{}': {error}",
+                manifest_path.display()
+            );
+        }
+        exit(1);
+    }
 
     let is_syn_manifest = manifest_path
         .extension()
@@ -1173,7 +1624,13 @@ fn remove_dependency(package: String) {
     }
 
     let updated = lines.join("\n") + "\n";
-    if let Err(e) = fs::write(&manifest_path, updated) {
+    if let Err(errors) = syntra_frontend::PackageManifest::parse_checked(&updated) {
+        for error in errors {
+            eprintln!("❌ Updated package manifest would be invalid: {error}");
+        }
+        exit(1);
+    }
+    if let Err(e) = package::atomic_write_file(&manifest_path, &updated) {
         eprintln!("❌ Failed to update {}: {}", manifest_path.display(), e);
         exit(1);
     }
@@ -1206,19 +1663,34 @@ fn install_dependencies() {
         }
     };
 
-    let manifest = syntra_frontend::PackageManifest::parse(&content);
+    let manifest = match syntra_frontend::PackageManifest::parse_checked(&content) {
+        Ok(manifest) => manifest,
+        Err(errors) => {
+            for error in errors {
+                eprintln!(
+                    "❌ Invalid package manifest '{}': {error}",
+                    manifest_path.display()
+                );
+            }
+            exit(1);
+        }
+    };
     let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
     let packages_dir = manifest_dir.join(".syntra").join("packages");
-    let _ = fs::create_dir_all(&packages_dir);
+    if let Err(error) = fs::create_dir_all(&packages_dir) {
+        eprintln!(
+            "❌ Failed to create package directory '{}': {error}",
+            packages_dir.display()
+        );
+        exit(1);
+    }
 
     // Resolve remote git dependencies if any
     for dep in &manifest.dependencies {
         if dep.git.is_some() {
             if let Err(e) = syntra_frontend::resolve_git_dependency(manifest_dir, dep) {
-                eprintln!(
-                    "⚠️ Warning: git clone deferred or failed for '{}': {}",
-                    dep.name, e
-                );
+                eprintln!("❌ Failed to resolve git dependency '{}': {e}", dep.name);
+                exit(1);
             }
         }
     }
@@ -1254,7 +1726,13 @@ fn install_dependencies() {
             exit(1);
         }
         println!("✅ Verified dependencies against {primary_lock}");
-        let _ = package::protect_package_store_readonly(&packages_dir);
+        if let Err(error) = package::protect_package_store_readonly(&packages_dir) {
+            eprintln!(
+                "❌ Failed to harden package store '{}': {error}",
+                packages_dir.display()
+            );
+            exit(1);
+        }
     } else {
         let (lock_content, resolved_count) =
             match package::generate_lock_content(manifest_dir, &manifest) {
@@ -1276,7 +1754,13 @@ fn install_dependencies() {
             resolved_count,
             if resolved_count == 1 { "y" } else { "ies" }
         );
-        let _ = package::protect_package_store_readonly(&packages_dir);
+        if let Err(error) = package::protect_package_store_readonly(&packages_dir) {
+            eprintln!(
+                "❌ Failed to harden package store '{}': {error}",
+                packages_dir.display()
+            );
+            exit(1);
+        }
         println!("🔒 Generated {primary_lock}");
     }
 }
@@ -1285,7 +1769,7 @@ fn analyze_file(file: &PathBuf) {
     let filename = file.display().to_string();
     println!("🔍 Performing Whole-Program Analysis for '{filename}'...\n");
 
-    let (program, source) = load_program_or_exit(file);
+    let (program, source, _) = load_program_or_exit(file);
     if let Err(diagnostics) = syntra_frontend::check(&program) {
         eprintln!("❌ Type Error:\n");
         for diag in diagnostics {
@@ -1294,10 +1778,10 @@ fn analyze_file(file: &PathBuf) {
         exit(1);
     }
 
-    let air_module = match syntra_air::lower_and_verify(&program) {
+    let sir_module = match syntra_sir::lower_and_verify(&program) {
         Ok(m) => m,
         Err(diagnostics) => {
-            eprintln!("❌ AIR Verification Error:\n");
+            eprintln!("❌ SIR Verification Error:\n");
             for diag in diagnostics {
                 eprintln!("[{}] {}", diag.code, diag.message);
             }
@@ -1305,7 +1789,7 @@ fn analyze_file(file: &PathBuf) {
         }
     };
 
-    let report = syntra_analysis::analyze_module(&air_module);
+    let report = syntra_analysis::analyze_module(&sir_module);
     println!("{}", report.print_summary());
 }
 
@@ -1315,7 +1799,7 @@ fn experiment_file(file: &PathBuf, iterations: usize) {
     println!("   Target: {filename}");
     println!("   Benchmark Iterations: {iterations}\n");
 
-    let (program, source) = load_program_or_exit(file);
+    let (program, source, _) = load_program_or_exit(file);
     if let Err(diagnostics) = syntra_frontend::check(&program) {
         eprintln!("❌ Type Error:\n");
         for diag in diagnostics {
@@ -1324,10 +1808,10 @@ fn experiment_file(file: &PathBuf, iterations: usize) {
         exit(1);
     }
 
-    let air_module = match syntra_air::lower_and_verify(&program) {
+    let sir_module = match syntra_sir::lower_and_verify(&program) {
         Ok(m) => m,
         Err(diagnostics) => {
-            eprintln!("❌ AIR Verification Error:\n");
+            eprintln!("❌ SIR Verification Error:\n");
             for diag in diagnostics {
                 eprintln!("[{}] {}", diag.code, diag.message);
             }
@@ -1337,7 +1821,7 @@ fn experiment_file(file: &PathBuf, iterations: usize) {
 
     match syntra_sandbox::ExperimentalCompilationEngine::run_experiment(
         &filename,
-        &air_module,
+        &sir_module,
         iterations,
     ) {
         Ok(report) => {
@@ -1350,9 +1834,13 @@ fn experiment_file(file: &PathBuf, iterations: usize) {
     }
 }
 
-fn approve_candidate(candidate_id: String, dir_opt: Option<PathBuf>) {
+fn approve_candidate(candidate_id: String, dir_opt: Option<PathBuf>, source_opt: Option<PathBuf>) {
     let dir = dir_opt.unwrap_or_else(|| PathBuf::from("."));
-    match syntra_sandbox::ExperimentalCompilationEngine::approve_candidate(&candidate_id, &dir) {
+    match syntra_sandbox::ExperimentalCompilationEngine::approve_candidate_for_source(
+        &candidate_id,
+        &dir,
+        source_opt.as_deref(),
+    ) {
         Ok(path) => {
             println!("✅ Successfully approved strategy '{candidate_id}'!");
             println!("🔒 Manifest recorded at: {}", path.display());
@@ -1368,7 +1856,7 @@ fn profile_file(file: &PathBuf, output: Option<PathBuf>, lock: bool, args: Vec<S
     let filename = file.display().to_string();
     println!("⏱️ Profiling runtime execution for '{filename}'...\n");
 
-    let (program, source) = load_program_or_exit(file);
+    let (program, source, _) = load_program_or_exit(file);
     if let Err(diagnostics) = syntra_frontend::check(&program) {
         eprintln!("❌ Type Error:\n");
         for diag in diagnostics {
@@ -1383,17 +1871,23 @@ fn profile_file(file: &PathBuf, output: Option<PathBuf>, lock: bool, args: Vec<S
 
             let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
             let profiles_dir = Path::new(".syntra").join("profiles");
-            let _ = fs::create_dir_all(&profiles_dir);
             let profile_path = profiles_dir.join(format!("{stem}.profile.json"));
             let json_str = profile.to_json();
-            let _ = fs::write(&profile_path, &json_str);
+            if let Err(error) = package::atomic_write_file(&profile_path, &json_str) {
+                eprintln!(
+                    "❌ Failed to save profile snapshot '{}': {error}",
+                    profile_path.display()
+                );
+                exit(1);
+            }
             println!("💾 Profile snapshot saved: {}", profile_path.display());
 
             if lock {
                 let synlock_str = profile.to_synlock();
                 let synlock_path = Path::new("profile.synlock");
-                if let Err(e) = fs::write(synlock_path, &synlock_str) {
+                if let Err(e) = package::atomic_write_file(synlock_path, &synlock_str) {
                     eprintln!("❌ Failed to write profile.synlock: {e}");
+                    exit(1);
                 } else {
                     println!(
                         "🔒 Generated deterministic profile lockfile: {}",
@@ -1403,14 +1897,17 @@ fn profile_file(file: &PathBuf, output: Option<PathBuf>, lock: bool, args: Vec<S
             }
 
             if let Some(out_p) = output {
-                let _ = fs::write(&out_p, &json_str);
+                if let Err(error) = package::atomic_write_file(&out_p, &json_str) {
+                    eprintln!("❌ Failed to export profile '{}': {error}", out_p.display());
+                    exit(1);
+                }
                 println!("💾 Profile exported to: {}", out_p.display());
             }
 
             // Demonstrate PGO feedback loop into Whole-Program Analysis (Subsystems 9 -> 3)
-            if let Ok(air_module) = syntra_air::lower_and_verify(&program) {
+            if let Ok(sir_module) = syntra_sir::lower_and_verify(&program) {
                 let report =
-                    syntra_analysis::analyze_module_with_profile(&air_module, Some(profile));
+                    syntra_analysis::analyze_module_with_profile(&sir_module, Some(profile));
                 println!("\n{}", report.print_summary());
             }
 
@@ -1441,7 +1938,7 @@ fn tune_file(file: &PathBuf, iterations: usize, output: Option<PathBuf>, args: V
 
     // Phase 1: Runtime Profiling & Lockfile Generation (Subsystem 9 SAR)
     println!("--- [Phase 1/4] Profiling Runtime Workload (SAR Telemetry) ---");
-    let (program, source) = load_program_or_exit(file);
+    let (program, source, _) = load_program_or_exit(file);
     if let Err(diagnostics) = syntra_frontend::check(&program) {
         eprintln!("❌ Type Error:\n");
         for diag in diagnostics {
@@ -1458,11 +1955,15 @@ fn tune_file(file: &PathBuf, iterations: usize, output: Option<PathBuf>, args: V
             );
             let synlock_str = profile.to_synlock();
             let synlock_path = Path::new("profile.synlock");
-            if let Err(e) = fs::write(synlock_path, &synlock_str) {
-                eprintln!("⚠️ Warning: could not write profile.synlock: {e}");
-            } else {
-                println!("🔒 Generated canonical profile lockfile: profile.synlock");
+            if let Err(error) = package::atomic_write_file(synlock_path, &synlock_str) {
+                eprintln!("❌ Failed to persist current-run PGO profile: {error}");
+                exit(1);
             }
+            if syntra_runtime::RuntimeProfileData::from_synlock(&synlock_str).is_none() {
+                eprintln!("❌ Generated PGO profile failed integrity/format validation");
+                exit(1);
+            }
+            println!("🔒 Generated canonical profile lockfile: profile.synlock");
         }
         Err(e) => {
             eprintln!("❌ Profiling run failed: {e}");
@@ -1472,7 +1973,7 @@ fn tune_file(file: &PathBuf, iterations: usize, output: Option<PathBuf>, args: V
 
     // Phase 2: Ephemeral Sandbox Exploration & Differential Verification (Subsystem 7 Sandbox)
     println!("\n--- [Phase 2/4] Sandbox Differential Testing & Pareto Ranking ---");
-    let air_module = match syntra_air::lower_and_verify(&program) {
+    let sir_module = match syntra_sir::lower_and_verify(&program) {
         Ok(m) => m,
         Err(diags) => {
             for d in diags {
@@ -1484,7 +1985,7 @@ fn tune_file(file: &PathBuf, iterations: usize, output: Option<PathBuf>, args: V
 
     match syntra_sandbox::ExperimentalCompilationEngine::run_experiment(
         &filename,
-        &air_module,
+        &sir_module,
         iterations,
     ) {
         Ok(rep) => {
@@ -1500,39 +2001,79 @@ fn tune_file(file: &PathBuf, iterations: usize, output: Option<PathBuf>, args: V
     println!("--- [Phase 3/4] Syntra Learning System (SLS Model Calibration) ---");
     let dataset_path = Path::new(".syntra/datasets/training_records.jsonl");
     if dataset_path.is_file() {
-        if let Ok(dataset) = syntra_intelligence::OptimizationDataset::load_from_file(dataset_path)
+        let dataset = match syntra_intelligence::OptimizationDataset::load_validated_from_file(
+            dataset_path,
+        ) {
+            Ok(ds) => ds,
+            Err(e) => {
+                eprintln!("❌ Failed to load training dataset: {e}");
+                exit(1);
+            }
+        };
+        let (train_set, test_set) = dataset.split_train_test(0.20);
+        if let Some(trained_model) =
+            syntra_intelligence::ModelPredictor::train_from_dataset(&train_set)
         {
-            if let Some(trained_model) =
-                syntra_intelligence::ModelPredictor::train_from_dataset(&dataset)
+            let audit_path = Path::new(".syntra/models/audit.log");
+            let reg_path = Path::new(".syntra/models/registry.json");
+            let mut reg = match syntra_intelligence::VersionedModelRegistry::load_or_init(reg_path)
             {
-                println!(
-                    "🧠 Model updated: {} (Digest: {})",
-                    trained_model.metadata.version, trained_model.metadata.digest
-                );
-                println!(
-                    "📊 Accuracy: {:.1}%, Calibration Error: {:.3}, RMSE: {:.2}%",
-                    trained_model.metadata.evaluation_accuracy * 100.0,
-                    trained_model.metadata.calibration_error,
-                    trained_model.metadata.rmse
-                );
-                let mut reg = syntra_intelligence::VersionedModelRegistry::new();
-                let audit_path = Path::new(".syntra/models/audit.log");
-                let reg_path = Path::new(".syntra/models/registry.json");
-                reg.register_model(trained_model, Some(audit_path));
-                let _ = reg.save_registry_manifest(reg_path);
+                Ok(reg) => reg,
+                Err(e) => {
+                    eprintln!("❌ Failed to load model registry: {e}");
+                    exit(1);
+                }
+            };
+            let baseline = syntra_intelligence::SupervisedEnsembleModel::new_default_baseline(
+                &trained_model.metadata.target_architecture,
+            );
+            let decision = match reg.promote_candidate(
+                trained_model,
+                &baseline,
+                &test_set,
+                Some(audit_path),
+            ) {
+                Ok(decision) => decision,
+                Err(e) => {
+                    eprintln!("❌ Failed to record model promotion gate decision: {e}");
+                    exit(1);
+                }
+            };
+            match decision {
+                syntra_intelligence::PromotionGateDecision::Approved(report) => {
+                    println!(
+                        "🧠 Model promoted: {} (RMSE: {:.2}%, Calibration Error: {:.3})",
+                        report.version, report.rmse_speedup_pct, report.expected_calibration_error
+                    );
+                }
+                syntra_intelligence::PromotionGateDecision::Rejected { reason, .. } => {
+                    println!(
+                        "ℹ️  Candidate model failed promotion gate ({reason}); retaining active version {}",
+                        reg.active_version()
+                    );
+                }
+            }
+            if let Err(e) = reg.save_registry_manifest(reg_path) {
+                eprintln!("❌ Failed to save model registry manifest: {e}");
+                exit(1);
             }
         }
     }
 
     // Phase 4: Final Release Native Build with Verified PGO (Subsystem 5 Optimizer)
     println!("\n--- [Phase 4/4] Compiling Optimized Release Executable (PGO Enforced) ---");
-    build_native_binary(
+    let pgo_applied = build_native_binary(
         file,
         output,
         None,
         true,
         Some(PathBuf::from("profile.synlock")),
     );
+
+    if !pgo_applied {
+        eprintln!("❌ Final build did not consume the current-run PGO profile");
+        exit(1);
+    }
 
     println!("\n═════════════════════════════════════════════════════════════════════════");
     println!("✅ AUTONOMOUS TUNING COMPLETE: Release binary optimized with empirical PGO!");
@@ -1558,13 +2099,25 @@ pub fn run() {
         Some(Commands::Check {
             file,
             dump_ast,
-            dump_air,
+            dump_sir,
         }) => {
-            check_file(&file, dump_ast, dump_air);
+            check_file(&file, dump_ast, dump_sir);
         }
-        Some(Commands::Air { file }) => {
-            let (program, _source) = load_program_or_exit(&file);
-            emit_air(&program);
+        Some(Commands::Sir { file }) => {
+            let filename = file.display().to_string();
+            let (program, source, manifest) = load_program_or_exit(&file);
+            let strict_domains = manifest
+                .as_ref()
+                .is_some_and(syntra_frontend::PackageManifest::strict_memory_domains);
+            if let Err(diagnostics) = syntra_frontend::check_with_domains(&program, strict_domains)
+            {
+                eprintln!("❌ Check failed:\n");
+                for diag in diagnostics {
+                    diag.emit(&filename, &source);
+                }
+                exit(1);
+            }
+            emit_sir(&program);
         }
         Some(Commands::Opt { file }) => {
             optimize_file(&file);
@@ -1572,8 +2125,28 @@ pub fn run() {
         Some(Commands::Plan { file }) => {
             plan_file(&file);
         }
-        Some(Commands::Manifest { file }) => {
-            manifest_file(&file);
+        Some(Commands::Manifest {
+            file,
+            target,
+            pgo,
+            profile,
+            json,
+            sign_key,
+            verify_manifest,
+            expected_signer,
+            require_signature,
+        }) => {
+            manifest_file(ManifestOptions {
+                file,
+                target,
+                pgo,
+                profile_override: profile,
+                json,
+                sign_key,
+                verify_manifest,
+                expected_signer,
+                require_signature,
+            });
         }
         Some(Commands::Doc {
             file,
@@ -1611,8 +2184,19 @@ pub fn run() {
         Some(Commands::Pack { out, vendor }) => {
             package::pack_project(out, vendor);
         }
-        Some(Commands::Fmt { file, check }) => {
-            fmt::format_files(file, check);
+        Some(Commands::Fmt { file, stdin, check }) => {
+            if stdin {
+                if check {
+                    eprintln!("❌ --check cannot be combined with --stdin.");
+                    exit(2);
+                }
+                if let Err(error) = fmt::format_stdin() {
+                    eprintln!("❌ {error}");
+                    exit(1);
+                }
+            } else {
+                fmt::format_files(file, check);
+            }
         }
         Some(Commands::Lsp) => {
             lsp::run_server();
@@ -1623,8 +2207,12 @@ pub fn run() {
         Some(Commands::Experiment { file, iterations }) => {
             experiment_file(&file, iterations);
         }
-        Some(Commands::Approve { candidate_id, dir }) => {
-            approve_candidate(candidate_id, dir);
+        Some(Commands::Approve {
+            candidate_id,
+            dir,
+            source,
+        }) => {
+            approve_candidate(candidate_id, dir, source);
         }
         Some(Commands::Profile {
             file,
@@ -1686,11 +2274,11 @@ mod tests {
             Some(Commands::Check {
                 file,
                 dump_ast,
-                dump_air,
+                dump_sir,
             }) => {
                 assert_eq!(file, PathBuf::from("test.syn"));
                 assert!(dump_ast);
-                assert!(!dump_air);
+                assert!(!dump_sir);
             }
             _ => panic!("Expected Commands::Check"),
         }
@@ -1708,7 +2296,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_parse_build_and_sir_aliases() {
+    fn test_cli_parse_build_and_sir() {
         let build_args = ["syn", "build", "main.syn", "-o", "out_bin", "--pgo"];
         let cli_b = Cli::try_parse_from(build_args).expect("Parse build command");
         match cli_b.command {
@@ -1722,27 +2310,82 @@ mod tests {
             _ => panic!("Expected Commands::Build"),
         }
 
-        // Test SIR command alias for AIR
+        // Test primary SIR command without backwards-compatible AIR aliases
         let sir_args = ["syn", "sir", "main.syn"];
-        let cli_sir = Cli::try_parse_from(sir_args).expect("Parse sir alias");
+        let cli_sir = Cli::try_parse_from(sir_args).expect("Parse sir command");
         match cli_sir.command {
-            Some(Commands::Air { file }) => {
+            Some(Commands::Sir { file }) => {
                 assert_eq!(file, PathBuf::from("main.syn"));
             }
-            _ => panic!("Expected Commands::Air for 'sir' alias"),
+            _ => panic!("Expected Commands::Sir"),
         }
+
+        assert!(
+            !matches!(
+                Cli::try_parse_from(["syn", "air", "main.syn"]),
+                Ok(Cli {
+                    command: Some(_),
+                    ..
+                })
+            ),
+            "legacy 'air' subcommand must not be accepted"
+        );
+        assert!(
+            Cli::try_parse_from(["syn", "check", "--dump-air", "main.syn"]).is_err(),
+            "legacy '--dump-air' flag must not be accepted"
+        );
     }
 
     #[test]
     fn test_cli_parse_approve_and_package() {
-        let approve_args = ["syn", "approve", "cand_99_test", "--dir", ".syntra"];
+        let approve_args = [
+            "syn",
+            "approve",
+            "cand_99_test",
+            "--dir",
+            ".syntra",
+            "--source",
+            "app.syn",
+        ];
         let cli_appr = Cli::try_parse_from(approve_args).expect("Parse approve command");
         match cli_appr.command {
-            Some(Commands::Approve { candidate_id, dir }) => {
+            Some(Commands::Approve {
+                candidate_id,
+                dir,
+                source,
+            }) => {
                 assert_eq!(candidate_id, "cand_99_test");
                 assert_eq!(dir, Some(PathBuf::from(".syntra")));
+                assert_eq!(source, Some(PathBuf::from("app.syn")));
             }
             _ => panic!("Expected Commands::Approve"),
+        }
+
+        let manifest_args = [
+            "syn",
+            "manifest",
+            "main.syn",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--json",
+        ];
+        let cli_manifest = Cli::try_parse_from(manifest_args).expect("Parse manifest command");
+        match cli_manifest.command {
+            Some(Commands::Manifest {
+                file,
+                target,
+                pgo,
+                profile,
+                json,
+                ..
+            }) => {
+                assert_eq!(file, Some(PathBuf::from("main.syn")));
+                assert_eq!(target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+                assert!(!pgo);
+                assert!(profile.is_none());
+                assert!(json);
+            }
+            _ => panic!("Expected Commands::Manifest"),
         }
 
         let lock_args = ["syn", "lock", "--check"];
@@ -1753,5 +2396,25 @@ mod tests {
             }
             _ => panic!("Expected Commands::Lock"),
         }
+    }
+
+    #[test]
+    fn atomic_profile_export_supports_relative_output_paths() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        let path = PathBuf::from(format!(
+            ".syntra-profile-export-test-{}-{unique}.json",
+            std::process::id()
+        ));
+
+        package::atomic_write_file(&path, "profile-data")
+            .expect("relative output path should be atomically written");
+        assert_eq!(
+            fs::read_to_string(&path).expect("profile should be readable"),
+            "profile-data"
+        );
+        fs::remove_file(path).expect("test profile should be cleaned up");
     }
 }

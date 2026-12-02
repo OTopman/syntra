@@ -34,7 +34,6 @@
 <div class="sidebar-section">
 <h4 class="sidebar-title">Standard Library</h4>
 <ul class="sidebar-nav">
-<li><a href="air.html">air</a></li>
 <li><a href="checker.html">checker</a></li>
 <li><a href="codegen.html">codegen</a></li>
 <li><a href="concurrency.html">concurrency</a></li>
@@ -47,6 +46,7 @@
 <li><a href="loader.html">loader</a></li>
 <li><a href="map.html">map</a></li>
 <li><a href="net.html">net</a></li>
+<li><a href="sir.html">sir</a></li>
 <li><a href="syntax.html">syntax</a></li>
 <li><a href="system.html">system</a></li>
 <li><a href="web.html">web</a></li>
@@ -77,7 +77,7 @@
 <h1>crypto</h1>
 <span class="badge category">Cryptography</span>
 </div>
-<div class="module-lead"><p>100% Pure Syntra Implementation with ZERO external C or OpenSSL dependencies. Standards compliant: - SHA-256: FIPS PUB 180-4 Secure Hash Standard - HMAC-SHA256: RFC 2104 Keyed-Hashing for Message Authentication - Hex &amp; Base64: RFC 4648 Encoders &amp; Decoders - SecureRandom: Cryptographically secure entropy source - ConstantTime: Timing-attack resistant operations</p>
+<div class="module-lead"><p>SHA, HMAC, encoding, entropy, and comparison primitives have runtime-backed paths. Standards compliant: - SHA-256: FIPS PUB 180-4 Secure Hash Standard - HMAC-SHA256: RFC 2104 Keyed-Hashing for Message Authentication - Hex &amp; Base64: RFC 4648 Encoders &amp; Decoders - SecureRandom: Operating-system CSPRNG with bounded requests - ConstantTime: Legacy equality and selection API without a constant-time guarantee</p>
 </div>
 </header>
 <section id="class-Hex" class="api-section card-section">
@@ -809,7 +809,7 @@ bool valid = HmacSha256.verify(&quot;secret-key&quot;, &quot;data-payload&quot;,
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">verify</span>(<span class="param-type">string</span> <span class="param-name">key</span>, <span class="param-type">string</span> <span class="param-name">message</span>, <span class="param-type">string</span> <span class="param-name">expectedHex</span>) -&gt; <span class="return-type">bool</span>
 </div>
-<div class="doc-text"><p>Verifies an HMAC-SHA256 signature using constant-time comparison immune to timing attacks.</p>
+<div class="doc-text"><p>Verifies an HMAC-SHA256 signature using a best-effort equality check. This API does not guarantee constant-time execution; use a vetted cryptographic provider when comparison timing is part of the threat model.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -846,7 +846,7 @@ bool valid = HmacSha256.verify(&quot;secret-key&quot;, &quot;data-payload&quot;,
 </div>
 <div class="since-badge"><span class="badge pill since">Since v0.1.0</span></div>
 <div class="doc-text"><p>Cryptographically Secure Pseudorandom Number Generator (CSPRNG).</p>
-<p>Implements Hash_DRBG-style entropy pooling based on nanosecond timers, process metrics, and SHA-256 state folding for generating cryptographically robust session tokens and salts.</p>
+<p>Uses the operating system CSPRNG and fails if the platform entropy source is unavailable. Requests are limited to 1 MiB to bound allocation and system-call cost.</p>
 </div>
 <div class="example-box">
 <h4 class="example-title">Example</h4>
@@ -873,7 +873,7 @@ int[] randomBytes = SecureRandom.bytes(32);</code></pre>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">bytes</span>(<span class="param-type">int</span> <span class="param-name">count</span>) -&gt; <span class="return-type">int[]</span>
 </div>
-<div class="doc-text"><p>Generates an array of cryptographically strong pseudo-random bytes.</p>
+<div class="doc-text"><p>Generates bytes from the operating system CSPRNG.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -913,7 +913,7 @@ int[] randomBytes = SecureRandom.bytes(32);</code></pre>
 <tr>
 <td><code>byteCount</code></td>
 <td><span class="type-pill">int</span></td>
-<td>Number of random entropy bytes (produces string of length <code class="inline-code">byteCount * 2</code>).</td>
+<td>Number of random entropy bytes (up to 1 MiB; output length is <code class="inline-code">byteCount * 2</code>).</td>
 </tr>
 </tbody></table></div>
 </div>
@@ -929,8 +929,8 @@ int[] randomBytes = SecureRandom.bytes(32);</code></pre>
 <h2>ConstantTime</h2>
 </div>
 <div class="since-badge"><span class="badge pill since">Since v0.1.0</span></div>
-<div class="doc-text"><p>Constant-Time Comparison and Selection Utilities for Timing-Attack Mitigation.</p>
-<p>Prevents side-channel timing attacks by ensuring comparison runtime is independent of data contents.</p>
+<div class="doc-text"><p>Legacy comparison and integer-selection helpers.</p>
+<p>These operations do not provide a constant-time execution guarantee. Use a vetted cryptographic provider when timing resistance is required.</p>
 </div>
 <div class="members-group">
 <h3 class="members-heading">Methods</h3>
@@ -946,7 +946,7 @@ int[] randomBytes = SecureRandom.bytes(32);</code></pre>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">equals</span>(<span class="param-type">int[]</span> <span class="param-name">a</span>, <span class="param-type">int[]</span> <span class="param-name">b</span>) -&gt; <span class="return-type">bool</span>
 </div>
-<div class="doc-text"><p>Compares two byte arrays in constant time.</p>
+<div class="doc-text"><p>Compares two byte arrays for equality.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -981,7 +981,7 @@ int[] randomBytes = SecureRandom.bytes(32);</code></pre>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">equalsHex</span>(<span class="param-type">string</span> <span class="param-name">a</span>, <span class="param-type">string</span> <span class="param-name">b</span>) -&gt; <span class="return-type">bool</span>
 </div>
-<div class="doc-text"><p>Compares two strings in constant time.</p>
+<div class="doc-text"><p>Compares two strings for equality.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -1016,8 +1016,7 @@ int[] randomBytes = SecureRandom.bytes(32);</code></pre>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">select</span>(<span class="param-type">int</span> <span class="param-name">cond</span>, <span class="param-type">int</span> <span class="param-name">x</span>, <span class="param-type">int</span> <span class="param-name">y</span>) -&gt; <span class="return-type">int</span>
 </div>
-<div class="doc-text"><p>Branchless conditional multiplexer selecting <code class="inline-code">x</code> when <code class="inline-code">cond != 0</code>, otherwise <code class="inline-code">y</code>.</p>
-<p>Executes without branching instructions to resist speculative execution and timing leakage.</p>
+<div class="doc-text"><p>Selects <code class="inline-code">x</code> when <code class="inline-code">cond != 0</code>, otherwise <code class="inline-code">y</code>. This ordinary integer selection is not a constant-time primitive.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -1042,7 +1041,7 @@ int[] randomBytes = SecureRandom.bytes(32);</code></pre>
 </tbody></table></div>
 </div>
 <div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">int</span> &mdash; The selected 32-bit integer value.</p>
+<h5 class="sub-title">Returns</h5><p><span class="type-pill">int</span> &mdash; The selected 64-bit integer value.</p>
 </div>
 </div>
 </div>

@@ -34,7 +34,6 @@
 <div class="sidebar-section">
 <h4 class="sidebar-title">Standard Library</h4>
 <ul class="sidebar-nav">
-<li><a href="air.html">air</a></li>
 <li><a href="checker.html">checker</a></li>
 <li><a href="codegen.html">codegen</a></li>
 <li><a href="concurrency.html">concurrency</a></li>
@@ -47,6 +46,7 @@
 <li><a href="loader.html">loader</a></li>
 <li><a href="map.html">map</a></li>
 <li><a href="net.html">net</a></li>
+<li><a href="sir.html">sir</a></li>
 <li><a href="syntax.html">syntax</a></li>
 <li><a href="system.html">system</a></li>
 <li><a href="web.html" class="active">web</a></li>
@@ -56,6 +56,8 @@
 <h4 class="sidebar-title">On This Page</h4>
 <ul class="sidebar-toc">
 <li><span class="toc-group">Classes</span><ul>
+<li><a href="#class-UrlDecodeResult">UrlDecodeResult</a></li>
+<li><a href="#class-UrlCodec">UrlCodec</a></li>
 <li><a href="#class-Context">Context</a></li>
 <li><a href="#class-WebSocket">WebSocket</a></li>
 <li><a href="#class-WebSocketHub">WebSocketHub</a></li>
@@ -78,9 +80,74 @@
 <h1>web</h1>
 <span class="badge category">Web Framework</span>
 </div>
-<div class="module-lead"><p>High-performance asynchronous HTTP microframework, Radix Router, OpenAPI 3.0 specification generator, and embedded Swagger UI interactive documentation viewer.</p>
+<div class="module-lead"><p>Synchronous HTTP microframework, Radix Router, OpenAPI 3.0 specification generator, and embedded Swagger UI interactive documentation viewer.</p>
 </div>
 </header>
+<section id="class-UrlDecodeResult" class="api-section card-section">
+<div class="section-title-bar">
+<span class="kind-tag class">class</span>
+<h2>UrlDecodeResult</h2>
+</div>
+<div class="doc-text"><p>Outcome of RFC 3986 / RFC 3629 UTF-8 percent-decoding on a URL component.</p>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Fields</h3>
+<div class="table-responsive">
+<table class="api-table">
+<thead><tr><th>Field</th><th>Type</th><th>Access</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>ok</code></td>
+<td><span class="type-pill">bool</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>value</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+</section>
+<section id="class-UrlCodec" class="api-section card-section">
+<div class="section-title-bar">
+<span class="kind-tag class">class</span>
+<h2>UrlCodec</h2>
+</div>
+<div class="doc-text"><p>Standards-compliant, bounded URL percent-decoder. Path segments decode after <code class="inline-code">/</code> splitting with <code class="inline-code">plusAsSpace = false</code> so <code class="inline-code">%2F</code> never alters route boundaries; query components decode with <code class="inline-code">plusAsSpace = true</code>. Rejects truncated/non-hex escapes, <code class="inline-code">%00</code> NUL bytes, overlong UTF-8 sequences, UTF-16 surrogates, and out-of-range scalars.</p>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Methods</h3>
+<div id="method-UrlCodec-hexDigit" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge static">static</span>
+</div>
+<a href="#method-UrlCodec-hexDigit" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">hexDigit</span>(<span class="param-type">int</span> <span class="param-name">ch</span>) -&gt; <span class="return-type">int</span>
+</div>
+</div>
+<div id="method-UrlCodec-decodeComponent" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge static">static</span>
+</div>
+<a href="#method-UrlCodec-decodeComponent" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">decodeComponent</span>(<span class="param-type">string</span> <span class="param-name">raw</span>, <span class="param-type">bool</span> <span class="param-name">plusAsSpace</span>) -&gt; <span class="return-type">UrlDecodeResult</span>
+</div>
+</div>
+</div>
+</section>
 <section id="class-Context" class="api-section card-section">
 <div class="section-title-bar">
 <span class="kind-tag class">class</span>
@@ -171,7 +238,7 @@
 </tbody></table></div>
 </div>
 <div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">string</span> &mdash; The URL-decoded string value if matched, or an empty string <code class="inline-code">&quot;&quot;</code> if not present.</p>
+<h5 class="sub-title">Returns</h5><p><span class="type-pill">string</span> &mdash; The URL percent-decoded route segment value (decoded after <code class="inline-code">/</code> route matching), or <code class="inline-code">&quot;&quot;</code> if absent.</p>
 </div>
 <div class="example-box">
 <h5 class="sub-title">Example</h5>
@@ -211,7 +278,7 @@ string orderId = ctx.param(&quot;orderId&quot;);</code></pre>
 </tbody></table></div>
 </div>
 <div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">string</span> &mdash; The decoded parameter value if present, or an empty string <code class="inline-code">&quot;&quot;</code> if absent.</p>
+<h5 class="sub-title">Returns</h5><p><span class="type-pill">string</span> &mdash; The URL percent-decoded query value (with <code class="inline-code">+</code> decoded as space), or <code class="inline-code">&quot;&quot;</code> if absent.</p>
 </div>
 <div class="example-box">
 <h5 class="sub-title">Example</h5>
@@ -596,7 +663,7 @@ string sortOrder = ctx.query(&quot;sort&quot;); // &quot;asc&quot;</code></pre>
 </div>
 <div class="since-badge"><span class="badge pill since">Since v0.1.0</span></div>
 <div class="doc-text"><p>Full-duplex RFC 6455 compliant WebSocket connection over TCP stream.</p>
-<p>Supports server and client frame masking, unmasking, non-blocking asynchronous reading, broadcast distribution, and channel-based event delivery.</p>
+<p>Supports server and client frame masking, unmasking, and direct synchronous reads. It does not run a background frame reader or enqueue messages automatically.</p>
 </div>
 <div class="example-box">
 <h4 class="example-title">Example</h4>
@@ -645,7 +712,7 @@ string sortOrder = ctx.query(&quot;sort&quot;); // &quot;asc&quot;</code></pre>
 <td><code>channel</code></td>
 <td><span class="type-pill">Channel</span></td>
 <td><span class="badge pub">public</span></td>
-<td>Asynchronous channel for queuing incoming WebSocket frames.</td>
+<td>Caller-managed channel; incoming frames are not queued into it automatically.</td>
 </tr>
 </tbody>
 </table>
@@ -746,10 +813,10 @@ string sortOrder = ctx.query(&quot;sort&quot;); // &quot;asc&quot;</code></pre>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">read</span>() -&gt; <span class="return-type">string</span>
 </div>
-<div class="doc-text"><p>Reads and decodes the next incoming WebSocket frame from the stream.</p>
+<div class="doc-text"><p>Blocks until it reads and decodes the next incoming text message from the stream.</p>
 </div>
 <div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">string</span> &mdash; The unmasked UTF-8 frame payload string, or <code class="inline-code">&quot;&quot;</code> if no data is available.</p>
+<h5 class="sub-title">Returns</h5><p><span class="type-pill">string</span> &mdash; The unmasked UTF-8 message payload, or <code class="inline-code">&quot;&quot;</code> when the connection closes.</p>
 </div>
 </div>
 <div id="method-WebSocket-readMessage" class="method-card">
@@ -780,10 +847,10 @@ string sortOrder = ctx.query(&quot;sort&quot;); // &quot;asc&quot;</code></pre>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">receive</span>() -&gt; <span class="return-type">any</span>
 </div>
-<div class="doc-text"><p>Receives the next message payload from the connection channel.</p>
+<div class="doc-text"><p>Reads the next incoming message directly from the connection.</p>
 </div>
 <div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">any</span> &mdash; The received payload object or string.</p>
+<h5 class="sub-title">Returns</h5><p><span class="type-pill">any</span> &mdash; The received text payload, or <code class="inline-code">&quot;&quot;</code> when the connection closes.</p>
 </div>
 </div>
 <div id="method-WebSocket-close" class="method-card">
@@ -970,6 +1037,24 @@ hub.broadcast(&quot;System maintenance in 5 minutes&quot;);</code></pre>
 <td><span class="type-pill">string</span></td>
 <td><span class="badge pub">public</span></td>
 <td>The route URL pattern (e.g. <code class="inline-code">&quot;/api/v1/users/:id&quot;</code>).</td>
+</tr>
+<tr>
+<td><code>segments</code></td>
+<td><span class="type-pill">string[]</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Pre-tokenized path segments for O(1) matching.</td>
+</tr>
+<tr>
+<td><code>paramNames</code></td>
+<td><span class="type-pill">string[]</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Pre-computed parameter names (excluding ':') corresponding to each segment.</td>
+</tr>
+<tr>
+<td><code>hasParams</code></td>
+<td><span class="type-pill">bool</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Whether this route contains dynamic parameter tokens (':') or wildcards ('*').</td>
 </tr>
 <tr>
 <td><code>handler</code></td>
@@ -1313,6 +1398,18 @@ hub.broadcast(&quot;System maintenance in 5 minutes&quot;);</code></pre>
 <td><span class="badge pub">public</span></td>
 <td>Array of registered route rules.</td>
 </tr>
+<tr>
+<td><code>notFoundRoute</code></td>
+<td><span class="type-pill">Route</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Cached negative route match to avoid allocations on 404 queries.</td>
+</tr>
+<tr>
+<td><code>reqParts</code></td>
+<td><span class="type-pill">string[]</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Reusable request path segments array to minimize heap allocations.</td>
+</tr>
 </tbody>
 </table>
 </div>
@@ -1396,6 +1493,76 @@ hub.broadcast(&quot;System maintenance in 5 minutes&quot;);</code></pre>
 </div>
 <div class="returns-section">
 <h5 class="sub-title">Returns</h5><p><span class="type-pill">Route</span> &mdash; The matched <code class="inline-code">Route</code>, or an invalid dummy route (<code class="inline-code">isValid == false</code>) if no match found.</p>
+</div>
+</div>
+<div id="method-Router-matchDirect" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-Router-matchDirect" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">matchDirect</span>(<span class="param-type">Route</span> <span class="param-name">r</span>, <span class="param-type">string</span> <span class="param-name">reqPath</span>, <span class="param-type">Map</span> <span class="param-name">paramsOut</span>) -&gt; <span class="return-type">bool</span>
+</div>
+<div class="doc-text"><p>Zero-allocation segment matching: compares pre-tokenized route segments against slices of reqPath without allocating array splits.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>r</code></td>
+<td><span class="type-pill">Route</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>reqPath</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>paramsOut</code></td>
+<td><span class="type-pill">Map</span></td>
+<td>-</td>
+</tr>
+</tbody></table></div>
+</div>
+</div>
+<div id="method-Router-matchPreparsed" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-Router-matchPreparsed" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">matchPreparsed</span>(<span class="param-type">string[]</span> <span class="param-name">patParts</span>, <span class="param-type">string[]</span> <span class="param-name">reqParts</span>, <span class="param-type">Map</span> <span class="param-name">paramsOut</span>) -&gt; <span class="return-type">bool</span>
+</div>
+<div class="doc-text"><p>Optimized segment matching using pre-tokenized route segments.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>patParts</code></td>
+<td><span class="type-pill">string[]</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>reqParts</code></td>
+<td><span class="type-pill">string[]</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>paramsOut</code></td>
+<td><span class="type-pill">Map</span></td>
+<td>-</td>
+</tr>
+</tbody></table></div>
 </div>
 </div>
 <div id="method-Router-matchSegments" class="method-card">
@@ -1532,7 +1699,7 @@ hub.broadcast(&quot;System maintenance in 5 minutes&quot;);</code></pre>
 </div>
 <div class="since-badge"><span class="badge pill since">Since v0.1.0</span></div>
 <div class="doc-text"><p>High-level web application and server container.</p>
-<p>Provides expressive route registration (<code class="inline-code">get</code>, <code class="inline-code">post</code>, <code class="inline-code">put</code>, <code class="inline-code">delete</code>, <code class="inline-code">ws</code>), global middleware chains, integrated OpenAPI/Swagger UI endpoints, and asynchronous event loop server.</p>
+<p>Provides expressive route registration (<code class="inline-code">get</code>, <code class="inline-code">post</code>, <code class="inline-code">put</code>, <code class="inline-code">delete</code>, <code class="inline-code">ws</code>), global middleware chains, integrated OpenAPI/Swagger UI endpoints, and a synchronous TCP server.</p>
 </div>
 <div class="example-box">
 <h4 class="example-title">Example</h4>
@@ -2058,6 +2225,37 @@ app.listen(8080);</code></pre>
 </div>
 <div class="returns-section">
 <h5 class="sub-title">Returns</h5><p><span class="type-pill">HttpResponse</span> &mdash; The assembled <code class="inline-code">HttpResponse</code> ready to transmit to the socket.</p>
+</div>
+</div>
+<div id="method-App-serveClient" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge since">Since v0.1.0</span>
+</div>
+<a href="#method-App-serveClient" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">serveClient</span>(<span class="param-type">HttpServer</span> <span class="param-name">server</span>, <span class="param-type">TcpStream</span> <span class="param-name">client</span>) -&gt; <span class="return-type">void</span>
+</div>
+<div class="doc-text"><p>Reads and dispatches a single HTTP/1.x or WebSocket client stream with bounded O(N) header and Content-Length body framing.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>server</code></td>
+<td><span class="type-pill">HttpServer</span></td>
+<td>The owning <code class="inline-code">HttpServer</code> used to send responses and close the connection.</td>
+</tr>
+<tr>
+<td><code>client</code></td>
+<td><span class="type-pill">TcpStream</span></td>
+<td>The accepted <code class="inline-code">TcpStream</code> client connection.</td>
+</tr>
+</tbody></table></div>
 </div>
 </div>
 <div id="method-App-listen" class="method-card">

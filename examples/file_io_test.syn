@@ -1,19 +1,24 @@
 // Integration Test for Syntra File I/O Standard Subsystem
 // Tests Unified Dual-Mode: Static File.* and OOP class File, plus import io;
 import io;
+import crypto;
 
 func main(): int {
-    string test_path = "/tmp/syntra_file_test.txt";
-    string oop_path = "/tmp/syntra_oop_test.txt";
+    // Use per-run names and never delete or truncate an existing path owned by
+    // another process. The token is only used to avoid fixture-name collisions.
+    string test_id = System.timeMs() + "_" + SecureRandom.hex(16);
+    string test_path = "/tmp/syntra_file_test_" + test_id + ".txt";
+    string oop_path = "/tmp/syntra_oop_test_" + test_id + ".txt";
+    string mod_path = "/tmp/syntra_mod_io_test_" + test_id + ".txt";
+
+    if (File.exists(test_path) || File.exists(oop_path) || File.exists(mod_path)) {
+        println("File I/O test fixture name already exists; refusing to overwrite it.");
+        return 1;
+    }
 
     // ----------------------------------------------------
     // 1. Static File.* API Testing
     // ----------------------------------------------------
-    // Cleanup any existing file
-    if (File.exists(test_path)) {
-        File.delete(test_path);
-    }
-
     bool initial_exists = File.exists(test_path);
     print("Static: Initial exists (should be false): ");
     println(initial_exists);
@@ -65,10 +70,6 @@ func main(): int {
     print("OOP: File path via f.path: ");
     println(f.path);
 
-    if (f.exists()) {
-        f.delete();
-    }
-
     print("OOP: Initial exists: ");
     println(f.exists());
 
@@ -104,7 +105,6 @@ func main(): int {
     // ----------------------------------------------------
     // 3. Module import io; Functions Testing
     // ----------------------------------------------------
-    string mod_path = "/tmp/syntra_mod_io_test.txt";
     writeFile(mod_path, "Standard module io text");
     bool mod_exists = fileExists(mod_path);
     string mod_read = readFile(mod_path);

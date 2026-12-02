@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::fmt;
 
 /// Dynamic type tags for runtime type guard validation
@@ -108,6 +109,32 @@ impl GuardManager {
         &self.guards
     }
 
+    /// Evaluates a runtime type guard. `None` denotes a missing argument or an
+    /// unsupported runtime value representation.
+    pub fn check_type(
+        &self,
+        param_idx: usize,
+        actual_tag: Option<TypeTag>,
+    ) -> GuardEvaluationResult {
+        for guard in &self.guards {
+            if let DynamicGuard::TypeGuard {
+                param_idx: guarded_idx,
+                expected_tag,
+            } = guard
+            {
+                if *guarded_idx == param_idx && actual_tag != Some(*expected_tag) {
+                    return GuardEvaluationResult::Violated {
+                        guard: guard.clone(),
+                        observed_value: actual_tag
+                            .map(|tag| format!("{tag:?}"))
+                            .unwrap_or_else(|| "missing or unsupported".to_string()),
+                    };
+                }
+            }
+        }
+        GuardEvaluationResult::Passed
+    }
+
     /// Evaluates integer range guard
     pub fn check_range(&self, param_idx: usize, val: i64) -> GuardEvaluationResult {
         for g in &self.guards {
@@ -175,15 +202,75 @@ impl GuardManager {
 
     /// Generates a deterministic hash fingerprint of all guards
     pub fn fingerprint(&self) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        self.guards.len().hash(&mut hasher);
-        for g in &self.guards {
-            format!("{g:?}").hash(&mut hasher);
+        fn add_text(hasher: &mut Sha256, text: &str) {
+            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
         }
-        format!("{:016x}", hasher.finish())
+
+        fn type_tag_id(tag: TypeTag) -> u8 {
+            match tag {
+                TypeTag::Int => 1,
+                TypeTag::Float => 2,
+                TypeTag::Bool => 3,
+                TypeTag::String => 4,
+                TypeTag::Object => 5,
+                TypeTag::Array => 6,
+                TypeTag::Map => 7,
+                TypeTag::Null => 8,
+            }
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"SyntraGuardSet\0v1");
+        hasher.update((self.guards.len() as u64).to_le_bytes());
+        for g in &self.guards {
+            match g {
+                DynamicGuard::TypeGuard {
+                    param_idx,
+                    expected_tag,
+                } => {
+                    hasher.update([1, type_tag_id(*expected_tag)]);
+                    hasher.update((*param_idx as u64).to_le_bytes());
+                }
+                DynamicGuard::RangeGuard {
+                    param_idx,
+                    min_val,
+                    max_val,
+                } => {
+                    hasher.update([2]);
+                    hasher.update((*param_idx as u64).to_le_bytes());
+                    hasher.update(min_val.to_le_bytes());
+                    hasher.update(max_val.to_le_bytes());
+                }
+                DynamicGuard::NonNullGuard { param_idx } => {
+                    hasher.update([3]);
+                    hasher.update((*param_idx as u64).to_le_bytes());
+                }
+                DynamicGuard::MonomorphicReceiverGuard { expected_class } => {
+                    hasher.update([4]);
+                    add_text(&mut hasher, expected_class);
+                }
+                DynamicGuard::LoopBoundGuard { max_iterations } => {
+                    hasher.update([5]);
+                    hasher.update(max_iterations.to_le_bytes());
+                }
+                DynamicGuard::InvariantGuard {
+                    name,
+                    expected_boolean,
+                } => {
+                    hasher.update([6, u8::from(*expected_boolean)]);
+                    add_text(&mut hasher, name);
+                }
+            }
+        }
+
+        let digest = hasher.finalize();
+        let mut encoded = String::with_capacity(64);
+        for &byte in digest.iter() {
+            encoded.push(char::from_digit((byte >> 4) as u32, 16).unwrap());
+            encoded.push(char::from_digit((byte & 0x0F) as u32, 16).unwrap());
+        }
+        encoded
     }
 }
 

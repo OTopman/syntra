@@ -36,9 +36,9 @@
 <p class="hero-subtitle">Zero-overhead, type-safe, cross-platform standard library with pure native performance, high-throughput asynchronous I/O, and cryptographic integrity.</p>
 <div class="stats-grid">
 <div class="stat-card"><span class="stat-num">16</span><span class="stat-label">Modules</span></div>
-<div class="stat-card"><span class="stat-num">59</span><span class="stat-label">Classes</span></div>
-<div class="stat-card"><span class="stat-num">327</span><span class="stat-label">Methods</span></div>
-<div class="stat-card"><span class="stat-num">26</span><span class="stat-label">Functions</span></div>
+<div class="stat-card"><span class="stat-num">62</span><span class="stat-label">Classes</span></div>
+<div class="stat-card"><span class="stat-num">379</span><span class="stat-label">Methods</span></div>
+<div class="stat-card"><span class="stat-num">29</span><span class="stat-label">Functions</span></div>
 <div class="stat-card"><span class="stat-num">100%</span><span class="stat-label">Documented</span></div>
 </div>
 </section>
@@ -48,21 +48,6 @@
 <p>Click any module below to inspect its classes, interfaces, methods, and complete API references.</p>
 </div>
 <div class="module-grid">
-<a href="air.html" class="module-card">
-<div class="module-card-header">
-<span class="module-icon">🧬</span>
-<div class="module-info">
-<h3 class="module-name">air</h3>
-<span class="module-category">Intermediate Representation</span>
-</div>
-</div>
-<p class="module-desc">Conforms to Specification 03: AIR-001 - AIR-032. Implements SSA Intermediate Representation generation, block branching, and AIR serialization in Syntra.</p>
-<div class="module-card-footer">
-<span class="badge pill">8 classes</span>
-<span class="badge pill">24 methods</span>
-<span class="view-arrow">&rarr;</span>
-</div>
-</a>
 <a href="checker.html" class="module-card">
 <div class="module-card-header">
 <span class="module-icon">🔍</span>
@@ -71,10 +56,10 @@
 <span class="module-category">Type Checking & Semantics</span>
 </div>
 </div>
-<p class="module-desc">Provides a zero-GC self-hosting Type Checker, Symbol Table, and Scope Analyzer in Syntra.</p>
+<p class="module-desc">Experimental Syntra source for type-checking and scope-analysis components.</p>
 <div class="module-card-footer">
 <span class="badge pill">7 classes</span>
-<span class="badge pill">51 methods</span>
+<span class="badge pill">54 methods</span>
 <span class="view-arrow">&rarr;</span>
 </div>
 </a>
@@ -86,10 +71,10 @@
 <span class="module-category">Cranelift Code Generation</span>
 </div>
 </div>
-<p class="module-desc">Translates Syntra AIR (SSA Intermediate Representation) into native machine assembly (x86-64 / AMD64 System V ABI). Fully self-hosting, zero external dependencies, operating within Arena memory domains.</p>
+<p class="module-desc">Emits x86-64 Intel-syntax assembly for the verified SIR subset and fails closed on any unsupported SIR opcode or terminator.</p>
 <div class="module-card-footer">
 <span class="badge pill">4 classes</span>
-<span class="badge pill">12 methods</span>
+<span class="badge pill">19 methods</span>
 <span class="view-arrow">&rarr;</span>
 </div>
 </a>
@@ -116,7 +101,7 @@
 <span class="module-category">Cryptography</span>
 </div>
 </div>
-<p class="module-desc">100% Pure Syntra Implementation with ZERO external C or OpenSSL dependencies. Standards compliant: - SHA-256: FIPS PUB 180-4 Secure Hash Standard - HMAC-SHA256: RFC 2104 Keyed-Hashing for Message Authentication - Hex &amp; Base64: RFC 4648 Encoders &amp; Decoders - SecureRandom: Cryptographically secure entropy source - ConstantTime: Timing-attack resistant operations</p>
+<p class="module-desc">SHA, HMAC, encoding, entropy, and comparison primitives have runtime-backed paths. Standards compliant: - SHA-256: FIPS PUB 180-4 Secure Hash Standard - HMAC-SHA256: RFC 2104 Keyed-Hashing for Message Authentication - Hex &amp; Base64: RFC 4648 Encoders &amp; Decoders - SecureRandom: Operating-system CSPRNG with bounded requests - ConstantTime: Legacy equality and selection API without a constant-time guarantee</p>
 <div class="module-card-footer">
 <span class="badge pill">7 classes</span>
 <span class="badge pill">27 methods</span>
@@ -131,10 +116,10 @@
 <span class="module-category">Email & MIME Engine</span>
 </div>
 </div>
-<p class="module-desc">Enterprise-grade, RFC-compliant email composition, MIME serialization, inbound parsing, DKIM canonicalization, SMTP client, Cloud REST API transports, and in-memory test runner. Standards compliant: - RFC 5321: Simple Mail Transfer Protocol (SMTP client, EHLO, AUTH LOGIN/PLAIN) - RFC 5322: Internet Message Format (Headers, Date, Message-ID, Address specs) - RFC 2045/2046/2047: MIME Multipart, Attachments, UTF-8 Encoded-Words - RFC 6376: DomainKeys Identified Mail (DKIM) Canonicalization &amp; Body Hashing - RFC 4648: Base64 Content-Transfer-Encoding for binary attachments</p>
+<p class="module-desc">Email composition, MIME serialization, inbound parsing, DKIM canonicalization, verified-TLS SMTP &amp; authenticated cloud provider transports, and an in-memory test runner. Standards compliant: - RFC 5321 / 3207 / 4616: SMTP delivery over implicit TLS (465) or mandatory STARTTLS + AUTH PLAIN - RFC 5322: Internet Message Format (Headers, Date, Message-ID, Address specs) - RFC 2045/2046/2047: MIME Multipart, Attachments, UTF-8 Encoded-Words - RFC 6376: DomainKeys Identified Mail (DKIM) Canonicalization &amp; Body Hashing - RFC 4648: Base64 Content-Transfer-Encoding for binary attachments</p>
 <div class="module-card-footer">
-<span class="badge pill">13 classes</span>
-<span class="badge pill">62 methods</span>
+<span class="badge pill">14 classes</span>
+<span class="badge pill">73 methods</span>
 <span class="view-arrow">&rarr;</span>
 </div>
 </a>
@@ -164,7 +149,7 @@
 <p class="module-desc">Provides HttpRequest, HttpResponse, HttpServer, and HttpClient Supports HTTP methods: GET, POST, PUT, PATCH, DELETE, OPTIONS</p>
 <div class="module-card-footer">
 <span class="badge pill">4 classes</span>
-<span class="badge pill">38 methods</span>
+<span class="badge pill">50 methods</span>
 <span class="view-arrow">&rarr;</span>
 </div>
 </a>
@@ -206,10 +191,10 @@
 <span class="module-category">Dynamic Module Loader</span>
 </div>
 </div>
-<p class="module-desc">Provides recursive multi-file dependency resolution, AST splicing, circular dependency prevention, and search path resolution for self-hosting.</p>
+<p class="module-desc">Provides recursive multi-file dependency resolution, AST splicing, canonical circular dependency prevention, containment validation, and search path resolution for self-hosting.</p>
 <div class="module-card-footer">
 <span class="badge pill">1 classes</span>
-<span class="badge pill">9 methods</span>
+<span class="badge pill">17 methods</span>
 <span class="view-arrow">&rarr;</span>
 </div>
 </a>
@@ -243,6 +228,21 @@
 <span class="view-arrow">&rarr;</span>
 </div>
 </a>
+<a href="sir.html" class="module-card">
+<div class="module-card-header">
+<span class="module-icon">🧬</span>
+<div class="module-info">
+<h3 class="module-name">sir</h3>
+<span class="module-category">Intermediate Representation</span>
+</div>
+</div>
+<p class="module-desc">Conforms to Specification 03: SIR-001 - SIR-032. Implements SSA Intermediate Representation generation, block branching, object layout, and SIR serialization in Syntra.</p>
+<div class="module-card-footer">
+<span class="badge pill">8 classes</span>
+<span class="badge pill">27 methods</span>
+<span class="view-arrow">&rarr;</span>
+</div>
+</a>
 <a href="syntax.html" class="module-card">
 <div class="module-card-header">
 <span class="module-icon">🌲</span>
@@ -251,10 +251,10 @@
 <span class="module-category">AST & Lexer Engine</span>
 </div>
 </div>
-<p class="module-desc">Provides a zero-GC self-hosting Lexer, AST, and recursive-descent Parser utilizing Syntra Memory Domains (Scoped Arenas) for high-performance compilation.</p>
+<p class="module-desc">Experimental Syntra source for lexer, AST, and recursive-descent parser components.</p>
 <div class="module-card-footer">
 <span class="badge pill">5 classes</span>
-<span class="badge pill">48 methods</span>
+<span class="badge pill">51 methods</span>
 <span class="view-arrow">&rarr;</span>
 </div>
 </a>
@@ -281,10 +281,10 @@
 <span class="module-category">Web Framework</span>
 </div>
 </div>
-<p class="module-desc">High-performance asynchronous HTTP microframework, Radix Router, OpenAPI 3.0 specification generator, and embedded Swagger UI interactive documentation viewer.</p>
+<p class="module-desc">Synchronous HTTP microframework, Radix Router, OpenAPI 3.0 specification generator, and embedded Swagger UI interactive documentation viewer.</p>
 <div class="module-card-footer">
-<span class="badge pill">8 classes</span>
-<span class="badge pill">52 methods</span>
+<span class="badge pill">10 classes</span>
+<span class="badge pill">57 methods</span>
 <span class="view-arrow">&rarr;</span>
 </div>
 </a>

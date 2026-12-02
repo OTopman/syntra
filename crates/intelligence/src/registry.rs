@@ -1,10 +1,17 @@
 use crate::dataset::{OptimizationDataset, ProgramFeatures};
+use crate::evaluation::{ModelEvaluator, PromotionGateDecision};
 use crate::governance::{GovernanceAuditEntry, GovernanceAuditLog};
+use crate::json::{
+    atomic_write_file, parse_json_object, push_json_f64_field, push_json_raw_field,
+    push_json_string_field, sha256_hex, take_array, take_bool, take_finite_f64, take_number,
+    take_object, take_optional_string, take_string, JsonValue,
+};
 use crate::model::{DecisionStump, InferenceRequest, InferenceResponse, SupervisedEnsembleModel};
-use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+const REGISTRY_SCHEMA_VERSION: &str = "2.0.0";
+const MAX_REGISTRY_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelMetadata {
@@ -45,7 +52,7 @@ impl ModelPredictor {
                 model_id: "sls-ensemble-opt".to_string(),
                 version: "1.0.0".to_string(),
                 digest: "7a8b3e21f0d9c4b2a8e1".to_string(),
-                target_architecture: "x86_64/arm64".to_string(),
+                target_architecture: arch.to_string(),
                 training_dataset_digest: "ds_baseline_v1".to_string(),
                 evaluation_accuracy: 0.942,
                 calibration_error: 0.038,
@@ -63,7 +70,7 @@ impl ModelPredictor {
         let valid_records: Vec<_> = dataset
             .records
             .iter()
-            .filter(|r| r.correctness_passed)
+            .filter(|r| r.validate().is_ok() && r.correctness_passed)
             .collect();
         if valid_records.is_empty() {
             return None;
@@ -125,10 +132,23 @@ impl ModelPredictor {
             2.0
         };
 
-        let digest = format!(
-            "{:016x}",
-            valid_records.len() * 31337 + total_evaluated * 1337
-        );
+        let mut dataset_digest_input = Vec::new();
+        dataset_digest_input.extend_from_slice(b"SyntraDatasetDigest\0v1");
+        dataset_digest_input.extend_from_slice(&(valid_records.len() as u64).to_le_bytes());
+        for rec in &valid_records {
+            for field in [
+                rec.experiment_id.as_str(),
+                rec.candidate_digest.as_str(),
+                rec.program_digest.as_str(),
+                rec.workload_id.as_str(),
+                rec.strategy_name.as_str(),
+            ] {
+                dataset_digest_input.extend_from_slice(&(field.len() as u64).to_le_bytes());
+                dataset_digest_input.extend_from_slice(field.as_bytes());
+            }
+            dataset_digest_input.extend_from_slice(&rec.speedup_factor.to_bits().to_le_bytes());
+        }
+        let training_dataset_digest = sha256_hex(&dataset_digest_input);
 
         // Calibrate stumps based on empirical means
         let alloc_target = if alloc_count > 0 {
@@ -179,6 +199,27 @@ impl ModelPredictor {
         let version = format!("1.1.{}-empirical", valid_records.len());
         let arch = std::env::consts::ARCH;
 
+        let mut model_digest_input = Vec::new();
+        model_digest_input.extend_from_slice(b"SyntraModelParams\0v1");
+        for field in [
+            "sls-ensemble-opt",
+            version.as_str(),
+            arch,
+            training_dataset_digest.as_str(),
+        ] {
+            model_digest_input.extend_from_slice(&(field.len() as u64).to_le_bytes());
+            model_digest_input.extend_from_slice(field.as_bytes());
+        }
+        model_digest_input.extend_from_slice(&base_speedup.to_bits().to_le_bytes());
+        for stump in &trained_stumps {
+            model_digest_input.extend_from_slice(&(stump.feature_idx as u64).to_le_bytes());
+            model_digest_input.extend_from_slice(&stump.threshold.to_bits().to_le_bytes());
+            model_digest_input.extend_from_slice(&stump.left_val.to_bits().to_le_bytes());
+            model_digest_input.extend_from_slice(&stump.right_val.to_bits().to_le_bytes());
+            model_digest_input.extend_from_slice(&stump.weight.to_bits().to_le_bytes());
+        }
+        let digest = sha256_hex(&model_digest_input);
+
         let ensemble = SupervisedEnsembleModel {
             model_id: "sls-ensemble-opt".to_string(),
             version: version.clone(),
@@ -194,11 +235,12 @@ impl ModelPredictor {
                 version,
                 digest,
                 target_architecture: arch.to_string(),
-                training_dataset_digest: format!("ds_samples_{}", valid_records.len()),
+                training_dataset_digest,
                 evaluation_accuracy: accuracy,
                 calibration_error: mean_error.min(0.20),
                 rmse,
-                is_approved: true,
+                // Candidates start unapproved and non-active until held-out evaluation and explicit promotion (INT-002).
+                is_approved: false,
                 is_revoked: false,
                 revocation_reason: None,
             },
@@ -281,7 +323,11 @@ impl VersionedModelRegistry {
         list
     }
 
-    pub fn register_model(&mut self, predictor: ModelPredictor, audit_path: Option<&Path>) {
+    pub fn register_model(
+        &mut self,
+        predictor: ModelPredictor,
+        audit_path: Option<&Path>,
+    ) -> Result<(), String> {
         let version = predictor.metadata.version.clone();
         let is_approved = predictor.metadata.is_approved && !predictor.metadata.is_revoked;
 
@@ -293,17 +339,88 @@ impl VersionedModelRegistry {
                 &format!("Registered model version {version} (Approved: {is_approved})"),
             ),
             audit_path,
-        );
+        )?;
 
         if is_approved {
             self.active_version = version.clone();
         }
         self.models.insert(version, predictor);
+        Ok(())
+    }
+
+    /// Evaluates a candidate model against held-out test data and promotes it only if the gate approves.
+    pub fn promote_candidate(
+        &mut self,
+        mut candidate: ModelPredictor,
+        baseline: &SupervisedEnsembleModel,
+        test_dataset: &OptimizationDataset,
+        audit_path: Option<&Path>,
+    ) -> Result<PromotionGateDecision, String> {
+        if candidate.metadata.is_revoked {
+            return Err(format!(
+                "Cannot promote revoked model version '{}'",
+                candidate.metadata.version
+            ));
+        }
+
+        let decision =
+            ModelEvaluator::evaluate_for_promotion(&candidate.ensemble, baseline, test_dataset);
+        let version = candidate.metadata.version.clone();
+
+        match &decision {
+            PromotionGateDecision::Approved(report) => {
+                if !report.passed_gate || report.test_samples_count == 0 {
+                    return Err(
+                        "Promotion gate approved without held-out evaluation samples".into(),
+                    );
+                }
+                candidate.metadata.rmse = report.rmse_speedup_pct;
+                candidate.metadata.calibration_error = report.expected_calibration_error;
+                candidate.metadata.is_approved = true;
+
+                self.audit_log.record(
+                    GovernanceAuditEntry::new(
+                        "promote_model",
+                        "sls_registry",
+                        &candidate.metadata.digest,
+                        &format!(
+                            "Promoted model version {version} (Held-out samples: {}, RMSE: {:.2}%)",
+                            report.test_samples_count, report.rmse_speedup_pct
+                        ),
+                    ),
+                    audit_path,
+                )?;
+                self.active_version = version.clone();
+                self.models.insert(version, candidate);
+            }
+            PromotionGateDecision::Rejected { reason, report } => {
+                candidate.metadata.rmse = report.rmse_speedup_pct;
+                candidate.metadata.calibration_error = report.expected_calibration_error;
+                candidate.metadata.is_approved = false;
+
+                self.audit_log.record(
+                    GovernanceAuditEntry::new(
+                        "reject_promotion",
+                        "sls_registry",
+                        &candidate.metadata.digest,
+                        &format!("Rejected promotion for version {version}: {reason}"),
+                    ),
+                    audit_path,
+                )?;
+                self.models.insert(version, candidate);
+            }
+        }
+
+        Ok(decision)
     }
 
     /// Rollback to a previously approved model version (Specification 08, LEARN-013)
     pub fn rollback_to(&mut self, version: &str, audit_path: Option<&Path>) -> Result<(), String> {
-        if let Some(target_model) = self.models.get(version) {
+        let target_digest = {
+            let target_model = self
+                .models
+                .get(version)
+                .ok_or_else(|| format!("Model version '{version}' not found in registry"))?;
             if target_model.metadata.is_revoked {
                 return Err(format!(
                     "Cannot rollback to revoked model version '{version}'"
@@ -314,21 +431,20 @@ impl VersionedModelRegistry {
                     "Cannot rollback to unapproved model version '{version}'"
                 ));
             }
+            target_model.metadata.digest.clone()
+        };
 
-            self.active_version = version.to_string();
-            self.audit_log.record(
-                GovernanceAuditEntry::new(
-                    "rollback",
-                    "sls_registry",
-                    &target_model.metadata.digest,
-                    &format!("Rolled back active model to version {version}"),
-                ),
-                audit_path,
-            );
-            Ok(())
-        } else {
-            Err(format!("Model version '{version}' not found in registry"))
-        }
+        self.audit_log.record(
+            GovernanceAuditEntry::new(
+                "rollback",
+                "sls_registry",
+                &target_digest,
+                &format!("Rolled back active model to version {version}"),
+            ),
+            audit_path,
+        )?;
+        self.active_version = version.to_string();
+        Ok(())
     }
 
     /// Revokes an existing model version (LEARN-013)
@@ -338,35 +454,67 @@ impl VersionedModelRegistry {
         reason: &str,
         audit_path: Option<&Path>,
     ) -> Result<(), String> {
+        let digest = self
+            .models
+            .get(version)
+            .ok_or_else(|| format!("Model version '{version}' not found in registry"))?
+            .metadata
+            .digest
+            .clone();
+
+        let fallback_version = if self.active_version == version {
+            if version != "1.0.0"
+                && self
+                    .models
+                    .get("1.0.0")
+                    .is_some_and(|m| m.metadata.is_approved && !m.metadata.is_revoked)
+            {
+                Some("1.0.0".to_string())
+            } else {
+                let mut candidates: Vec<&str> = self
+                    .models
+                    .iter()
+                    .filter(|(v, m)| {
+                        v.as_str() != version && m.metadata.is_approved && !m.metadata.is_revoked
+                    })
+                    .map(|(v, _)| v.as_str())
+                    .collect();
+                candidates.sort();
+                Some(
+                    candidates
+                        .pop()
+                        .ok_or_else(|| {
+                            format!(
+                                "Cannot revoke active model '{version}' with no approved fallback version"
+                            )
+                        })?
+                        .to_string(),
+                )
+            }
+        } else {
+            None
+        };
+
+        self.audit_log.record(
+            GovernanceAuditEntry::new(
+                "revoke",
+                "sls_registry",
+                &digest,
+                &format!("Revoked model version {version}: {reason}"),
+            ),
+            audit_path,
+        )?;
+
         if let Some(m) = self.models.get_mut(version) {
             m.metadata.is_revoked = true;
             m.metadata.is_approved = false;
             m.metadata.revocation_reason = Some(reason.to_string());
-
-            let digest = m.metadata.digest.clone();
-
-            self.audit_log.record(
-                GovernanceAuditEntry::new(
-                    "revoke",
-                    "sls_registry",
-                    &digest,
-                    &format!("Revoked model version {version}: {reason}"),
-                ),
-                audit_path,
-            );
-
-            // If active model was revoked, fallback immediately to default baseline
-            if self.active_version == version {
-                let default_version = "1.0.0".to_string();
-                if self.models.contains_key(&default_version) {
-                    self.active_version = default_version;
-                }
-            }
-
-            Ok(())
-        } else {
-            Err(format!("Model version '{version}' not found in registry"))
         }
+        if let Some(next_active) = fallback_version {
+            self.active_version = next_active;
+        }
+
+        Ok(())
     }
 
     pub fn active_version(&self) -> &str {
@@ -377,131 +525,404 @@ impl VersionedModelRegistry {
         &self.audit_log
     }
 
-    pub fn save_registry_manifest(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+    fn canonical_manifest_hash(
+        schema_version: &str,
+        active_version: &str,
+        models: &[&ModelPredictor],
+    ) -> Result<String, String> {
+        fn push_str(buf: &mut Vec<u8>, value: &str) {
+            buf.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            buf.extend_from_slice(value.as_bytes());
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .map_err(|e| format!("Failed to open registry file {}: {}", path.display(), e))?;
 
-        let mut lines = Vec::new();
-        lines.push(format!(
-            "{{\"active\":\"{}\",\"models\":[",
-            self.active_version
-        ));
-        for (i, m) in self.models.values().enumerate() {
-            let comma = if i + 1 < self.models.len() { "," } else { "" };
-            lines.push(format!(
-                r#"  {{"id":"{}","version":"{}","digest":"{}","arch":"{}","accuracy":{:.3},"error":{:.3},"rmse":{:.2},"approved":{},"revoked":{}}}{}"#,
-                m.metadata.model_id,
-                m.metadata.version,
-                m.metadata.digest,
-                m.metadata.target_architecture,
-                m.metadata.evaluation_accuracy,
-                m.metadata.calibration_error,
-                m.metadata.rmse,
-                m.metadata.is_approved,
-                m.metadata.is_revoked,
-                comma
+        fn push_finite_f64(buf: &mut Vec<u8>, field: &str, value: f64) -> Result<(), String> {
+            if !value.is_finite() {
+                return Err(format!("Model registry field '{field}' is non-finite"));
+            }
+            buf.extend_from_slice(&value.to_bits().to_le_bytes());
+            Ok(())
+        }
+
+        let mut payload = Vec::with_capacity(512);
+        payload.extend_from_slice(b"SyntraModelRegistry\0v2");
+        push_str(&mut payload, schema_version);
+        push_str(&mut payload, active_version);
+        payload.extend_from_slice(&(models.len() as u64).to_le_bytes());
+
+        for model in models {
+            push_str(&mut payload, &model.metadata.model_id);
+            push_str(&mut payload, &model.metadata.version);
+            push_str(&mut payload, &model.metadata.digest);
+            push_str(&mut payload, &model.metadata.target_architecture);
+            push_str(&mut payload, &model.metadata.training_dataset_digest);
+            push_finite_f64(
+                &mut payload,
+                "evaluation_accuracy",
+                model.metadata.evaluation_accuracy,
+            )?;
+            push_finite_f64(
+                &mut payload,
+                "calibration_error",
+                model.metadata.calibration_error,
+            )?;
+            push_finite_f64(&mut payload, "rmse", model.metadata.rmse)?;
+            payload.push(u8::from(model.metadata.is_approved));
+            payload.push(u8::from(model.metadata.is_revoked));
+            match &model.metadata.revocation_reason {
+                Some(reason) => {
+                    payload.push(1);
+                    push_str(&mut payload, reason);
+                }
+                None => payload.push(0),
+            }
+
+            push_str(&mut payload, &model.ensemble.model_id);
+            push_str(&mut payload, &model.ensemble.version);
+            push_str(&mut payload, &model.ensemble.digest);
+            push_str(&mut payload, &model.ensemble.target_arch);
+            push_finite_f64(&mut payload, "base_speedup", model.ensemble.base_speedup)?;
+            payload.extend_from_slice(&(model.ensemble.stumps.len() as u64).to_le_bytes());
+            for stump in &model.ensemble.stumps {
+                payload.extend_from_slice(&(stump.feature_idx as u64).to_le_bytes());
+                push_finite_f64(&mut payload, "stump.threshold", stump.threshold)?;
+                push_finite_f64(&mut payload, "stump.left_val", stump.left_val)?;
+                push_finite_f64(&mut payload, "stump.right_val", stump.right_val)?;
+                push_finite_f64(&mut payload, "stump.weight", stump.weight)?;
+            }
+        }
+
+        Ok(sha256_hex(&payload))
+    }
+
+    pub fn save_registry_manifest(&self, path: &Path) -> Result<(), String> {
+        let active_model = self.models.get(&self.active_version).ok_or_else(|| {
+            format!(
+                "Active model version '{}' missing from registry",
+                self.active_version
+            )
+        })?;
+        if !active_model.metadata.is_approved || active_model.metadata.is_revoked {
+            return Err(format!(
+                "Active model version '{}' is not in an approved non-revoked state",
+                self.active_version
             ));
         }
-        lines.push("]}".to_string());
 
-        file.write_all(lines.join("\n").as_bytes())
-            .map_err(|e| format!("Failed to write registry manifest: {e}"))
+        let mut sorted_models: Vec<&ModelPredictor> = self.models.values().collect();
+        sorted_models.sort_by(|a, b| a.metadata.version.cmp(&b.metadata.version));
+        let integrity_hash = Self::canonical_manifest_hash(
+            REGISTRY_SCHEMA_VERSION,
+            &self.active_version,
+            &sorted_models,
+        )?;
+
+        let mut output = String::with_capacity(1024);
+        output.push('{');
+        let mut first_top = true;
+        push_json_string_field(
+            &mut output,
+            &mut first_top,
+            "schema_version",
+            REGISTRY_SCHEMA_VERSION,
+        );
+        push_json_string_field(&mut output, &mut first_top, "active", &self.active_version);
+        push_json_string_field(
+            &mut output,
+            &mut first_top,
+            "integrity_hash",
+            &integrity_hash,
+        );
+        push_json_raw_field(&mut output, &mut first_top, "models", "");
+        output.push('[');
+
+        for (model_idx, m) in sorted_models.iter().enumerate() {
+            if model_idx > 0 {
+                output.push(',');
+            }
+            output.push('{');
+            let mut first_m = true;
+            push_json_string_field(&mut output, &mut first_m, "id", &m.metadata.model_id);
+            push_json_string_field(&mut output, &mut first_m, "version", &m.metadata.version);
+            push_json_string_field(&mut output, &mut first_m, "digest", &m.metadata.digest);
+            push_json_string_field(
+                &mut output,
+                &mut first_m,
+                "arch",
+                &m.metadata.target_architecture,
+            );
+            push_json_string_field(
+                &mut output,
+                &mut first_m,
+                "dataset_digest",
+                &m.metadata.training_dataset_digest,
+            );
+            push_json_f64_field(
+                &mut output,
+                &mut first_m,
+                "accuracy",
+                m.metadata.evaluation_accuracy,
+            );
+            push_json_f64_field(
+                &mut output,
+                &mut first_m,
+                "error",
+                m.metadata.calibration_error,
+            );
+            push_json_f64_field(&mut output, &mut first_m, "rmse", m.metadata.rmse);
+            push_json_raw_field(
+                &mut output,
+                &mut first_m,
+                "approved",
+                if m.metadata.is_approved {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+            push_json_raw_field(
+                &mut output,
+                &mut first_m,
+                "revoked",
+                if m.metadata.is_revoked {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+            match &m.metadata.revocation_reason {
+                Some(reason) => {
+                    push_json_string_field(&mut output, &mut first_m, "revocation_reason", reason)
+                }
+                None => push_json_raw_field(&mut output, &mut first_m, "revocation_reason", "null"),
+            }
+
+            push_json_raw_field(&mut output, &mut first_m, "ensemble", "");
+            output.push('{');
+            let mut first_ens = true;
+            push_json_string_field(
+                &mut output,
+                &mut first_ens,
+                "model_id",
+                &m.ensemble.model_id,
+            );
+            push_json_string_field(&mut output, &mut first_ens, "version", &m.ensemble.version);
+            push_json_string_field(&mut output, &mut first_ens, "digest", &m.ensemble.digest);
+            push_json_string_field(
+                &mut output,
+                &mut first_ens,
+                "target_arch",
+                &m.ensemble.target_arch,
+            );
+            push_json_f64_field(
+                &mut output,
+                &mut first_ens,
+                "base_speedup",
+                m.ensemble.base_speedup,
+            );
+            push_json_raw_field(&mut output, &mut first_ens, "stumps", "");
+            output.push('[');
+            for (stump_idx, stump) in m.ensemble.stumps.iter().enumerate() {
+                if stump_idx > 0 {
+                    output.push(',');
+                }
+                output.push('{');
+                let mut first_s = true;
+                push_json_raw_field(
+                    &mut output,
+                    &mut first_s,
+                    "feature_idx",
+                    &stump.feature_idx.to_string(),
+                );
+                push_json_f64_field(&mut output, &mut first_s, "threshold", stump.threshold);
+                push_json_f64_field(&mut output, &mut first_s, "left_val", stump.left_val);
+                push_json_f64_field(&mut output, &mut first_s, "right_val", stump.right_val);
+                push_json_f64_field(&mut output, &mut first_s, "weight", stump.weight);
+                output.push('}');
+            }
+            output.push_str("]}");
+            output.push('}');
+        }
+
+        output.push_str("]}\n");
+        atomic_write_file(path, output.as_bytes(), false)
     }
 
     pub fn load_registry_manifest(path: &Path) -> Result<Self, String> {
-        let content = fs::read_to_string(path)
+        let content = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read registry manifest {}: {}", path.display(), e))?;
+        let mut top = parse_json_object(&content, MAX_REGISTRY_MANIFEST_BYTES, 8)
+            .ok_or_else(|| format!("Malformed registry manifest JSON at {}", path.display()))?;
 
-        let mut reg = Self::new();
-
-        // Extract active version
-        if let Some(pos) = content.find("\"active\":\"") {
-            let rest = &content[pos + 10..];
-            if let Some(end) = rest.find('"') {
-                reg.active_version = rest[..end].to_string();
-            }
+        let schema_version = take_string(&mut top, "schema_version")
+            .ok_or_else(|| "Registry manifest missing string 'schema_version'".to_string())?;
+        if schema_version != REGISTRY_SCHEMA_VERSION {
+            return Err(format!(
+                "Unsupported registry schema_version '{schema_version}' (expected '{REGISTRY_SCHEMA_VERSION}')"
+            ));
+        }
+        let active_version = take_string(&mut top, "active")
+            .ok_or_else(|| "Registry manifest missing string 'active'".to_string())?;
+        let integrity_hash = take_string(&mut top, "integrity_hash")
+            .ok_or_else(|| "Registry manifest missing string 'integrity_hash'".to_string())?;
+        let model_values = take_array(&mut top, "models")
+            .ok_or_else(|| "Registry manifest missing array 'models'".to_string())?;
+        if !top.is_empty() {
+            return Err("Registry manifest contains unexpected top-level fields".to_string());
+        }
+        if model_values.is_empty() {
+            return Err("Registry manifest contains no models".to_string());
         }
 
-        // Parse models
-        let mut start_idx = 0;
-        while let Some(m_start) = content[start_idx..].find("{\"id\":\"") {
-            let abs_start = start_idx + m_start;
-            let m_end = content[abs_start..].find('}').unwrap_or(0);
-            if m_end == 0 {
-                break;
-            }
-            let block = &content[abs_start..abs_start + m_end + 1];
-            start_idx = abs_start + m_end + 1;
+        let mut models = HashMap::with_capacity(model_values.len());
+        let mut seen_versions = HashSet::with_capacity(model_values.len());
 
-            let extract = |key: &str| -> Option<String> {
-                let pattern = format!("\"{key}\":");
-                let p = block.find(&pattern)?;
-                let rest = &block[p + pattern.len()..];
-                let rest_trimmed = rest.trim_start();
-                if let Some(stripped) = rest_trimmed.strip_prefix('"') {
-                    let c = stripped.find('"')?;
-                    Some(stripped[..c].to_string())
-                } else {
-                    let end = rest_trimmed.find([',', '}']).unwrap_or(rest_trimmed.len());
-                    Some(rest_trimmed[..end].trim().to_string())
-                }
+        for value in model_values {
+            let mut obj = match value {
+                JsonValue::Object(map) => map,
+                _ => return Err("Registry model entry must be a JSON object".to_string()),
             };
 
-            if let (Some(id), Some(ver), Some(digest)) =
-                (extract("id"), extract("version"), extract("digest"))
-            {
-                let arch = extract("arch").unwrap_or_else(|| "x86_64".to_string());
-                let accuracy = extract("accuracy")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0.95);
-                let error = extract("error")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0.04);
-                let rmse = extract("rmse").and_then(|s| s.parse().ok()).unwrap_or(2.0);
-                let approved = extract("approved")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(true);
-                let revoked = extract("revoked")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(false);
-
-                let baseline = SupervisedEnsembleModel::new_default_baseline(&arch);
-                let mut ensemble = baseline;
-                ensemble.model_id = id.clone();
-                ensemble.version = ver.clone();
-                ensemble.digest = digest.clone();
-
-                let metadata = ModelMetadata {
-                    model_id: id,
-                    version: ver.clone(),
-                    digest,
-                    target_architecture: arch,
-                    training_dataset_digest: "restored_manifest".to_string(),
-                    evaluation_accuracy: accuracy,
-                    calibration_error: error,
-                    rmse,
-                    is_approved: approved,
-                    is_revoked: revoked,
-                    revocation_reason: if revoked {
-                        Some("Revoked in registry manifest".to_string())
-                    } else {
-                        None
-                    },
-                };
-
-                reg.models
-                    .insert(ver, ModelPredictor { metadata, ensemble });
+            let model_id = take_string(&mut obj, "id")
+                .ok_or_else(|| "Registry model entry missing string 'id'".to_string())?;
+            let version = take_string(&mut obj, "version")
+                .ok_or_else(|| "Registry model entry missing string 'version'".to_string())?;
+            if !seen_versions.insert(version.clone()) {
+                return Err(format!(
+                    "Duplicate model version '{version}' in registry manifest"
+                ));
             }
+            let digest = take_string(&mut obj, "digest")
+                .ok_or_else(|| "Registry model entry missing string 'digest'".to_string())?;
+            let target_architecture = take_string(&mut obj, "arch")
+                .ok_or_else(|| "Registry model entry missing string 'arch'".to_string())?;
+            let training_dataset_digest =
+                take_string(&mut obj, "dataset_digest").ok_or_else(|| {
+                    "Registry model entry missing string 'dataset_digest'".to_string()
+                })?;
+            let evaluation_accuracy = take_finite_f64(&mut obj, "accuracy")
+                .ok_or_else(|| "Registry model entry missing finite 'accuracy'".to_string())?;
+            let calibration_error = take_finite_f64(&mut obj, "error")
+                .ok_or_else(|| "Registry model entry missing finite 'error'".to_string())?;
+            let rmse = take_finite_f64(&mut obj, "rmse")
+                .ok_or_else(|| "Registry model entry missing finite 'rmse'".to_string())?;
+            let is_approved = take_bool(&mut obj, "approved")
+                .ok_or_else(|| "Registry model entry missing bool 'approved'".to_string())?;
+            let is_revoked = take_bool(&mut obj, "revoked")
+                .ok_or_else(|| "Registry model entry missing bool 'revoked'".to_string())?;
+            let revocation_reason = take_optional_string(&mut obj, "revocation_reason")
+                .ok_or_else(|| {
+                    "Registry model entry invalid 'revocation_reason' field".to_string()
+                })?;
+
+            let mut ens_obj = take_object(&mut obj, "ensemble")
+                .ok_or_else(|| "Registry model entry missing 'ensemble' object".to_string())?;
+            if !obj.is_empty() {
+                return Err(format!(
+                    "Registry model '{version}' contains unexpected fields"
+                ));
+            }
+
+            let ens_model_id = take_string(&mut ens_obj, "model_id")
+                .ok_or_else(|| "Registry ensemble missing string 'model_id'".to_string())?;
+            let ens_version = take_string(&mut ens_obj, "version")
+                .ok_or_else(|| "Registry ensemble missing string 'version'".to_string())?;
+            let ens_digest = take_string(&mut ens_obj, "digest")
+                .ok_or_else(|| "Registry ensemble missing string 'digest'".to_string())?;
+            let ens_target_arch = take_string(&mut ens_obj, "target_arch")
+                .ok_or_else(|| "Registry ensemble missing string 'target_arch'".to_string())?;
+            let base_speedup = take_finite_f64(&mut ens_obj, "base_speedup")
+                .ok_or_else(|| "Registry ensemble missing finite 'base_speedup'".to_string())?;
+            let stump_values = take_array(&mut ens_obj, "stumps")
+                .ok_or_else(|| "Registry ensemble missing array 'stumps'".to_string())?;
+            if !ens_obj.is_empty() {
+                return Err(format!(
+                    "Registry ensemble '{version}' contains unexpected fields"
+                ));
+            }
+
+            let mut stumps = Vec::with_capacity(stump_values.len());
+            for stump_val in stump_values {
+                let mut s_obj = match stump_val {
+                    JsonValue::Object(map) => map,
+                    _ => return Err("Registry stump entry must be a JSON object".to_string()),
+                };
+                let feature_idx = take_number(&mut s_obj, "feature_idx")
+                    .ok_or_else(|| "Registry stump missing integer 'feature_idx'".to_string())?;
+                let threshold = take_finite_f64(&mut s_obj, "threshold")
+                    .ok_or_else(|| "Registry stump missing finite 'threshold'".to_string())?;
+                let left_val = take_finite_f64(&mut s_obj, "left_val")
+                    .ok_or_else(|| "Registry stump missing finite 'left_val'".to_string())?;
+                let right_val = take_finite_f64(&mut s_obj, "right_val")
+                    .ok_or_else(|| "Registry stump missing finite 'right_val'".to_string())?;
+                let weight = take_finite_f64(&mut s_obj, "weight")
+                    .ok_or_else(|| "Registry stump missing finite 'weight'".to_string())?;
+                if !s_obj.is_empty() {
+                    return Err("Registry stump contains unexpected fields".to_string());
+                }
+                stumps.push(DecisionStump {
+                    feature_idx,
+                    threshold,
+                    left_val,
+                    right_val,
+                    weight,
+                });
+            }
+
+            let metadata = ModelMetadata {
+                model_id,
+                version: version.clone(),
+                digest,
+                target_architecture,
+                training_dataset_digest,
+                evaluation_accuracy,
+                calibration_error,
+                rmse,
+                is_approved,
+                is_revoked,
+                revocation_reason,
+            };
+            let ensemble = SupervisedEnsembleModel {
+                model_id: ens_model_id,
+                version: ens_version,
+                digest: ens_digest,
+                target_arch: ens_target_arch,
+                stumps,
+                base_speedup,
+            };
+            models.insert(version, ModelPredictor { metadata, ensemble });
         }
 
-        Ok(reg)
+        let mut sorted_models: Vec<&ModelPredictor> = models.values().collect();
+        sorted_models.sort_by(|a, b| a.metadata.version.cmp(&b.metadata.version));
+        let expected_hash =
+            Self::canonical_manifest_hash(&schema_version, &active_version, &sorted_models)?;
+        if expected_hash != integrity_hash {
+            return Err("Registry manifest integrity check failed".to_string());
+        }
+
+        let active_model = models.get(&active_version).ok_or_else(|| {
+            format!("Registry manifest active version '{active_version}' is missing")
+        })?;
+        if !active_model.metadata.is_approved || active_model.metadata.is_revoked {
+            return Err(format!(
+                "Registry manifest active version '{active_version}' is not approved and non-revoked"
+            ));
+        }
+
+        Ok(Self {
+            models,
+            active_version,
+            audit_log: GovernanceAuditLog::new(),
+        })
+    }
+
+    /// Loads an existing registry manifest strictly, or initializes a default baseline if the file does not exist.
+    pub fn load_or_init(path: &Path) -> Result<Self, String> {
+        if path.exists() {
+            Self::load_registry_manifest(path)
+        } else {
+            Ok(Self::new())
+        }
     }
 
     pub fn load_or_default(path: &Path) -> Self {

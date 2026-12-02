@@ -23,6 +23,7 @@ impl BenchmarkEvaluator {
         iterations: usize,
         binary_size_bytes: u64,
         compile_duration: Duration,
+        expected_output: &RunOutput,
         mut run_fn: F,
     ) -> Result<BenchmarkMetrics, String>
     where
@@ -38,6 +39,17 @@ impl BenchmarkEvaluator {
             let output = run_fn(binary_path)?;
             if output.timed_out {
                 return Err("Benchmark run timed out (candidate exceeded time quota)".to_string());
+            }
+            if output.exit_code != expected_output.exit_code {
+                return Err(
+                    "Benchmark run exit status diverged from verified execution".to_string()
+                );
+            }
+            if output.stdout != expected_output.stdout {
+                return Err("Benchmark run stdout diverged from verified execution".to_string());
+            }
+            if output.stderr != expected_output.stderr {
+                return Err("Benchmark run stderr diverged from verified execution".to_string());
             }
             let us = output.duration.as_micros() as u64;
             sample_durations_us.push(us);
@@ -119,5 +131,77 @@ impl BenchmarkEvaluator {
         for (i, (_, metrics)) in candidates.iter_mut().enumerate() {
             metrics.is_pareto_optimal = !dominated[i];
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(exit_code: Option<i32>, stdout: &str, stderr: &str, micros: u64) -> RunOutput {
+        RunOutput {
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+            exit_code,
+            duration: Duration::from_micros(micros),
+            timed_out: false,
+        }
+    }
+
+    #[test]
+    fn benchmark_accepts_only_samples_matching_verified_output() {
+        let expected = output(Some(7), "result", "diagnostic", 100);
+        let measured = output(Some(7), "result", "diagnostic", 150);
+        let metrics = BenchmarkEvaluator::evaluate_binary(
+            Path::new("candidate"),
+            1,
+            64,
+            Duration::from_millis(2),
+            &expected,
+            |_| Ok(measured.clone()),
+        )
+        .expect("matching output, including a program return value, is a valid sample");
+
+        assert_eq!(metrics.iterations, 1);
+        assert_eq!(metrics.mean_time_us, 150.0);
+    }
+
+    #[test]
+    fn benchmark_rejects_exit_status_and_stream_divergence() {
+        let expected = output(Some(0), "result", "diagnostic", 100);
+        for (actual, message) in [
+            (output(Some(1), "result", "diagnostic", 150), "exit status"),
+            (output(Some(0), "changed", "diagnostic", 150), "stdout"),
+            (output(Some(0), "result", "changed", 150), "stderr"),
+        ] {
+            let error = BenchmarkEvaluator::evaluate_binary(
+                Path::new("candidate"),
+                1,
+                64,
+                Duration::from_millis(2),
+                &expected,
+                |_| Ok(actual.clone()),
+            )
+            .expect_err("changed behavior must not contribute timing samples");
+            assert!(error.contains(message), "unexpected error: {error}");
+        }
+    }
+
+    #[test]
+    fn benchmark_rejects_timeouts_before_recording_a_sample() {
+        let expected = output(Some(0), "result", "", 100);
+        let mut timed_out = output(Some(0), "result", "", 150);
+        timed_out.timed_out = true;
+        let error = BenchmarkEvaluator::evaluate_binary(
+            Path::new("candidate"),
+            1,
+            64,
+            Duration::from_millis(2),
+            &expected,
+            |_| Ok(timed_out.clone()),
+        )
+        .expect_err("timed-out runs must not contribute timing samples");
+
+        assert!(error.contains("timed out"));
     }
 }

@@ -7,39 +7,49 @@ The `syn` binary is the unified command-line interface for the Syntra compiler, 
 ## 📋 Command Summary
 
 ```
-Usage: syn <COMMAND> [OPTIONS] [FILE]
+Usage: syn [FILE] [ARGS]... [COMMAND]
 
 Commands:
-  run          Execute a Syntra source file with the interpreter
-  build        Compile to a standalone native machine binary (Mach-O / ELF)
-  check        Run static type checking and safety invariant verification
-  test         Run all unit and integration test assertions
-  fmt          Format source code according to canonical styling
-  doc          Generate Markdown API documentation
-  lsp          Start the Language Server Protocol (JSON-RPC) daemon
-  plan         Consult the Syntra Intelligence Engine (SIE) for optimization plans
-  experiment   Run the Autonomous Experimentation Engine (SECE)
-  learn        Train, evaluate, and manage machine learning optimization models
-  lock         Resolve dependencies and freeze Package.lock
-  package      Package and inspect archives for publication
-  init         Create a new Syntra package scaffold with Package.syn
-  clean        Clean build caches, logs, and artifacts
-  repl         Start an interactive Syntra REPL shell
+  run          Fast-execute a Syntra source file
+  build        Compile a Syntra source file into a native standalone binary
+  check        Check a Syntra source file for syntax and type errors
+  sir          Lower to SIR and verify
+  opt          Optimize a source file and dump SIR
+  plan         Consult the Syntra Intelligence Engine for strategy recommendations
+  manifest     Inspect a cryptographic BuildIdentity manifest
+  doc          Generate API documentation from AST doc-comments
+  init         Initialize a package in the current directory
+  new          Create a project in a new directory
+  add          Add a dependency
+  remove       Remove a dependency
+  install      Install dependencies and generate syntra.lock
+  lock         Freeze dependencies and verify Package.lock checksums
+  pack         Package the project into a .synpkg archive
+  fmt          Format Syntra source files
+  lsp          Launch the Language Server
+  analyze      Perform escape analysis and call-graph verification
+  experiment   Run sandboxed compilation experiments and Pareto ranking
+  approve      Approve an optimization candidate strategy
+  profile      Profile runtime execution
+  tune         Run profile-guided optimization tuning
+  debug        Debug a Syntra program
+  learn        Manage SLS models and governance
+  mail         Inspect MIME messages and verify SMTP relays
 ```
+
+The CLI also accepts a source file directly as `syn path/to/file.syn [ARGS]...`.
 
 ---
 
 ## 🏃 `syn run`
-Executes a `.syn` file using the AST bytecode interpreter.
+Executes a `.syn` file using the interpreter.
 
 ```bash
-syn run src/main.syn [args...]
+syn run [--sar] src/main.syn [args...]
 ```
 
 ### Options:
-* `--sar`: Enables the **Self-Adapting Runtime (SAR)** governor. Activates dynamic guard validation, automatic deoptimization, and adaptive worker scaling.
-* `--profile`: Enables execution counter profiling and updates `profile.synlock`.
-* `--verbose`: Emits detailed execution trace logs.
+* `--sar`: Enables the Self-Adapting Runtime (SAR) governor with live W^X Cranelift JIT specialization (`--target` host ISA) and dynamic entry/arithmetic guard checks for hot pure/scalar functions, automatically deoptimizing back to the interpreter on guard faults.
 
 ---
 
@@ -51,15 +61,15 @@ syn build src/main.syn -o my_app
 ```
 
 ### Options:
-* `-o, --output <path>`: Output executable file name (default: binary name or `a.out`).
-* `--target <triple>`: Target architecture (e.g. `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`).
-* `--opt-level <0|1|2|3>`: Optimization aggressiveness tier.
-* `--emit-air`: Prints lowered AIR intermediate representation before compilation.
+* `-o, --output <path>`: Output executable name.
+* `--target <triple>`: Target triple, such as `x86_64-apple-darwin` or `aarch64-unknown-linux-gnu`.
+* `--pgo`: Enable PGO using `profile.synlock`.
+* `--profile <path>`: Use a custom profile snapshot or lockfile for PGO.
 
 ---
 
 ## 🔍 `syn check`
-Performs lexical parsing, AST generation, static type checking, symbol resolution, and AIR invariant checks (`AIR-001..003` and `MEM-001..004`) without running the code.
+Performs lexical parsing, AST generation, static type checking, symbol resolution, and strict memory-domain verification (`MEM-014`, `MEM-023`, `MEM-002` when `build.memory_domains = "strict"` is configured) without running the code.
 
 ```bash
 syn check src/main.syn
@@ -67,11 +77,13 @@ syn check src/main.syn
 
 ---
 
-## 🧪 `syn test`
-Discovers and executes all test functions and assertions in the current package:
+## 🧱 `syn sir` and `syn opt`
+
+`syn sir <file>` lowers a source file to SIR and verifies it. `syn opt <file>` runs the optimization pipeline and prints SIR.
 
 ```bash
-syn test
+syn sir src/main.syn
+syn opt src/main.syn
 ```
 
 ---
@@ -80,16 +92,18 @@ syn test
 Reformats Syntra source files with standardized indentation, brace style, and spacing:
 
 ```bash
-syn fmt src/main.syn
+syn fmt [--check] src/main.syn
 ```
+
+Use `--stdin` to format one source buffer from standard input and write the result to standard output.
 
 ---
 
 ## 📚 `syn doc`
-Extracts doc-comments (`///`), namespaces, classes, fields, and methods, generating structured Markdown reference documentation:
+Extracts API documentation from `///` comments. Markdown is the default; HTML is also available.
 
 ```bash
-syn doc src/main.syn --output docs/api.md
+syn doc --format markdown --output docs/api.md src/main.syn
 ```
 
 ---
@@ -104,32 +118,55 @@ syn lsp
 ---
 
 ## 💡 `syn plan`
-Consults the Syntra Intelligence Engine (SIE) multi-agent planner to analyze code structure, call graphs, and hot loops, outputting an optimization strategy report:
+Consults the Syntra Intelligence Engine (AIE) for strategy recommendations:
 
 ```bash
 syn plan src/main.syn
 ```
 
+`TrustedPreconditionVerifier` (`crates/intelligence/src/verifier.rs`) checks each proposed strategy directly against AST/SIR facts (`Plan-Verified` holds only verifier-certified strategies such as pure DCE, constant propagation/folding, tail-call self-recursion, local stack promotion, or host ISA targets). Unverified/opaque strategies and advisory `SLS-ML-*` weights fail closed into `Plan-Recommended`.
+
 ---
 
-## 🔬 `syn experiment`
-Launches the Autonomous Experimentation Engine (SECE). Generates candidate variants, benchmarks them in isolated sandboxed child processes, and selects optimal parameters along a Pareto efficiency frontier:
+## 🔬 `syn experiment` and `syn approve`
+Runs candidate compilation experiments with sandbox differential verification and Pareto ranking. Sandbox enforcement and cross-platform acceptance remain under review.
 
 ```bash
 syn experiment src/main.syn
+syn experiment --iterations 10 src/main.syn
+syn approve <candidate_id> [--dir <project_dir>] [--source src/main.syn]
+```
+
+`syn approve` requires matching, passing experiment evidence in `.syntra/datasets/training_records.jsonl` for the current host OS/architecture and writes an integrity-checked `.syntra/approved_strategy.json` bound to the source, target, and post-optimization SIR digest.
+
+---
+
+## 📜 `syn manifest`
+Computes, signs, verifies, and prints canonical SHA-256 `BuildIdentity` manifests using the same preparation, optimization, and provenance pipeline as `syn build`:
+
+```bash
+syn manifest src/main.syn [--target <triple>] [--pgo] [--profile <path>] [--sign-key <path>] [--json]
+syn manifest --verify-manifest <manifest.json> [--expected-signer <hex_pubkey>] [--require-signature]
+```
+
+* `--sign-key <path>`: Sign the manifest using an RFC 8032 Ed25519 seed (32-byte hex or PEM PKCS#8).
+* `--verify-manifest <path>`: Verify canonical fields and any Ed25519 signature (failing closed on tamper or missing signature when `--require-signature` is passed).
+
+---
+
+## ✉️ `syn mail verify`
+Verifies SMTP relay handshakes over implicit TLS (port `465`) or mandatory `STARTTLS` + `AUTH PLAIN`, failing closed before credentials are transmitted if `STARTTLS` or certificate/hostname verification fails:
+
+```bash
+syn mail verify --host <host> --port <port> --user <user> --pass <password> [--ca-cert <pem_path>]
 ```
 
 ---
 
 ## 🧠 `syn learn`
-Manages the Syntra Learning System (SLS) empirical machine learning models:
+Manages the Syntra Learning System (SLS) models and governance:
 
-* `syn learn train <file>`: Trains ensemble models on historical workload execution telemetry.
-* `syn learn eval <version>`: Evaluates a model against the promotion gate (RMSE, MAE, Spearman $\rho$, ECE calibration).
-* `syn learn list`: Lists all registered model versions and their promotion status.
-* `syn learn rollback <version>`: Reverts production model tier to a prior validated checkpoint.
-* `syn learn revoke <version>`: Revokes a degraded model and quarantines its weights.
-* `syn learn audit`: Prints the immutable governance audit log (`.syntra/governance_audit.log`).
+Subcommands are `train`, `eval`, `list`, `rollback`, `revoke`, and `audit`. Use `syn learn <COMMAND> --help` for the arguments accepted by each subcommand.
 
 ---
 
@@ -138,5 +175,5 @@ Resolves external dependencies declared in `Package.syn` and writes the determin
 
 ```bash
 syn lock
-syn lock --check  # Verifies lockfile is up to date without modifying disk
+syn lock --check  # Check the existing lockfile without updating it
 ```

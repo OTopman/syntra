@@ -34,7 +34,6 @@
 <div class="sidebar-section">
 <h4 class="sidebar-title">Standard Library</h4>
 <ul class="sidebar-nav">
-<li><a href="air.html">air</a></li>
 <li><a href="checker.html">checker</a></li>
 <li><a href="codegen.html">codegen</a></li>
 <li><a href="concurrency.html">concurrency</a></li>
@@ -47,6 +46,7 @@
 <li><a href="loader.html">loader</a></li>
 <li><a href="map.html">map</a></li>
 <li><a href="net.html">net</a></li>
+<li><a href="sir.html">sir</a></li>
 <li><a href="syntax.html">syntax</a></li>
 <li><a href="system.html">system</a></li>
 <li><a href="web.html">web</a></li>
@@ -125,13 +125,31 @@ req.body = &quot;{\&quot;name\&quot;:\&quot;Alex\&quot;}&quot;;</code></pre>
 <td><code>headers</code></td>
 <td><span class="type-pill">Map</span></td>
 <td><span class="badge pub">public</span></td>
-<td>Case-insensitive key-value map of HTTP headers.</td>
+<td>Key-value map of HTTP headers. <code class="inline-code">getHeader()</code> compares keys case-insensitively.</td>
 </tr>
 <tr>
 <td><code>body</code></td>
 <td><span class="type-pill">string</span></td>
 <td><span class="badge pub">public</span></td>
 <td>UTF-8 encoded request payload body.</td>
+</tr>
+<tr>
+<td><code>isValid</code></td>
+<td><span class="type-pill">bool</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Whether parsing found valid request syntax and supported framing.</td>
+</tr>
+<tr>
+<td><code>isComplete</code></td>
+<td><span class="type-pill">bool</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Whether the complete header and declared body have arrived.</td>
+</tr>
+<tr>
+<td><code>expectedBodyLength</code></td>
+<td><span class="type-pill">int</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Declared Content-Length in bytes when present and valid (0 otherwise).</td>
 </tr>
 </tbody>
 </table>
@@ -330,7 +348,7 @@ req.body = &quot;{\&quot;name\&quot;:\&quot;Alex\&quot;}&quot;;</code></pre>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">parse</span>(<span class="param-type">string</span> <span class="param-name">raw</span>) -&gt; <span class="return-type">HttpRequest</span>
 </div>
-<div class="doc-text"><p>Parses a raw wire-format HTTP request string into a structured <code class="inline-code">HttpRequest</code> instance.</p>
+<div class="doc-text"><p>Parses a bounded HTTP/1 request. Duplicate headers, transfer encoding, invalid or oversized Content-Length values, and non-ASCII bodies are rejected.</p>
 <p>Deconstructs request line, headers, and body according to RFC 7230.</p>
 <div class="code-card">
 <div class="code-header">
@@ -424,6 +442,7 @@ client.write(res.toHttpString());</code></pre>
 <span class="keyword">func</span> <span class="method-name">getHeader</span>(<span class="param-type">string</span> <span class="param-name">name</span>) -&gt; <span class="return-type">string</span>
 </div>
 <div class="doc-text"><p>Retrieves an HTTP response header by name.</p>
+<p>Header names are compared case-insensitively, as required by HTTP.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -439,6 +458,40 @@ client.write(res.toHttpString());</code></pre>
 </div>
 <div class="returns-section">
 <h5 class="sub-title">Returns</h5><p><span class="type-pill">string</span> &mdash; Header value or <code class="inline-code">&quot;&quot;</code> if not set.</p>
+</div>
+</div>
+<div id="method-HttpResponse-setHeader" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge since">Since v0.1.0</span>
+</div>
+<a href="#method-HttpResponse-setHeader" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">setHeader</span>(<span class="param-type">string</span> <span class="param-name">name</span>, <span class="param-type">string</span> <span class="param-name">val</span>) -&gt; <span class="return-type">void</span>
+</div>
+<div class="doc-text"><p>Sets an HTTP response header by name and value.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>name</code></td>
+<td><span class="type-pill">string</span></td>
+<td>Header key string.</td>
+</tr>
+<tr>
+<td><code>val</code></td>
+<td><span class="type-pill">string</span></td>
+<td>Header value string.</td>
+</tr>
+</tbody></table></div>
+</div>
+<div class="returns-section">
+<h5 class="sub-title">Returns</h5><p><span class="type-pill">void</span> &mdash; void</p>
 </div>
 </div>
 <div id="method-HttpResponse-setKeepAlive" class="method-card">
@@ -801,7 +854,7 @@ stream.write(rawHttp);</code></pre>
 <h2>HttpServer</h2>
 </div>
 <div class="since-badge"><span class="badge pill since">Since v0.1.0</span></div>
-<div class="doc-text"><p>A high-performance, asynchronous HTTP server.</p>
+<div class="doc-text"><p>A synchronous HTTP server with bounded request handling.</p>
 <p>Listens on a local TCP port, accepts incoming client connections, parses requests, and transmits formatted responses.</p>
 <div class="code-card">
 <div class="code-header">
@@ -940,7 +993,7 @@ while (true) {
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">sendResponse</span>(<span class="param-type">TcpStream</span> <span class="param-name">client</span>, <span class="param-type">HttpResponse</span> <span class="param-name">res</span>) -&gt; <span class="return-type">void</span>
 </div>
-<div class="doc-text"><p>Sends an <code class="inline-code">HttpResponse</code> and immediately terminates the client connection.</p>
+<div class="doc-text"><p>Sends an <code class="inline-code">HttpResponse</code> and immediately terminates the client connection. Sets <code class="inline-code">Connection: close</code> on the response so wire headers match socket closure.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -1021,7 +1074,7 @@ while (true) {
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">serveReactor</span>(<span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">int</span> <span class="param-name">workers</span>) -&gt; <span class="return-type">int</span>
 </div>
-<div class="doc-text"><p>Launches native multi-core HTTP reactor on the specified port.</p>
+<div class="doc-text"><p>Runs the limited macOS native reactor demo. Other targets return unsupported.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -1052,8 +1105,7 @@ while (true) {
 <h2>HttpClient</h2>
 </div>
 <div class="since-badge"><span class="badge pill since">Since v0.1.0</span></div>
-<div class="doc-text"><p>Synchronous HTTP client utility for making outgoing HTTP requests.</p>
-<p>Supports all standard HTTP verbs with automatic connection teardown.</p>
+<div class="doc-text"><p>Synchronous HTTP/HTTPS client utility for making outgoing requests. Uses plain TCP for explicit non-443 HTTP requests and upgrades automatically to verified TLS (&gt;=1.2 with certificate and hostname verification) on port 443 or via <code class="inline-code">*Tls*</code> methods. Rejects CR/LF control characters in request/header inputs.</p>
 <div class="code-card">
 <div class="code-header">
 <span class="code-lang">syntra</span>
@@ -1066,19 +1118,75 @@ System.println(&quot;Body: &quot; + res.body);</code></pre>
 </div>
 <div class="members-group">
 <h3 class="members-heading">Methods</h3>
+<div id="method-HttpClient-validateHeaderSegment" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge static">static</span>
+</div>
+<a href="#method-HttpClient-validateHeaderSegment" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">validateHeaderSegment</span>(<span class="param-type">string</span> <span class="param-name">value</span>, <span class="param-type">string</span> <span class="param-name">label</span>) -&gt; <span class="return-type">void</span>
+</div>
+</div>
+<div id="method-HttpClient-executeOnStreamWithHeaders" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge static">static</span>
+</div>
+<a href="#method-HttpClient-executeOnStreamWithHeaders" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">executeOnStreamWithHeaders</span>(<span class="param-type">TcpStream</span> <span class="param-name">stream</span>, <span class="param-type">string</span> <span class="param-name">method</span>, <span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">string</span> <span class="param-name">path</span>, <span class="param-type">string</span> <span class="param-name">body</span>, <span class="param-type">string</span> <span class="param-name">contentType</span>, <span class="param-type">Map</span> <span class="param-name">headers</span>) -&gt; <span class="return-type">HttpResponse</span>
+</div>
+</div>
+<div id="method-HttpClient-executeOnStream" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge static">static</span>
+</div>
+<a href="#method-HttpClient-executeOnStream" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">executeOnStream</span>(<span class="param-type">TcpStream</span> <span class="param-name">stream</span>, <span class="param-type">string</span> <span class="param-name">method</span>, <span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">string</span> <span class="param-name">path</span>, <span class="param-type">string</span> <span class="param-name">body</span>, <span class="param-type">string</span> <span class="param-name">contentType</span>) -&gt; <span class="return-type">HttpResponse</span>
+</div>
+</div>
+<div id="method-HttpClient-requestWithHeaders" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge static">static</span>
+</div>
+<a href="#method-HttpClient-requestWithHeaders" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">requestWithHeaders</span>(<span class="param-type">string</span> <span class="param-name">method</span>, <span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">path</span>, <span class="param-type">string</span> <span class="param-name">body</span>, <span class="param-type">string</span> <span class="param-name">contentType</span>, <span class="param-type">Map</span> <span class="param-name">headers</span>) -&gt; <span class="return-type">HttpResponse</span>
+</div>
+</div>
 <div id="method-HttpClient-request" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
 <span class="badge pub">public</span>
 <span class="badge static">static</span>
-<span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-HttpClient-request" class="anchor-link" title="Permanent link">#</a>
 </div>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">request</span>(<span class="param-type">string</span> <span class="param-name">method</span>, <span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">path</span>, <span class="param-type">string</span> <span class="param-name">body</span>, <span class="param-type">string</span> <span class="param-name">contentType</span>) -&gt; <span class="return-type">HttpResponse</span>
 </div>
-<div class="doc-text"><p>Executes a raw HTTP request against <code class="inline-code">host:port</code>.</p>
+</div>
+<div id="method-HttpClient-requestTlsWithHeaders" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge static">static</span>
+</div>
+<a href="#method-HttpClient-requestTlsWithHeaders" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">requestTlsWithHeaders</span>(<span class="param-type">string</span> <span class="param-name">method</span>, <span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">path</span>, <span class="param-type">string</span> <span class="param-name">body</span>, <span class="param-type">string</span> <span class="param-name">contentType</span>, <span class="param-type">Map</span> <span class="param-name">headers</span>) -&gt; <span class="return-type">HttpResponse</span>
+</div>
+<div class="doc-text"><p>Executes an HTTPS request with custom headers and verified TLS certificate and hostname validation.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -1088,56 +1196,221 @@ System.println(&quot;Body: &quot; + res.body);</code></pre>
 <tr>
 <td><code>method</code></td>
 <td><span class="type-pill">string</span></td>
-<td>HTTP method verb (<code class="inline-code">&quot;GET&quot;</code>, <code class="inline-code">&quot;POST&quot;</code>, <code class="inline-code">&quot;PUT&quot;</code>, <code class="inline-code">&quot;DELETE&quot;</code>, etc.).</td>
+<td>-</td>
 </tr>
 <tr>
 <td><code>host</code></td>
 <td><span class="type-pill">string</span></td>
-<td>Hostname or IP address string.</td>
+<td>-</td>
 </tr>
 <tr>
 <td><code>port</code></td>
 <td><span class="type-pill">int</span></td>
-<td>Target TCP port.</td>
+<td>-</td>
 </tr>
 <tr>
 <td><code>path</code></td>
 <td><span class="type-pill">string</span></td>
-<td>Target request URI path.</td>
+<td>-</td>
 </tr>
 <tr>
 <td><code>body</code></td>
 <td><span class="type-pill">string</span></td>
-<td>Optional request body payload.</td>
+<td>-</td>
 </tr>
 <tr>
 <td><code>contentType</code></td>
 <td><span class="type-pill">string</span></td>
-<td>MIME type for request body.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>headers</code></td>
+<td><span class="type-pill">Map</span></td>
+<td>-</td>
 </tr>
 </tbody></table></div>
 </div>
-<div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">HttpResponse</span> &mdash; Parsed <code class="inline-code">HttpResponse</code> returned by the server.</p>
 </div>
-<div class="throws-section">
-<h5 class="sub-title">Throws</h5><ul>
-<li>NetworkException If connection fails or times out.</li>
-</ul></div>
-</div>
-<div id="method-HttpClient-get" class="method-card">
+<div id="method-HttpClient-requestTlsWithCaHeaders" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
 <span class="badge pub">public</span>
 <span class="badge static">static</span>
-<span class="badge since">Since v0.1.0</span>
 </div>
-<a href="#method-HttpClient-get" class="anchor-link" title="Permanent link">#</a>
+<a href="#method-HttpClient-requestTlsWithCaHeaders" class="anchor-link" title="Permanent link">#</a>
 </div>
 <div class="method-signature">
-<span class="keyword">func</span> <span class="method-name">get</span>(<span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">path</span>) -&gt; <span class="return-type">HttpResponse</span>
+<span class="keyword">func</span> <span class="method-name">requestTlsWithCaHeaders</span>(<span class="param-type">string</span> <span class="param-name">method</span>, <span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">path</span>, <span class="param-type">string</span> <span class="param-name">body</span>, <span class="param-type">string</span> <span class="param-name">contentType</span>, <span class="param-type">Map</span> <span class="param-name">headers</span>, <span class="param-type">string</span> <span class="param-name">caPemPath</span>) -&gt; <span class="return-type">HttpResponse</span>
 </div>
-<div class="doc-text"><p>Performs an HTTP GET request.</p>
+<div class="doc-text"><p>Executes an HTTPS request with custom headers verifying against a custom PEM CA bundle.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>method</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>host</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>port</code></td>
+<td><span class="type-pill">int</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>path</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>body</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>contentType</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>headers</code></td>
+<td><span class="type-pill">Map</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>caPemPath</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+</tbody></table></div>
+</div>
+</div>
+<div id="method-HttpClient-requestTls" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge static">static</span>
+</div>
+<a href="#method-HttpClient-requestTls" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">requestTls</span>(<span class="param-type">string</span> <span class="param-name">method</span>, <span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">path</span>, <span class="param-type">string</span> <span class="param-name">body</span>, <span class="param-type">string</span> <span class="param-name">contentType</span>) -&gt; <span class="return-type">HttpResponse</span>
+</div>
+<div class="doc-text"><p>Executes an HTTPS request with verified TLS certificate and hostname validation.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>method</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>host</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>port</code></td>
+<td><span class="type-pill">int</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>path</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>body</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>contentType</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+</tbody></table></div>
+</div>
+</div>
+<div id="method-HttpClient-requestTlsWithCa" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge static">static</span>
+</div>
+<a href="#method-HttpClient-requestTlsWithCa" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">requestTlsWithCa</span>(<span class="param-type">string</span> <span class="param-name">method</span>, <span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">path</span>, <span class="param-type">string</span> <span class="param-name">body</span>, <span class="param-type">string</span> <span class="param-name">contentType</span>, <span class="param-type">string</span> <span class="param-name">caPemPath</span>) -&gt; <span class="return-type">HttpResponse</span>
+</div>
+<div class="doc-text"><p>Executes an HTTPS request verifying the peer certificate chain against a custom PEM CA bundle.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>method</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>host</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>port</code></td>
+<td><span class="type-pill">int</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>path</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>body</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>contentType</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>caPemPath</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+</tbody></table></div>
+</div>
+</div>
+<div id="method-HttpClient-postTlsWithHeaders" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge static">static</span>
+</div>
+<a href="#method-HttpClient-postTlsWithHeaders" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">postTlsWithHeaders</span>(<span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">path</span>, <span class="param-type">string</span> <span class="param-name">body</span>, <span class="param-type">string</span> <span class="param-name">contentType</span>, <span class="param-type">Map</span> <span class="param-name">headers</span>) -&gt; <span class="return-type">HttpResponse</span>
+</div>
+<div class="doc-text"><p>Performs an HTTP POST with verified TLS and custom headers on any port.</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -1147,22 +1420,106 @@ System.println(&quot;Body: &quot; + res.body);</code></pre>
 <tr>
 <td><code>host</code></td>
 <td><span class="type-pill">string</span></td>
-<td>Target host.</td>
+<td>-</td>
 </tr>
 <tr>
 <td><code>port</code></td>
 <td><span class="type-pill">int</span></td>
-<td>Target port.</td>
+<td>-</td>
 </tr>
 <tr>
 <td><code>path</code></td>
 <td><span class="type-pill">string</span></td>
-<td>URI path.</td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>body</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>contentType</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>headers</code></td>
+<td><span class="type-pill">Map</span></td>
+<td>-</td>
 </tr>
 </tbody></table></div>
 </div>
-<div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">HttpResponse</span> &mdash; <code class="inline-code">HttpResponse</code> from server.</p>
+</div>
+<div id="method-HttpClient-get" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge static">static</span>
+</div>
+<a href="#method-HttpClient-get" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">get</span>(<span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">path</span>) -&gt; <span class="return-type">HttpResponse</span>
+</div>
+<div class="doc-text"><p>Performs an HTTP GET request (upgrading to verified TLS on port 443).</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>host</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>port</code></td>
+<td><span class="type-pill">int</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>path</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+</tbody></table></div>
+</div>
+</div>
+<div id="method-HttpClient-getTls" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge static">static</span>
+</div>
+<a href="#method-HttpClient-getTls" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">getTls</span>(<span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">path</span>) -&gt; <span class="return-type">HttpResponse</span>
+</div>
+<div class="doc-text"><p>Performs an HTTPS GET request with verified TLS on any port.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>host</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>port</code></td>
+<td><span class="type-pill">int</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>path</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+</tbody></table></div>
 </div>
 </div>
 <div id="method-HttpClient-post" class="method-card">
@@ -1170,14 +1527,13 @@ System.println(&quot;Body: &quot; + res.body);</code></pre>
 <div class="method-badges">
 <span class="badge pub">public</span>
 <span class="badge static">static</span>
-<span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-HttpClient-post" class="anchor-link" title="Permanent link">#</a>
 </div>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">post</span>(<span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">path</span>, <span class="param-type">string</span> <span class="param-name">body</span>, <span class="param-type">string</span> <span class="param-name">contentType</span>) -&gt; <span class="return-type">HttpResponse</span>
 </div>
-<div class="doc-text"><p>Performs an HTTP POST request.</p>
+<div class="doc-text"><p>Performs an HTTP POST request (upgrading to verified TLS on port 443).</p>
 </div>
 <div class="params-section">
 <h5 class="sub-title">Parameters</h5>
@@ -1187,32 +1543,75 @@ System.println(&quot;Body: &quot; + res.body);</code></pre>
 <tr>
 <td><code>host</code></td>
 <td><span class="type-pill">string</span></td>
-<td>Target host.</td>
+<td>-</td>
 </tr>
 <tr>
 <td><code>port</code></td>
 <td><span class="type-pill">int</span></td>
-<td>Target port.</td>
+<td>-</td>
 </tr>
 <tr>
 <td><code>path</code></td>
 <td><span class="type-pill">string</span></td>
-<td>URI path.</td>
+<td>-</td>
 </tr>
 <tr>
 <td><code>body</code></td>
 <td><span class="type-pill">string</span></td>
-<td>Payload string.</td>
+<td>-</td>
 </tr>
 <tr>
 <td><code>contentType</code></td>
 <td><span class="type-pill">string</span></td>
-<td>MIME type (e.g. <code class="inline-code">&quot;application/json&quot;</code>).</td>
+<td>-</td>
 </tr>
 </tbody></table></div>
 </div>
-<div class="returns-section">
-<h5 class="sub-title">Returns</h5><p><span class="type-pill">HttpResponse</span> &mdash; <code class="inline-code">HttpResponse</code> from server.</p>
+</div>
+<div id="method-HttpClient-postTls" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+<span class="badge static">static</span>
+</div>
+<a href="#method-HttpClient-postTls" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">postTls</span>(<span class="param-type">string</span> <span class="param-name">host</span>, <span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">string</span> <span class="param-name">path</span>, <span class="param-type">string</span> <span class="param-name">body</span>, <span class="param-type">string</span> <span class="param-name">contentType</span>) -&gt; <span class="return-type">HttpResponse</span>
+</div>
+<div class="doc-text"><p>Performs an HTTPS POST request with verified TLS on any port.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>host</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>port</code></td>
+<td><span class="type-pill">int</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>path</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>body</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>contentType</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+</tbody></table></div>
 </div>
 </div>
 <div id="method-HttpClient-put" class="method-card">

@@ -34,7 +34,6 @@
 <div class="sidebar-section">
 <h4 class="sidebar-title">Standard Library</h4>
 <ul class="sidebar-nav">
-<li><a href="air.html">air</a></li>
 <li><a href="checker.html">checker</a></li>
 <li><a href="codegen.html">codegen</a></li>
 <li><a href="concurrency.html">concurrency</a></li>
@@ -47,6 +46,7 @@
 <li><a href="loader.html">loader</a></li>
 <li><a href="map.html" class="active">map</a></li>
 <li><a href="net.html">net</a></li>
+<li><a href="sir.html">sir</a></li>
 <li><a href="syntax.html">syntax</a></li>
 <li><a href="system.html">system</a></li>
 <li><a href="web.html">web</a></li>
@@ -80,14 +80,13 @@
 <h2>MapEntry</h2>
 </div>
 <div class="since-badge"><span class="badge pill since">Since v0.1.0</span></div>
-<div class="doc-text"><p>Generic key-value pair container representing an entry in a <code class="inline-code">Map</code>.</p>
-<p>Encapsulates immutable key references and associated values.</p>
+<div class="doc-text"><p>Generic key-value pair container representing an entry in a <code class="inline-code">Map</code>. Native <code class="inline-code">Map&lt;string, V&gt;</code> requires <code class="inline-code">string</code> keys (primitive <code class="inline-code">int</code>, <code class="inline-code">float</code>, <code class="inline-code">bool</code>, and <code class="inline-code">string</code> values).</p>
 <div class="code-card">
 <div class="code-header">
 <span class="code-lang">syntra</span>
 <button class="copy-button" onclick="copySnippet(this)" title="Copy code to clipboard">Copy</button>
 </div>
-<pre><code class="language-syntra">let entry = new MapEntry&lt;string, int&gt;(&quot;counter&quot;, 42);
+<pre><code class="language-syntra">MapEntry&lt;string, int&gt; entry = new MapEntry&lt;string, int&gt;(&quot;counter&quot;, 42);
 System.println(&quot;Key: &quot; + entry.getKey() + &quot; -&gt; &quot; + entry.getValue());</code></pre>
 </div>
 </div>
@@ -118,6 +117,7 @@ System.println(&quot;Key: &quot; + entry.getKey() + &quot; -&gt; &quot; + entry.
 <div id="method-MapEntry-getKey" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-MapEntry-getKey" class="anchor-link" title="Permanent link">#</a>
@@ -134,6 +134,7 @@ System.println(&quot;Key: &quot; + entry.getKey() + &quot; -&gt; &quot; + entry.
 <div id="method-MapEntry-getValue" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-MapEntry-getValue" class="anchor-link" title="Permanent link">#</a>

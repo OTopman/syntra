@@ -1,11 +1,11 @@
 // Syntra Self-Hosting Compiler Milestone 4 Test
 // Demonstrates Complete Self-Hosting Compiler Pipeline:
-// Source Code -> Lexer -> Parser -> TypeChecker -> AIR SSA -> Native Assembly Generator (x86-64)
+// Source Code -> Lexer -> Parser -> TypeChecker -> SIR SSA -> Native Assembly Generator (x86-64)
 // Output assembly is written to disk and executed natively.
 
 import "../stdlib/syntax.syn";
 import "../stdlib/checker.syn";
-import "../stdlib/air.syn";
+import "../stdlib/sir.syn";
 import "../stdlib/codegen.syn";
 
 func main(): int {
@@ -46,18 +46,18 @@ func main(): int {
     }
 
     // -------------------------------------------------------------
-    // Step 4: AIR SSA Lowering
+    // Step 4: SIR SSA Lowering
     // -------------------------------------------------------------
-    println("\n--- Step 4: AIR SSA Lowering ---");
-    AirLowering lowering = new AirLowering(checker, "self_hosted_module");
-    AirModule airMod = lowering.lowerProgram(programAst);
-    println("AIR Lowering complete: " + airMod.functions.length() + " functions.");
+    println("\n--- Step 4: SIR SSA Lowering ---");
+    SirLowering lowering = new SirLowering(checker, "self_hosted_module");
+    SirModule sirMod = lowering.lowerProgram(programAst);
+    println("SIR Lowering complete: " + sirMod.functions.length() + " functions.");
 
     // -------------------------------------------------------------
     // Step 5: Native Machine Assembly Generation (x86-64)
     // -------------------------------------------------------------
     println("\n--- Step 5: Native Code Generation ---");
-    NativeCodegen codegen = new NativeCodegen(airMod);
+    NativeCodegen codegen = new NativeCodegen(sirMod);
     string asmSource = codegen.generateModule();
 
     println("Assembly code generated successfully!");
@@ -79,17 +79,25 @@ func main(): int {
     }
 
     // -------------------------------------------------------------
-    // Step 6: Write Assembly File to Disk
+    // Step 6: Write Assembly File to Unique Path, Verify, and Clean Up
     // -------------------------------------------------------------
     println("\n--- Step 6: Writing Output Assembly File ---");
-    File asmFile = new File("/tmp/self_hosted_gen.s");
+    string asmPath = "/tmp/syntra_self_hosted_gen_" + System.monotonicMs() + ".s";
+    File asmFile = new File(asmPath);
     asmFile.writeText(asmSource);
-    println("Assembly written to: " + asmFile.getPath() + " (" + asmFile.size() + " bytes)");
+    int asmBytes = asmFile.size();
+    string readBack = asmFile.readText();
+    println("Assembly written to: " + asmFile.getPath() + " (" + asmBytes + " bytes)");
+    asmFile.delete();
+    if (asmBytes <= 0 || readBack.contains(".globl _main") == false || readBack.contains("add ") == false) {
+        println("FAILED: Assembly file write/readback verification failed");
+        return 1;
+    }
 
     // -------------------------------------------------------------
     // Step 7: Arena Bulk Reclamation
     // -------------------------------------------------------------
-    println("\n--- Step 7: Arena Memory Domain Recycling ---");
+    println("\n--- Step 7: Runtime Arena Bulk Reset ---");
     println("Bytes allocated in Arena during compilation: " + compArena.allocatedBytes());
     compArena.reset();
     println("Bytes allocated after reset: " + compArena.allocatedBytes());
@@ -99,7 +107,7 @@ func main(): int {
     }
 
     println("\n=======================================================");
-    println("SELF-HOSTING CODE GENERATION VERIFIED (100%)");
+    println("SELF-HOSTING ASSEMBLY EMISSION CHECKS PASSED (static checks; assemble/execute via syn-self test)");
     println("=======================================================");
     return 0;
 }

@@ -1,16 +1,38 @@
+use crate::json::{
+    ensure_parent_dir, parse_json_object, push_json_raw_field, push_json_string_field, sha256_hex,
+    take_number, take_string,
+};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MAX_AUDIT_LINE_BYTES: usize = 64 * 1024;
+pub const AUDIT_GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn push_len_prefixed(buf: &mut Vec<u8>, value: &str) {
+    buf.extend_from_slice(&(value.len() as u64).to_le_bytes());
+    buf.extend_from_slice(value.as_bytes());
+}
+
 /// Audit and governance events conforming to Specification 08 Section 4 & 7
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GovernanceAuditEntry {
     pub timestamp_sec: u64,
     pub action: String,
     pub actor: String,
     pub target_digest: String,
     pub details: String,
+    pub prev_hash: String,
+    pub entry_hash: String,
 }
 
 impl GovernanceAuditEntry {
@@ -20,63 +42,81 @@ impl GovernanceAuditEntry {
             .unwrap_or_default()
             .as_secs();
 
-        Self {
+        let mut entry = Self {
             timestamp_sec,
             action: action.to_string(),
             actor: actor.to_string(),
             target_digest: target_digest.to_string(),
             details: details.to_string(),
-        }
+            prev_hash: AUDIT_GENESIS_HASH.to_string(),
+            entry_hash: String::new(),
+        };
+        entry.entry_hash = entry.compute_hash();
+        entry
+    }
+
+    pub fn compute_hash(&self) -> String {
+        let mut payload = Vec::with_capacity(256);
+        payload.extend_from_slice(b"SyntraAuditEntry\0v1");
+        push_len_prefixed(&mut payload, &self.prev_hash);
+        payload.extend_from_slice(&self.timestamp_sec.to_le_bytes());
+        push_len_prefixed(&mut payload, &self.action);
+        push_len_prefixed(&mut payload, &self.actor);
+        push_len_prefixed(&mut payload, &self.target_digest);
+        push_len_prefixed(&mut payload, &self.details);
+        sha256_hex(&payload)
     }
 
     pub fn to_json_line(&self) -> String {
-        format!(
-            r#"{{"ts":{},"action":"{}","actor":"{}","digest":"{}","details":"{}"}}"#,
-            self.timestamp_sec,
-            self.action,
-            self.actor,
-            self.target_digest,
-            self.details.replace('"', "\\\"")
-        )
+        let mut output = String::with_capacity(256);
+        output.push('{');
+        let mut first = true;
+        push_json_raw_field(
+            &mut output,
+            &mut first,
+            "ts",
+            &self.timestamp_sec.to_string(),
+        );
+        push_json_string_field(&mut output, &mut first, "action", &self.action);
+        push_json_string_field(&mut output, &mut first, "actor", &self.actor);
+        push_json_string_field(&mut output, &mut first, "digest", &self.target_digest);
+        push_json_string_field(&mut output, &mut first, "details", &self.details);
+        push_json_string_field(&mut output, &mut first, "prev_hash", &self.prev_hash);
+        push_json_string_field(&mut output, &mut first, "entry_hash", &self.entry_hash);
+        output.push('}');
+        output
     }
 
     pub fn from_json_line(line: &str) -> Option<Self> {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        let mut fields = parse_json_object(line, MAX_AUDIT_LINE_BYTES, 1)?;
+        let timestamp_sec = take_number(&mut fields, "ts")?;
+        let action = take_string(&mut fields, "action")?;
+        let actor = take_string(&mut fields, "actor")?;
+        let target_digest = take_string(&mut fields, "digest")?;
+        let details = take_string(&mut fields, "details")?;
+        let prev_hash = take_string(&mut fields, "prev_hash")?;
+        let entry_hash = take_string(&mut fields, "entry_hash")?;
+        if !fields.is_empty()
+            || !is_valid_sha256_hex(&prev_hash)
+            || !is_valid_sha256_hex(&entry_hash)
+        {
             return None;
         }
 
-        let extract_field = |key: &str| -> Option<String> {
-            let pattern = format!("\"{key}\":");
-            let pos = trimmed.find(&pattern)?;
-            let rest = &trimmed[pos + pattern.len()..];
-            let rest_trimmed = rest.trim_start();
-            if let Some(stripped) = rest_trimmed.strip_prefix('"') {
-                let closing = stripped.find('"')?;
-                Some(stripped[..closing].to_string())
-            } else {
-                let end = rest_trimmed.find([',', '}']).unwrap_or(rest_trimmed.len());
-                Some(rest_trimmed[..end].trim().to_string())
-            }
-        };
-
-        let timestamp_sec = extract_field("ts")?.parse().ok()?;
-        let action = extract_field("action")?;
-        let actor = extract_field("actor").unwrap_or_else(|| "system".to_string());
-        let target_digest = extract_field("digest").unwrap_or_default();
-        let details = extract_field("details").unwrap_or_default();
-
-        Some(Self {
+        let entry = Self {
             timestamp_sec,
             action,
             actor,
             target_digest,
             details,
-        })
+            prev_hash,
+            entry_hash,
+        };
+        (entry.entry_hash == entry.compute_hash()).then_some(entry)
     }
 }
 
-/// Persistent audit trail for dataset mutations, model promotion, rollback, and revocation (LEARN-005)
+/// Persistent hash-chained audit trail for dataset mutations, model promotion, rollback, and revocation (LEARN-005)
 #[derive(Debug, Default)]
 pub struct GovernanceAuditLog {
     pub entries: Vec<GovernanceAuditEntry>,
@@ -89,16 +129,61 @@ impl GovernanceAuditLog {
         }
     }
 
-    pub fn record(&mut self, entry: GovernanceAuditEntry, path: Option<&Path>) {
-        if let Some(p) = path {
-            if let Some(parent) = p.parent() {
-                let _ = fs::create_dir_all(parent);
+    pub fn verify_chain(&self) -> Result<(), String> {
+        let mut expected_prev = AUDIT_GENESIS_HASH;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.prev_hash != expected_prev {
+                return Err(format!(
+                    "Audit hash-chain mismatch at entry {idx}: expected prev_hash {expected_prev}, got {}",
+                    entry.prev_hash
+                ));
             }
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
-                let _ = writeln!(f, "{}", entry.to_json_line());
+            let expected_hash = entry.compute_hash();
+            if entry.entry_hash != expected_hash {
+                return Err(format!(
+                    "Audit integrity mismatch at entry {idx}: expected {expected_hash}, got {}",
+                    entry.entry_hash
+                ));
+            }
+            expected_prev = &entry.entry_hash;
+        }
+        Ok(())
+    }
+
+    pub fn record(
+        &mut self,
+        mut entry: GovernanceAuditEntry,
+        path: Option<&Path>,
+    ) -> Result<(), String> {
+        if let Some(p) = path {
+            if p.exists() {
+                let existing = Self::load_from_file(p)?;
+                self.entries = existing.entries;
             }
         }
+
+        entry.prev_hash = self
+            .entries
+            .last()
+            .map_or_else(|| AUDIT_GENESIS_HASH.to_string(), |e| e.entry_hash.clone());
+        entry.entry_hash = entry.compute_hash();
+
+        if let Some(p) = path {
+            ensure_parent_dir(p, false)?;
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .map_err(|e| format!("Failed to open audit log {}: {}", p.display(), e))?;
+            let line = format!("{}\n", entry.to_json_line());
+            file.write_all(line.as_bytes())
+                .map_err(|e| format!("Failed to write audit log {}: {}", p.display(), e))?;
+            file.sync_data()
+                .map_err(|e| format!("Failed to sync audit log {}: {}", p.display(), e))?;
+        }
+
         self.entries.push(entry);
+        Ok(())
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
@@ -109,12 +194,20 @@ impl GovernanceAuditLog {
             .map_err(|e| format!("Failed to read audit log {}: {}", path.display(), e))?;
 
         let mut entries = Vec::new();
-        for line in content.lines() {
-            if let Some(entry) = GovernanceAuditEntry::from_json_line(line) {
-                entries.push(entry);
-            }
+        for (idx, line) in content.lines().enumerate() {
+            let entry = GovernanceAuditEntry::from_json_line(line).ok_or_else(|| {
+                format!(
+                    "Malformed or tampered audit entry at {}:{}",
+                    path.display(),
+                    idx + 1
+                )
+            })?;
+            entries.push(entry);
         }
-        Ok(Self { entries })
+
+        let log = Self { entries };
+        log.verify_chain()?;
+        Ok(log)
     }
 }
 
@@ -139,5 +232,120 @@ impl std::fmt::Display for QuarantineReason {
             Self::NonPositiveLatency => write!(f, "Non-positive latency measured"),
             Self::ExtremeAnomalySpeedup(s) => write!(f, "Extreme anomalous speedup: {s}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time should be after epoch")
+                .as_nanos();
+            let path =
+                std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), unique));
+            fs::create_dir_all(&path).expect("temp directory should be created");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn audit_entry_roundtrips_escaped_characters_and_verifies_chain() {
+        let dir = TempDir::new("syntra_audit_roundtrip");
+        let audit_path = dir.0.join("nested").join("audit.log");
+
+        let mut controls = String::new();
+        for b in 0x00u8..=0x1f {
+            controls.push(char::from(b));
+        }
+
+        let mut log = GovernanceAuditLog::new();
+        let entry1 = GovernanceAuditEntry::new(
+            "promote\"model",
+            "cli\\actor\n1",
+            "digest\",\"tamper\":true",
+            &format!("details with controls: {controls} and \"quotes\" \\ slashes"),
+        );
+        let entry2 = GovernanceAuditEntry::new(
+            "revoke",
+            "admin\t2",
+            "digest_2",
+            "second \"chained\" entry\r\nline2",
+        );
+
+        log.record(entry1, Some(&audit_path))
+            .expect("first audit entry should persist");
+        log.record(entry2, Some(&audit_path))
+            .expect("second audit entry should persist");
+
+        let reloaded =
+            GovernanceAuditLog::load_from_file(&audit_path).expect("audit log should reload");
+        assert_eq!(reloaded.entries, log.entries);
+        assert_eq!(reloaded.entries[0].prev_hash, AUDIT_GENESIS_HASH);
+        assert_eq!(
+            reloaded.entries[1].prev_hash,
+            reloaded.entries[0].entry_hash
+        );
+    }
+
+    #[test]
+    fn audit_log_rejects_tampering_and_propagates_write_errors() {
+        let dir = TempDir::new("syntra_audit_errors");
+        let audit_path = dir.0.join("audit.log");
+
+        let mut log = GovernanceAuditLog::new();
+        log.record(
+            GovernanceAuditEntry::new("ingest", "pipeline", "d1", "ok"),
+            Some(&audit_path),
+        )
+        .expect("initial entry should persist");
+        log.record(
+            GovernanceAuditEntry::new("rollback", "operator", "d2", "rolled back"),
+            Some(&audit_path),
+        )
+        .expect("second entry should persist");
+
+        // Tamper with details without updating hash
+        let original = fs::read_to_string(&audit_path).expect("audit file should be readable");
+        let tampered = original.replacen("rolled back", "tampered", 1);
+        fs::write(&audit_path, tampered).expect("tampered content should write");
+        assert!(
+            GovernanceAuditLog::load_from_file(&audit_path).is_err(),
+            "tampered entry hash must be rejected"
+        );
+
+        // Appending after tampering must also fail closed without mutating in-memory entries.
+        let before_len = log.entries.len();
+        assert!(log
+            .record(
+                GovernanceAuditEntry::new("revoke", "operator", "d3", "after tamper"),
+                Some(&audit_path)
+            )
+            .is_err());
+        assert_eq!(log.entries.len(), before_len);
+
+        // Storage path errors must fail without mutating in-memory entries.
+        let blocker = dir.0.join("file_blocker");
+        fs::write(&blocker, b"not a directory").expect("blocker should write");
+        let unwritable = blocker.join("audit.log");
+        assert!(log
+            .record(
+                GovernanceAuditEntry::new("ingest", "pipeline", "d4", "fail"),
+                Some(&unwritable)
+            )
+            .is_err());
+        assert_eq!(log.entries.len(), before_len);
     }
 }

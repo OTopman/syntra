@@ -1,13 +1,13 @@
-# 8. Aether Learning System Specification
+# 8. Syntra Learning System Specification
 ## Training data, models, inference and model governance
 
 **Status:** Normative ML governance contract
 
 ## 1. Purpose
 
-The Aether Learning System (ALS) learns cost and strategy-selection relationships from compiler features, hardware characteristics and measured outcomes. ML improves prioritisation and search efficiency; it does not establish semantic correctness or safety.
+The Syntra Learning System (ALS) learns cost and strategy-selection relationships from compiler features, hardware characteristics and measured outcomes. ML improves prioritisation and search efficiency; it does not establish semantic correctness or safety.
 
-Aether MUST remain usable offline and without third-party AI APIs. Python MAY be used for offline research/training; production compiler and runtime operation MUST NOT require Python.
+Syntra MUST remain usable offline and without third-party AI APIs. Python MAY be used for offline research/training; production compiler and runtime operation MUST NOT require Python.
 
 ## 2. Model families
 

@@ -35,7 +35,7 @@
 - [Self-Adapting Runtime (SAR)](advanced/sar-adaptive-runtime.md)
 - [Syntra Learning System (SLS)](advanced/sls-learning-system.md)
 - [Autonomous Experimentation (SECE)](advanced/sece-autonomous-experimentation.md)
-- [AIR Intermediate Representation](advanced/air-intermediate-representation.md)
+- [Syntra Intermediate Representation (SIR)](advanced/sir-intermediate-representation.md)
 - [Native Cranelift Backend](advanced/cranelift-native-backend.md)
 - [Whole-Program Analysis](advanced/whole-program-analysis.md)
 - [Self-Hosting Compiler](advanced/self-hosting.md)

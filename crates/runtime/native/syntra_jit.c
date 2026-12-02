@@ -1,0 +1,92 @@
+#ifndef _WIN32
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#endif
+#define _POSIX_C_SOURCE 200809L
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#ifndef MAP_ANON
+#define MAP_ANON MAP_ANONYMOUS
+#endif
+
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#endif
+
+static size_t syntra_jit_align_page(size_t len) {
+    long pg = sysconf(_SC_PAGESIZE);
+    size_t page_size = (pg > 0) ? (size_t)pg : 4096;
+    if (len > SIZE_MAX - page_size) return 0;
+    return ((len + page_size - 1) / page_size) * page_size;
+}
+
+void* syntra_jit_alloc_exec(const uint8_t* code, size_t len) {
+    if (!code || len == 0 || len > (16u * 1024u * 1024u)) {
+        return NULL;
+    }
+    size_t alloc_len = syntra_jit_align_page(len);
+    if (alloc_len == 0) {
+        return NULL;
+    }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    void* mem = mmap(
+        NULL,
+        alloc_len,
+        PROT_READ | PROT_WRITE | PROT_EXEC,
+        MAP_PRIVATE | MAP_ANON | MAP_JIT,
+        -1,
+        0
+    );
+    if (mem == MAP_FAILED) {
+        return NULL;
+    }
+    pthread_jit_write_protect_np(0);
+    memcpy(mem, code, len);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(mem, len);
+    return mem;
+#else
+    /* Strict W^X: allocate RW only, copy machine code, then transition to RX only. */
+    void* mem = mmap(NULL, alloc_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mem == MAP_FAILED) {
+        return NULL;
+    }
+    memcpy(mem, code, len);
+    if (mprotect(mem, alloc_len, PROT_READ | PROT_EXEC) != 0) {
+        munmap(mem, alloc_len);
+        return NULL;
+    }
+    return mem;
+#endif
+}
+
+void syntra_jit_free_exec(void* ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    size_t alloc_len = syntra_jit_align_page(len);
+    if (alloc_len > 0) {
+        munmap(ptr, alloc_len);
+    }
+}
+#else
+#include <stddef.h>
+#include <stdint.h>
+
+void* syntra_jit_alloc_exec(const uint8_t* code, size_t len) {
+    (void)code;
+    (void)len;
+    return NULL;
+}
+
+void syntra_jit_free_exec(void* ptr, size_t len) {
+    (void)ptr;
+    (void)len;
+}
+#endif

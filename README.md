@@ -1,25 +1,25 @@
 # The Syntra Programming Language
 
-[![Workspace Tests](https://img.shields.io/badge/tests-115%2F115%20passing-brightgreen.svg)](crates/)
 [![Language Edition](https://img.shields.io/badge/edition-2026-blue.svg)](specifications/01-master-language-specification.md)
 [![License](https://img.shields.io/badge/license-MIT-purple.svg)](Cargo.toml)
 [![VS Code Extension](https://img.shields.io/badge/vscode-TypeScript%20IntelliSense-blueviolet.svg)](editors/vscode/syntra-lang/)
 
-**Syntra** is a next-generation, high-performance systems and general-purpose programming language built around **empirical self-optimization, structured concurrency, verified memory domains, and native machine compilation**.
+**Syntra** is an experimental systems and general-purpose programming language with **native compilation, structured concurrency, runtime arena APIs, and self-optimization prototypes**.
 
-Syntra unifies the ergonomics of modern object-oriented and functional languages with zero-cost systems control, backed by an autonomous compiler intelligence engine and an adaptive self-profiling runtime.
+Syntra combines object-oriented and functional language features with systems APIs. Its compiler intelligence and adaptive runtime features are experimental and remain under correctness and security review.
 
 ---
 
 ## 🌟 Key Highlights
 
-* **🧠 Empirical Self-Optimization (SLS & SAR):** The compiler and runtime feature integrated machine learning (`syn learn`) and a Self-Adapting Runtime (`syn run --sar`) that dynamically tracks guard failures, adjusts execution worker thread pools, pages memory pressure, and deoptimizes code paths automatically.
-* **🔬 Autonomous Experimentation (SECE):** The compiler includes a sandboxed experimentation engine (`syn experiment`) that autonomously generates optimization candidates, benchmarks them in isolated processes, and tunes compilation flags along an empirical Pareto frontier.
-* **🛡️ Verified Memory Domains (MEM-001..004):** Syntra guarantees memory safety through explicit memory domains (`strict`, `permissive`, `arena`) and linear ownership checks verified at compile time with zero garbage collection pauses.
-* **⚡ Native Machine Code & Cranelift Backend:** Compile directly to standalone, stripped native executables (`syn build`) targeting Apple Silicon ARM64 Mach-O and Linux x86_64 ELF via Cranelift.
-* **🧵 Built-in Structured Concurrency:** First-class async tasks (`Task.spawn`), FIFO synchronization channels (`Channel.new`, `Channel.select`), and bounded thread pools (`ThreadPool.new`).
-* **🌐 Web & Real-Time Ready:** Built-in HTTP reactor, high-throughput web server, and full RFC 6455 WebSocket client/server protocol with XOR masking and SHA-1 framing.
-* **🧰 First-Class Developer Tooling:** Full TypeScript IntelliSense editor extension for VS Code and Cursor (`syntra-lang`), automatic code formatting (`syn fmt`), language server (`syn lsp`), documentation generator (`syn doc`), and package manager (`syn lock`, `Package.syn`).
+* **🧠 Optimization prototypes (SLS & SAR):** The repository includes learning and runtime adaptation commands. Their outputs and activation paths are still being validated.
+* **🔬 Experiment runner (SECE):** `syn experiment` provides candidate evaluation workflows. Sandbox isolation (`FIND-002` / `SYNTRA-CR-SEC-001`) remains open on macOS pending native Linux/Windows acceptance; do not use it to run hostile programs.
+* **🛡️ Memory domains & ownership:** Setting `build.memory_domains = "strict"` in `Package.syn` or `syntra.toml` enables compile-time verification across `syn check`, `syn run`, `syn build`, `syn sir`, and `syn opt` (`MEM-014` use-after-reset/destroy/close and double-release, `MEM-023` arena/scoped-arena escape, and `MEM-002` cross-thread arena capture in `Task.spawn` / `ThreadPool.submit`). Unknown modes fail closed (`"strict"` or `"off"`).
+* **⚡ Live SAR JIT & Native compilation:** `syn build` uses Cranelift to produce native executables with `syn manifest` SHA-256 / Ed25519 signing, while `syn run --sar` activates guard-checked W^X Cranelift native JIT compilation for hot pure/scalar functions with automatic interpreter deopt fallback (scalar types & local control flow; non-scalar or guarded ops fall back cleanly).
+* **🧠 Intelligence verifier (`syn plan`):** `TrustedPreconditionVerifier` validates compiler/optimization strategy preconditions directly against AST/SIR facts (`Plan-Verified`), while unverified prose/SLS suggestions remain non-authoritative and fail closed.
+* **🧵 Concurrency & closures:** Typed `async func` and `Task.spawn` support `int`, `float`, `bool`, `string`, `Class` references, `void`, >6 parameters, capturing closures, and worker exception propagation across both interpreter and native compilation. Bounded channels and `ThreadPool` are also available; cross-platform Linux/Windows acceptance remains open.
+* **🌐 Networking, TLS & Email:** Synchronous TCP, verified TLS >=1.2 (`TcpStream.connectTls`/`connectTlsWithCa`/`startTls`/`startTlsWithCa` via `libssl`), `HttpClient` custom headers with CRLF rejection and automatic TLS on `443`, `SmtpTransport` (implicit TLS port `465` and mandatory `STARTTLS` + `AUTH PLAIN`), cloud email transports (`ResendTransport`, `SendGridTransport`, `PostmarkTransport`, `MailgunTransport`), and WebSocket framing are available. The native HTTP reactor uses `kqueue` on macOS and has an `epoll` Linux source implementation (untested on Linux); Windows backends remain unsupported.
+* **🧰 Developer tooling:** The repository includes a TypeScript VS Code/Cursor extension, formatter (`syn fmt`), language server (`syn lsp`), documentation generator (`syn doc`), and package tools (`syn lock`, `Package.syn`). Feature coverage is still being reconciled with the implementation.
 
 ---
 
@@ -149,7 +149,7 @@ func main(): void {
 
 ## 🏛️ System Architecture
 
-Syntra is designed as a modular pipeline of 11 distinct crates:
+Syntra is organized into 12 workspace crates:
 
 ```
                     ┌────────────────────────┐
@@ -160,7 +160,7 @@ Syntra is designed as a modular pipeline of 11 distinct crates:
                                 │
                         [syntra_frontend]     (Type Checker, Symbols, Loader)
                                 │
-                          [syntra_air]        (AIR Intermediate Representation & Invariants)
+                          [syntra_sir]        (Syntra Intermediate Representation & Invariants)
                                 │
                          [syntra_opt]         (Optimization Pipeline, DCE, Inlining)
                                 │
@@ -191,46 +191,44 @@ Syntra is designed as a modular pipeline of 11 distinct crates:
 
 | Crate | Path | Description |
 | :--- | :--- | :--- |
-| `syntra_syntax` | [`crates/syntax/`](file:///Users/Topman/Documents/Projects/aether/crates/syntax/) | Lexer, AST nodes, tokens, and recursive-descent parser. |
-| `syntra_diagnostics` | [`crates/diagnostics/`](file:///Users/Topman/Documents/Projects/aether/crates/diagnostics/) | Source code spans, formatted terminal errors, and diagnostic reporting. |
-| `syntra_frontend` | [`crates/frontend/`](file:///Users/Topman/Documents/Projects/aether/crates/frontend/) | Type checker, symbol tables, module resolver, and manifest loader. |
-| `syntra_air` | [`crates/air/`](file:///Users/Topman/Documents/Projects/aether/crates/air/) | Aether/Syntra Intermediate Representation, SSA lowering, and safety verifier. |
-| `syntra_opt` | [`crates/opt/`](file:///Users/Topman/Documents/Projects/aether/crates/opt/) | Optimization pipeline, constant folding, dead-code elimination, and inlining. |
-| `syntra_runtime` | [`crates/runtime/`](file:///Users/Topman/Documents/Projects/aether/crates/runtime/) | Bytecode evaluation engine, SAR adaptive governor, memory domains, and WebSockets. |
-| `syntra_backend_cranelift`| [`crates/backend_cranelift/`](file:///Users/Topman/Documents/Projects/aether/crates/backend_cranelift/) | Native machine code compilation targeting ARM64 and x86_64. |
-| `syntra_analysis` | [`crates/analysis/`](file:///Users/Topman/Documents/Projects/aether/crates/analysis/) | Whole-program call graph, escape analysis, and incremental invalidation. |
-| `syntra_intelligence` | [`crates/intelligence/`](file:///Users/Topman/Documents/Projects/aether/crates/intelligence/) | SLS machine learning models, governance, multi-agent planner, and evaluation. |
-| `syntra_sandbox` | [`crates/sandbox/`](file:///Users/Topman/Documents/Projects/aether/crates/sandbox/) | Autonomous candidate generation, sandbox process benchmarks, and Pareto scoring. |
-| `syntra_provenance` | [`crates/provenance/`](file:///Users/Topman/Documents/Projects/aether/crates/provenance/) | Cryptographic digests, hermetic builds, and provenance manifests. |
-| `syntra_cli` | [`crates/cli/`](file:///Users/Topman/Documents/Projects/aether/crates/cli/) | Main CLI driver binary (`syn`) integrating all subcommands. |
+| `syntra_syntax` | [`crates/syntax/`](crates/syntax/) | Lexer, AST nodes, tokens, and recursive-descent parser. |
+| `syntra_diagnostics` | [`crates/diagnostics/`](crates/diagnostics/) | Source code spans, formatted terminal errors, and diagnostic reporting. |
+| `syntra_frontend` | [`crates/frontend/`](crates/frontend/) | Type checker, symbol tables, module resolver, and manifest loader. |
+| `syntra_sir` | [`crates/sir/`](crates/sir/) | Syntra Intermediate Representation, SSA lowering, and SIR verifier. |
+| `syntra_opt` | [`crates/opt/`](crates/opt/) | Optimization pipeline, constant folding, dead-code elimination, and inlining. |
+| `syntra_runtime` | [`crates/runtime/`](crates/runtime/) | Interpreter, runtime APIs, arena allocation, and WebSockets. |
+| `syntra_backend_cranelift`| [`crates/backend_cranelift/`](crates/backend_cranelift/) | Native machine code compilation for supported targets. |
+| `syntra_analysis` | [`crates/analysis/`](crates/analysis/) | Whole-program call graph, escape analysis, and incremental invalidation. |
+| `syntra_intelligence` | [`crates/intelligence/`](crates/intelligence/) | Learning, governance, planning, and evaluation components under review. |
+| `syntra_sandbox` | [`crates/sandbox/`](crates/sandbox/) | Candidate evaluation and scoring workflows; sandbox enforcement has not passed acceptance. |
+| `syntra_provenance` | [`crates/provenance/`](crates/provenance/) | Build fingerprints and provenance manifests; reproducibility claims remain under review. |
+| `syntra_cli` | [`crates/cli/`](crates/cli/) | Main CLI driver binary (`syn`) integrating subcommands. |
 
 ---
 
 ## 🛠️ Unified CLI Reference (`syn`)
 
 ```bash
-syn <COMMAND> [OPTIONS] [FILE]
+syn [FILE] [ARGS]... [COMMAND]
 ```
 
-* `syn run <file>`: Execute program using the interpreter.
-  * Add `--sar` to enable the Self-Adapting Runtime governor with dynamic worker scaling and memory pacing.
-* `syn build <file>`: Compile to a standalone native binary via Cranelift.
-* `syn check <file>`: Run static type checking and safety verification without execution.
-* `syn test`: Run all unit and integration tests defined across the package.
-* `syn fmt <file>`: Reformat code to canonical style guidelines.
-* `syn lsp`: Start the standard JSON-RPC Language Server for editors.
-* `syn doc <file>`: Generate Markdown API documentation for namespaces, classes, and methods.
-* `syn plan <file>`: Query the Syntra Intelligence Engine (SIE) for optimization strategy recommendations.
-* `syn experiment <file>`: Run the Autonomous Experimentation Engine (SECE) to benchmark sandbox candidates.
-* `syn learn <train|eval|list|rollback>`: Train, evaluate, and manage empirical machine learning models.
-* `syn lock`: Resolve dependencies and generate `Package.lock`.
-* `syn init <name>`: Create a new Syntra package scaffold with `Package.syn`.
+* `syn run <file>`: Execute a source file with the interpreter; `--sar` enables the SAR path.
+* `syn build <file>`: Compile a source file to a native executable; supports `--target` and PGO options.
+* `syn check <file>`: Check syntax and types; `--dump-sir` prints lowered SIR.
+* `syn sir <file>` / `syn opt <file>`: Lower and verify SIR, or run the optimizer and print SIR.
+* `syn fmt [file]`: Format files, check formatting, or format stdin with `--stdin`.
+* `syn lsp`: Start the language server.
+* `syn doc <file>`: Generate Markdown or HTML API documentation.
+* `syn plan <file>` / `syn experiment <file>`: Request strategy recommendations or run candidate experiments.
+* `syn learn <command>`: Manage SLS model training, evaluation, registry, and governance.
+* `syn init`, `new`, `add`, `remove`, `install`, `lock`, and `pack`: Package and dependency workflows.
+* `syn analyze`, `approve`, `profile`, `tune`, `debug`, `manifest`, and `mail`: Additional analysis and development tools.
 
 ---
 
 ## 🧩 VS Code & Cursor Extension (`editors/vscode/syntra-lang/`)
 
-Syntra features a production-grade, 100% TypeScript IntelliSense extension:
+Syntra includes a TypeScript editor extension with language and package-manifest features:
 
 * **Syntax Highlighting & Grammar:** Comprehensive TextMate grammar covering keywords, types, lambdas, strings, and interpolation.
 * **Context-Aware Autocomplete:** Automatic completions for standard libraries (`System`, `Math`, `File`, `Json`, `Task`, `Channel`, `ThreadPool`), member access methods, types, and keywords.
@@ -238,7 +236,7 @@ Syntra features a production-grade, 100% TypeScript IntelliSense extension:
 * **Hover Documentation:** Instant Markdown API docs and code examples on hover.
 * **Signature Help:** Real-time parameter hints when calling functions and methods.
 * **Document Outline & Breadcrumbs:** Structured navigation for classes, interfaces, methods, and manifest blocks.
-* **Integrated Commands Palette:** Quick commands for running, building, testing, and formatting.
+* **Integrated Commands Palette:** Quick commands for checking, running, building, and formatting.
 
 To install the extension locally:
 ```bash
@@ -265,7 +263,7 @@ Full documentation is available in the [`docs/`](docs/) directory:
 
 ## 🧪 Testing the Workspace
 
-To run the complete test suite across all 11 crates:
+To run the complete test suite across all workspace crates:
 
 ```bash
 cargo test --workspace

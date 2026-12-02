@@ -26,11 +26,20 @@ class HttpRequest {
     /// The HTTP protocol version string (conventionally `"HTTP/1.1"`).
     public string version;
 
-    /// Case-insensitive key-value map of HTTP headers.
+    /// Key-value map of HTTP headers. `getHeader()` compares keys case-insensitively.
     public Map<string, string> headers;
 
     /// UTF-8 encoded request payload body.
     public string body;
+
+    /// Whether parsing found valid request syntax and supported framing.
+    public bool isValid;
+
+    /// Whether the complete header and declared body have arrived.
+    public bool isComplete;
+
+    /// Declared Content-Length in bytes when present and valid (0 otherwise).
+    public int expectedBodyLength;
 
     /// Retrieves the value of an HTTP header by name.
     ///
@@ -40,8 +49,15 @@ class HttpRequest {
     /// @return The header string value or `""` if missing.
     /// @since v0.1.0
     public func getHeader(string name): string {
-        if (this.headers.has(name)) {
-            return this.headers.get(name);
+        string[] keys = this.headers.keys();
+        string target = name.toLower();
+        int i = 0;
+        while (i < keys.length()) {
+            string key = keys[i];
+            if (key.toLower() == target) {
+                return this.headers.get(key);
+            }
+            i = i + 1;
         }
         return "";
     }
@@ -124,7 +140,8 @@ class HttpRequest {
         return this.version == "HTTP/1.1";
     }
 
-    /// Parses a raw wire-format HTTP request string into a structured `HttpRequest` instance.
+    /// Parses a bounded HTTP/1 request. Duplicate headers, transfer encoding,
+    /// invalid or oversized Content-Length values, and non-ASCII bodies are rejected.
     ///
     /// Deconstructs request line, headers, and body according to RFC 7230.
     ///
@@ -144,29 +161,66 @@ class HttpRequest {
         req.path = "/";
         req.version = "HTTP/1.1";
         req.body = "";
+        req.isValid = true;
+        req.isComplete = false;
+        req.expectedBodyLength = 0;
 
         if (raw.length() == 0) {
             return req;
         }
 
+        if (raw.length() > 8388608) {
+            req.isValid = false;
+            return req;
+        }
+
         int firstNewline = raw.indexOf("\n");
         if (firstNewline < 0) {
-            firstNewline = raw.length();
+            if (raw.length() > 8192) {
+                req.isValid = false;
+                return req;
+            }
+            int partialIdx = 0;
+            while (partialIdx < raw.length()) {
+                int ch = raw.charCodeAt(partialIdx);
+                bool trailingCr = ch == 13 && partialIdx == raw.length() - 1;
+                if (trailingCr == false && (ch < 32 || ch > 126)) {
+                    req.isValid = false;
+                    return req;
+                }
+                partialIdx = partialIdx + 1;
+            }
+            return req;
         }
 
         // Fast Request Line parsing: GET /path HTTP/1.1
         string requestLine = raw.slice(0, firstNewline).trim();
-        int sp1 = requestLine.indexOf(" ");
-        if (sp1 > 0) {
-            req.method = requestLine.slice(0, sp1).toUpper();
-            string rem = requestLine.slice(sp1 + 1, requestLine.length()).trim();
-            int sp2 = rem.indexOf(" ");
-            if (sp2 > 0) {
-                req.path = rem.slice(0, sp2);
-                req.version = rem.slice(sp2 + 1, rem.length()).trim();
-            } else {
-                req.path = rem;
+        int requestIndex = 0;
+        while (requestIndex < requestLine.length()) {
+            int requestChar = requestLine.charCodeAt(requestIndex);
+            if (requestChar < 32 || requestChar > 126) {
+                req.isValid = false;
+                return req;
             }
+            requestIndex = requestIndex + 1;
+        }
+        int sp1 = requestLine.indexOf(" ");
+        if (sp1 <= 0) {
+            req.isValid = false;
+            return req;
+        }
+        req.method = requestLine.slice(0, sp1).toUpper();
+        string rem = requestLine.slice(sp1 + 1, requestLine.length()).trim();
+        int sp2 = rem.indexOf(" ");
+        if (sp2 <= 0) {
+            req.isValid = false;
+            return req;
+        }
+        req.path = rem.slice(0, sp2);
+        req.version = rem.slice(sp2 + 1, rem.length()).trim();
+        if (req.path.length() == 0 || (req.version != "HTTP/1.1" && req.version != "HTTP/1.0")) {
+            req.isValid = false;
+            return req;
         }
 
         // Separate Headers and Body via standard HTTP delimiters (\r\n\r\n or \n\n)
@@ -181,30 +235,145 @@ class HttpRequest {
                 headerEnd = bodySepLf;
                 bodyStart = bodySepLf + 2;
             } else {
-                headerEnd = raw.length();
-                bodyStart = raw.length();
+                if (raw.length() > 65536) {
+                    req.isValid = false;
+                }
+                return req;
             }
+        }
+
+        if (headerEnd > 65536) {
+            req.isValid = false;
+            return req;
         }
 
         string headerSection = raw.slice(firstNewline + 1, headerEnd);
         string[] headerLines = headerSection.split("\n");
+        int contentLength = -1;
+        int transferEncodingCount = 0;
         int i = 0;
         while (i < headerLines.length()) {
-            string line = headerLines[i].trim();
+            string line = headerLines[i];
+            if (line.endsWith("\r")) {
+                line = line.slice(0, line.length() - 1);
+            }
+            line = line.trim();
             if (line.length() > 0) {
                 int colon = line.indexOf(":");
-                if (colon > 0) {
-                    string hKey = line.slice(0, colon).trim();
-                    string hVal = line.slice(colon + 1, line.length()).trim();
-                    req.headers.set(hKey, hVal);
+                if (colon <= 0) {
+                    req.isValid = false;
+                    return req;
                 }
+                string hKey = line.slice(0, colon).trim();
+                string hVal = line.slice(colon + 1, line.length()).trim();
+                string lowerKey = hKey.toLower();
+                if (hKey.length() == 0) {
+                    req.isValid = false;
+                    return req;
+                }
+                int keyIndex = 0;
+                while (keyIndex < hKey.length()) {
+                    int keyChar = hKey.charCodeAt(keyIndex);
+                    bool isAlphaNum = (keyChar >= 48 && keyChar <= 57) ||
+                        (keyChar >= 65 && keyChar <= 90) ||
+                        (keyChar >= 97 && keyChar <= 122);
+                    bool isTokenSymbol = keyChar == 33 || keyChar == 35 || keyChar == 36 ||
+                        keyChar == 37 || keyChar == 38 || keyChar == 39 || keyChar == 42 ||
+                        keyChar == 43 || keyChar == 45 || keyChar == 46 || keyChar == 94 ||
+                        keyChar == 95 || keyChar == 96 || keyChar == 124 || keyChar == 126;
+                    if (isAlphaNum == false && isTokenSymbol == false) {
+                        req.isValid = false;
+                        return req;
+                    }
+                    keyIndex = keyIndex + 1;
+                }
+                int valueIndex = 0;
+                while (valueIndex < hVal.length()) {
+                    int valueChar = hVal.charCodeAt(valueIndex);
+                    if (valueChar > 126 || (valueChar < 32 && valueChar != 9)) {
+                        req.isValid = false;
+                        return req;
+                    }
+                    valueIndex = valueIndex + 1;
+                }
+                string[] existingKeys = req.headers.keys();
+                int existingIndex = 0;
+                while (existingIndex < existingKeys.length()) {
+                    if (existingKeys[existingIndex].toLower() == lowerKey) {
+                        req.isValid = false;
+                        return req;
+                    }
+                    existingIndex = existingIndex + 1;
+                }
+                if (lowerKey == "content-length") {
+                    if (hVal.length() == 0) {
+                        req.isValid = false;
+                        return req;
+                    }
+                    int parsedLength = 0;
+                    int digitIndex = 0;
+                    while (digitIndex < hVal.length()) {
+                        int digit = hVal.charCodeAt(digitIndex) - 48;
+                        if (digit < 0 || digit > 9 || parsedLength > 838860) {
+                            req.isValid = false;
+                            return req;
+                        }
+                        parsedLength = parsedLength * 10 + digit;
+                        if (parsedLength > 8388608) {
+                            req.isValid = false;
+                            return req;
+                        }
+                        digitIndex = digitIndex + 1;
+                    }
+                    contentLength = parsedLength;
+                }
+                if (lowerKey == "transfer-encoding") {
+                    transferEncodingCount = transferEncodingCount + 1;
+                }
+                req.headers.set(hKey, hVal);
             }
             i = i + 1;
+        }
+
+        if (transferEncodingCount > 0) {
+            req.isValid = false;
+            return req;
+        }
+        if (req.version == "HTTP/1.1" && req.getHeader("Host").length() == 0) {
+            req.isValid = false;
+            return req;
         }
 
         if (bodyStart < raw.length()) {
             req.body = raw.slice(bodyStart, raw.length());
         }
+
+        if (contentLength < 0) {
+            if (req.body.length() > 0) {
+                req.isValid = false;
+                return req;
+            }
+            req.isComplete = true;
+            return req;
+        }
+        req.expectedBodyLength = contentLength;
+
+        // This string API represents request bodies as UTF-8 text. Until the
+        // byte-preserving body API is available, accept ASCII bodies only so
+        // Content-Length can be checked without under-counting Unicode bytes.
+        int bodyIndex = 0;
+        while (bodyIndex < req.body.length()) {
+            if (req.body.charCodeAt(bodyIndex) > 127) {
+                req.isValid = false;
+                return req;
+            }
+            bodyIndex = bodyIndex + 1;
+        }
+        if (req.body.length() > contentLength) {
+            req.isValid = false;
+            return req;
+        }
+        req.isComplete = req.body.length() == contentLength;
 
         return req;
     }
@@ -233,12 +402,21 @@ class HttpResponse {
 
     /// Retrieves an HTTP response header by name.
     ///
+    /// Header names are compared case-insensitively, as required by HTTP.
+    ///
     /// @param name Header key string.
     /// @return Header value or `""` if not set.
     /// @since v0.1.0
     public func getHeader(string name): string {
-        if (this.headers.has(name)) {
-            return this.headers.get(name);
+        string[] keys = this.headers.keys();
+        string target = name.toLower();
+        int i = 0;
+        while (i < keys.length()) {
+            string key = keys[i];
+            if (key.toLower() == target) {
+                return this.headers.get(key);
+            }
+            i = i + 1;
         }
         return "";
     }
@@ -495,7 +673,7 @@ class HttpResponse {
     }
 }
 
-/// A high-performance, asynchronous HTTP server.
+/// A synchronous HTTP server with bounded request handling.
 ///
 /// Listens on a local TCP port, accepts incoming client connections, parses
 /// requests, and transmits formatted responses.
@@ -555,12 +733,14 @@ class HttpServer {
     }
 
     /// Sends an `HttpResponse` and immediately terminates the client connection.
+    /// Sets `Connection: close` on the response so wire headers match socket closure.
     ///
     /// @param client Connected client stream.
     /// @param res Response payload to transmit.
     /// @return void
     /// @since v0.1.0
     public func sendResponse(TcpStream client, HttpResponse res): void {
+        res.setKeepAlive(false);
         string raw = res.toHttpString();
         client.write(raw);
         client.close();
@@ -583,7 +763,7 @@ class HttpServer {
         this.listener.close();
     }
 
-    /// Launches native multi-core HTTP reactor on the specified port.
+    /// Runs the limited macOS native reactor demo. Other targets return unsupported.
     ///
     /// @param port Port number to listen on.
     /// @param workers Number of worker threads.
@@ -594,9 +774,10 @@ class HttpServer {
     }
 }
 
-/// Synchronous HTTP client utility for making outgoing HTTP requests.
-///
-/// Supports all standard HTTP verbs with automatic connection teardown.
+/// Synchronous HTTP/HTTPS client utility for making outgoing requests.
+/// Uses plain TCP for explicit non-443 HTTP requests and upgrades automatically to
+/// verified TLS (>=1.2 with certificate and hostname verification) on port 443 or
+/// via `*Tls*` methods. Rejects CR/LF control characters in request/header inputs.
 ///
 /// ```syntra
 /// let res = HttpClient.get("example.com", 80, "/");
@@ -606,22 +787,44 @@ class HttpServer {
 ///
 /// @since v0.1.0
 class HttpClient {
-    /// Executes a raw HTTP request against `host:port`.
-    ///
-    /// @param method HTTP method verb (`"GET"`, `"POST"`, `"PUT"`, `"DELETE"`, etc.).
-    /// @param host Hostname or IP address string.
-    /// @param port Target TCP port.
-    /// @param path Target request URI path.
-    /// @param body Optional request body payload.
-    /// @param contentType MIME type for request body.
-    /// @return Parsed `HttpResponse` returned by the server.
-    /// @throws NetworkException If connection fails or times out.
-    /// @since v0.1.0
-    public static func request(string method, string host, int port, string path, string body, string contentType): HttpResponse {
-        TcpStream stream = TcpStream.connect(host, port);
+    private static func validateHeaderSegment(string value, string label): void {
+        if (value.contains("\r") || value.contains("\n")) {
+            throw "HttpClient rejected CR/LF control characters in " + label;
+        }
+    }
+
+    private static func executeOnStreamWithHeaders(
+        TcpStream stream,
+        string method,
+        string host,
+        string path,
+        string body,
+        string contentType,
+        Map<string, string> headers
+    ): HttpResponse {
+        HttpClient.validateHeaderSegment(method, "method");
+        HttpClient.validateHeaderSegment(host, "host");
+        HttpClient.validateHeaderSegment(path, "path");
+        HttpClient.validateHeaderSegment(contentType, "content-type");
+
         string req = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\n";
         if (contentType.length() > 0) {
             req = req + "Content-Type: " + contentType + "\r\n";
+        }
+        string[] headerKeys = headers.keys();
+        int hi = 0;
+        while (hi < headerKeys.length()) {
+            string hk = headerKeys[hi];
+            string hv = headers.get(hk);
+            HttpClient.validateHeaderSegment(hk, "header name");
+            HttpClient.validateHeaderSegment(hv, "header value");
+            if (hk.length() > 0) {
+                string hkLower = hk.toLowerCase();
+                if (hkLower != "host" && hkLower != "content-length" && hkLower != "connection") {
+                    req = req + hk + ": " + hv + "\r\n";
+                }
+            }
+            hi = hi + 1;
         }
         if (body.length() > 0) {
             req = req + "Content-Length: " + body.length() + "\r\n";
@@ -631,33 +834,132 @@ class HttpClient {
             req = req + body;
         }
         stream.write(req);
-        string raw = stream.read();
+        string raw = "";
+        bool reading = true;
+        while (reading && raw.length() < 8388608) {
+            string chunk = stream.read();
+            if (chunk.length() == 0) {
+                reading = false;
+            } else {
+                raw = raw + chunk;
+            }
+        }
         stream.close();
         return HttpResponse.parse(raw);
     }
 
-    /// Performs an HTTP GET request.
-    ///
-    /// @param host Target host.
-    /// @param port Target port.
-    /// @param path URI path.
-    /// @return `HttpResponse` from server.
-    /// @since v0.1.0
+    private static func executeOnStream(TcpStream stream, string method, string host, string path, string body, string contentType): HttpResponse {
+        Map<string, string> emptyHeaders = new Map<string, string>();
+        return HttpClient.executeOnStreamWithHeaders(stream, method, host, path, body, contentType, emptyHeaders);
+    }
+
+    public static func requestWithHeaders(
+        string method,
+        string host,
+        int port,
+        string path,
+        string body,
+        string contentType,
+        Map<string, string> headers
+    ): HttpResponse {
+        if (port == 443) {
+            return HttpClient.requestTlsWithHeaders(method, host, port, path, body, contentType, headers);
+        }
+        TcpStream stream = TcpStream.connect(host, port);
+        return HttpClient.executeOnStreamWithHeaders(stream, method, host, path, body, contentType, headers);
+    }
+
+    public static func request(string method, string host, int port, string path, string body, string contentType): HttpResponse {
+        if (port == 443) {
+            return HttpClient.requestTls(method, host, port, path, body, contentType);
+        }
+        TcpStream stream = TcpStream.connect(host, port);
+        return HttpClient.executeOnStream(stream, method, host, path, body, contentType);
+    }
+
+    /// Executes an HTTPS request with custom headers and verified TLS certificate and hostname validation.
+    public static func requestTlsWithHeaders(
+        string method,
+        string host,
+        int port,
+        string path,
+        string body,
+        string contentType,
+        Map<string, string> headers
+    ): HttpResponse {
+        HttpClient.validateHeaderSegment(method, "method");
+        HttpClient.validateHeaderSegment(host, "host");
+        HttpClient.validateHeaderSegment(path, "path");
+        TcpStream stream = TcpStream.connectTls(host, port);
+        return HttpClient.executeOnStreamWithHeaders(stream, method, host, path, body, contentType, headers);
+    }
+
+    /// Executes an HTTPS request with custom headers verifying against a custom PEM CA bundle.
+    public static func requestTlsWithCaHeaders(
+        string method,
+        string host,
+        int port,
+        string path,
+        string body,
+        string contentType,
+        Map<string, string> headers,
+        string caPemPath
+    ): HttpResponse {
+        HttpClient.validateHeaderSegment(method, "method");
+        HttpClient.validateHeaderSegment(host, "host");
+        HttpClient.validateHeaderSegment(path, "path");
+        TcpStream stream = TcpStream.connectTlsWithCa(host, port, caPemPath);
+        return HttpClient.executeOnStreamWithHeaders(stream, method, host, path, body, contentType, headers);
+    }
+
+    /// Executes an HTTPS request with verified TLS certificate and hostname validation.
+    public static func requestTls(string method, string host, int port, string path, string body, string contentType): HttpResponse {
+        HttpClient.validateHeaderSegment(method, "method");
+        HttpClient.validateHeaderSegment(host, "host");
+        HttpClient.validateHeaderSegment(path, "path");
+        TcpStream stream = TcpStream.connectTls(host, port);
+        return HttpClient.executeOnStream(stream, method, host, path, body, contentType);
+    }
+
+    /// Executes an HTTPS request verifying the peer certificate chain against a custom PEM CA bundle.
+    public static func requestTlsWithCa(string method, string host, int port, string path, string body, string contentType, string caPemPath): HttpResponse {
+        HttpClient.validateHeaderSegment(method, "method");
+        HttpClient.validateHeaderSegment(host, "host");
+        HttpClient.validateHeaderSegment(path, "path");
+        TcpStream stream = TcpStream.connectTlsWithCa(host, port, caPemPath);
+        return HttpClient.executeOnStream(stream, method, host, path, body, contentType);
+    }
+
+    /// Performs an HTTP POST with verified TLS and custom headers on any port.
+    public static func postTlsWithHeaders(
+        string host,
+        int port,
+        string path,
+        string body,
+        string contentType,
+        Map<string, string> headers
+    ): HttpResponse {
+        return HttpClient.requestTlsWithHeaders("POST", host, port, path, body, contentType, headers);
+    }
+
+    /// Performs an HTTP GET request (upgrading to verified TLS on port 443).
     public static func get(string host, int port, string path): HttpResponse {
         return HttpClient.request("GET", host, port, path, "", "");
     }
 
-    /// Performs an HTTP POST request.
-    ///
-    /// @param host Target host.
-    /// @param port Target port.
-    /// @param path URI path.
-    /// @param body Payload string.
-    /// @param contentType MIME type (e.g. `"application/json"`).
-    /// @return `HttpResponse` from server.
-    /// @since v0.1.0
+    /// Performs an HTTPS GET request with verified TLS on any port.
+    public static func getTls(string host, int port, string path): HttpResponse {
+        return HttpClient.requestTls("GET", host, port, path, "", "");
+    }
+
+    /// Performs an HTTP POST request (upgrading to verified TLS on port 443).
     public static func post(string host, int port, string path, string body, string contentType): HttpResponse {
         return HttpClient.request("POST", host, port, path, body, contentType);
+    }
+
+    /// Performs an HTTPS POST request with verified TLS on any port.
+    public static func postTls(string host, int port, string path, string body, string contentType): HttpResponse {
+        return HttpClient.requestTls("POST", host, port, path, body, contentType);
     }
 
     /// Performs an HTTP PUT request.

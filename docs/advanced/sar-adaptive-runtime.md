@@ -1,36 +1,38 @@
 # Self-Adapting Runtime (SAR)
 
-The Syntra Adaptive Runtime (SAR) is an autonomous execution governor that dynamically adapts compiled code, speculative guards, concurrency thread pools, and memory allocation strategies to live production workloads.
+When enabled via `syn run --sar`, SAR combines telemetry governance with a live, guard-checked Cranelift JIT tier (`crates/runtime/src/jit.rs`, `crates/runtime/native/syntra_jit.c`) backed by strict W^X memory protection (`mmap(RW)` -> `mprotect(RX)` on x86_64/Linux; `MAP_JIT` + `pthread_jit_write_protect_np` on Apple ARM64) and deterministic deoptimization back to the interpreter. OS worker-pool resizing remains advisory-only in telemetry reports.
 
 ---
 
 ## 🏛️ SAR Architecture
 
-SAR operates as a feedback loop between the execution interpreter/JIT and background compilation workers:
+Hot functions (excluding `main`, non-async, scalar signatures/control flow) compile automatically on call threshold (`>= 4` calls) with entry guards registered in `CodeCache`:
 
 ```
                   ┌────────────────────────────────────────┐
-                  │          Running Workload              │
+                  │          Hot Function Call             │
                   └───────────────────┬────────────────────┘
                                       │
-                         [Dynamic Guard Verification]
-                         (Type, Range, NonNull, LoopBound)
+                         [Active Code Cache Entry]
+                         (TypeGuard + NonNullGuard)
                                       │
                    ┌──────────────────┴──────────────────┐
                    ▼                                     ▼
-            [Guard Passed]                       [Guard Violated]
-         Continue Fast Path              Trigger Deoptimization (RUN-021)
-                                                         │
+            [Guards Pass]                        [Guard / Runtime Deopt]
+       Execute W^X Cranelift JIT             Return Status 1 / Bailout
+       (Div-Zero / Overflow Guarded)                     │
                                                [Deopt Manager]
-                                         Reconstruct Execution Frame
-                                         Record Violation Frequency
+                                         Reconstruct Frame State
+                                         Fall Back to Interpreter
                                                          │
                                         ┌────────────────┴────────────────┐
                                         ▼                                 ▼
-                              [Violations > Threshold]         [Memory Pacing Governor]
-                             Blacklist Optimistic Spec       Pace Allocation Frequency
-                             Queue Recompilation Request      Scale Worker Threads (RUN-022)
+                              [Faults >= Threshold]            [Telemetry Evaluation]
+                             Retire & Blacklist Entry        Report Pacing/Scale Action
+                                                             (worker resize advisory only)
 ```
+
+Pure/scalar subsets (`int`, `float`, `bool`, `void`, local variables, conditionals, `while`/`for` loops, arithmetic including guarded `i64::MIN / -1` and div/mod-by-zero deopt) execute directly in native JIT code. Functions using objects, calls, exceptions, or async frames fall back cleanly to the interpreter without activating an unsafe specialization. Background synthetic queue entries still reject unverified requests (`SpecialisationUnavailable`).
 
 ---
 
@@ -38,36 +40,34 @@ SAR operates as a feedback loop between the execution interpreter/JIT and backgr
 
 SAR uses speculative optimization guarded by low-overhead runtime invariant checks:
 
-1. **`TypeGuard`:** Verifies that a generic or dynamic reference matches the monomorphic type assumed by the optimized path.
+1. **`TypeGuard`:** Verifies that arguments match the specialized native types (`Int`, `Float`, `Bool`) at entry.
 2. **`RangeGuard`:** Verifies that an integer or index remains within predicted bounds (e.g. `0 <= index < length`), eliminating array bounds checks.
-3. **`NonNullGuard`:** Asserts that an object reference is non-null.
+3. **`NonNullGuard`:** Asserts that an argument/object reference is non-null.
 4. **`MonomorphicReceiverGuard`:** Asserts that a polymorphic method call site dispatches to the single expected receiver class.
-5. **`LoopBoundGuard`:** Verifies that loop trip counts do not exceed vectorization or unrolling thresholds.
+5. **`LoopBoundGuard`:** Fails closed and deoptimizes when loop-bound preconditions are absent.
 
-If a guard fails, the runtime initiates deoptimization.
+If an entry guard or runtime JIT check (such as division/modulo by zero) fails, SAR records a deopt event and transparently re-executes the call in the interpreter.
 
 ---
 
 ## ↩️ Deoptimization & State Reconstruction (`crates/runtime/src/deopt.rs`)
 
 When an optimistic assumption is violated:
-* The runtime deconstructs the native frame into a portable `ContinuationFrame`.
-* Local variable registers, operand stack items, and instruction pointers are reconstructed without process aborts or memory leaks.
-* Execution resumes seamlessly in the baseline interpreter.
-* **Anti-Thrashing Blacklist (RUN-021):** If a method fails guards repeatedly ($N \ge 3$), the optimizer permanently blacklists the speculative optimization for that callsite to prevent deopt loops.
+* The native stub returns status `1` cleanly (`deopt_block`) and the interpreter evaluates the call synchronously (preserving exact runtime errors such as division by zero).
+* `DeoptManager` records the event; after repeated faults (`>= 3`), the specialization is retired from `CodeCache` and the function is blacklisted against re-JIT thrashing.
 
 ---
 
 ## 💾 Code Cache & Active Frame Pinning (`crates/runtime/src/code_cache.rs`)
 
-Compiled native code fragments are cached in the `CodeCache` under LRU eviction:
-* **Active Frame Pinning (RUN-025):** Code blocks currently executing on thread stacks are pinned. Even under memory pressure, the cache will never evict an active frame.
-* **LRU Eviction:** Cold, unpinned compiled methods are evicted when the code cache reaches its memory limit.
+The `CodeCache` stores specialization metadata with declared size accounting and bounded LRU eviction:
+* **Pinning:** Callers can pin entries while frames execute; pinned entries are protected from eviction.
+* **Replacement:** Pinned identities cannot be replaced. Capacity or overflow failures preserve the existing cache contents.
 
 ---
 
 ## 🎛️ Memory Pacing Governor & Worker Scaling (`crates/runtime/src/sar.rs`)
 
 * **Default-Off Safety (RUN-020):** SAR is disabled by default and enabled explicitly via `--sar` in the CLI or `"syntra.sar.enabled": true` in configuration.
-* **Worker Scaling (RUN-022):** Dynamically scales background worker thread pools between $1$ and $16$ workers based on queue latency and CPU core saturation.
+* **Worker Scaling:** Computes a suggested worker count from telemetry; the action does not resize an actual pool.
 * **Fault Injection:** Includes deterministic fault injection hooks for testing deopt resilience under simulated memory pressure and network latency spikes.

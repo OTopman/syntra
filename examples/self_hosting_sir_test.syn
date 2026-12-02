@@ -1,11 +1,11 @@
 // Syntra Self-Hosting Compiler Milestone 3 Test
 // Demonstrates the end-to-end self-hosting pipeline:
-// Source Code -> Lexer -> Parser -> TypeChecker -> AIR Lowering (SSA Blocks & Instructions)
-// All AST and AIR nodes managed within the Arena Memory Domain.
+// Source Code -> Lexer -> Parser -> TypeChecker -> SIR Lowering (SSA Blocks & Instructions)
+// The test exercises the runtime Arena API while building AST and SIR values.
 
 import "../stdlib/syntax.syn";
 import "../stdlib/checker.syn";
-import "../stdlib/air.syn";
+import "../stdlib/sir.syn";
 
 func main(): int {
     println("=== Syntra Self-Hosting Compiler: Milestone 3 Verification ===");
@@ -54,27 +54,27 @@ func main(): int {
     println("Class 'Calculator' has method 'calculate': " + checker.getClass("Calculator").hasMethod("calculate"));
 
     // -------------------------------------------------------------
-    // Step 4: AIR SSA Lowering (Aether Intermediate Representation)
+    // Step 4: SIR SSA Lowering (Syntra Intermediate Representation)
     // -------------------------------------------------------------
-    println("\n--- Step 4: AIR SSA Lowering ---");
-    AirLowering lowering = new AirLowering(checker, "sample_module");
-    AirModule airMod = lowering.lowerProgram(programAst);
+    println("\n--- Step 4: SIR SSA Lowering ---");
+    SirLowering lowering = new SirLowering(checker, "sample_module");
+    SirModule sirMod = lowering.lowerProgram(programAst);
 
-    println("AIR Module generated successfully!");
-    println("Functions lowered into AIR: " + airMod.functions.length());
-    if (airMod.functions.length() < 2) {
-        println("FAILED: Expected at least 2 lowered AIR functions, got " + airMod.functions.length());
+    println("SIR Module generated successfully!");
+    println("Functions lowered into SIR: " + sirMod.functions.length());
+    if (sirMod.functions.length() < 2) {
+        println("FAILED: Expected at least 2 lowered SIR functions, got " + sirMod.functions.length());
         return 1;
     }
 
-    AirFunction fn0 = airMod.functions[0];
+    SirFunction fn0 = sirMod.functions[0];
     println("Function 0: " + fn0.name + ", Basic Blocks: " + fn0.blocks.length());
     if (fn0.name != "add") {
         println("FAILED: Expected first function to be 'add'");
         return 1;
     }
 
-    AirFunction fn1 = airMod.functions[1];
+    SirFunction fn1 = sirMod.functions[1];
     println("Function 1: " + fn1.name + ", Basic Blocks: " + fn1.blocks.length());
     if (fn1.name != "Calculator_calculate") {
         println("FAILED: Expected second function to be 'Calculator_calculate'");
@@ -87,16 +87,16 @@ func main(): int {
     }
 
     // -------------------------------------------------------------
-    // Step 5: AIR Serialization & Verification
+    // Step 5: SIR Serialization & Verification
     // -------------------------------------------------------------
-    println("\n--- Step 5: AIR Textual Assembly Output ---");
-    string airText = airMod.toString();
-    println(airText);
+    println("\n--- Step 5: SIR Textual Assembly Output ---");
+    string sirText = sirMod.toString();
+    println(sirText);
 
     // -------------------------------------------------------------
     // Step 6: Arena Bulk Reclamation
     // -------------------------------------------------------------
-    println("--- Step 6: Arena Memory Domain Recycling ---");
+    println("--- Step 6: Runtime Arena Bulk Reset ---");
     int bytesUsed = compArena.allocatedBytes();
     println("Arena bytes allocated for compilation pipeline: " + bytesUsed + " bytes");
     compArena.reset();

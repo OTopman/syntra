@@ -1,8 +1,8 @@
 use crate::ir::*;
 
-pub fn print_air_module(module: &AirModule) -> String {
+pub fn print_sir_module(module: &SirModule) -> String {
     let mut out = String::new();
-    out.push_str(&format!("; AIR Module: {}\n\n", module.name));
+    out.push_str(&format!("; SIR Module: {}\n\n", module.name));
 
     for func in &module.functions {
         out.push_str(&format!(
@@ -98,6 +98,7 @@ fn format_op(op: &Op, ty: &syntra_frontend::Type) -> String {
         Op::ConstFloat(f) => format!("fconst.{ty} {f}"),
         Op::ConstBool(b) => format!("bconst {b}"),
         Op::ConstString(s) => format!("sconst {s:?}"),
+        Op::ConstNull => format!("null.{ty}"),
         Op::Binary { op, left, right } => format!("{op:?} {left}, {right}"),
         Op::Alloc { domain, ty } => format!("alloc.{domain} {ty}"),
         Op::Load { ptr } => format!("load {ptr}"),

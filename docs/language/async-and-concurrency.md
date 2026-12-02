@@ -1,6 +1,6 @@
 # Structured Concurrency
 
-Syntra provides first-class concurrency primitives built directly into the runtime without callback hell or unbounded thread spawning.
+Syntra exposes async functions, `Task.spawn`, bounded channels, and an explicit `ThreadPool`. Both the interpreter and native Cranelift backend support typed `async func` and `Task.spawn` signatures (including `int`, `float`, `bool`, `string`, `Class` references, `void`, more than six parameters, capturing closures, and worker exception propagation). Each `Task.spawn` starts a separate OS thread and has no global task limit; use `ThreadPool` to bound worker count and queued jobs. Cross-platform Linux/Windows acceptance for concurrency paths remains open.
 
 ---
 
@@ -10,15 +10,17 @@ Syntra concurrency centers on three main constructs:
 
 | Construct | Description |
 | :--- | :--- |
-| `Task<T>` | Lightweight asynchronous concurrent execution fiber. |
-| `Channel<T>` | Thread-safe, bounded or unbounded FIFO message-passing channel. |
-| `ThreadPool` | Bounded multi-worker execution pool with dynamic load balancing. |
+| `Task<T>` | A handle for async work or a task submitted to a thread pool. |
+| `Channel<T>` | Thread-safe bounded FIFO message-passing channel. |
+| `ThreadPool` | Fixed worker pool with a bounded pending-job queue. |
 
 ---
 
 ## 🚀 Tasks (`Task.spawn`)
 
-Spawn an asynchronous concurrent task using `Task.spawn`:
+Spawn an asynchronous task using `Task.spawn`. Each call starts an OS thread, so avoid using it for unbounded or attacker-controlled work; use `ThreadPool.submit` when a bounded queue is required.
+
+The native backend lowers capturing async lambdas and `async func` invocations through heap-allocated argument frames and typed result slots, matching interpreter semantics for `int`, `float`, `bool`, `string`, `Class` objects, `void`, and thrown worker errors. Cross-platform Linux/Windows validation remains open.
 
 ```syntra
 func compute_heavy_task(int value): int {
@@ -31,7 +33,7 @@ func main(): void {
         return compute_heavy_task(42);
     });
 
-    // Main execution continues concurrently...
+    // Main execution continues while the task runs on its own thread.
     System.println("Task spawned. Waiting for result...");
 
     let result = task.join();
@@ -43,7 +45,7 @@ func main(): void {
 
 ## 📬 Channels (`Channel.new`, `send`, `recv`)
 
-Channels allow thread-safe message passing between concurrent tasks without shared memory locks:
+Channels provide bounded, thread-safe message passing. A full `send` blocks; `trySend` returns immediately with a boolean.
 
 ```syntra
 func producer(Channel<string> ch): void {
@@ -60,7 +62,7 @@ func consumer(Channel<string> ch): void {
 }
 
 func main(): void {
-    // Create bounded FIFO channel with buffer capacity of 10
+    // Create a FIFO channel with buffer capacity of 10
     let ch = Channel.new(10);
 
     Task.spawn(fn() { producer(ch); });
@@ -92,13 +94,13 @@ func main(): void {
 
 ---
 
-## 🏊 ThreadPool (`ThreadPool.new`)
+## 🏊 ThreadPool (`new ThreadPool`)
 
 For CPU-intensive worker batches, instantiate a bounded thread pool:
 
 ```syntra
 func main(): void {
-    let pool = new ThreadPool(4); // 4 dedicated worker threads
+    let pool = new ThreadPool(4); // 4 worker threads; at most 32 queued jobs
 
     for i in 0..8 {
         pool.submit(fn() {
@@ -106,6 +108,8 @@ func main(): void {
         });
     }
 
-    pool.wait_idle();
+    // Await each returned task handle when its result is needed.
 }
 ```
+
+Each pool holds up to eight pending jobs per worker. `submit` returns a task handle; a full or shut down pool reports a runtime error. Runtime pools share a process-wide limit of 128 workers.

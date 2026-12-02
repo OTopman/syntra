@@ -1,16 +1,16 @@
 use crate::dataset::ProgramFeatures;
 use crate::strategy::{StrategyContract, StrategyScope};
-use syntra_air::ir::AirModule;
 use syntra_analysis::AnalysisReport;
 use syntra_runtime::RuntimeProfileData;
+use syntra_sir::ir::SirModule;
 
 /// The unified trait for all specialized logical agents in SIE
 pub trait IntelligenceAgent: Send + Sync {
     fn agent_name(&self) -> &'static str;
     fn propose_strategies(
         &self,
-        module: &AirModule,
-        features: &ProgramFeatures,
+        module: &SirModule,
+        _features: &ProgramFeatures,
         analysis: Option<&AnalysisReport>,
         profile: Option<&RuntimeProfileData>,
     ) -> Vec<StrategyContract>;
@@ -26,7 +26,7 @@ impl IntelligenceAgent for ProgrammeAgent {
 
     fn propose_strategies(
         &self,
-        _module: &AirModule,
+        _module: &SirModule,
         features: &ProgramFeatures,
         _analysis: Option<&AnalysisReport>,
         _profile: Option<&RuntimeProfileData>,
@@ -71,7 +71,7 @@ impl IntelligenceAgent for ProgrammeAgent {
     }
 }
 
-/// 2. Memory Agent: analyzes memory domains, stack promotion, and region lifetimes
+/// 2. Memory Agent: classifies allocation escape candidates for optimization review
 pub struct MemoryAgent;
 
 impl IntelligenceAgent for MemoryAgent {
@@ -81,18 +81,18 @@ impl IntelligenceAgent for MemoryAgent {
 
     fn propose_strategies(
         &self,
-        _module: &AirModule,
-        features: &ProgramFeatures,
+        _module: &SirModule,
+        _features: &ProgramFeatures,
         analysis: Option<&AnalysisReport>,
         _profile: Option<&RuntimeProfileData>,
     ) -> Vec<StrategyContract> {
         let mut proposals = Vec::new();
 
         let non_escaping = analysis
-            .map(|a| a.escape_report.proven_non_escaping)
+            .map(|a| a.escape_report.classified_non_escaping)
             .unwrap_or(0);
 
-        if non_escaping > 0 || features.total_allocations > 0 {
+        if non_escaping > 0 {
             proposals.push(
                 StrategyContract::new(
                     "SIE-MEM-STACK-PROMOTE",
@@ -101,40 +101,17 @@ impl IntelligenceAgent for MemoryAgent {
                     StrategyScope::Module,
                     14.0,
                     "Low (Cranelift SSA register assignment)",
-                    "Reduced heap pressure (-100% allocation overhead for proven objects)",
-                    "Promotes provably non-escaping allocations to stack registers.",
+                    "Potentially reduced heap pressure for candidates classified as non-escaping",
+                    "Uses the current local escape-analysis heuristic to select stack-promotion candidates.",
                 )
-                .with_precondition("Whole-Program Escape Analysis proves NoEscape")
-                .with_safety_obligation("Object lifetime does not exceed caller stack frame")
+                .with_precondition("Review the incomplete local escape-analysis result")
+                .with_safety_obligation("Confirm no alias can outlive the candidate's stack frame")
                 .with_uncertainty(2.0),
             );
         }
 
-        let has_arena = analysis
-            .map(|a| {
-                a.escape_report
-                    .facts
-                    .iter()
-                    .any(|f| f.domain == syntra_air::ir::MemoryDomain::Arena)
-            })
-            .unwrap_or(false);
-
-        if has_arena {
-            proposals.push(
-                StrategyContract::new(
-                    "SIE-MEM-ARENA-RECYCLE",
-                    "Arena Region Fast Coalescing",
-                    self.agent_name(),
-                    StrategyScope::Module,
-                    9.5,
-                    "Minimal (O(1) arena pointer reset)",
-                    "Zero per-object free overhead",
-                    "Reclaims entire memory arenas in a single operation upon scope exit.",
-                )
-                .with_precondition("[MEM-023] Arena lifetime invariants hold")
-                .with_safety_obligation("No active references outlive the region boundary"),
-            );
-        }
+        // Arena recycling is intentionally not suggested: the compiler does not
+        // currently verify that references cannot outlive an arena region.
 
         proposals
     }
@@ -150,7 +127,7 @@ impl IntelligenceAgent for ExecutionAgent {
 
     fn propose_strategies(
         &self,
-        _module: &AirModule,
+        _module: &SirModule,
         features: &ProgramFeatures,
         analysis: Option<&AnalysisReport>,
         _profile: Option<&RuntimeProfileData>,
@@ -207,7 +184,7 @@ impl IntelligenceAgent for HardwareAgent {
 
     fn propose_strategies(
         &self,
-        _module: &AirModule,
+        _module: &SirModule,
         _features: &ProgramFeatures,
         _analysis: Option<&AnalysisReport>,
         _profile: Option<&RuntimeProfileData>,
@@ -237,7 +214,7 @@ impl IntelligenceAgent for PerformanceAgent {
 
     fn propose_strategies(
         &self,
-        _module: &AirModule,
+        _module: &SirModule,
         _features: &ProgramFeatures,
         _analysis: Option<&AnalysisReport>,
         profile: Option<&RuntimeProfileData>,
@@ -283,7 +260,7 @@ impl IntelligenceAgent for ResearchAgent {
 
     fn propose_strategies(
         &self,
-        module: &AirModule,
+        module: &SirModule,
         _features: &ProgramFeatures,
         _analysis: Option<&AnalysisReport>,
         _profile: Option<&RuntimeProfileData>,
@@ -294,7 +271,7 @@ impl IntelligenceAgent for ResearchAgent {
             // Check for recursion
             let is_recursive = func.blocks.iter().any(|b| {
                 b.instructions.iter().any(|inst| {
-                    if let syntra_air::ir::Op::Call { func_name, .. } = &inst.op {
+                    if let syntra_sir::ir::Op::Call { func_name, .. } = &inst.op {
                         func_name == &func.name
                     } else {
                         false
@@ -322,5 +299,30 @@ impl IntelligenceAgent for ResearchAgent {
         }
 
         proposals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn memory_agent_does_not_propose_stack_promotion_without_escape_analysis() {
+        let module = SirModule {
+            name: "test".to_string(),
+            functions: Vec::new(),
+            class_sizes: HashMap::new(),
+        };
+        let features = ProgramFeatures {
+            total_functions: 1,
+            total_instructions: 8,
+            total_allocations: 2,
+            loop_count: 0,
+            call_count: 0,
+        };
+
+        let proposals = MemoryAgent.propose_strategies(&module, &features, None, None);
+        assert!(proposals.is_empty());
     }
 }

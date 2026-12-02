@@ -4,12 +4,16 @@ use crate::capabilities::{
 };
 use crate::config::{EnforcementMode, SandboxConfig};
 use crate::error::SandboxError;
+use crate::security_checks::{
+    ensure_private_sandbox_dir, validate_sandbox_binary_path, validate_sandbox_identifier,
+};
 use crate::traits::{IsolatedChild, SandboxProvider};
 use std::fs;
 use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// macOS platform provider implementing cooperative `Guarded` process supervision
 /// and strict fail-closed refusal for `Strict` enforcement.
@@ -40,6 +44,16 @@ impl SandboxProvider for MacOsProvider {
         args: &[String],
         config: &SandboxConfig,
     ) -> Result<Box<dyn IsolatedChild>, SandboxError> {
+        validate_sandbox_identifier(&config.run_id).map_err(SandboxError::PlatformSetupFailure)?;
+        let expected_base = ensure_private_sandbox_dir(&config.run_id)
+            .map_err(SandboxError::PlatformSetupFailure)?;
+        if config.sandbox_base != expected_base {
+            return Err(SandboxError::PlatformSetupFailure(format!(
+                "Sandbox base '{}' does not match the validated run directory '{}'",
+                config.sandbox_base.display(),
+                expected_base.display()
+            )));
+        }
         // Strict mode is unconditionally refused on native macOS before spawning any process.
         if config.enforcement_mode == EnforcementMode::Strict {
             self.capabilities.verify_strict_admissibility()?;
@@ -51,12 +65,8 @@ impl SandboxProvider for MacOsProvider {
             });
         }
 
-        if !binary_path.is_file() {
-            return Err(SandboxError::PlatformSetupFailure(format!(
-                "Candidate binary does not exist: {}",
-                binary_path.display()
-            )));
-        }
+        validate_sandbox_binary_path(binary_path, &config.run_id)
+            .map_err(SandboxError::PlatformSetupFailure)?;
 
         // Guarded mode requires an explicit developer warning banner documenting absent boundaries.
         eprintln!(
@@ -70,6 +80,16 @@ impl SandboxProvider for MacOsProvider {
         let max_open_fds = config.max_open_fds;
         let max_file_size = config.max_file_size_bytes;
         let cpu_secs = config.wall_clock_timeout.as_secs().max(1);
+
+        // Query actual host RLIMIT_NOFILE so descriptors >= 4096 are also swept cleanly.
+        let sweep_upper_bound: libc::c_int = unsafe {
+            let mut rl: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+                (rl.rlim_cur.clamp(256, 65536)) as libc::c_int
+            } else {
+                16384
+            }
+        };
 
         let mut cmd = Command::new(binary_path);
         cmd.args(args);
@@ -93,8 +113,8 @@ impl SandboxProvider for MacOsProvider {
         unsafe {
             cmd.pre_exec(move || {
                 // Establish isolated session & detach any controlling terminal (blocks TIOCSTI).
-                if libc::setsid() < 0 {
-                    let _ = libc::setpgid(0, 0);
+                if libc::setsid() < 0 && libc::setpgid(0, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
 
                 // Prevent background terminal reads/writes from suspending child (RISK-03).
@@ -112,9 +132,9 @@ impl SandboxProvider for MacOsProvider {
                     return Err(std::io::Error::last_os_error());
                 }
 
-                // Mark all inherited descriptors >= 3 with FD_CLOEXEC without breaking
-                // Rust stdlib's internal exec-error pipe prior to execve.
-                set_cloexec_above_stdio(max_open_fds.clamp(256, 4096) as libc::c_int);
+                // Mark all inherited descriptors >= 3 up to host NOFILE with FD_CLOEXEC without
+                // breaking Rust stdlib's internal exec-error pipe prior to execve.
+                set_cloexec_above_stdio(sweep_upper_bound);
 
                 // Cooperative resource limits.
                 let fsize = libc::rlimit {
@@ -177,7 +197,9 @@ impl SandboxProvider for MacOsProvider {
     }
 
     fn cleanup_run(&self, run_id: &str) -> Result<(), SandboxError> {
-        let base = std::env::temp_dir().join("syntra_sandbox").join(run_id);
+        validate_sandbox_identifier(run_id).map_err(SandboxError::PlatformSetupFailure)?;
+        let base =
+            ensure_private_sandbox_dir(run_id).map_err(SandboxError::PlatformSetupFailure)?;
         if base.exists() {
             fs::remove_dir_all(&base).map_err(|e| {
                 SandboxError::TeardownFailure(format!(
@@ -222,18 +244,82 @@ impl IsolatedChild for MacOsChild {
     }
 
     fn kill_tree(&mut self) -> Result<(), SandboxError> {
-        // Best-effort negative-PGID kill followed by direct child kill & reap.
-        unsafe {
-            let _ = libc::kill(-(self.pgid as libc::pid_t), libc::SIGKILL);
-        }
-        if !self.reaped {
-            let _ = self.child.kill();
-            if let Ok(status) = self.child.wait() {
-                self.reaped = true;
-                self.exit_code = status.code();
+        let mut failures = Vec::new();
+        let group_signal = unsafe { libc::kill(-(self.pgid as libc::pid_t), libc::SIGKILL) };
+        if group_signal < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                failures.push(format!("kill(-pgid, SIGKILL) failed: {error}"));
             }
         }
-        Ok(())
+
+        if !self.reaped {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.reaped = true;
+                    self.exit_code = status.code();
+                }
+                Ok(None) => {
+                    if let Err(error) = self.child.kill() {
+                        match self.child.try_wait() {
+                            Ok(Some(status)) => {
+                                self.reaped = true;
+                                self.exit_code = status.code();
+                            }
+                            Ok(None) => {
+                                failures.push(format!("direct child kill failed: {error}"));
+                            }
+                            Err(wait_error) => failures.push(format!(
+                                "direct child kill failed: {error}; wait probe failed: {wait_error}"
+                            )),
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+
+            if !self.reaped {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut last_wait_error = None;
+                loop {
+                    match self.child.try_wait() {
+                        Ok(Some(status)) => {
+                            self.reaped = true;
+                            self.exit_code = status.code();
+                            break;
+                        }
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Ok(None) => {
+                            failures.push(
+                                "direct child did not exit within the 2-second cleanup bound"
+                                    .to_string(),
+                            );
+                            break;
+                        }
+                        Err(error) if Instant::now() < deadline => {
+                            last_wait_error = Some(error.to_string());
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => {
+                            failures.push(format!(
+                                "direct child could not be reaped: {}; last wait error: {}",
+                                error,
+                                last_wait_error.unwrap_or_else(|| "none".to_string())
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(SandboxError::TeardownFailure(failures.join("; ")))
+        }
     }
 
     fn take_stdout_fd(&mut self) -> Option<OwnedFd> {
@@ -251,29 +337,153 @@ impl IsolatedChild for MacOsChild {
     fn verify_and_cleanup(&mut self) -> Result<CleanupVerification, SandboxError> {
         // Always signal the entire process group unconditionally so background
         // descendants cannot outlive a normal exit(0) of the root child.
-        let _ = self.kill_tree();
-        let pid_alive = unsafe { libc::kill(self.pgid as libc::pid_t, 0) == 0 };
-        let surviving = if pid_alive {
-            vec![self.pgid]
-        } else {
-            Vec::new()
-        };
+        self.kill_tree()?;
+        let group_deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let result = unsafe { libc::kill(-(self.pgid as libc::pid_t), 0) };
+            if result < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) {
+                    break;
+                }
+                return Err(SandboxError::TeardownFailure(format!(
+                    "Cannot verify macOS process group {} teardown: {error}",
+                    self.pgid
+                )));
+            }
+            if Instant::now() >= group_deadline {
+                return Err(SandboxError::TeardownFailure(format!(
+                    "macOS process group {} still exists after bounded cleanup",
+                    self.pgid
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Ok(CleanupVerification {
             cgroup_procs_empty: None,
             cgroup_removed: None,
             temp_dir_removed: !self.sandbox_base.exists(),
-            surviving_pids: surviving,
+            surviving_pids: Vec::new(),
         })
     }
 }
 
-/// Marks all open descriptors in `[3..upper_bound]` with `FD_CLOEXEC` using only
-/// async-signal-safe `fcntl` calls (strictly avoiding heap-allocating `opendir` inside `pre_exec`).
+/// Marks all open descriptors >= 3 with `FD_CLOEXEC` using async-signal-safe syscalls.
+/// Enumerates active descriptors via stack-allocated `PROC_PIDLISTFDS` (`proc_pidinfo`) in O(#open FDs)
+/// so sparse high descriptors (e.g. FD 5000+) are caught in a single syscall without scanning
+/// 65,536 FDs sequentially; falls back to bounded `3..upper_bound` if the table fills.
 unsafe fn set_cloexec_above_stdio(upper_bound: libc::c_int) {
+    const MAX_STACK_FDS: usize = 1024;
+    let mut fd_buf: [libc::proc_fdinfo; MAX_STACK_FDS] = [libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    }; MAX_STACK_FDS];
+    let buf_bytes = std::mem::size_of_val(&fd_buf) as libc::c_int;
+    let ret = libc::proc_pidinfo(
+        libc::getpid(),
+        libc::PROC_PIDLISTFDS,
+        0,
+        fd_buf.as_mut_ptr() as *mut libc::c_void,
+        buf_bytes,
+    );
+    if ret > 0 && ret < buf_bytes {
+        let count = (ret as usize) / std::mem::size_of::<libc::proc_fdinfo>();
+        for info in &fd_buf[..count] {
+            let fd = info.proc_fd;
+            if fd >= 3 {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        return;
+    }
+
     for fd in 3..upper_bound {
         let flags = libc::fcntl(fd, libc::F_GETFD);
         if flags >= 0 {
             let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn process_group_cleanup_kills_and_reaps_guarded_child() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30").process_group(0);
+        let child = command.spawn().expect("spawn bounded teardown fixture");
+        let pgid = child.id();
+        let mut isolated = MacOsChild {
+            child,
+            pgid,
+            stdout_fd: None,
+            stderr_fd: None,
+            sandbox_base: std::env::temp_dir().join(format!(
+                "syntra_macos_teardown_nonexistent_{}_{}",
+                std::process::id(),
+                pgid
+            )),
+            evidence: Vec::new(),
+            reaped: false,
+            exit_code: None,
+        };
+
+        let cleanup = isolated
+            .verify_and_cleanup()
+            .expect("process-group cleanup must be verified");
+        assert!(cleanup.surviving_pids.is_empty());
+        assert!(isolated.reaped, "direct child must be reaped");
+    }
+
+    #[test]
+    fn repeated_macos_child_teardown_leaves_no_surviving_process_group_members() {
+        for iteration in 0..10 {
+            let mut command = Command::new("/bin/sleep");
+            command.arg("30").process_group(0);
+            let child = command.spawn().expect("spawn macOS stress teardown child");
+            let pgid = child.id();
+            let mut isolated = MacOsChild {
+                child,
+                pgid,
+                stdout_fd: None,
+                stderr_fd: None,
+                sandbox_base: std::env::temp_dir().join(format!(
+                    "syntra_macos_stress_nonexistent_{}_{}_{}",
+                    std::process::id(),
+                    iteration,
+                    pgid
+                )),
+                evidence: Vec::new(),
+                reaped: false,
+                exit_code: None,
+            };
+
+            if iteration % 2 == 0 {
+                isolated
+                    .kill_tree()
+                    .expect("explicit kill_tree must terminate child process group");
+            }
+            let cleanup = isolated
+                .verify_and_cleanup()
+                .expect("stress verify_and_cleanup must succeed");
+            assert!(
+                cleanup.surviving_pids.is_empty(),
+                "iteration {iteration} left surviving pids: {:?}",
+                cleanup.surviving_pids
+            );
+            assert!(isolated.reaped, "iteration {iteration} must reap child");
+            let probe = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
+            assert_eq!(probe, -1, "process group {pgid} must not still exist");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
         }
     }
 }

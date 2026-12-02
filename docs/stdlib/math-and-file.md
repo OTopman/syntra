@@ -35,18 +35,18 @@ System.println("Hypotenuse: " + hyp); // 5.0
 
 The `File` module provides synchronous filesystem operations.
 
-### `File.read_to_string(string path): string`
+### `File.readText(string path): string`
 Reads an entire file into a UTF-8 encoded string. Throws an exception if the file cannot be opened.
 
 ```syntra
-let content = File.read_to_string("data/input.txt");
+let content = File.readText("data/input.txt");
 ```
 
-### `File.write_string(string path, string content): void`
+### `File.writeText(string path, string content): bool`
 Writes string content to the target file path, creating or truncating it.
 
 ```syntra
-File.write_string("output.log", "Build finished cleanly.\n");
+let written = File.writeText("output.log", "Build finished cleanly.\n");
 ```
 
 ### `File.exists(string path): bool`
@@ -54,7 +54,7 @@ Returns `true` if the target path exists on the filesystem.
 
 ```syntra
 if File.exists("config.json") {
-    let conf = File.read_to_string("config.json");
+    let conf = File.readText("config.json");
 }
 ```
 

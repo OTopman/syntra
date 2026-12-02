@@ -1,15 +1,15 @@
-# Aether Engineering Specifications
+# Syntra Engineering Specifications
 ## Governance, terminology and shared architecture baseline
 
 **Status:** Engineering baseline  
-**Applies to:** All ten Aether specifications  
+**Applies to:** All ten Syntra specifications\
 **Normative language:** The terms MUST, MUST NOT, REQUIRED, SHALL, SHALL NOT, SHOULD, SHOULD NOT, MAY and OPTIONAL are to be interpreted as requirements keywords.
 
 ## 1. Product definition
 
-Aether is a general-purpose systems programming language and an autonomous, whole-program adaptive compilation and execution platform. Its purpose is to improve performance and resource efficiency through the discovery, evaluation and application of optimisation strategies, subject to semantic correctness, safety invariants, portability requirements and developer-defined policy.
+Syntra is a general-purpose systems programming language and an autonomous, whole-program adaptive compilation and execution platform. Its purpose is to improve performance and resource efficiency through the discovery, evaluation and application of optimisation strategies, subject to semantic correctness, safety invariants, portability requirements and developer-defined policy.
 
-Aether is not an AI code generator. Its intelligence engine operates on compiler-produced programme facts, structured strategy descriptions, cost models and experimental evidence. It does not invent or redefine language semantics.
+Syntra is not an AI code generator. Its intelligence engine operates on compiler-produced programme facts, structured strategy descriptions, cost models and experimental evidence. It does not invent or redefine language semantics.
 
 ## 2. Architectural layers
 
@@ -18,7 +18,7 @@ The implementation SHALL preserve these logical layers:
 1. **Language:** syntax, types, effects, modules, memory and concurrency semantics.
 2. **Frontend:** parsing, name resolution, type checking and semantic analysis.
 3. **Programme analysis:** typed programme graph, control/data flow, call graph, escape, lifetime and effect analysis.
-4. **AIR:** typed, ownership-aware, memory-domain-aware and concurrency-aware intermediate representation.
+4. **SIR:** typed, ownership-aware, memory-domain-aware and concurrency-aware intermediate representation.
 5. **Verification and optimisation:** deterministic verification, legal transformations and optimisation passes.
 6. **Intelligence:** opportunity detection, strategy planning, cost prediction, candidate ranking and explainability.
 7. **Experimental compilation:** isolated candidate compilation, validation, benchmarking and evidence collection.
@@ -41,7 +41,7 @@ The implementation MAY deploy these as separate libraries, processes or services
 
 ## 4. Requirement identifiers
 
-Requirements use stable identifiers: `LANG`, `MEM`, `AIR`, `AIE`, `ACE`, `RUN`, `SAFE`, `LEARN`, `BUILD` and `ENG`, followed by a unique number. Implementations, tests and design decisions SHOULD reference these identifiers.
+Requirements use stable identifiers: `LANG`, `MEM`, `SIR`, `AIE`, `ACE`, `RUN`, `SAFE`, `LEARN`, `BUILD` and `ENG`, followed by a unique number. Implementations, tests and design decisions SHOULD reference these identifiers.
 
 ## 5. Shared interfaces and records
 
@@ -51,7 +51,7 @@ The following conceptual records are shared across specifications:
 - **ProgrammeFacts:** compiler-derived facts with scope, source location, proof status and invalidation dependencies.
 - **ProfileSnapshot:** observed runtime measurements, workload identity, hardware identity, sampling method and confidence/uncertainty.
 - **Strategy:** immutable, versioned transformation proposal with preconditions, scope, effects, safety obligations, resource bounds and expected benefit.
-- **Candidate:** strategy set plus compiler, AIR, target, profile and policy identities.
+- **Candidate:** strategy set plus compiler, SIR, target, profile and policy identities.
 - **VerificationResult:** verifier identity/version, checked properties, status, diagnostics and evidence references.
 - **ExperimentResult:** candidate identity, environment, inputs, correctness result, metrics, uncertainty and reproducibility metadata.
 - **ApprovalRecord:** approving principal, policy version, strategy/candidate digest, scope and time.
@@ -69,7 +69,7 @@ Records MUST be versioned, serialisable and validated at trust boundaries. Unkno
 5. Production execution MUST have a valid baseline or fallback path.
 6. All applied non-baseline strategies MUST be traceable to immutable provenance.
 7. Compiler, model and runtime failures MUST degrade to a defined safe behaviour, not undefined behaviour.
-8. Aether MUST work without an external AI API. Intelligence unavailability MUST NOT prevent deterministic compilation.
+8. Syntra MUST work without an external AI API. Intelligence unavailability MUST NOT prevent deterministic compilation.
 
 ## 7. Cross-cutting quality requirements
 

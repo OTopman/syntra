@@ -10,6 +10,8 @@
  */
 
 import * as vscode from 'vscode';
+import { spawn, ChildProcess } from 'child_process';
+import * as path from 'path';
 import { SyntraLspClient } from './client';
 
 /**
@@ -19,6 +21,7 @@ import { SyntraLspClient } from './client';
  * - `syntra.runFile`: Fast-execute current file with interpreter (`syn run`)
  * - `syntra.runWithSar`: Execute with Self-Adapting Runtime dynamic governor (`syn run --sar`)
  * - `syntra.buildNative`: Compile to standalone native executable binary (`syn build`)
+ * - `syntra.checkFile`: Type-check the active file (`syn check`)
  * - `syntra.experiment`: Run autonomous SECE optimization trial (`syn experiment`)
  * - `syntra.format`: Format active file (`syn fmt`)
  * - `syntra.restartLsp`: Restart language server background process
@@ -28,13 +31,28 @@ import { SyntraLspClient } from './client';
  * @since v0.1.0
  */
 export function registerCommands(context: vscode.ExtensionContext, client: SyntraLspClient): void {
-    let terminal: vscode.Terminal | null = null;
+    const output = vscode.window.createOutputChannel('Syntra Commands');
+    context.subscriptions.push(output);
 
-    const getTerminal = (): vscode.Terminal => {
-        if (!terminal || terminal.exitStatus !== undefined) {
-            terminal = vscode.window.createTerminal('Syntra');
+    const runSyntra = (file: string, args: string[]): void => {
+        const binary = client.resolveSynBinary();
+        const cwd = path.dirname(file);
+        output.show(true);
+        output.appendLine(`Running Syntra command: ${[binary, ...args].map((arg) => JSON.stringify(arg)).join(' ')}`);
+
+        let child: ChildProcess;
+        try {
+            child = spawn(binary, args, { cwd, shell: false, windowsHide: true });
+        } catch (error: any) {
+            output.appendLine(`Failed to start Syntra: ${error.message}`);
+            return;
         }
-        return terminal;
+        child.stdout?.on('data', (chunk: Buffer) => output.append(chunk.toString('utf8')));
+        child.stderr?.on('data', (chunk: Buffer) => output.append(chunk.toString('utf8')));
+        child.on('error', (error: Error) => output.appendLine(`Syntra process error: ${error.message}`));
+        child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+            output.appendLine(`Syntra process ended (exit ${code === null ? 'unknown' : code}${signal ? `, signal ${signal}` : ''}).`);
+        });
     };
 
     const getActiveSynFile = (): string | null => {
@@ -52,10 +70,7 @@ export function registerCommands(context: vscode.ExtensionContext, client: Syntr
             const file = getActiveSynFile();
             if (!file) return;
 
-            const binary = client.resolveSynBinary();
-            const term = getTerminal();
-            term.show();
-            term.sendText(`${binary} run "${file}"`);
+            runSyntra(file, ['run', file]);
         })
     );
 
@@ -65,10 +80,13 @@ export function registerCommands(context: vscode.ExtensionContext, client: Syntr
             const file = getActiveSynFile();
             if (!file) return;
 
-            const binary = client.resolveSynBinary();
-            const term = getTerminal();
-            term.show();
-            term.sendText(`${binary} run "${file}" --sar`);
+            const sarEnabled = vscode.workspace
+                .getConfiguration('syntra')
+                .get<boolean>('sar.enabled', true);
+            if (!sarEnabled) {
+                vscode.window.showInformationMessage('Syntra SAR is disabled in settings; running without SAR.');
+            }
+            runSyntra(file, sarEnabled ? ['run', file, '--sar'] : ['run', file]);
         })
     );
 
@@ -78,34 +96,38 @@ export function registerCommands(context: vscode.ExtensionContext, client: Syntr
             const file = getActiveSynFile();
             if (!file) return;
 
-            const binary = client.resolveSynBinary();
-            const term = getTerminal();
-            term.show();
-            term.sendText(`${binary} build "${file}"`);
+            runSyntra(file, ['build', file]);
         })
     );
 
-    // 4. Autonomous Experimentation (SECE)
+    // 4. Check File
+    context.subscriptions.push(
+        vscode.commands.registerCommand('syntra.checkFile', () => {
+            const file = getActiveSynFile();
+            if (!file) return;
+
+            runSyntra(file, ['check', file]);
+        })
+    );
+
+    // 5. Autonomous Experimentation (SECE)
     context.subscriptions.push(
         vscode.commands.registerCommand('syntra.experiment', () => {
             const file = getActiveSynFile();
             if (!file) return;
 
-            const binary = client.resolveSynBinary();
-            const term = getTerminal();
-            term.show();
-            term.sendText(`${binary} experiment "${file}" --iterations 10`);
+            runSyntra(file, ['experiment', file, '--iterations', '10']);
         })
     );
 
-    // 5. Format Document
+    // 6. Format Document
     context.subscriptions.push(
         vscode.commands.registerCommand('syntra.format', () => {
             vscode.commands.executeCommand('editor.action.formatDocument');
         })
     );
 
-    // 6. Restart LSP Server
+    // 7. Restart LSP Server
     context.subscriptions.push(
         vscode.commands.registerCommand('syntra.restartLsp', () => {
             client.start();

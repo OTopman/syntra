@@ -1,0 +1,819 @@
+// Syntra Standard Library: Self-Hosting SIR (Syntra Intermediate Representation) Generator
+// Conforms to Specification 03: SIR-001 - SIR-032.
+// Implements SSA Intermediate Representation generation, block branching, object layout, and SIR serialization in Syntra.
+
+import "../stdlib/syntax.syn";
+import "../stdlib/checker.syn";
+
+/// SSA Value Identifier (e.g. `v0`, `v1`, `v2`).
+class SirValue {
+    public int id;
+    public Type ty;
+
+    new(int id, Type ty) {
+        this.id = id;
+        this.ty = ty;
+    }
+
+    func toString(): string {
+        return "v" + this.id;
+    }
+}
+
+/// Low-level Static Single Assignment (SSA) instruction in SIR.
+class SirInstruction {
+    public SirValue result;
+    public string op;
+    public string operand1;
+    public string operand2;
+    public string extra;
+    public Span span;
+
+    new(SirValue result, string op, string operand1, string operand2, string extra, Span span) {
+        this.result = result;
+        this.op = op;
+        this.operand1 = operand1;
+        this.operand2 = operand2;
+        this.extra = extra;
+        this.span = span;
+    }
+
+    func toString(): string {
+        string res = "    " + this.result.toString() + ": " + this.result.ty.toString() + " = " + this.op;
+        if (this.extra.length() > 0) {
+            res = res + " " + this.extra;
+        }
+        if (this.operand1.length() > 0) {
+            res = res + " " + this.operand1;
+        }
+        if (this.operand2.length() > 0) {
+            res = res + ", " + this.operand2;
+        }
+        return res;
+    }
+}
+
+/// Basic block control-flow terminator instruction.
+class SirTerminator {
+    public string kind;
+    public string value;
+    public int targetBlock1;
+    public int targetBlock2;
+
+    new(string kind, string value, int target1, int target2) {
+        this.kind = kind;
+        this.value = value;
+        this.targetBlock1 = target1;
+        this.targetBlock2 = target2;
+    }
+
+    func toString(): string {
+        if (this.kind == "ret") {
+            if (this.value.length() > 0) {
+                return "    ret " + this.value;
+            }
+            return "    ret";
+        }
+        if (this.kind == "br") {
+            return "    br bb" + this.targetBlock1;
+        }
+        if (this.kind == "br_if") {
+            return "    br_if " + this.value + ", bb" + this.targetBlock1 + ", bb" + this.targetBlock2;
+        }
+        return "    nop";
+    }
+}
+
+/// Basic Block in the SSA control-flow graph (CFG).
+class SirBlock {
+    public int id;
+    public SirInstruction[] instructions;
+    public SirTerminator terminator;
+
+    new(int id) {
+        this.id = id;
+        this.instructions = [];
+        this.terminator = new SirTerminator("nop", "", 0, 0);
+    }
+
+    func addInstruction(SirInstruction inst) {
+        this.instructions.push(inst);
+    }
+
+    func setTerminator(SirTerminator term) {
+        this.terminator = term;
+    }
+
+    func toString(): string {
+        string res = "  bb" + this.id + ":\n";
+        int i = 0;
+        while (i < this.instructions.length()) {
+            res = res + this.instructions[i].toString() + "\n";
+            i = i + 1;
+        }
+        res = res + this.terminator.toString() + "\n";
+        return res;
+    }
+}
+
+/// Lowered SIR SSA Function representation.
+class SirFunction {
+    public string name;
+    public string[] paramNames;
+    public Type[] paramTypes;
+    public Type returnType;
+    public SirBlock[] blocks;
+
+    new(string name, Type returnType) {
+        this.name = name;
+        this.paramNames = [];
+        this.paramTypes = [];
+        this.returnType = returnType;
+        this.blocks = [];
+    }
+
+    func addParam(string name, Type ty) {
+        this.paramNames.push(name);
+        this.paramTypes.push(ty);
+    }
+
+    func addBlock(SirBlock block) {
+        this.blocks.push(block);
+    }
+
+    func toString(): string {
+        string header = "func @" + this.name + "(";
+        int i = 0;
+        while (i < this.paramNames.length()) {
+            if (i > 0) {
+                header = header + ", ";
+            }
+            header = header + "v" + i + ": " + this.paramTypes[i].toString();
+            i = i + 1;
+        }
+        header = header + ") -> " + this.returnType.toString() + " {\n";
+
+        int b = 0;
+        while (b < this.blocks.length()) {
+            header = header + this.blocks[b].toString();
+            b = b + 1;
+        }
+        header = header + "}\n";
+        return header;
+    }
+}
+
+/// Top-level compilation module containing SSA functions.
+class SirModule {
+    public string name;
+    public SirFunction[] functions;
+
+    new(string name) {
+        this.name = name;
+        this.functions = [];
+    }
+
+    func addFunction(SirFunction sirFn) {
+        this.functions.push(sirFn);
+    }
+
+    func toString(): string {
+        string res = "// Syntra SIR Module (SSA Architecture)\nmodule \"" + this.name + "\" {\n";
+        int i = 0;
+        while (i < this.functions.length()) {
+            res = res + this.functions[i].toString();
+            i = i + 1;
+        }
+        res = res + "}\n";
+        return res;
+    }
+}
+
+/// Variable-to-SSA register mapping binding.
+class SsaVar {
+    public string name;
+    public SirValue value;
+
+    new(string name, SirValue value) {
+        this.name = name;
+        this.value = value;
+    }
+}
+
+/// SIR Lowering Engine: converts type-checked AST nodes to SSA SIR modules.
+class SirLowering {
+    public TypeChecker checker;
+    public SirModule module;
+    public int nextValueId;
+    public int nextBlockId;
+    public SirBlock currentBlock;
+    public SsaVar[] varBindings;
+    public string currentClassName;
+    public bool inConstructor;
+    public string[] errors;
+
+    new(TypeChecker checker, string moduleName) {
+        this.checker = checker;
+        this.module = new SirModule(moduleName);
+        this.nextValueId = 0;
+        this.nextBlockId = 0;
+        this.varBindings = [];
+        this.currentClassName = "";
+        this.inConstructor = false;
+        this.errors = [];
+    }
+
+    func hasErrors(): bool {
+        return this.errors.length() > 0;
+    }
+
+    func addError(string msg) {
+        this.errors.push(msg);
+        println("❌ SIR Lowering Error: " + msg);
+    }
+
+    func newValue(Type ty): SirValue {
+        SirValue v = new SirValue(this.nextValueId, ty);
+        this.nextValueId = this.nextValueId + 1;
+        return v;
+    }
+
+    func newBlock(): SirBlock {
+        SirBlock b = new SirBlock(this.nextBlockId);
+        this.nextBlockId = this.nextBlockId + 1;
+        return b;
+    }
+
+    func bindVar(string name, SirValue val) {
+        int i = this.varBindings.length() - 1;
+        bool found = false;
+        while (i >= 0 && found == false) {
+            if (this.varBindings[i].name == name) {
+                this.varBindings[i].value = val;
+                found = true;
+            }
+            i = i - 1;
+        }
+        if (found == false) {
+            this.varBindings.push(new SsaVar(name, val));
+        }
+    }
+
+    func lookupVar(string name): SirValue {
+        int i = this.varBindings.length() - 1;
+        while (i >= 0) {
+            if (this.varBindings[i].name == name) {
+                return this.varBindings[i].value;
+            }
+            i = i - 1;
+        }
+        return new SirValue(-1, Type.Unknown());
+    }
+
+    func emit(string op, string op1, string op2, string extra, Type ty, Span span): SirValue {
+        SirValue val = this.newValue(ty);
+        SirInstruction inst = new SirInstruction(val, op, op1, op2, extra, span);
+        this.currentBlock.addInstruction(inst);
+        return val;
+    }
+
+    func lowerProgram(AstNode program): SirModule {
+        if (program.kind == "ErrorNode") {
+            this.addError("Cannot lower invalid AST (ErrorNode)");
+            return this.module;
+        }
+        int i = 0;
+        while (i < program.childCount()) {
+            AstNode item = program.getChild(i);
+            if (item.kind == "FunctionDecl") {
+                SirFunction sirFn = this.lowerFunction(item);
+                this.module.addFunction(sirFn);
+            } else if (item.kind == "ClassDecl") {
+                this.lowerClass(item);
+            } else if (item.kind == "NamespaceDecl") {
+                int nm = 0;
+                while (nm < item.childCount()) {
+                    AstNode nItem = item.getChild(nm);
+                    if (nItem.kind == "FunctionDecl") {
+                        AstNode cloned = new AstNode("FunctionDecl", item.name + "_" + nItem.name, nItem.intVal, nItem.span);
+                        cloned.children = nItem.children;
+                        SirFunction sirFn = this.lowerFunction(cloned);
+                        this.module.addFunction(sirFn);
+                    } else if (nItem.kind == "ClassDecl") {
+                        this.lowerClass(nItem);
+                    } else {
+                        this.addError("Unsupported item '" + nItem.kind + "' in namespace '" + item.name + "'");
+                    }
+                    nm = nm + 1;
+                }
+            } else if (item.kind == "ImportDecl") {
+                // Already resolved and spliced
+            } else {
+                this.addError("Unsupported top-level item '" + item.kind + "' in SIR lowering");
+            }
+            i = i + 1;
+        }
+        return this.module;
+    }
+
+    func lowerFunction(AstNode funcNode): SirFunction {
+        string fnName = funcNode.name;
+        FnSymbol fnSym = this.checker.getFunction(fnName);
+        SirFunction sirFn = new SirFunction(fnName, fnSym.returnType);
+
+        this.nextValueId = 0;
+        this.nextBlockId = 0;
+        this.varBindings = [];
+        this.inConstructor = false;
+
+        SirBlock entryBlock = this.newBlock();
+        this.currentBlock = entryBlock;
+        sirFn.addBlock(entryBlock);
+
+        int p = 0;
+        while (p < fnSym.paramCount()) {
+            string pName = fnSym.paramNames[p];
+            Type pTy = fnSym.paramTypes[p];
+            sirFn.addParam(pName, pTy);
+            SirValue pVal = this.newValue(pTy);
+            this.bindVar(pName, pVal);
+            p = p + 1;
+        }
+
+        if (funcNode.childCount() > 0) {
+            AstNode body = funcNode.getChild(funcNode.childCount() - 1);
+            if (body.kind == "Block") {
+                this.lowerBlock(body, sirFn);
+            }
+        }
+
+        if (this.currentBlock.terminator.kind == "nop") {
+            this.currentBlock.setTerminator(new SirTerminator("ret", "", 0, 0));
+        }
+
+        return sirFn;
+    }
+
+    /// Lowers class constructor (`ClassName_new` with heap allocation + field init) and methods.
+    func lowerClass(AstNode classNode) {
+        string clsName = classNode.name;
+        ClassSymbol clsSym = this.checker.getClass(clsName);
+        this.currentClassName = clsName;
+
+        // 1. Always lower constructor `ClassName_new`
+        SirFunction ctorFn = new SirFunction(clsName + "_new", Type.Class(clsName));
+        this.nextValueId = 0;
+        this.nextBlockId = 0;
+        this.varBindings = [];
+        this.inConstructor = true;
+
+        SirBlock ctorEntry = this.newBlock();
+        this.currentBlock = ctorEntry;
+        ctorFn.addBlock(ctorEntry);
+
+        if (clsSym.hasExplicitCtor) {
+            int cp = 0;
+            while (cp < clsSym.ctor.paramCount()) {
+                string cpName = clsSym.ctor.paramNames[cp];
+                Type cpTy = clsSym.ctor.paramTypes[cp];
+                ctorFn.addParam(cpName, cpTy);
+                SirValue cpVal = this.newValue(cpTy);
+                this.bindVar(cpName, cpVal);
+                cp = cp + 1;
+            }
+        }
+
+        SirValue thisObj = this.emit("alloc.obj", "" + clsSym.byteSize(), "", clsName, Type.Class(clsName), classNode.span);
+        this.bindVar("this", thisObj);
+
+        // Apply default field initializers if present
+        int fi = 0;
+        while (fi < classNode.childCount()) {
+            AstNode fMember = classNode.getChild(fi);
+            if (fMember.kind == "VarDecl" && fMember.childCount() > 1) {
+                SirValue fInitVal = this.lowerExpression(fMember.getChild(1));
+                int fOff = clsSym.getFieldOffset(fMember.name);
+                this.emit("setfield", thisObj.toString(), fInitVal.toString(), "" + fOff, Type.Void(), fMember.span);
+            }
+            fi = fi + 1;
+        }
+
+        // Lower explicit constructor body if present
+        int ci = 0;
+        while (ci < classNode.childCount()) {
+            AstNode cMember = classNode.getChild(ci);
+            if (cMember.kind == "Constructor") {
+                if (cMember.childCount() > 0) {
+                    AstNode ctorBody = cMember.getChild(cMember.childCount() - 1);
+                    if (ctorBody.kind == "Block") {
+                        this.lowerBlock(ctorBody, ctorFn);
+                    }
+                }
+            }
+            ci = ci + 1;
+        }
+
+        if (this.currentBlock.terminator.kind == "nop") {
+            this.currentBlock.setTerminator(new SirTerminator("ret", thisObj.toString(), 0, 0));
+        }
+        this.inConstructor = false;
+        this.module.addFunction(ctorFn);
+
+        // 2. Lower member methods
+        int i = 0;
+        while (i < classNode.childCount()) {
+            AstNode member = classNode.getChild(i);
+            if (member.kind == "FunctionDecl") {
+                string mName = clsName + "_" + member.name;
+                FnSymbol mSym = clsSym.getMethod(member.name);
+                SirFunction sirFn = new SirFunction(mName, mSym.returnType);
+
+                this.nextValueId = 0;
+                this.nextBlockId = 0;
+                this.varBindings = [];
+
+                SirBlock entryBlock = this.newBlock();
+                this.currentBlock = entryBlock;
+                sirFn.addBlock(entryBlock);
+
+                SirValue thisVal = this.newValue(Type.Class(clsName));
+                this.bindVar("this", thisVal);
+                sirFn.addParam("this", Type.Class(clsName));
+
+                int pi = 0;
+                while (pi < mSym.paramCount()) {
+                    string pName = mSym.paramNames[pi];
+                    Type pTy = mSym.paramTypes[pi];
+                    sirFn.addParam(pName, pTy);
+                    SirValue pVal = this.newValue(pTy);
+                    this.bindVar(pName, pVal);
+                    pi = pi + 1;
+                }
+
+                if (member.childCount() > 0) {
+                    AstNode body = member.getChild(member.childCount() - 1);
+                    if (body.kind == "Block") {
+                        this.lowerBlock(body, sirFn);
+                    }
+                }
+
+                if (this.currentBlock.terminator.kind == "nop") {
+                    this.currentBlock.setTerminator(new SirTerminator("ret", "", 0, 0));
+                }
+
+                this.module.addFunction(sirFn);
+            }
+            i = i + 1;
+        }
+
+        this.currentClassName = "";
+    }
+
+    func lowerBlock(AstNode blockNode, SirFunction sirFn) {
+        int i = 0;
+        while (i < blockNode.childCount()) {
+            this.lowerStatement(blockNode.getChild(i), sirFn);
+            i = i + 1;
+        }
+    }
+
+    func lowerBranchBody(AstNode node, SirFunction sirFn) {
+        if (node.kind == "Block") {
+            this.lowerBlock(node, sirFn);
+        } else {
+            this.lowerStatement(node, sirFn);
+        }
+    }
+
+    func lowerStatement(AstNode stmt, SirFunction sirFn) {
+        if (stmt.kind == "VarDecl") {
+            Type declaredTy = Type.Int();
+            if (stmt.childCount() > 0 && stmt.getChild(0).kind == "Type") {
+                declaredTy = this.checker.parseType(stmt.getChild(0).name);
+            }
+            if (stmt.childCount() > 1) {
+                SirValue initVal = this.lowerExpression(stmt.getChild(1));
+                initVal.ty = declaredTy;
+                this.bindVar(stmt.name, initVal);
+            } else {
+                SirValue defaultVal = this.emit("const.int", "0", "", "", declaredTy, stmt.span);
+                this.bindVar(stmt.name, defaultVal);
+            }
+        } else if (stmt.kind == "ReturnStmt") {
+            if (stmt.childCount() > 0) {
+                SirValue retVal = this.lowerExpression(stmt.getChild(0));
+                this.currentBlock.setTerminator(new SirTerminator("ret", retVal.toString(), 0, 0));
+            } else if (this.inConstructor) {
+                SirValue ctorThis = this.lookupVar("this");
+                this.currentBlock.setTerminator(new SirTerminator("ret", ctorThis.toString(), 0, 0));
+            } else {
+                this.currentBlock.setTerminator(new SirTerminator("ret", "", 0, 0));
+            }
+        } else if (stmt.kind == "IfStmt") {
+            this.lowerIfStmt(stmt, sirFn);
+        } else if (stmt.kind == "WhileStmt") {
+            this.lowerWhileStmt(stmt, sirFn);
+        } else if (stmt.kind == "Block") {
+            this.lowerBlock(stmt, sirFn);
+        } else if (stmt.kind == "ExprStmt") {
+            if (stmt.childCount() > 0) {
+                this.lowerExpression(stmt.getChild(0));
+            }
+        } else if (stmt.kind == "ImportDecl") {
+            // Spliced prior to lowering
+        } else {
+            this.addError("Unsupported or invalid statement '" + stmt.kind + "'");
+        }
+    }
+
+    func lowerIfStmt(AstNode ifNode, SirFunction sirFn) {
+        SirValue condVal = this.lowerExpression(ifNode.getChild(0));
+
+        SirBlock thenBlock = this.newBlock();
+        SirBlock elseBlock = this.newBlock();
+        SirBlock mergeBlock = this.newBlock();
+
+        this.currentBlock.setTerminator(new SirTerminator("br_if", condVal.toString(), thenBlock.id, elseBlock.id));
+
+        sirFn.addBlock(thenBlock);
+        this.currentBlock = thenBlock;
+        this.lowerBranchBody(ifNode.getChild(1), sirFn);
+        if (this.currentBlock.terminator.kind == "nop") {
+            this.currentBlock.setTerminator(new SirTerminator("br", "", mergeBlock.id, 0));
+        }
+
+        sirFn.addBlock(elseBlock);
+        this.currentBlock = elseBlock;
+        if (ifNode.childCount() > 2) {
+            this.lowerBranchBody(ifNode.getChild(2), sirFn);
+        }
+        if (this.currentBlock.terminator.kind == "nop") {
+            this.currentBlock.setTerminator(new SirTerminator("br", "", mergeBlock.id, 0));
+        }
+
+        sirFn.addBlock(mergeBlock);
+        this.currentBlock = mergeBlock;
+    }
+
+    func lowerWhileStmt(AstNode whileNode, SirFunction sirFn) {
+        SirBlock condBlock = this.newBlock();
+        SirBlock bodyBlock = this.newBlock();
+        SirBlock exitBlock = this.newBlock();
+
+        this.currentBlock.setTerminator(new SirTerminator("br", "", condBlock.id, 0));
+
+        sirFn.addBlock(condBlock);
+        this.currentBlock = condBlock;
+        SirValue condVal = this.lowerExpression(whileNode.getChild(0));
+        this.currentBlock.setTerminator(new SirTerminator("br_if", condVal.toString(), bodyBlock.id, exitBlock.id));
+
+        sirFn.addBlock(bodyBlock);
+        this.currentBlock = bodyBlock;
+        this.lowerBranchBody(whileNode.getChild(1), sirFn);
+        if (this.currentBlock.terminator.kind == "nop") {
+            this.currentBlock.setTerminator(new SirTerminator("br", "", condBlock.id, 0));
+        }
+
+        sirFn.addBlock(exitBlock);
+        this.currentBlock = exitBlock;
+    }
+
+    func lowerExpression(AstNode expr): SirValue {
+        if (expr.kind == "IntLit") {
+            return this.emit("const.int", "" + expr.intVal, "", "", Type.Int(), expr.span);
+        }
+        if (expr.kind == "StringLit") {
+            return this.emit("const.str", "", "", expr.name, Type.String(), expr.span);
+        }
+        if (expr.kind == "BoolLit") {
+            return this.emit("const.bool", expr.name, "", "", Type.Bool(), expr.span);
+        }
+
+        if (expr.kind == "Identifier") {
+            SirValue bound = this.lookupVar(expr.name);
+            if (bound.id >= 0) {
+                return bound;
+            }
+            if (this.currentClassName.length() > 0) {
+                ClassSymbol curCls = this.checker.getClass(this.currentClassName);
+                if (curCls.hasField(expr.name)) {
+                    SirValue thisRef = this.lookupVar("this");
+                    int fOff = curCls.getFieldOffset(expr.name);
+                    return this.emit("getfield", thisRef.toString(), "" + fOff, expr.name, curCls.getFieldType(expr.name), expr.span);
+                }
+            }
+            this.addError("Undefined identifier '" + expr.name + "' during SIR lowering");
+            return this.emit("error.op", "", "", expr.name, Type.Unknown(), expr.span);
+        }
+
+        if (expr.kind == "ThisExpr") {
+            SirValue thisVal = this.lookupVar("this");
+            if (thisVal.id < 0) {
+                this.addError("'this' used outside class context in SIR lowering");
+                return this.emit("error.op", "", "", "this", Type.Unknown(), expr.span);
+            }
+            return thisVal;
+        }
+
+        if (expr.kind == "UnaryExpr") {
+            if (expr.childCount() >= 1) {
+                SirValue inner = this.lowerExpression(expr.getChild(0));
+                if (expr.name == "-") {
+                    SirValue zero = this.emit("const.int", "0", "", "", Type.Int(), expr.span);
+                    return this.emit("sub", zero.toString(), inner.toString(), "", Type.Int(), expr.span);
+                }
+                if (expr.name == "!") {
+                    SirValue fls = this.emit("const.bool", "false", "", "", Type.Bool(), expr.span);
+                    return this.emit("cmp.eq", inner.toString(), fls.toString(), "", Type.Bool(), expr.span);
+                }
+            }
+            this.addError("Unsupported unary operator '" + expr.name + "'");
+            return this.emit("error.op", "", "", expr.name, Type.Unknown(), expr.span);
+        }
+
+        if (expr.kind == "Assignment") {
+            if (expr.childCount() >= 2) {
+                AstNode target = expr.getChild(0);
+                SirValue val = this.lowerExpression(expr.getChild(1));
+
+                if (target.kind == "Identifier") {
+                    SirValue orig = this.lookupVar(target.name);
+                    if (orig.id >= 0) {
+                        this.emit("mov", val.toString(), orig.toString(), target.name, val.ty, expr.span);
+                        return orig;
+                    }
+                    if (this.currentClassName.length() > 0) {
+                        ClassSymbol curCls = this.checker.getClass(this.currentClassName);
+                        if (curCls.hasField(target.name)) {
+                            SirValue thisRef = this.lookupVar("this");
+                            int fOff = curCls.getFieldOffset(target.name);
+                            this.emit("setfield", thisRef.toString(), val.toString(), "" + fOff, Type.Void(), expr.span);
+                            return val;
+                        }
+                    }
+                    this.bindVar(target.name, val);
+                    return val;
+                } else if (target.kind == "MemberAccess") {
+                    SirValue obj = this.lowerExpression(target.getChild(0));
+                    if (obj.ty.kind == "class") {
+                        ClassSymbol clsSym = this.checker.getClass(obj.ty.name);
+                        int fOff = clsSym.getFieldOffset(target.name);
+                        if (fOff >= 0) {
+                            this.emit("setfield", obj.toString(), val.toString(), "" + fOff, Type.Void(), expr.span);
+                            return val;
+                        }
+                    }
+                    this.addError("Cannot resolve field offset for assignment to '" + target.name + "'");
+                    return this.emit("error.op", "", "", target.name, Type.Unknown(), expr.span);
+                }
+            }
+            this.addError("Invalid assignment target in SIR lowering");
+            return this.emit("error.op", "", "", "=", Type.Unknown(), expr.span);
+        }
+
+        if (expr.kind == "BinaryExpr") {
+            if (expr.childCount() >= 2) {
+                SirValue left = this.lowerExpression(expr.getChild(0));
+                SirValue right = this.lowerExpression(expr.getChild(1));
+                string op = expr.name;
+
+                if (op == "+" && (left.ty.isString() || right.ty.isString())) {
+                    this.addError("String concatenation '+' is not supported by the standalone x86-64 codegen subset");
+                    return this.emit("str.concat", left.toString(), right.toString(), "", Type.String(), expr.span);
+                }
+
+                if (op == "+") { return this.emit("add", left.toString(), right.toString(), "", Type.Int(), expr.span); }
+                if (op == "-") { return this.emit("sub", left.toString(), right.toString(), "", Type.Int(), expr.span); }
+                if (op == "*") { return this.emit("mul", left.toString(), right.toString(), "", Type.Int(), expr.span); }
+                if (op == "/") { return this.emit("div", left.toString(), right.toString(), "", Type.Int(), expr.span); }
+                if (op == "%") { return this.emit("rem", left.toString(), right.toString(), "", Type.Int(), expr.span); }
+
+                if (op == "<")  { return this.emit("cmp.lt", left.toString(), right.toString(), "", Type.Bool(), expr.span); }
+                if (op == "<=") { return this.emit("cmp.le", left.toString(), right.toString(), "", Type.Bool(), expr.span); }
+                if (op == ">")  { return this.emit("cmp.gt", left.toString(), right.toString(), "", Type.Bool(), expr.span); }
+                if (op == ">=") { return this.emit("cmp.ge", left.toString(), right.toString(), "", Type.Bool(), expr.span); }
+                if (op == "==") { return this.emit("cmp.eq", left.toString(), right.toString(), "", Type.Bool(), expr.span); }
+                if (op == "!=") { return this.emit("cmp.ne", left.toString(), right.toString(), "", Type.Bool(), expr.span); }
+                if (op == "&&") { return this.emit("and", left.toString(), right.toString(), "", Type.Bool(), expr.span); }
+                if (op == "||") { return this.emit("or", left.toString(), right.toString(), "", Type.Bool(), expr.span); }
+            }
+            this.addError("Unsupported binary operator '" + expr.name + "'");
+            return this.emit("error.op", "", "", expr.name, Type.Unknown(), expr.span);
+        }
+
+        if (expr.kind == "MemberAccess") {
+            if (expr.childCount() > 0) {
+                SirValue obj = this.lowerExpression(expr.getChild(0));
+                if (obj.ty.kind == "class") {
+                    ClassSymbol clsSym = this.checker.getClass(obj.ty.name);
+                    int fOff = clsSym.getFieldOffset(expr.name);
+                    if (fOff >= 0) {
+                        Type fTy = clsSym.getFieldType(expr.name);
+                        return this.emit("getfield", obj.toString(), "" + fOff, expr.name, fTy, expr.span);
+                    }
+                }
+                this.addError("Cannot lower member access '." + expr.name + "' on '" + obj.ty.toString() + "'");
+                return this.emit("error.op", "", "", expr.name, Type.Unknown(), expr.span);
+            }
+        }
+
+        if (expr.kind == "CallExpr") {
+            if (expr.childCount() > 0) {
+                AstNode callee = expr.getChild(0);
+                SirValue[] argVals = [];
+                string argsStr = "";
+                int a = 1;
+                while (a < expr.childCount()) {
+                    SirValue argVal = this.lowerExpression(expr.getChild(a));
+                    argVals.push(argVal);
+                    if (a > 1) {
+                        argsStr = argsStr + ", ";
+                    }
+                    argsStr = argsStr + argVal.toString();
+                    a = a + 1;
+                }
+
+                if (callee.kind == "Identifier") {
+                    if (callee.name == "println" || callee.name == "print") {
+                        bool isLn = callee.name == "println";
+                        string printTarget = "__builtin_println_int";
+                        if (argVals.length() > 0) {
+                            Type argTy = argVals[0].ty;
+                            if (argTy.isString()) {
+                                if (isLn) {
+                                    printTarget = "__builtin_println_str";
+                                } else {
+                                    printTarget = "__builtin_print_str";
+                                }
+                            } else if (argTy.kind == "bool" && argTy.isArray == false) {
+                                if (isLn) {
+                                    printTarget = "__builtin_println_bool";
+                                } else {
+                                    printTarget = "__builtin_print_bool";
+                                }
+                            } else if (isLn == false) {
+                                printTarget = "__builtin_print_int";
+                            }
+                        }
+                        return this.emit("call", argsStr, "", printTarget, Type.Void(), expr.span);
+                    }
+                    FnSymbol fnSym = this.checker.getFunction(callee.name);
+                    return this.emit("call", argsStr, "", callee.name, fnSym.returnType, expr.span);
+                } else if (callee.kind == "MemberAccess") {
+                    AstNode objNode = callee.getChild(0);
+                    string memberName = callee.name;
+                    if (objNode.kind == "Identifier" && this.lookupVar(objNode.name).id < 0) {
+                        string prefix = objNode.name;
+                        string qualifiedUnderscore = prefix + "_" + memberName;
+                        if (this.checker.hasFunction(qualifiedUnderscore)) {
+                            FnSymbol qSym = this.checker.getFunction(qualifiedUnderscore);
+                            return this.emit("call", argsStr, "", qualifiedUnderscore, qSym.returnType, expr.span);
+                        } else if (this.checker.hasFunction(memberName) && this.checker.hasClass(prefix) == false) {
+                            FnSymbol mSym0 = this.checker.getFunction(memberName);
+                            return this.emit("call", argsStr, "", memberName, mSym0.returnType, expr.span);
+                        }
+                    }
+                    SirValue objVal = this.lowerExpression(objNode);
+                    if (objVal.ty.kind == "class") {
+                        ClassSymbol cs = this.checker.getClass(objVal.ty.name);
+                        if (cs.hasMethod(memberName)) {
+                            FnSymbol mSym = cs.getMethod(memberName);
+                            string allArgs = objVal.toString();
+                            if (argsStr.length() > 0) {
+                                allArgs = allArgs + ", " + argsStr;
+                            }
+                            string targetMethod = objVal.ty.name + "_" + memberName;
+                            return this.emit("call", allArgs, "", targetMethod, mSym.returnType, expr.span);
+                        }
+                    }
+                    this.addError("Unsupported member call '" + memberName + "' on type '" + objVal.ty.toString() + "'");
+                    return this.emit("error.op", "", "", memberName, Type.Unknown(), expr.span);
+                }
+            }
+            this.addError("Invalid call expression in SIR lowering");
+            return this.emit("error.op", "", "", "call", Type.Unknown(), expr.span);
+        }
+
+        if (expr.kind == "NewExpr") {
+            if (this.checker.hasClass(expr.name) == false) {
+                this.addError("Cannot lower 'new " + expr.name + "' in standalone codegen");
+                return this.emit("error.op", "", "", expr.name, Type.Unknown(), expr.span);
+            }
+            string ctorArgs = "";
+            int ca = 0;
+            while (ca < expr.childCount()) {
+                SirValue caVal = this.lowerExpression(expr.getChild(ca));
+                if (ca > 0) {
+                    ctorArgs = ctorArgs + ", ";
+                }
+                ctorArgs = ctorArgs + caVal.toString();
+                ca = ca + 1;
+            }
+            Type clsTy = Type.Class(expr.name);
+            return this.emit("call", ctorArgs, "", expr.name + "_new", clsTy, expr.span);
+        }
+
+        this.addError("Unsupported expression kind '" + expr.kind + "' in SIR lowering");
+        return this.emit("error.op", "", "", expr.kind, Type.Unknown(), expr.span);
+    }
+}

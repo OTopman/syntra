@@ -13,6 +13,11 @@ import * as vscode from 'vscode';
 import { spawn, ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import { TextDecoder } from 'util';
+
+const MAX_LSP_HEADER_BYTES = 8192;
+const MAX_LSP_BODY_BYTES = 8 * 1024 * 1024;
+const LSP_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 /**
  * Client connection manager interfacing VS Code with the native `syn lsp` process.
@@ -128,11 +133,14 @@ export class SyntraLspClient {
             ? vscode.workspace.workspaceFolders[0].uri.fsPath
             : undefined;
 
+        let child: ChildProcess;
         try {
-            this.clientProcess = spawn(binary, ['lsp'], {
+            child = spawn(binary, ['lsp'], {
                 cwd,
-                shell: process.platform === 'win32',
+                shell: false,
+                windowsHide: true,
             });
+            this.clientProcess = child;
         } catch (err: any) {
             vscode.window.showWarningMessage(
                 `Syntra LSP: Failed to start server '${binary} lsp': ${err.message}`
@@ -140,34 +148,78 @@ export class SyntraLspClient {
             return;
         }
 
-        this.clientProcess.on('error', (err: any) => {
+        child.on('error', (err: any) => {
+            if (this.clientProcess === child) {
+                this.rejectPendingRequests(new Error(`Syntra LSP process failed: ${err.message}`));
+                this.clientProcess = null;
+                this.onStatusChangeEmitter.fire(false);
+            }
             vscode.window.showWarningMessage(
                 `Syntra LSP: Executable '${binary}' not reachable (${err.message}). Rich syntax highlighting and client-side IntelliSense remain active.`
             );
-            this.clientProcess = null;
-            this.onStatusChangeEmitter.fire(false);
         });
 
-        this.clientProcess.on('exit', () => {
-            this.clientProcess = null;
-            this.onStatusChangeEmitter.fire(false);
+        child.on('exit', (code, signal) => {
+            if (this.clientProcess === child) {
+                this.rejectPendingRequests(new Error(
+                    `Syntra LSP server exited before responding (code ${code === null ? 'unknown' : code}${signal ? `, signal ${signal}` : ''})`
+                ));
+                this.clientProcess = null;
+                this.onStatusChangeEmitter.fire(false);
+            }
         });
 
         this.buffer = Buffer.alloc(0);
 
-        if (this.clientProcess.stdout) {
-            this.clientProcess.stdout.on('data', (chunk: Buffer) => {
+        if (child.stdout) {
+            child.stdout.on('data', (chunk: Buffer) => {
+                if (this.clientProcess !== child) return;
                 this.buffer = Buffer.concat([this.buffer, chunk]);
                 while (true) {
                     const headerEnd = this.buffer.indexOf('\r\n\r\n');
-                    if (headerEnd === -1) break;
-
-                    const headerStr = this.buffer.slice(0, headerEnd).toString('utf8');
-                    let contentLength = 0;
-                    for (const line of headerStr.split('\r\n')) {
-                        if (line.toLowerCase().startsWith('content-length:')) {
-                            contentLength = parseInt(line.split(':')[1].trim(), 10);
+                    if (headerEnd === -1) {
+                        if (this.buffer.length > MAX_LSP_HEADER_BYTES) {
+                            this.failConnection(child, 'LSP response header exceeds the 8 KiB limit');
+                            return;
                         }
+                        break;
+                    }
+                    if (headerEnd > MAX_LSP_HEADER_BYTES) {
+                        this.failConnection(child, 'LSP response header exceeds the 8 KiB limit');
+                        return;
+                    }
+
+                    const headerBytes = this.buffer.subarray(0, headerEnd);
+                    if (headerBytes.some((byte) => byte > 0x7f)) {
+                        this.failConnection(child, 'LSP response header contains non-ASCII bytes');
+                        return;
+                    }
+                    const headerStr = headerBytes.toString('ascii');
+                    let contentLength: number | undefined;
+                    for (const line of headerStr.split('\r\n')) {
+                        const separator = line.indexOf(':');
+                        if (separator <= 0) {
+                            this.failConnection(child, 'LSP response contains a malformed header');
+                            return;
+                        }
+                        const name = line.slice(0, separator).trim().toLowerCase();
+                        const value = line.slice(separator + 1).trim();
+                        if (name === 'content-length') {
+                            if (contentLength !== undefined || !/^(0|[1-9][0-9]*)$/.test(value)) {
+                                this.failConnection(child, 'LSP response has an invalid Content-Length');
+                                return;
+                            }
+                            const parsedLength = Number(value);
+                            if (!Number.isSafeInteger(parsedLength) || parsedLength > MAX_LSP_BODY_BYTES) {
+                                this.failConnection(child, 'LSP response body exceeds the 8 MiB limit');
+                                return;
+                            }
+                            contentLength = parsedLength;
+                        }
+                    }
+                    if (contentLength === undefined) {
+                        this.failConnection(child, 'LSP response is missing Content-Length');
+                        return;
                     }
 
                     const bodyStart = headerEnd + 4;
@@ -179,11 +231,15 @@ export class SyntraLspClient {
                     this.buffer = this.buffer.slice(bodyStart + contentLength);
 
                     try {
-                        const msg = JSON.parse(bodyBuf.toString('utf8'));
+                        const msg = JSON.parse(LSP_UTF8_DECODER.decode(bodyBuf));
                         this.handleRpcMessage(msg);
                     } catch (e) {
-                        console.error('Failed to parse LSP payload', e);
+                        this.failConnection(child, `Malformed LSP response JSON: ${String(e)}`);
+                        return;
                     }
+                }
+                if (this.buffer.length > MAX_LSP_HEADER_BYTES + 4 + MAX_LSP_BODY_BYTES) {
+                    this.failConnection(child, 'Buffered LSP response exceeds the configured frame limit');
                 }
             });
         }
@@ -222,6 +278,7 @@ export class SyntraLspClient {
      * Terminates the background LSP process if currently running.
      */
     public stop(): void {
+        this.rejectPendingRequests(new Error('Syntra LSP client stopped before the request completed'));
         if (this.clientProcess) {
             try {
                 this.clientProcess.kill();
@@ -263,6 +320,24 @@ export class SyntraLspClient {
                 reject(err);
             }
         });
+    }
+
+    private rejectPendingRequests(error: Error): void {
+        for (const pending of this.pendingRequests.values()) {
+            pending.reject(error);
+        }
+        this.pendingRequests.clear();
+    }
+
+    private failConnection(child: ChildProcess, reason: string): void {
+        if (this.clientProcess !== child) return;
+        this.rejectPendingRequests(new Error(reason));
+        this.clientProcess = null;
+        try {
+            child.kill();
+        } catch (_) {}
+        this.onStatusChangeEmitter.fire(false);
+        vscode.window.showWarningMessage(`Syntra LSP connection closed: ${reason}`);
     }
 
     /**

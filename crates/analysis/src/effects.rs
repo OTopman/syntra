@@ -1,8 +1,8 @@
 use crate::callgraph::CallGraph;
 use std::collections::{HashMap, HashSet};
-use syntra_air::ir::{AirFunction, AirModule, MemoryDomain, Op};
+use syntra_sir::ir::{MemoryDomain, Op, SirFunction, SirModule};
 
-/// Distinct observable side-effects of an AIR function
+/// Distinct observable side-effects of an SIR function
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EffectSet {
     /// Reads from heap memory or object fields
@@ -108,12 +108,20 @@ impl EffectReport {
 pub struct EffectAnalyzer;
 
 impl EffectAnalyzer {
-    pub fn analyze_module(module: &AirModule, call_graph: &CallGraph) -> EffectReport {
+    pub fn analyze_module(module: &SirModule, call_graph: &CallGraph) -> EffectReport {
         let mut effects: HashMap<String, EffectSet> = HashMap::new();
+        let module_functions: HashSet<&str> = module
+            .functions
+            .iter()
+            .map(|function| function.name.as_str())
+            .collect();
 
         // 1. Initial base effects per function from local instructions
         for func in &module.functions {
-            effects.insert(func.name.clone(), Self::analyze_function_base(func));
+            effects.insert(
+                func.name.clone(),
+                Self::analyze_function_base(func, &module_functions),
+            );
         }
 
         // 2. Fixed-point interprocedural propagation along call graph edges
@@ -175,7 +183,7 @@ impl EffectAnalyzer {
         }
     }
 
-    fn analyze_function_base(func: &AirFunction) -> EffectSet {
+    fn analyze_function_base(func: &SirFunction, module_functions: &HashSet<&str>) -> EffectSet {
         let mut eff = EffectSet::default();
         let mut stack_slots = HashSet::new();
 
@@ -224,8 +232,9 @@ impl EffectAnalyzer {
                         eff.can_deopt = true;
                     }
                     Op::Call { func_name, .. } => {
-                        let intrinsic = Self::intrinsic_effect(func_name);
-                        eff = eff.union(&intrinsic);
+                        if !module_functions.contains(func_name.as_str()) {
+                            eff = eff.union(&Self::intrinsic_effect(func_name));
+                        }
                     }
                     _ => {}
                 }
@@ -236,27 +245,233 @@ impl EffectAnalyzer {
     }
 
     fn intrinsic_effect(name: &str) -> EffectSet {
-        let mut eff = EffectSet::default();
-        if name.contains("print")
-            || name.contains("file_")
-            || name.contains("http_")
-            || name.contains("net_")
-            || name.contains("read_line")
-        {
-            eff.io = true;
-            eff.reads_memory = true;
-            eff.writes_memory = true;
-        } else if name.contains("threadpool")
-            || name.contains("channel")
-            || name.contains("spawn")
-            || name.contains("mutex")
-        {
-            eff.concurrency = true;
-            eff.reads_memory = true;
-            eff.writes_memory = true;
-        } else if name.contains("alloc") {
-            eff.allocates = true;
+        fn effect(
+            reads_memory: bool,
+            writes_memory: bool,
+            allocates: bool,
+            io: bool,
+            concurrency: bool,
+        ) -> EffectSet {
+            EffectSet {
+                reads_memory,
+                writes_memory,
+                allocates,
+                io,
+                concurrency,
+                can_deopt: false,
+            }
         }
-        eff
+
+        const PURE: EffectSet = EffectSet::PURE;
+        match name {
+            // Deterministic scalar operations.
+            "syntra_math_abs"
+            | "syntra_math_abs_f64"
+            | "syntra_math_min"
+            | "syntra_math_min_f64"
+            | "syntra_math_max"
+            | "syntra_math_max_f64"
+            | "syntra_math_clamp"
+            | "syntra_math_clamp_f64"
+            | "syntra_math_pow"
+            | "syntra_math_pow_f64"
+            | "syntra_math_sqrt"
+            | "syntra_math_sqrt_f64"
+            | "syntra_str_eq"
+            | "syntra_str_contains"
+            | "syntra_str_ends_with"
+            | "syntra_str_index"
+            | "syntra_str_index_of"
+            | "syntra_str_is_empty"
+            | "syntra_str_char_code_at"
+            | "syntra_str_len"
+            | "syntra_str_scalar_len"
+            | "syntra_str_starts_with"
+            | "syntra_str_to_int"
+            | "syntra_f64_to_bits"
+            | "syntra_bits_to_f64"
+            | "syntra_bool_to_i64" => PURE,
+
+            // Console, filesystem, process, environment, clock and entropy effects.
+            "syntra_println_int" | "syntra_println_str" | "syntra_print_str" => {
+                effect(true, true, false, true, false)
+            }
+            "syntra_file_read_text"
+            | "syntra_file_read_lines"
+            | "File_readText"
+            | "File_readLines" => effect(true, false, true, true, false),
+            "syntra_file_write_text" | "syntra_file_append_text" | "syntra_file_delete" => {
+                effect(true, true, false, true, false)
+            }
+            "syntra_file_exists" | "syntra_file_size" => effect(true, false, false, true, false),
+            "syntra_file_canonical_path" => effect(true, false, true, true, false),
+            "syntra_system_args" | "syntra_system_getenv" => effect(true, false, true, true, false),
+            "syntra_system_time_ms"
+            | "syntra_system_monotonic_ms"
+            | "syntra_system_exec"
+            | "syntra_system_exec_args"
+            | "syntra_system_exit"
+            | "syntra_crypto_secure_random" => effect(true, true, true, true, false),
+
+            // Network and server operations may block, mutate connection state, or create workers.
+            "syntra_http_serve_reactor"
+            | "syntra_tcp_accept"
+            | "syntra_tcp_close"
+            | "syntra_tcp_connect"
+            | "syntra_tcp_connect_tls"
+            | "syntra_tcp_connect_tls_ca"
+            | "syntra_tcp_start_tls"
+            | "syntra_tcp_start_tls_ca"
+            | "syntra_tcp_listen"
+            | "syntra_tcp_listener_port"
+            | "syntra_tcp_read"
+            | "syntra_tcp_read_ws_frame"
+            | "syntra_tcp_write"
+            | "syntra_tcp_write_ws_client_frame"
+            | "syntra_tcp_write_ws_frame" => effect(true, true, true, true, true),
+
+            // Tasks, channels and thread pools have synchronization and scheduling effects.
+            "syntra_task_spawn"
+            | "syntra_task_spawn_closure"
+            | "syntra_task_spawn_n"
+            | "syntra_task_join"
+            | "syntra_task_sleep"
+            | "syntra_channel_close"
+            | "syntra_channel_len"
+            | "syntra_channel_new"
+            | "syntra_channel_recv"
+            | "syntra_channel_select"
+            | "syntra_channel_send"
+            | "syntra_channel_try_recv"
+            | "syntra_channel_try_send"
+            | "syntra_threadpool_new"
+            | "syntra_threadpool_shutdown"
+            | "syntra_threadpool_submit"
+            | "syntra_threadpool_submit_closure" => effect(true, true, true, false, true),
+
+            "syntra_closure_new" => effect(false, false, true, false, false),
+            "syntra_invoke_fn0" | "syntra_invoke_fn1" | "syntra_invoke_fn2"
+            | "syntra_invoke_fn3" | "syntra_invoke_fn4" | "syntra_invoke_fn5"
+            | "syntra_invoke_fn6" => effect(true, true, true, true, true),
+
+            // Mutable collections and arena management.
+            "syntra_array_join"
+            | "syntra_array_min"
+            | "syntra_array_min_f64"
+            | "syntra_array_max"
+            | "syntra_array_max_f64"
+            | "syntra_map_has"
+            | "syntra_map_get"
+            | "syntra_map_get_float"
+            | "syntra_map_get_string"
+            | "syntra_map_keys"
+            | "syntra_map_len"
+            | "syntra_map_values" => effect(true, false, true, false, false),
+            "syntra_array_push"
+            | "syntra_array_set_len"
+            | "syntra_map_clear"
+            | "syntra_map_remove"
+            | "syntra_map_set"
+            | "syntra_map_set_string"
+            | "syntra_map_set_float"
+            | "syntra_map_set_bool"
+            | "syntra_map_set_map"
+            | "syntra_map_set_array"
+            | "syntra_map_set_reference" => effect(true, true, true, false, false),
+            "syntra_map_new" | "syntra_arena_create" => effect(true, true, true, false, false),
+            "syntra_arena_alloc"
+            | "syntra_arena_bytes_allocated"
+            | "syntra_arena_destroy"
+            | "syntra_arena_reset" => effect(true, true, true, false, false),
+
+            // Runtime error state is shared mutable state; formatting and parsing allocate strings.
+            "syntra_clear_error" | "syntra_set_error" => effect(true, true, false, false, false),
+            "syntra_get_error" | "syntra_has_error" => effect(true, false, false, false, false),
+            "syntra_bool_to_str"
+            | "syntra_concat_str"
+            | "syntra_concat_str_new"
+            | "syntra_float_to_str"
+            | "syntra_int_to_str"
+            | "syntra_str_char_at"
+            | "syntra_str_replace"
+            | "syntra_str_slice"
+            | "syntra_str_split"
+            | "syntra_str_to_lower"
+            | "syntra_str_to_upper"
+            | "syntra_str_trim"
+            | "syntra_string_from_char_code"
+            | "syntra_json_parse"
+            | "syntra_json_stringify"
+            | "syntra_json_stringify_int"
+            | "syntra_json_stringify_float"
+            | "syntra_json_stringify_bool"
+            | "syntra_json_stringify_str"
+            | "syntra_json_stringify_array"
+            | "syntra_json_stringify_object"
+            | "syntra_json_stringify_unsupported"
+            | "syntra_schema_describe"
+            | "syntra_ws_compute_accept"
+            | "syntra_crypto_sha256" => effect(true, false, true, false, false),
+            "syntra_free" => effect(true, true, false, false, false),
+            "syntra_schema_register" | "syntra_class_layout_register" | "syntra_obj_set_type" => {
+                effect(true, true, true, false, false)
+            }
+
+            // Unknown foreign/runtime calls are conservatively effectful. This prevents a new
+            // intrinsic from being reported as deterministic pure before its contract is added.
+            _ => Self::unknown_effect(),
+        }
+    }
+
+    fn unknown_effect() -> EffectSet {
+        EffectSet {
+            reads_memory: true,
+            writes_memory: true,
+            allocates: true,
+            io: true,
+            concurrency: true,
+            can_deopt: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EffectAnalyzer;
+    use crate::CallGraph;
+    use syntra_sir::lower_and_verify;
+    use syntra_syntax::parse;
+
+    #[test]
+    fn classifies_clock_network_file_and_concurrency_intrinsics_explicitly() {
+        let source = r#"
+func clock(): int { return System.timeMs(); }
+func network(): int {
+    TcpStream stream = TcpStream.connect("127.0.0.1", 80);
+    stream.close();
+    return 0;
+}
+func file_read(): string { return File.readText("missing.txt"); }
+func spawn_work(): Task { return Task.spawn(() => { return 1; }); }
+"#;
+        let program = parse(source).expect("test source should parse");
+        let module = lower_and_verify(&program).expect("test source should lower");
+        let report = EffectAnalyzer::analyze_module(&module, &CallGraph::build(&module));
+
+        assert!(report.get_effects("clock").io);
+        assert!(!report.is_function_pure("clock"));
+        assert!(report.get_effects("network").io);
+        assert!(report.get_effects("network").concurrency);
+        assert!(report.get_effects("file_read").io);
+        assert!(report.get_effects("spawn_work").concurrency);
+    }
+
+    #[test]
+    fn unknown_external_calls_are_conservatively_effectful() {
+        let effect = EffectAnalyzer::intrinsic_effect("future_runtime_intrinsic");
+        assert!(!effect.is_pure());
+        assert!(effect.io);
+        assert!(effect.concurrency);
+        assert!(effect.writes_memory);
     }
 }

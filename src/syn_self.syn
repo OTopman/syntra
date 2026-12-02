@@ -1,11 +1,11 @@
 // Syntra Self-Hosting Native Compiler Driver (syn-self)
 // Written entirely in Syntra (.syn)
-// Translates Syntra source code -> Lexer -> Parser -> TypeChecker -> AIR SSA -> x86-64 Assembly -> Executable Binary
+// Translates Syntra source code -> Lexer -> Parser -> TypeChecker -> SIR SSA -> x86-64 Assembly -> Executable Binary
 // Operates with zero external GC dependencies inside scoped memory arenas.
 
 import "../stdlib/syntax.syn";
 import "../stdlib/checker.syn";
-import "../stdlib/air.syn";
+import "../stdlib/sir.syn";
 import "../stdlib/codegen.syn";
 import "../stdlib/system.syn";
 import "../stdlib/loader.syn";
@@ -16,7 +16,7 @@ import "../stdlib/loader.syn";
 /// - `-o <path>`: Output executable binary path
 /// - `-S`: Assembly emission only (.s)
 /// - `--dump-ast`: Prints S-expression AST tree
-/// - `--dump-air`: Prints Syntra Intermediate Representation (SSA)
+/// - `--dump-sir`: Prints Syntra Intermediate Representation (SSA)
 /// - `--help`, `-h`: Shows usage manual
 ///
 /// @since v0.1.0
@@ -30,7 +30,7 @@ func printUsage() {
     println("  -o <path>       Specify the output executable name");
     println("  -S              Generate native x86-64 assembly only (.s)");
     println("  --dump-ast      Print S-expression Abstract Syntax Tree");
-    println("  --dump-air      Print Syntra Intermediate Representation (AIR)");
+    println("  --dump-sir      Print Syntra Intermediate Representation (SIR)");
     println("  --help, -h      Display this help menu");
     println("===============================================================");
 }
@@ -42,7 +42,7 @@ func printUsage() {
 /// 2. Memory arena initialization (`Arena.create(524288)`)
 /// 3. Recursive multi-module dependency loading and AST parsing via `ModuleLoader`
 /// 4. Semantic analysis, symbol resolution, and type checking via `TypeChecker`
-/// 5. SSA intermediate representation generation via `AirLowering`
+/// 5. SSA intermediate representation generation via `SirLowering`
 /// 6. Native machine assembly generation (x86-64 System V ABI) via `NativeCodegen`
 /// 7. Executable linking via system toolchain (`clang`)
 /// 8. Zero-GC arena reclamation (`compArena.reset()`)
@@ -77,7 +77,7 @@ func main(): int {
             assemblyOnly = true;
         } else if (arg == "--dump-ast") {
             dumpAst = true;
-        } else if (arg == "--dump-air") {
+        } else if (arg == "--dump-sir") {
             dumpAir = true;
         } else if (arg == "-o") {
             if (i + 1 < args.length()) {
@@ -119,8 +119,9 @@ func main(): int {
     // -------------------------------------------------------------
     ModuleLoader loader = new ModuleLoader(compArena);
     AstNode programAst = loader.loadProgram(inputFile);
-    if (programAst.kind == "ErrorNode") {
+    if (loader.hasErrors() || programAst.kind == "ErrorNode") {
         println("❌ Parsing / Module loading failed for: " + inputFile);
+        compArena.reset();
         return 1;
     }
 
@@ -135,28 +136,47 @@ func main(): int {
     TypeChecker checker = new TypeChecker();
     checker.checkProgram(programAst);
     if (checker.hasErrors()) {
+        int di = 0;
+        while (di < checker.diagnostics.length()) {
+            println(checker.diagnostics[di].toString());
+            di = di + 1;
+        }
         println("❌ Semantic analysis failed with " + checker.errorCount() + " error(s).");
+        compArena.reset();
         return 1;
     }
 
     // -------------------------------------------------------------
-    // Step 4: AIR SSA Lowering
+    // Step 4: SIR SSA Lowering
     // -------------------------------------------------------------
-    AirLowering lowering = new AirLowering(checker, "syn_module");
-    AirModule airMod = lowering.lowerProgram(programAst);
+    SirLowering lowering = new SirLowering(checker, "syn_module");
+    SirModule sirMod = lowering.lowerProgram(programAst);
+    if (lowering.hasErrors()) {
+        println("❌ SIR lowering failed with " + lowering.errors.length() + " error(s).");
+        compArena.reset();
+        return 1;
+    }
 
     if (dumpAir) {
-        println("\n--- Syntra Intermediate Representation (AIR) ---");
-        println(airMod.toString());
+        println("\n--- Syntra Intermediate Representation (SIR) ---");
+        println(sirMod.toString());
     }
 
     // -------------------------------------------------------------
     // Step 5: Native Machine Code Generation (x86-64 System V)
     // -------------------------------------------------------------
-    NativeCodegen codegen = new NativeCodegen(airMod);
+    NativeCodegen codegen = new NativeCodegen(sirMod);
     string asmSource = codegen.generateModule();
+    if (codegen.hasErrors()) {
+        println("❌ Native code generation failed with " + codegen.errors.length() + " error(s).");
+        compArena.reset();
+        return 1;
+    }
 
     string asmPath = outputFile + ".s";
+    if (asmPath.startsWith("/") == false) {
+        asmPath = "./" + asmPath;
+    }
     File.writeText(asmPath, asmSource);
     println("📝 Emitted native assembly: " + asmPath + " (" + asmSource.length() + " bytes)");
 
@@ -165,8 +185,7 @@ func main(): int {
     // -------------------------------------------------------------
     if (assemblyOnly == false) {
         println("🔨 Linking native executable: " + outputFile);
-        string linkCmd = "clang " + asmPath + " -o " + outputFile;
-        int linkStatus = System.exec(linkCmd);
+        int linkStatus = System.execArgs("clang", ["-o", outputFile, asmPath]);
         if (linkStatus != 0) {
             println("❌ Linker failed with exit code: " + linkStatus);
             return 1;
@@ -179,7 +198,7 @@ func main(): int {
     // -------------------------------------------------------------
     int recycledBytes = compArena.allocatedBytes();
     compArena.reset();
-    println("♻️  Arena domain recycled: " + recycledBytes + " bytes (0ms pause).");
+    println("♻️  Runtime arena reset: " + recycledBytes + " tracked bytes cleared.");
 
     return 0;
 }

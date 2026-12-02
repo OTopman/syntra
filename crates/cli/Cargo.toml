@@ -17,7 +17,7 @@ clap.workspace = true
 syntra_diagnostics.workspace = true
 syntra_syntax.workspace = true
 syntra_frontend.workspace = true
-syntra_air.workspace = true
+syntra_sir.workspace = true
 syntra_opt = { path = "../opt" }
 syntra_backend_cranelift.workspace = true
 syntra_runtime.workspace = true

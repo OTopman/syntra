@@ -4,10 +4,12 @@
 
 use clap::Subcommand;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::process::exit;
+use std::time::Duration;
+use syntra_runtime::tls::TlsTcpStream;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum MailCommand {
@@ -16,12 +18,12 @@ pub enum MailCommand {
         /// Path to the .eml file to inspect
         file: PathBuf,
     },
-    /// Verify connectivity and authentication with an SMTP relay
+    /// Verify an SMTP relay using verified TLS (SMTPS on port 465 or STARTTLS)
     Verify {
         /// SMTP relay hostname (e.g. smtp.mailgun.org)
         #[arg(long)]
         host: String,
-        /// SMTP TCP port (conventionally 587 or 25)
+        /// SMTP TCP port (conventionally 587, 465, or 25)
         #[arg(long, default_value = "587")]
         port: u16,
         /// Optional authentication username
@@ -30,6 +32,9 @@ pub enum MailCommand {
         /// Optional authentication password
         #[arg(long)]
         pass: Option<String>,
+        /// Optional custom PEM CA bundle for private relay verification
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
     },
 }
 
@@ -41,7 +46,19 @@ pub fn handle_mail_command(cmd: MailCommand) {
             port,
             user,
             pass,
-        } => verify_smtp_relay(&host, port, user.as_deref(), pass.as_deref()),
+            ca_cert,
+        } => {
+            if let Err(err) = verify_smtp_relay(
+                &host,
+                port,
+                user.as_deref(),
+                pass.as_deref(),
+                ca_cert.as_deref(),
+            ) {
+                eprintln!("❌ SMTP verification failed: {err}");
+                exit(1);
+            }
+        }
     }
 }
 
@@ -112,100 +129,239 @@ fn parse_eml_file(path: &PathBuf) {
     println!("============================================================");
 }
 
-fn verify_smtp_relay(host: &str, port: u16, user: Option<&str>, pass: Option<&str>) {
-    println!("🔍 Testing connection to SMTP relay {host}:{port}...");
-
-    let mut stream = match TcpStream::connect((host, port)) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("❌ Failed to connect to {host}:{port}: {e}");
-            exit(1);
+fn read_smtp_reply<R: Read>(reader: &mut BufReader<R>) -> Result<(u16, String), String> {
+    let mut full = String::new();
+    for _ in 0..128 {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("failed to read SMTP reply: {e}"))?;
+        if n == 0 {
+            return Err("SMTP server closed connection unexpectedly".to_string());
         }
-    };
-
-    let mut buf = [0u8; 1024];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let banner = String::from_utf8_lossy(&buf[..n]);
-    if !banner.starts_with("220") {
-        eprintln!("❌ Unexpected SMTP banner: {}", banner.trim());
-        exit(1);
-    }
-    println!(
-        "  ✓ Received SMTP Greeting: {}",
-        banner.lines().next().unwrap_or("")
-    );
-
-    let _ = stream.write_all(b"EHLO localhost\r\n");
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let ehlo_res = String::from_utf8_lossy(&buf[..n]);
-    if !ehlo_res.starts_with("250") {
-        eprintln!("❌ EHLO rejected: {}", ehlo_res.trim());
-        exit(1);
-    }
-    println!("  ✓ Handshake EHLO accepted");
-
-    if let (Some(u), Some(p)) = (user, pass) {
-        println!("  • Authenticating as '{u}'...");
-        let _ = stream.write_all(b"AUTH LOGIN\r\n");
-        let n = stream.read(&mut buf).unwrap_or(0);
-        let auth_res = String::from_utf8_lossy(&buf[..n]);
-        if auth_res.starts_with("334") {
-            // Send base64 user
-            let u_b64 = to_base64(u.as_bytes());
-            let _ = stream.write_all(format!("{u_b64}\r\n").as_bytes());
-            let _ = stream.read(&mut buf);
-
-            // Send base64 pass
-            let p_b64 = to_base64(p.as_bytes());
-            let _ = stream.write_all(format!("{p_b64}\r\n").as_bytes());
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let p_res = String::from_utf8_lossy(&buf[..n]);
-            if p_res.starts_with("235") {
-                println!("  ✓ Authentication successful (235 Authentication succeeded)");
-            } else {
-                eprintln!("❌ Authentication failed: {}", p_res.trim());
-                exit(1);
-            }
-        } else {
-            eprintln!("⚠️ Server does not accept AUTH LOGIN: {}", auth_res.trim());
+        if line.len() < 3 || !line.as_bytes()[..3].iter().all(u8::is_ascii_digit) {
+            return Err(format!("malformed SMTP response line: {}", line.trim()));
+        }
+        let code: u16 = line[..3]
+            .parse()
+            .map_err(|_| "invalid SMTP status code".to_string())?;
+        full.push_str(&line);
+        if line.as_bytes().get(3) != Some(&b'-') {
+            return Ok((code, full));
         }
     }
-
-    let _ = stream.write_all(b"QUIT\r\n");
-    println!("✅ SMTP relay verification completed successfully!");
+    Err("SMTP multiline response exceeded line limit".to_string())
 }
 
-fn to_base64(data: &[u8]) -> String {
+fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    let mut i = 0;
-    while i < data.len() {
-        let b0 = data[i] as usize;
-        let b1 = if i + 1 < data.len() {
-            data[i + 1] as usize
-        } else {
-            0
-        };
-        let b2 = if i + 2 < data.len() {
-            data[i + 2] as usize
-        } else {
-            0
-        };
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
         let triple = (b0 << 16) | (b1 << 8) | b2;
-
-        out.push(TABLE[(triple >> 18) & 63] as char);
-        out.push(TABLE[(triple >> 12) & 63] as char);
-        if i + 1 < data.len() {
-            out.push(TABLE[(triple >> 6) & 63] as char);
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
         } else {
-            out.push('=');
-        }
-        if i + 2 < data.len() {
-            out.push(TABLE[triple & 63] as char);
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
         } else {
-            out.push('=');
-        }
-        i += 3;
+            '='
+        });
     }
     out
+}
+
+pub fn verify_smtp_relay(
+    host: &str,
+    port: u16,
+    user: Option<&str>,
+    pass: Option<&str>,
+    ca_cert: Option<&Path>,
+) -> Result<(), String> {
+    if host.trim().is_empty()
+        || host.contains('\r')
+        || host.contains('\n')
+        || user.is_some_and(|u| u.contains('\r') || u.contains('\n') || u.contains('\0'))
+        || pass.is_some_and(|p| p.contains('\r') || p.contains('\n') || p.contains('\0'))
+    {
+        return Err("invalid SMTP hostname or credential characters".to_string());
+    }
+    if user.is_some() != pass.is_some() {
+        return Err("both --user and --pass must be supplied together for SMTP AUTH".to_string());
+    }
+
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve '{host}:{port}': {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("no addresses resolved for '{host}:{port}'"));
+    }
+
+    let mut plain_conn = None;
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+            Ok(s) => {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(15)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
+                let _ = s.set_nodelay(true);
+                plain_conn = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = plain_conn.ok_or_else(|| {
+        format!(
+            "failed to connect to SMTP relay '{host}:{port}': {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown error".to_string())
+        )
+    })?;
+
+    verify_smtp_relay_with_transport(tcp, host, port, user, pass, |sock| {
+        TlsTcpStream::upgrade(sock, host, ca_cert)
+    })
+}
+
+pub fn verify_smtp_relay_with_transport<S, F>(
+    transport: S,
+    host: &str,
+    port: u16,
+    user: Option<&str>,
+    pass: Option<&str>,
+    upgrade_tls: F,
+) -> Result<(), String>
+where
+    S: Read + Write,
+    F: FnOnce(S) -> Result<TlsTcpStream, String>,
+{
+    if host.trim().is_empty()
+        || host.contains('\r')
+        || host.contains('\n')
+        || user.is_some_and(|u| u.contains('\r') || u.contains('\n') || u.contains('\0'))
+        || pass.is_some_and(|p| p.contains('\r') || p.contains('\n') || p.contains('\0'))
+    {
+        return Err("invalid SMTP hostname or credential characters".to_string());
+    }
+    if user.is_some() != pass.is_some() {
+        return Err("both --user and --pass must be supplied together for SMTP AUTH".to_string());
+    }
+
+    let mut tls_stream = if port == 465 {
+        upgrade_tls(transport)?
+    } else {
+        let mut reader = BufReader::new(transport);
+        let (greet_code, greet_msg) = read_smtp_reply(&mut reader)?;
+        if greet_code != 220 {
+            return Err(format!(
+                "expected SMTP 220 greeting, received {greet_code}: {}",
+                greet_msg.trim()
+            ));
+        }
+        {
+            let sock = reader.get_mut();
+            sock.write_all(b"EHLO syntra.local\r\n")
+                .map_err(|e| format!("failed to send EHLO: {e}"))?;
+            sock.flush()
+                .map_err(|e| format!("failed to flush EHLO: {e}"))?;
+        }
+        let (ehlo_code, ehlo_caps) = read_smtp_reply(&mut reader)?;
+        if ehlo_code != 250 {
+            return Err(format!(
+                "SMTP EHLO rejected with {ehlo_code}: {}",
+                ehlo_caps.trim()
+            ));
+        }
+        let supports_starttls = ehlo_caps
+            .lines()
+            .any(|l| l.to_ascii_uppercase().contains("STARTTLS"));
+        if !supports_starttls {
+            return Err(
+                "SMTP relay does not advertise STARTTLS; refusing unencrypted credential transmission"
+                    .to_string(),
+            );
+        }
+        {
+            let sock = reader.get_mut();
+            sock.write_all(b"STARTTLS\r\n")
+                .map_err(|e| format!("failed to send STARTTLS: {e}"))?;
+            sock.flush()
+                .map_err(|e| format!("failed to flush STARTTLS: {e}"))?;
+        }
+        let (stls_code, stls_msg) = read_smtp_reply(&mut reader)?;
+        if stls_code != 220 {
+            return Err(format!(
+                "SMTP STARTTLS rejected with {stls_code}: {}",
+                stls_msg.trim()
+            ));
+        }
+        let upgraded_sock = reader.into_inner();
+        upgrade_tls(upgraded_sock)?
+    };
+
+    // Perform post-TLS greeting/EHLO and optional AUTH PLAIN over the verified TLS channel.
+    if port == 465 {
+        let mut tls_reader = BufReader::new(&mut tls_stream);
+        let (greet_code, greet_msg) = read_smtp_reply(&mut tls_reader)?;
+        if greet_code != 220 {
+            return Err(format!(
+                "expected SMTPS 220 greeting, received {greet_code}: {}",
+                greet_msg.trim()
+            ));
+        }
+    }
+    tls_stream
+        .write_all(b"EHLO syntra.local\r\n")
+        .map_err(|e| format!("failed to send post-TLS EHLO: {e}"))?;
+    tls_stream
+        .flush()
+        .map_err(|e| format!("failed to flush post-TLS EHLO: {e}"))?;
+    {
+        let mut tls_reader = BufReader::new(&mut tls_stream);
+        let (ehlo_code, ehlo_msg) = read_smtp_reply(&mut tls_reader)?;
+        if ehlo_code != 250 {
+            return Err(format!(
+                "post-TLS EHLO rejected with {ehlo_code}: {}",
+                ehlo_msg.trim()
+            ));
+        }
+    }
+
+    if let (Some(u), Some(p)) = (user, pass) {
+        let mut raw_auth = Vec::with_capacity(u.len() + p.len() + 2);
+        raw_auth.push(0);
+        raw_auth.extend_from_slice(u.as_bytes());
+        raw_auth.push(0);
+        raw_auth.extend_from_slice(p.as_bytes());
+        let encoded = base64_encode(&raw_auth);
+        let auth_cmd = format!("AUTH PLAIN {encoded}\r\n");
+        tls_stream
+            .write_all(auth_cmd.as_bytes())
+            .map_err(|e| format!("failed to send SMTP AUTH PLAIN: {e}"))?;
+        tls_stream
+            .flush()
+            .map_err(|e| format!("failed to flush SMTP AUTH PLAIN: {e}"))?;
+        let mut tls_reader = BufReader::new(&mut tls_stream);
+        let (auth_code, auth_msg) = read_smtp_reply(&mut tls_reader)?;
+        if auth_code != 235 {
+            return Err(format!(
+                "SMTP authentication rejected ({auth_code}): {}",
+                auth_msg.trim()
+            ));
+        }
+    }
+
+    let _ = tls_stream.write_all(b"QUIT\r\n");
+    let _ = tls_stream.flush();
+    println!("✅ Verified TLS SMTP connection to {host}:{port}");
+    Ok(())
 }

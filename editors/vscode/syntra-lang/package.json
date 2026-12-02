@@ -31,11 +31,15 @@
     "onLanguage:syntra",
     "workspaceContains:**/*.syn",
     "workspaceContains:**/*.sy",
+    "workspaceContains:**/syntra.toml",
     "onStartupFinished"
   ],
   "main": "./out/extension.js",
   "scripts": {
     "compile": "tsc -p ./",
+    "test:offline-outline": "npm run compile && node tests/offline_symbols.test.cjs",
+    "test:manifest-activation": "node tests/manifest_activation.test.cjs",
+    "test:api-catalog": "node tests/api_catalog.test.cjs",
     "watch": "tsc -watch -p ./",
     "build": "tsc -p ./"
   },
@@ -56,6 +60,9 @@
         "extensions": [
           ".syn",
           ".sy"
+        ],
+        "filenames": [
+          "syntra.toml"
         ],
         "configuration": "./language-configuration.json",
         "icon": {
@@ -106,12 +113,12 @@
         "syntra.sar.enabled": {
           "type": "boolean",
           "default": true,
-          "description": "Enable Self-Adapting Runtime (SAR) governor during execution."
+          "description": "Enable the SAR run action. When disabled, the SAR command runs without the governor and the quick menu hides that action."
         },
         "syntra.intellisense.clientSideCompletions": {
           "type": "boolean",
           "default": true,
-          "description": "Enable client-side rich IntelliSense autocomplete and standard library templates."
+          "description": "Enable client-side language, manifest, and standard-library completions. LSP-provided completions remain available when disabled."
         }
       }
     },
@@ -140,17 +147,12 @@
         "category": "Syntra"
       },
       {
-        "command": "syntra.formatDocument",
+        "command": "syntra.format",
         "title": "Syntra: Format Document",
         "category": "Syntra"
       },
       {
-        "command": "syntra.planFile",
-        "title": "Syntra: Consult Intelligence Engine (SIE Plan)",
-        "category": "Syntra"
-      },
-      {
-        "command": "syntra.experimentFile",
+        "command": "syntra.experiment",
         "title": "Syntra: Run Autonomous Experimentation (SECE)",
         "category": "Syntra"
       },
@@ -185,7 +187,7 @@
         },
         {
           "when": "resourceLangId == syntra",
-          "command": "syntra.planFile",
+          "command": "syntra.checkFile",
           "group": "Syntra@4"
         }
       ],

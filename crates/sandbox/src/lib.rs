@@ -5,6 +5,7 @@ pub mod config;
 pub mod error;
 pub mod platform;
 pub mod runner;
+pub mod security_checks;
 pub mod supervisor;
 pub mod traits;
 pub mod verifier;
@@ -14,8 +15,9 @@ use candidate::{Candidate, CandidateGenerator};
 use runner::SandboxRunner;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
-use syntra_air::ir::AirModule;
+use syntra_sir::ir::SirModule;
 use verifier::{EquivalenceVerifier, VerificationResult};
 
 #[derive(Debug, Clone)]
@@ -172,18 +174,29 @@ pub struct ExperimentalCompilationEngine;
 impl ExperimentalCompilationEngine {
     pub fn run_experiment(
         source_file: &str,
-        baseline_air: &AirModule,
+        baseline_sir: &SirModule,
         iterations: usize,
     ) -> Result<ExperimentReport, String> {
+        Self::run_experiment_in_dir(source_file, baseline_sir, iterations, Path::new("."))
+    }
+
+    pub fn run_experiment_in_dir(
+        source_file: &str,
+        baseline_sir: &SirModule,
+        iterations: usize,
+        target_dir: &Path,
+    ) -> Result<ExperimentReport, String> {
+        static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(0);
         let ts = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let run_id = format!("ace_run_{ts}");
+        let sequence = NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed);
+        let run_id = format!("ace_run_{ts}_{}_{}", std::process::id(), sequence);
         let runner = SandboxRunner::new(run_id.clone());
 
         // 1. Generate Candidates
-        let candidates = CandidateGenerator::generate_candidates(baseline_air);
+        let candidates = CandidateGenerator::generate_candidates(baseline_sir);
         if candidates.is_empty() {
             return Err("Candidate generator produced no candidates".to_string());
         }
@@ -192,14 +205,25 @@ impl ExperimentalCompilationEngine {
         let baseline_id = baseline_cand.id.clone();
 
         // 2. Validate Baseline Invariants and Compile Baseline
-        EquivalenceVerifier::verify_air_invariants(baseline_cand)
-            .map_err(|e| format!("Baseline AIR failed invariant checks: {e}"))?;
+        EquivalenceVerifier::verify_sir_invariants(baseline_cand)
+            .map_err(|e| format!("Baseline SIR failed invariant checks: {e}"))?;
 
         let baseline_compile = runner.compile_candidate(baseline_cand)?;
         let baseline_output = runner.execute_binary(&baseline_compile.binary_path, &[])?;
+        if let Some((stream, limit)) = runner.last_stream_overflow() {
+            return Err(format!(
+                "Baseline execution exceeded sandbox {stream} output limit ({limit} bytes)"
+            ));
+        }
         if baseline_output.timed_out {
             return Err(
                 "Baseline execution timed out in sandbox (exceeded time limit)".to_string(),
+            );
+        }
+        if baseline_output.exit_code.is_none() {
+            return Err(
+                "Baseline execution terminated without an exit code (signal termination)"
+                    .to_string(),
             );
         }
 
@@ -208,13 +232,13 @@ impl ExperimentalCompilationEngine {
 
         // 3. Process and Benchmark Candidates
         for candidate in &candidates {
-            // Check AIR Invariants
-            if let Err(inv_err) = EquivalenceVerifier::verify_air_invariants(candidate) {
+            // Check SIR Invariants
+            if let Err(inv_err) = EquivalenceVerifier::verify_sir_invariants(candidate) {
                 results.push(CandidateExperimentResult {
                     candidate: candidate.clone(),
                     verification: VerificationResult {
                         is_valid: false,
-                        air_invariants_passed: false,
+                        sir_invariants_passed: false,
                         differential_equivalence_passed: false,
                         failure_reason: Some(inv_err.clone()),
                     },
@@ -233,7 +257,7 @@ impl ExperimentalCompilationEngine {
                         candidate: candidate.clone(),
                         verification: VerificationResult {
                             is_valid: false,
-                            air_invariants_passed: true,
+                            sir_invariants_passed: true,
                             differential_equivalence_passed: false,
                             failure_reason: Some(format!("Compilation failed: {err}")),
                         },
@@ -253,7 +277,7 @@ impl ExperimentalCompilationEngine {
                         candidate: candidate.clone(),
                         verification: VerificationResult {
                             is_valid: false,
-                            air_invariants_passed: true,
+                            sir_invariants_passed: true,
                             differential_equivalence_passed: false,
                             failure_reason: Some(format!("Execution failed: {err}")),
                         },
@@ -263,6 +287,23 @@ impl ExperimentalCompilationEngine {
                     continue;
                 }
             };
+
+            if let Some((stream, limit)) = runner.last_stream_overflow() {
+                let reason =
+                    format!("Candidate exceeded sandbox {stream} output limit ({limit} bytes)");
+                results.push(CandidateExperimentResult {
+                    candidate: candidate.clone(),
+                    verification: VerificationResult {
+                        is_valid: false,
+                        sir_invariants_passed: true,
+                        differential_equivalence_passed: false,
+                        failure_reason: Some(reason.clone()),
+                    },
+                    benchmark: None,
+                    error: Some(reason),
+                });
+                continue;
+            }
 
             // Differential Equivalence Check (ACE-001)
             let verif = EquivalenceVerifier::verify_differential_equivalence(
@@ -287,19 +328,28 @@ impl ExperimentalCompilationEngine {
                 iterations.max(3),
                 comp_out.binary_size_bytes,
                 comp_out.compile_duration,
-                |path| runner.execute_binary(path, &[]),
+                &run_out,
+                |path| {
+                    let out = runner.execute_binary(path, &[])?;
+                    if let Some((stream, limit)) = runner.last_stream_overflow() {
+                        return Err(format!(
+                            "Benchmark run exceeded sandbox {stream} output limit ({limit} bytes)"
+                        ));
+                    }
+                    Ok(out)
+                },
             );
 
-            let bench_metrics = match bench_res {
+            let (bench_metrics, benchmark_error) = match bench_res {
                 Ok(m) => {
                     if candidate.id == baseline_id {
                         baseline_metrics = Some(m.clone());
                     }
-                    Some(m)
+                    (Some(m), None)
                 }
                 Err(e) => {
                     eprintln!("Warning: benchmark error for {}: {}", candidate.id, e);
-                    None
+                    (None, Some(e))
                 }
             };
 
@@ -307,7 +357,7 @@ impl ExperimentalCompilationEngine {
                 candidate: candidate.clone(),
                 verification: verif,
                 benchmark: bench_metrics,
-                error: None,
+                error: benchmark_error,
             });
         }
 
@@ -332,20 +382,62 @@ impl ExperimentalCompilationEngine {
         }
 
         // Export trials to SLS Optimization Dataset (Subsystem 7 -> Subsystem 10)
-        let dataset_path = PathBuf::from(".syntra/datasets/training_records.jsonl");
-        let dataset = syntra_intelligence::OptimizationDataset::new();
-        let features = syntra_intelligence::ProgramFeatures::extract_from_air(baseline_air);
-        let base_mean = baseline_metrics
-            .as_ref()
-            .map(|b| b.mean_time_us)
-            .unwrap_or(1.0);
+        let dataset_path = target_dir
+            .join(".syntra")
+            .join("datasets")
+            .join("training_records.jsonl");
+        let privacy_key_path = target_dir
+            .join(".syntra")
+            .join("datasets")
+            .join("privacy.key");
+        Self::persist_training_records(
+            source_file,
+            &run_id,
+            baseline_sir,
+            baseline_metrics.as_ref(),
+            &results,
+            iterations,
+            &dataset_path,
+            &privacy_key_path,
+        )?;
 
-        for r in &results {
-            let cand_digest = format!(
-                "{:016x}",
-                r.candidate.air_module.functions.len() * 31 + r.candidate.id.len()
+        Ok(ExperimentReport {
+            run_id,
+            source_file: source_file.to_string(),
+            baseline_id,
+            baseline_metrics,
+            results,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_training_records(
+        source_file: &str,
+        run_id: &str,
+        baseline_sir: &SirModule,
+        baseline_metrics: Option<&BenchmarkMetrics>,
+        results: &[CandidateExperimentResult],
+        iterations: usize,
+        dataset_path: &Path,
+        privacy_key_path: &Path,
+    ) -> Result<(), String> {
+        let canonical_source = canonical_source_identity(Path::new(source_file));
+        let prog_digest = syntra_intelligence::privacy_safe_identifier_with_key_path(
+            &canonical_source,
+            privacy_key_path,
+        )
+        .map_err(|error| format!("Failed to initialize privacy pseudonymization key: {error}"))?;
+        let dataset = syntra_intelligence::OptimizationDataset::new();
+        let features = syntra_intelligence::ProgramFeatures::extract_from_sir(baseline_sir);
+        let base_mean = baseline_metrics.map(|b| b.mean_time_us).unwrap_or(1.0);
+        let mut training_records = Vec::with_capacity(results.len());
+
+        for r in results {
+            let cand_digest = compute_candidate_digest(
+                &r.candidate.id,
+                &r.candidate.name,
+                &r.candidate.sir_module,
             );
-            let prog_digest = syntra_intelligence::privacy_safe_identifier(source_file);
             let failure_reason = if !r.verification.is_valid {
                 Some(syntra_intelligence::FailureReason::VerifierFailure)
             } else {
@@ -354,12 +446,12 @@ impl ExperimentalCompilationEngine {
                     .map(syntra_intelligence::FailureReason::from_str)
             };
 
-            let record = syntra_intelligence::TrainingRecord {
+            training_records.push(syntra_intelligence::TrainingRecord {
                 feature_schema_version: "1.0.0".to_string(),
-                experiment_id: run_id.clone(),
+                experiment_id: run_id.to_string(),
                 candidate_digest: cand_digest,
                 program_digest: prog_digest.clone(),
-                workload_id: prog_digest,
+                workload_id: prog_digest.clone(),
                 features: features.clone(),
                 target_os: std::env::consts::OS.to_string(),
                 target_arch: std::env::consts::ARCH.to_string(),
@@ -391,143 +483,506 @@ impl ExperimentalCompilationEngine {
                     .map(|b| b.is_pareto_optimal)
                     .unwrap_or(false),
                 failure_reason,
-            };
-            let _ = dataset.append_to_file(&record, &dataset_path);
+            });
         }
 
-        Ok(ExperimentReport {
-            run_id,
-            source_file: source_file.to_string(),
-            baseline_id,
-            baseline_metrics,
-            results,
-        })
+        dataset
+            .append_batch_to_file(&training_records, dataset_path)
+            .map_err(|error| {
+                format!("Experiment completed but failed to persist training records: {error}")
+            })
     }
 
-    /// Commits an approved candidate strategy into .syntra/approved_strategy.json
+    /// Commits a verified optimization candidate strategy into `.syntra/approved_strategy.json`.
+    /// Requires stored, verified experiment evidence in `<target_dir>/.syntra/datasets/training_records.jsonl`.
     pub fn approve_candidate(candidate_id: &str, target_dir: &Path) -> Result<PathBuf, String> {
-        let syntra_dir = target_dir.join(".syntra");
-        fs::create_dir_all(&syntra_dir)
-            .map_err(|e| format!("Failed to create .syntra directory: {e}"))?;
+        Self::approve_candidate_for_source(candidate_id, target_dir, None)
+    }
 
-        let approval_path = syntra_dir.join("approved_strategy.json");
+    /// Commits a verified optimization candidate strategy into `.syntra/approved_strategy.json`,
+    /// optionally restricting evidence lookup to `source_file`.
+    pub fn approve_candidate_for_source(
+        candidate_id: &str,
+        target_dir: &Path,
+        source_file: Option<&Path>,
+    ) -> Result<PathBuf, String> {
+        security_checks::validate_sandbox_identifier(candidate_id)
+            .map_err(|err| format!("Invalid candidate identifier '{candidate_id}': {err}"))?;
+
+        let dataset_path = target_dir
+            .join(".syntra")
+            .join("datasets")
+            .join("training_records.jsonl");
+        if !dataset_path.is_file() {
+            return Err(format!(
+                "No verified experiment dataset found at '{}'. Run 'syn experiment <file>' before approving a candidate.",
+                dataset_path.display()
+            ));
+        }
+
+        let dataset =
+            syntra_intelligence::OptimizationDataset::load_validated_from_file(&dataset_path)
+                .map_err(|err| {
+                    format!(
+                        "Failed to load validated experiment records from '{}': {err}",
+                        dataset_path.display()
+                    )
+                })?;
+
+        let expected_program_digest = if let Some(source) = source_file {
+            let key_path = target_dir
+                .join(".syntra")
+                .join("datasets")
+                .join("privacy.key");
+            if !key_path.is_file() {
+                return Err(format!(
+                    "Missing privacy pseudonymization key at '{}'; cannot bind approval to '{}'",
+                    key_path.display(),
+                    source.display()
+                ));
+            }
+            let canonical_source = canonical_source_identity(source);
+            Some(
+                syntra_intelligence::privacy_safe_identifier_with_key_path(
+                    &canonical_source,
+                    &key_path,
+                )
+                .map_err(|err| {
+                    format!(
+                        "Failed to derive source identity for '{}': {err}",
+                        source.display()
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
+
+        let matching: Vec<&syntra_intelligence::TrainingRecord> = dataset
+            .records
+            .iter()
+            .filter(|record| {
+                record.candidate_id == candidate_id
+                    && expected_program_digest
+                        .as_deref()
+                        .map(|expected| record.program_digest == expected)
+                        .unwrap_or(true)
+            })
+            .collect();
+
+        if matching.is_empty() {
+            return Err(match source_file {
+                Some(src) => format!(
+                    "Candidate '{candidate_id}' has no recorded experiment evidence for source '{}' in '{}'",
+                    src.display(),
+                    dataset_path.display()
+                ),
+                None => format!(
+                    "Candidate '{candidate_id}' has no recorded experiment evidence in '{}'",
+                    dataset_path.display()
+                ),
+            });
+        }
+
+        if expected_program_digest.is_none() {
+            let mut distinct_programs = std::collections::HashSet::new();
+            for record in &matching {
+                distinct_programs.insert(record.program_digest.as_str());
+            }
+            if distinct_programs.len() > 1 {
+                return Err(format!(
+                    "Candidate '{candidate_id}' matches experiment records across {} distinct sources; specify '--source <file>' to bind approval unambiguously",
+                    distinct_programs.len()
+                ));
+            }
+        }
+
+        // Enforce freshness: evaluate the latest recorded experiment for this candidate/source
+        // so an older passing run cannot bypass a newer failed run.
+        let latest = *matching.last().expect("matching is non-empty");
+        if !latest.correctness_passed || latest.failure_reason.is_some() {
+            let reason = latest
+                .failure_reason
+                .as_ref()
+                .map(|r| format!("{r:?}"))
+                .unwrap_or_else(|| "correctness check failed".to_string());
+            return Err(format!(
+                "Refusing to approve candidate '{candidate_id}': latest experiment '{}' did not pass verification ({reason})",
+                latest.experiment_id
+            ));
+        }
+
+        if latest.target_os != std::env::consts::OS || latest.target_arch != std::env::consts::ARCH
+        {
+            return Err(format!(
+                "Refusing to approve candidate '{candidate_id}': experiment target ({}/{}) does not match host target ({}/{})",
+                latest.target_os,
+                latest.target_arch,
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ));
+        }
+
+        let strategy_kind =
+            candidate::StrategyKind::from_exact_name(&latest.strategy_name).ok_or_else(|| {
+                format!(
+                    "Refusing to approve candidate '{candidate_id}': recorded strategy '{}' is not a supported canonical strategy",
+                    latest.strategy_name
+                )
+            })?;
+
         let ts = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let content = format!(
-            r#"{{
-  "approved_candidate_id": "{candidate_id}",
-  "timestamp": {ts},
-  "status": "APPROVED",
-  "policy": "DeveloperExplicitApproval"
-}}
-"#
+        let approved = ApprovedStrategy::new_verified(
+            latest.candidate_id.clone(),
+            latest.experiment_id.clone(),
+            latest.candidate_digest.clone(),
+            latest.program_digest.clone(),
+            latest.workload_id.clone(),
+            strategy_kind,
+            latest.target_os.clone(),
+            latest.target_arch.clone(),
+            ts,
         );
 
-        fs::write(&approval_path, content)
+        let approval_path = target_dir.join(".syntra").join("approved_strategy.json");
+        let content = approved.to_json();
+        syntra_intelligence::json::atomic_write_file(&approval_path, content.as_bytes(), false)
             .map_err(|e| format!("Failed to write approved_strategy.json: {e}"))?;
 
         Ok(approval_path)
     }
 }
 
-/// Represents a developer-approved optimization strategy manifest from `.syntra/approved_strategy.json`.
+pub const APPROVED_STRATEGY_SCHEMA_VERSION: &str = "2.0.0";
+const MAX_APPROVED_STRATEGY_BYTES: usize = 64 * 1024;
+
+/// Normalizes a source file path consistently for privacy-safe source pseudonymization.
+pub fn canonical_source_identity(source_file: &Path) -> String {
+    fs::canonicalize(source_file)
+        .unwrap_or_else(|_| source_file.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+/// Computes a cryptographic SHA-256 digest binding a candidate's identifier, exact strategy name,
+/// and complete post-optimization SIR semantics.
+pub fn compute_candidate_digest(
+    candidate_id: &str,
+    strategy_name: &str,
+    sir_module: &SirModule,
+) -> String {
+    let sir_digest = syntra_provenance::compute_sir_digest(sir_module);
+    let payload = format!(
+        "syntra.sandbox.candidate.v1|{}:{candidate_id}|{}:{strategy_name}|{sir_digest}",
+        candidate_id.len(),
+        strategy_name.len()
+    );
+    syntra_intelligence::json::sha256_hex(payload.as_bytes())
+}
+
+/// Represents a tamper-evident, evidence-backed strategy manifest from `.syntra/approved_strategy.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedStrategy {
+    pub schema_version: String,
     pub approved_candidate_id: String,
+    pub experiment_id: String,
+    pub candidate_digest: String,
+    pub program_digest: String,
+    pub workload_id: String,
+    pub strategy_name: String,
+    pub target_os: String,
+    pub target_arch: String,
     pub timestamp: u64,
     pub status: String,
     pub policy: String,
+    pub integrity_hash: String,
 }
 
 impl ApprovedStrategy {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_verified(
+        approved_candidate_id: String,
+        experiment_id: String,
+        candidate_digest: String,
+        program_digest: String,
+        workload_id: String,
+        strategy_kind: candidate::StrategyKind,
+        target_os: String,
+        target_arch: String,
+        timestamp: u64,
+    ) -> Self {
+        let mut manifest = Self {
+            schema_version: APPROVED_STRATEGY_SCHEMA_VERSION.to_string(),
+            approved_candidate_id,
+            experiment_id,
+            candidate_digest,
+            program_digest,
+            workload_id,
+            strategy_name: strategy_kind.as_str().to_string(),
+            target_os,
+            target_arch,
+            timestamp,
+            status: "APPROVED".to_string(),
+            policy: "DeveloperExplicitApproval".to_string(),
+            integrity_hash: String::new(),
+        };
+        manifest.integrity_hash = manifest.compute_integrity_hash();
+        manifest
+    }
+
+    /// Computes the canonical SHA-256 integrity hash over all fields of the approval manifest.
+    pub fn compute_integrity_hash(&self) -> String {
+        let mut payload = String::from("syntra.sandbox.approved_strategy.v2");
+        for field in [
+            self.schema_version.as_str(),
+            self.approved_candidate_id.as_str(),
+            self.experiment_id.as_str(),
+            self.candidate_digest.as_str(),
+            self.program_digest.as_str(),
+            self.workload_id.as_str(),
+            self.strategy_name.as_str(),
+            self.target_os.as_str(),
+            self.target_arch.as_str(),
+            self.status.as_str(),
+            self.policy.as_str(),
+        ] {
+            payload.push('|');
+            payload.push_str(&field.len().to_string());
+            payload.push(':');
+            payload.push_str(field);
+        }
+        payload.push('|');
+        payload.push_str(&self.timestamp.to_string());
+        syntra_intelligence::json::sha256_hex(payload.as_bytes())
+    }
+
+    /// Serializes the approval manifest with strict JSON escaping.
+    pub fn to_json(&self) -> String {
+        use syntra_intelligence::json::{push_json_raw_field, push_json_string_field};
+        let mut out = String::from("{");
+        let mut first = true;
+        push_json_string_field(&mut out, &mut first, "schema_version", &self.schema_version);
+        push_json_string_field(
+            &mut out,
+            &mut first,
+            "approved_candidate_id",
+            &self.approved_candidate_id,
+        );
+        push_json_string_field(&mut out, &mut first, "experiment_id", &self.experiment_id);
+        push_json_string_field(
+            &mut out,
+            &mut first,
+            "candidate_digest",
+            &self.candidate_digest,
+        );
+        push_json_string_field(&mut out, &mut first, "program_digest", &self.program_digest);
+        push_json_string_field(&mut out, &mut first, "workload_id", &self.workload_id);
+        push_json_string_field(&mut out, &mut first, "strategy_name", &self.strategy_name);
+        push_json_string_field(&mut out, &mut first, "target_os", &self.target_os);
+        push_json_string_field(&mut out, &mut first, "target_arch", &self.target_arch);
+        push_json_raw_field(
+            &mut out,
+            &mut first,
+            "timestamp",
+            &self.timestamp.to_string(),
+        );
+        push_json_string_field(&mut out, &mut first, "status", &self.status);
+        push_json_string_field(&mut out, &mut first, "policy", &self.policy);
+        push_json_string_field(&mut out, &mut first, "integrity_hash", &self.integrity_hash);
+        out.push_str("}\n");
+        out
+    }
+
+    /// Strictly parses and cryptographically verifies an approval manifest.
+    pub fn parse_checked(content: &str) -> Result<Self, String> {
+        use syntra_intelligence::json::{parse_json_object, take_number, take_string};
+
+        let mut fields = parse_json_object(content, MAX_APPROVED_STRATEGY_BYTES, 4)
+            .ok_or_else(|| "malformed or oversized approval manifest JSON".to_string())?;
+
+        let schema_version = take_string(&mut fields, "schema_version").ok_or_else(|| {
+            "missing or invalid 'schema_version' (legacy unverified approvals are rejected)"
+                .to_string()
+        })?;
+        if schema_version != APPROVED_STRATEGY_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported approval schema_version '{schema_version}', expected '{APPROVED_STRATEGY_SCHEMA_VERSION}'"
+            ));
+        }
+
+        let approved_candidate_id = take_string(&mut fields, "approved_candidate_id")
+            .ok_or_else(|| "missing or invalid 'approved_candidate_id'".to_string())?;
+        security_checks::validate_sandbox_identifier(&approved_candidate_id)
+            .map_err(|err| format!("invalid approved_candidate_id: {err}"))?;
+
+        let experiment_id = take_string(&mut fields, "experiment_id")
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| "missing or empty 'experiment_id'".to_string())?;
+        let candidate_digest = take_string(&mut fields, "candidate_digest")
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| "missing or empty 'candidate_digest'".to_string())?;
+        let program_digest = take_string(&mut fields, "program_digest")
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| "missing or empty 'program_digest'".to_string())?;
+        let workload_id = take_string(&mut fields, "workload_id")
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| "missing or empty 'workload_id'".to_string())?;
+        let strategy_name = take_string(&mut fields, "strategy_name")
+            .ok_or_else(|| "missing or invalid 'strategy_name'".to_string())?;
+        if candidate::StrategyKind::from_exact_name(&strategy_name).is_none() {
+            return Err(format!("unsupported strategy_name '{strategy_name}'"));
+        }
+        let target_os = take_string(&mut fields, "target_os")
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| "missing or empty 'target_os'".to_string())?;
+        let target_arch = take_string(&mut fields, "target_arch")
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| "missing or empty 'target_arch'".to_string())?;
+        let timestamp: u64 = take_number(&mut fields, "timestamp")
+            .ok_or_else(|| "missing or invalid 'timestamp'".to_string())?;
+        let status = take_string(&mut fields, "status")
+            .ok_or_else(|| "missing or invalid 'status'".to_string())?;
+        if status != "APPROVED" {
+            return Err(format!(
+                "invalid approval status '{status}', expected 'APPROVED'"
+            ));
+        }
+        let policy = take_string(&mut fields, "policy")
+            .ok_or_else(|| "missing or invalid 'policy'".to_string())?;
+        if policy != "DeveloperExplicitApproval" {
+            return Err(format!("unsupported approval policy '{policy}'"));
+        }
+        let integrity_hash = take_string(&mut fields, "integrity_hash")
+            .ok_or_else(|| "missing or invalid 'integrity_hash'".to_string())?;
+
+        if !fields.is_empty() {
+            return Err("unexpected unknown field(s) in approval manifest".to_string());
+        }
+
+        let manifest = Self {
+            schema_version,
+            approved_candidate_id,
+            experiment_id,
+            candidate_digest,
+            program_digest,
+            workload_id,
+            strategy_name,
+            target_os,
+            target_arch,
+            timestamp,
+            status,
+            policy,
+            integrity_hash,
+        };
+        let expected_hash = manifest.compute_integrity_hash();
+        if manifest.integrity_hash != expected_hash {
+            return Err(format!(
+                "approval manifest integrity mismatch (expected '{expected_hash}', found '{}')",
+                manifest.integrity_hash
+            ));
+        }
+        Ok(manifest)
+    }
+
     pub fn parse(content: &str) -> Option<Self> {
-        let mut approved_candidate_id = String::new();
-        let mut timestamp = 0u64;
-        let mut status = String::new();
-        let mut policy = String::new();
+        Self::parse_checked(content).ok()
+    }
 
-        for line in content.lines() {
-            let line = line.trim();
-            if line.starts_with("\"approved_candidate_id\":") {
-                if let Some(val) = line.split(':').nth(1) {
-                    approved_candidate_id = val
-                        .trim()
-                        .trim_matches(|c| c == '"' || c == ',' || c == ' ')
-                        .to_string();
-                }
-            } else if line.starts_with("\"timestamp\":") {
-                if let Some(val) = line.split(':').nth(1) {
-                    timestamp = val
-                        .trim()
-                        .trim_matches(|c| c == ',' || c == ' ')
-                        .parse()
-                        .unwrap_or(0);
-                }
-            } else if line.starts_with("\"status\":") {
-                if let Some(val) = line.split(':').nth(1) {
-                    status = val
-                        .trim()
-                        .trim_matches(|c| c == '"' || c == ',' || c == ' ')
-                        .to_string();
-                }
-            } else if line.starts_with("\"policy\":") {
-                if let Some(val) = line.split(':').nth(1) {
-                    policy = val
-                        .trim()
-                        .trim_matches(|c| c == '"' || c == ',' || c == ' ')
-                        .to_string();
-                }
-            }
-        }
+    pub fn load_from_dir_checked(dir: &Path) -> Result<Option<Self>, String> {
+        let path = dir.join(".syntra").join("approved_strategy.json");
+        Self::load_from_path_checked(&path)
+    }
 
-        if !approved_candidate_id.is_empty() && status == "APPROVED" {
-            Some(ApprovedStrategy {
-                approved_candidate_id,
-                timestamp,
-                status,
-                policy,
-            })
-        } else {
-            None
+    pub fn load_from_path_checked(path: &Path) -> Result<Option<Self>, String> {
+        if !path.exists() {
+            return Ok(None);
         }
+        if !path.is_file() {
+            return Err(format!(
+                "approval path '{}' is not a regular file",
+                path.display()
+            ));
+        }
+        let content = fs::read_to_string(path)
+            .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
+        Self::parse_checked(&content).map(Some)
     }
 
     pub fn load_from_dir(dir: &Path) -> Option<Self> {
-        let path = dir.join(".syntra").join("approved_strategy.json");
-        Self::load_from_path(&path)
+        Self::load_from_dir_checked(dir).ok().flatten()
     }
 
     pub fn load_from_path(path: &Path) -> Option<Self> {
-        if !path.is_file() {
-            return None;
-        }
-        let content = fs::read_to_string(path).ok()?;
-        Self::parse(&content)
+        Self::load_from_path_checked(path).ok().flatten()
     }
 
-    pub fn to_strategy_kind(&self) -> candidate::StrategyKind {
-        let id = self.approved_candidate_id.to_lowercase();
-        if id.starts_with("cand_0") || id.contains("baseline") {
-            candidate::StrategyKind::Baseline
-        } else if id.starts_with("cand_1") || id.contains("escape") {
-            candidate::StrategyKind::EscapePromoted
-        } else if id.starts_with("cand_2") || id.contains("constant") || id.contains("fold") {
-            candidate::StrategyKind::ConstantFolded
-        } else if id.starts_with("cand_3") || id.contains("aggressive") || id.contains("combined") {
-            candidate::StrategyKind::AggressiveCombined
-        } else {
-            candidate::StrategyKind::Baseline
+    /// Resolves the exact persisted strategy kind without substring or prefix guessing.
+    pub fn to_strategy_kind(&self) -> Result<candidate::StrategyKind, String> {
+        candidate::StrategyKind::from_exact_name(&self.strategy_name).ok_or_else(|| {
+            format!(
+                "approved manifest references unsupported strategy '{}'",
+                self.strategy_name
+            )
+        })
+    }
+
+    /// Checks whether this approval's recorded target OS/architecture matches `target_triple`.
+    pub fn matches_target_triple(&self, target_triple: &str) -> bool {
+        let lower = target_triple.to_ascii_lowercase();
+        let arch_ok = match self.target_arch.to_ascii_lowercase().as_str() {
+            "x86_64" | "amd64" => lower.contains("x86_64") || lower.contains("amd64"),
+            "aarch64" | "arm64" => lower.contains("aarch64") || lower.contains("arm64"),
+            other => lower.contains(other),
+        };
+        let os_ok = match self.target_os.to_ascii_lowercase().as_str() {
+            "macos" | "darwin" => lower.contains("darwin") || lower.contains("macos"),
+            "linux" => lower.contains("linux"),
+            "windows" => lower.contains("windows"),
+            other => lower.contains(other),
+        };
+        arch_ok && os_ok
+    }
+
+    /// Checks whether `source_file` matches this approval's pseudonymized `program_digest`
+    /// using `<dir>/.syntra/datasets/privacy.key`.
+    pub fn matches_source_in_dir(&self, source_file: &Path, dir: &Path) -> Result<bool, String> {
+        let key_path = dir.join(".syntra").join("datasets").join("privacy.key");
+        if !key_path.is_file() {
+            return Ok(false);
         }
+        let canonical = canonical_source_identity(source_file);
+        let digest =
+            syntra_intelligence::privacy_safe_identifier_with_key_path(&canonical, &key_path)
+                .map_err(|err| format!("failed to derive source digest: {err}"))?;
+        Ok(digest == self.program_digest)
+    }
+
+    /// Verifies that the post-optimization SIR module matches the approved `candidate_digest`,
+    /// rejecting stale approvals if the source code changed since experimentation.
+    pub fn verify_candidate_sir(&self, optimized_sir: &SirModule) -> Result<(), String> {
+        let actual = compute_candidate_digest(
+            &self.approved_candidate_id,
+            &self.strategy_name,
+            optimized_sir,
+        );
+        if actual != self.candidate_digest {
+            return Err(format!(
+                "candidate SIR digest mismatch (approved '{}', current '{actual}')",
+                self.candidate_digest
+            ));
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use syntra_air::lower_and_verify;
+    use syntra_sir::lower_and_verify;
 
     #[test]
     fn test_candidate_generation() {
@@ -540,7 +995,7 @@ func main(): int {
 }
 "#;
         let prog = syntra_syntax::parse(code).expect("Parse failed");
-        let module = lower_and_verify(&prog).expect("AIR lowering failed");
+        let module = lower_and_verify(&prog).expect("SIR lowering failed");
 
         let candidates = CandidateGenerator::generate_candidates(&module);
         assert_eq!(candidates.len(), 4);
@@ -600,56 +1055,231 @@ func main(): int {
         assert!(candidates[2].1.is_pareto_optimal); // c3 trade-off (faster, larger)
     }
 
+    fn make_verified_results(module: &SirModule) -> Vec<CandidateExperimentResult> {
+        CandidateGenerator::generate_candidates(module)
+            .into_iter()
+            .map(|candidate| CandidateExperimentResult {
+                candidate,
+                verification: VerificationResult {
+                    is_valid: true,
+                    sir_invariants_passed: true,
+                    differential_equivalence_passed: true,
+                    failure_reason: None,
+                },
+                benchmark: Some(BenchmarkMetrics {
+                    iterations: 3,
+                    mean_time_us: 100.0,
+                    min_time_us: 95,
+                    p95_time_us: 105,
+                    stddev_time_us: 2.0,
+                    binary_size_bytes: 4096,
+                    compile_time_ms: 10,
+                    is_pareto_optimal: true,
+                }),
+                error: None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn test_approved_strategy_roundtrip_and_kind_mapping() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("syntra_approval_test_{}", std::process::id()));
-        let _ = fs::create_dir_all(&temp_dir);
+    fn test_approved_strategy_evidence_roundtrip_and_negative_gates() {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "syntra_approval_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir_all(&temp_dir).expect("temp dir should be created");
 
-        let path =
+        let src_path = temp_dir.join("app.syn");
+        let code = r#"
+fn main(): int {
+    int a = 10;
+    int b = 32;
+    return a + b;
+}
+"#;
+        fs::write(&src_path, code).expect("source file should be written");
+        let prog = syntra_syntax::parse(code).expect("Parse failed");
+        let module = lower_and_verify(&prog).expect("SIR lowering failed");
+
+        // 1. Approving without any recorded experiment dataset must fail.
+        assert!(
             ExperimentalCompilationEngine::approve_candidate("cand_1_escape_test", &temp_dir)
-                .expect("Approval write failed");
-        assert!(path.is_file());
-
-        let loaded =
-            ApprovedStrategy::load_from_dir(&temp_dir).expect("Failed to load approved strategy");
-        assert_eq!(loaded.approved_candidate_id, "cand_1_escape_test");
-        assert_eq!(loaded.status, "APPROVED");
-        assert_eq!(loaded.policy, "DeveloperExplicitApproval");
-        assert_eq!(
-            loaded.to_strategy_kind(),
-            candidate::StrategyKind::EscapePromoted
+                .is_err()
         );
 
-        // Test other mappings
-        let cand0 = ApprovedStrategy {
-            approved_candidate_id: "cand_0_baseline".to_string(),
-            timestamp: 0,
-            status: "APPROVED".to_string(),
-            policy: "DeveloperExplicitApproval".to_string(),
-        };
-        assert_eq!(cand0.to_strategy_kind(), candidate::StrategyKind::Baseline);
+        // 2. Malformed / injection / traversal IDs must fail immediately.
+        for bad_id in [
+            "",
+            "cand_1\", \"status\": \"APPROVED",
+            "../cand_1",
+            "cand_1\nnewline",
+            "-starts_with_dash",
+        ] {
+            assert!(
+                ExperimentalCompilationEngine::approve_candidate(bad_id, &temp_dir).is_err(),
+                "malformed candidate id {bad_id:?} must be rejected"
+            );
+        }
 
-        let cand2 = ApprovedStrategy {
-            approved_candidate_id: "cand_2_constant_folded".to_string(),
-            timestamp: 0,
-            status: "APPROVED".to_string(),
-            policy: "DeveloperExplicitApproval".to_string(),
-        };
-        assert_eq!(
-            cand2.to_strategy_kind(),
-            candidate::StrategyKind::ConstantFolded
+        // 3. Seed genuine verified experiment evidence for all 4 candidates.
+        let results = make_verified_results(&module);
+        let dataset_path = temp_dir
+            .join(".syntra")
+            .join("datasets")
+            .join("training_records.jsonl");
+        let key_path = temp_dir
+            .join(".syntra")
+            .join("datasets")
+            .join("privacy.key");
+        ExperimentalCompilationEngine::persist_training_records(
+            &src_path.to_string_lossy(),
+            "ace_run_verified_1",
+            &module,
+            results[0].benchmark.as_ref(),
+            &results,
+            3,
+            &dataset_path,
+            &key_path,
+        )
+        .expect("seeding verified experiment records should succeed");
+
+        // 4. Unknown candidate ID must fail even when dataset exists.
+        assert!(
+            ExperimentalCompilationEngine::approve_candidate("cand_9_nonexistent", &temp_dir)
+                .is_err()
         );
 
-        let cand3 = ApprovedStrategy {
-            approved_candidate_id: "cand_3_aggressive_combined".to_string(),
-            timestamp: 0,
-            status: "APPROVED".to_string(),
-            policy: "DeveloperExplicitApproval".to_string(),
-        };
-        assert_eq!(
-            cand3.to_strategy_kind(),
-            candidate::StrategyKind::AggressiveCombined
+        // 5. Approve each verified candidate and verify exact strategy mapping, source, target, and SIR binding.
+        let expected_kinds = [
+            (0, candidate::StrategyKind::Baseline),
+            (1, candidate::StrategyKind::EscapePromoted),
+            (2, candidate::StrategyKind::ConstantFolded),
+            (3, candidate::StrategyKind::AggressiveCombined),
+        ];
+        for (idx, expected_kind) in expected_kinds {
+            let cand = &results[idx].candidate;
+            let path = ExperimentalCompilationEngine::approve_candidate_for_source(
+                &cand.id,
+                &temp_dir,
+                Some(&src_path),
+            )
+            .expect("approval of verified candidate should succeed");
+            assert!(path.is_file());
+
+            let loaded = ApprovedStrategy::load_from_dir_checked(&temp_dir)
+                .expect("verified manifest should parse")
+                .expect("manifest should exist");
+            assert_eq!(loaded.schema_version, APPROVED_STRATEGY_SCHEMA_VERSION);
+            assert_eq!(loaded.approved_candidate_id, cand.id);
+            assert_eq!(loaded.experiment_id, "ace_run_verified_1");
+            assert_eq!(loaded.strategy_name, expected_kind.as_str());
+            assert_eq!(
+                loaded.to_strategy_kind().expect("valid kind"),
+                expected_kind
+            );
+            assert_eq!(loaded.status, "APPROVED");
+            assert_eq!(loaded.policy, "DeveloperExplicitApproval");
+            assert!(loaded
+                .matches_source_in_dir(&src_path, &temp_dir)
+                .expect("source check should succeed"));
+            assert!(loaded.verify_candidate_sir(&cand.sir_module).is_ok());
+
+            // Tampering with the serialized approval must fail integrity verification.
+            let raw = fs::read_to_string(&path).expect("manifest should be readable");
+            let tampered = raw.replace(expected_kind.as_str(), "Baseline");
+            if tampered != raw {
+                assert!(
+                    ApprovedStrategy::parse_checked(&tampered).is_err(),
+                    "tampered strategy_name must fail integrity check"
+                );
+            }
+        }
+
+        // 6. Legacy unversioned v1 manifest must be rejected by strict parser.
+        let legacy_v1 = r#"{"approved_candidate_id":"cand_3_aeeeaf69","timestamp":1,"status":"APPROVED","policy":"DeveloperExplicitApproval"}"#;
+        assert!(ApprovedStrategy::parse_checked(legacy_v1).is_err());
+
+        // 7. Wrong-source check rejects approval bound to another source file.
+        let other_src = temp_dir.join("other.syn");
+        fs::write(&other_src, "fn main(): int { return 99; }").expect("other source");
+        assert!(ExperimentalCompilationEngine::approve_candidate_for_source(
+            &results[1].candidate.id,
+            &temp_dir,
+            Some(&other_src),
+        )
+        .is_err());
+        let current_loaded = ApprovedStrategy::load_from_dir_checked(&temp_dir)
+            .unwrap()
+            .unwrap();
+        assert!(!current_loaded
+            .matches_source_in_dir(&other_src, &temp_dir)
+            .expect("source check should succeed"));
+
+        // 8. Edited source SIR fails freshness check (`verify_candidate_sir`).
+        let edited_prog = syntra_syntax::parse("fn main(): int { return 999; }").unwrap();
+        let edited_sir = lower_and_verify(&edited_prog).unwrap();
+        assert!(current_loaded.verify_candidate_sir(&edited_sir).is_err());
+
+        // 9. Newer failed experiment supersedes earlier pass (rejects stale passing evidence).
+        let mut failed_res = results[1].clone();
+        failed_res.verification.is_valid = false;
+        failed_res.verification.differential_equivalence_passed = false;
+        failed_res.verification.failure_reason = Some("stdout mismatch".to_string());
+        failed_res.benchmark = None;
+        ExperimentalCompilationEngine::persist_training_records(
+            &src_path.to_string_lossy(),
+            "ace_run_failed_2",
+            &module,
+            None,
+            &[failed_res],
+            3,
+            &dataset_path,
+            &key_path,
+        )
+        .expect("persisting failed experiment record should succeed");
+        assert!(
+            ExperimentalCompilationEngine::approve_candidate_for_source(
+                &results[1].candidate.id,
+                &temp_dir,
+                Some(&src_path),
+            )
+            .is_err(),
+            "stale pass superseded by a failed run must be rejected"
+        );
+
+        // 10. Multi-source ambiguity without `--source` must be rejected.
+        let other_prog = syntra_syntax::parse("fn main(): int { return 99; }").unwrap();
+        let other_sir = lower_and_verify(&other_prog).unwrap();
+        let other_results = make_verified_results(&other_sir);
+        ExperimentalCompilationEngine::persist_training_records(
+            &other_src.to_string_lossy(),
+            "ace_run_other_3",
+            &other_sir,
+            other_results[0].benchmark.as_ref(),
+            &other_results,
+            3,
+            &dataset_path,
+            &key_path,
+        )
+        .expect("persisting second source records should succeed");
+        assert!(
+            ExperimentalCompilationEngine::approve_candidate(&results[0].candidate.id, &temp_dir)
+                .is_err(),
+            "ambiguous candidate across multiple sources must require --source"
+        );
+        assert!(
+            ExperimentalCompilationEngine::approve_candidate_for_source(
+                &results[0].candidate.id,
+                &temp_dir,
+                Some(&other_src),
+            )
+            .is_ok(),
+            "explicit --source disambiguates multi-source dataset"
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
@@ -659,5 +1289,82 @@ func main(): int {
     fn test_approved_strategy_missing() {
         let nonexistent = Path::new("/tmp/nonexistent_syntra_dir_xyz123");
         assert!(ApprovedStrategy::load_from_dir(nonexistent).is_none());
+    }
+
+    #[test]
+    fn experiment_training_persistence_pseudonymizes_raw_paths_and_symbols() {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("system time should be after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "syntra_exp_privacy_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir_all(&root).expect("temp root should be created");
+
+        let code = r#"
+fn secret_billing_symbol(): int {
+    return 7;
+}
+fn main(): int {
+    return secret_billing_symbol();
+}
+"#;
+        let prog = syntra_syntax::parse(code).expect("Parse failed");
+        let module = lower_and_verify(&prog).expect("SIR lowering failed");
+        let candidates = CandidateGenerator::generate_candidates(&module);
+        let results: Vec<CandidateExperimentResult> = candidates
+            .into_iter()
+            .map(|candidate| CandidateExperimentResult {
+                candidate,
+                verification: VerificationResult {
+                    is_valid: true,
+                    sir_invariants_passed: true,
+                    differential_equivalence_passed: true,
+                    failure_reason: None,
+                },
+                benchmark: Some(BenchmarkMetrics {
+                    iterations: 3,
+                    mean_time_us: 100.0,
+                    min_time_us: 95,
+                    p95_time_us: 105,
+                    stddev_time_us: 2.0,
+                    binary_size_bytes: 4096,
+                    compile_time_ms: 10,
+                    is_pareto_optimal: true,
+                }),
+                error: None,
+            })
+            .collect();
+
+        let raw_source = "/Users/alice/confidential_repo/auth_token_handler.syn";
+        let dataset_path = root.join("datasets").join("training_records.jsonl");
+        let key_path = root.join("datasets").join("privacy.key");
+        ExperimentalCompilationEngine::persist_training_records(
+            raw_source,
+            "ace_run_privacy_test",
+            &module,
+            results[0].benchmark.as_ref(),
+            &results,
+            3,
+            &dataset_path,
+            &key_path,
+        )
+        .expect("persisting training records should succeed");
+
+        let stored = fs::read_to_string(&dataset_path).expect("dataset should be readable");
+        assert!(!stored.contains("alice"));
+        assert!(!stored.contains("confidential_repo"));
+        assert!(!stored.contains("auth_token_handler"));
+        assert!(!stored.contains("secret_billing_symbol"));
+        let expected_pseudo =
+            syntra_intelligence::privacy_safe_identifier_with_key_path(raw_source, &key_path)
+                .expect("privacy digest should resolve consistently");
+        assert_eq!(expected_pseudo.len(), 64);
+        assert!(stored.contains(&expected_pseudo));
+
+        fs::remove_dir_all(&root).expect("temp root should be cleaned up");
     }
 }

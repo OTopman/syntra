@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use syntra_diagnostics::Span;
 use syntra_frontend::Type;
 use syntra_syntax::ast::BinaryOp;
@@ -45,29 +46,29 @@ impl fmt::Display for MemoryDomain {
 }
 
 #[derive(Debug, Clone)]
-pub struct AirModule {
+pub struct SirModule {
     pub name: String,
-    pub functions: Vec<AirFunction>,
+    pub functions: Vec<SirFunction>,
     pub class_sizes: HashMap<String, usize>,
 }
 
-#[derive(Debug, Clone)]
-pub struct AirFunction {
+#[derive(Debug, Clone, Hash)]
+pub struct SirFunction {
     pub name: String,
-    pub params: Vec<AirParam>,
+    pub params: Vec<SirParam>,
     pub return_type: Type,
     pub blocks: Vec<BasicBlock>,
     pub entry_block: BlockId,
 }
 
-#[derive(Debug, Clone)]
-pub struct AirParam {
+#[derive(Debug, Clone, Hash)]
+pub struct SirParam {
     pub id: ValueId,
     pub name: String,
     pub ty: Type,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub struct BasicBlock {
     pub id: BlockId,
     pub params: Vec<(ValueId, Type)>, // Block arguments for SSA phi elimination
@@ -75,7 +76,7 @@ pub struct BasicBlock {
     pub terminator: Terminator,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub struct Instruction {
     pub result: ValueId,
     pub ty: Type,
@@ -89,6 +90,7 @@ pub enum Op {
     ConstFloat(f64),
     ConstBool(bool),
     ConstString(String),
+    ConstNull,
     Binary {
         op: BinaryOp,
         left: ValueId,
@@ -154,7 +156,93 @@ pub enum Op {
     },
 }
 
-#[derive(Debug, Clone)]
+impl Hash for Op {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Op::ConstInt(value) => value.hash(state),
+            Op::ConstFloat(value) => value.to_bits().hash(state),
+            Op::ConstBool(value) => value.hash(state),
+            Op::ConstString(value) => value.hash(state),
+            Op::ConstNull => {}
+            Op::Binary { op, left, right } => {
+                op.hash(state);
+                left.hash(state);
+                right.hash(state);
+            }
+            Op::Alloc { domain, ty } => {
+                domain.hash(state);
+                ty.hash(state);
+            }
+            Op::Load { ptr } => ptr.hash(state),
+            Op::Store { ptr, val } => {
+                ptr.hash(state);
+                val.hash(state);
+            }
+            Op::GetField {
+                object,
+                field_name,
+                offset,
+            } => {
+                object.hash(state);
+                field_name.hash(state);
+                offset.hash(state);
+            }
+            Op::SetField {
+                object,
+                field_name,
+                offset,
+                val,
+            } => {
+                object.hash(state);
+                field_name.hash(state);
+                offset.hash(state);
+                val.hash(state);
+            }
+            Op::AllocArray { elem_ty, len } => {
+                elem_ty.hash(state);
+                len.hash(state);
+            }
+            Op::GetIndex { array, index } => {
+                array.hash(state);
+                index.hash(state);
+            }
+            Op::SetIndex { array, index, val } => {
+                array.hash(state);
+                index.hash(state);
+                val.hash(state);
+            }
+            Op::ArrayLength { array } => array.hash(state),
+            Op::Call { func_name, args } => {
+                func_name.hash(state);
+                args.hash(state);
+            }
+            Op::FuncAddr { func_name } => func_name.hash(state),
+            Op::NewObject {
+                class_name,
+                domain,
+                args,
+            } => {
+                class_name.hash(state);
+                domain.hash(state);
+                args.hash(state);
+            }
+            Op::Guard {
+                cond,
+                deopt_target,
+                deopt_args,
+                reason,
+            } => {
+                cond.hash(state);
+                deopt_target.hash(state);
+                deopt_args.hash(state);
+                reason.hash(state);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Hash)]
 pub enum Terminator {
     Return(Option<ValueId>, Span),
     Branch(BlockId, Vec<ValueId>, Span),

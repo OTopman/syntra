@@ -1,5 +1,5 @@
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{types, AbiParam, InstBuilder, Value as ClValue};
+use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags, Value as ClValue};
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use syntra_air::ir::*;
 use syntra_frontend::Type;
+use syntra_sir::ir::*;
 use syntra_syntax::ast::BinaryOp;
 use thiserror::Error;
 
@@ -43,17 +43,19 @@ fn to_cl_type(ty: &Type, ptr_type: types::Type) -> types::Type {
 }
 
 pub fn compile_module_to_object(
-    air_module: &AirModule,
+    sir_module: &SirModule,
     output_obj: &Path,
 ) -> Result<(), BackendError> {
-    compile_module_to_object_target(air_module, output_obj, None)
+    compile_module_to_object_target(sir_module, output_obj, None)
 }
 
 pub fn compile_module_to_object_target(
-    air_module: &AirModule,
+    sir_module: &SirModule,
     output_obj: &Path,
     target: Option<&str>,
 ) -> Result<(), BackendError> {
+    reject_unsupported_block_arguments(sir_module)?;
+
     let mut flag_builder = settings::builder();
     flag_builder.set("opt_level", "speed").unwrap();
     flag_builder.set("is_pic", "true").unwrap();
@@ -131,6 +133,12 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_concat_str".to_string(), fid);
 
+    // syntra_concat_str_new(ptr, ptr) -> ptr
+    let fid = cl_module
+        .declare_function("syntra_concat_str_new", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_concat_str_new".to_string(), fid);
+
     // syntra_int_to_str(i64) -> ptr
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -191,6 +199,38 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_array_get".to_string(), fid);
 
+    // syntra_array_get_float(ptr, i64) -> f64
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::F64));
+    let fid = cl_module
+        .declare_function("syntra_array_get_float", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_array_get_float".to_string(), fid);
+
+    // Checked Array.get helpers preserve the interpreter's bounds-error behavior.
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_array_get_checked", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_array_get_checked".to_string(), fid);
+
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::F64));
+    let fid = cl_module
+        .declare_function("syntra_array_get_checked_float", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_array_get_checked_float".to_string(), fid);
+
     // syntra_array_set(ptr, i64, i64) -> void
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -233,6 +273,28 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_math_abs".to_string(), fid);
     func_ids.insert("abs".to_string(), fid);
+
+    // syntra_int_div(i64, i64) -> i64; handles divide-by-zero and MIN / -1.
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_int_div", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_int_div".to_string(), fid);
+
+    // syntra_int_rem(i64, i64) -> i64; handles modulo-by-zero and MIN % -1.
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_int_rem", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_int_rem".to_string(), fid);
 
     // syntra_math_min(i64, i64) -> i64
     let mut sig = cl_module.make_signature();
@@ -291,6 +353,65 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_math_sqrt".to_string(), fid);
 
+    // Floating-point Math and formatting helpers (BE-004, BE-005)
+    {
+        let mut sig = cl_module.make_signature();
+        sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+        sig.params.push(AbiParam::new(types::F64));
+        sig.returns.push(AbiParam::new(ptr_type));
+        let fid = cl_module
+            .declare_function("syntra_float_to_str", Linkage::Import, &sig)
+            .map_err(|e| BackendError::Module(e.to_string()))?;
+        func_ids.insert("syntra_float_to_str".to_string(), fid);
+    }
+    for unary_f64 in ["syntra_math_abs_f64", "syntra_math_sqrt_f64"] {
+        let mut sig = cl_module.make_signature();
+        sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+        sig.params.push(AbiParam::new(types::F64));
+        sig.returns.push(AbiParam::new(types::F64));
+        let fid = cl_module
+            .declare_function(unary_f64, Linkage::Import, &sig)
+            .map_err(|e| BackendError::Module(e.to_string()))?;
+        func_ids.insert(unary_f64.to_string(), fid);
+    }
+    for binary_f64 in [
+        "syntra_math_min_f64",
+        "syntra_math_max_f64",
+        "syntra_math_pow_f64",
+    ] {
+        let mut sig = cl_module.make_signature();
+        sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+        sig.params.push(AbiParam::new(types::F64));
+        sig.params.push(AbiParam::new(types::F64));
+        sig.returns.push(AbiParam::new(types::F64));
+        let fid = cl_module
+            .declare_function(binary_f64, Linkage::Import, &sig)
+            .map_err(|e| BackendError::Module(e.to_string()))?;
+        func_ids.insert(binary_f64.to_string(), fid);
+    }
+    {
+        let mut sig = cl_module.make_signature();
+        sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+        sig.params.push(AbiParam::new(types::F64));
+        sig.params.push(AbiParam::new(types::F64));
+        sig.params.push(AbiParam::new(types::F64));
+        sig.returns.push(AbiParam::new(types::F64));
+        let fid = cl_module
+            .declare_function("syntra_math_clamp_f64", Linkage::Import, &sig)
+            .map_err(|e| BackendError::Module(e.to_string()))?;
+        func_ids.insert("syntra_math_clamp_f64".to_string(), fid);
+    }
+    for arr_f64 in ["syntra_array_min_f64", "syntra_array_max_f64"] {
+        let mut sig = cl_module.make_signature();
+        sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+        sig.params.push(AbiParam::new(ptr_type));
+        sig.returns.push(AbiParam::new(types::F64));
+        let fid = cl_module
+            .declare_function(arr_f64, Linkage::Import, &sig)
+            .map_err(|e| BackendError::Module(e.to_string()))?;
+        func_ids.insert(arr_f64.to_string(), fid);
+    }
+
     // syntra_array_min(ptr) -> i64
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -321,6 +442,16 @@ pub fn compile_module_to_object_target(
         .declare_function("syntra_str_len", Linkage::Import, &sig)
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_str_len".to_string(), fid);
+
+    // syntra_str_scalar_len(ptr) -> i64 (Unicode scalar count for string iteration)
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_str_scalar_len", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_str_scalar_len".to_string(), fid);
 
     // syntra_str_is_empty(ptr) -> i64
     let mut sig = cl_module.make_signature();
@@ -429,6 +560,17 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_str_char_at".to_string(), fid);
 
+    // syntra_str_index(ptr, i64) -> ptr (checked, Unicode-scalar string indexing)
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_str_index", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_str_index".to_string(), fid);
+
     // syntra_str_char_code_at(ptr, i64) -> i64
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -505,6 +647,16 @@ pub fn compile_module_to_object_target(
         .declare_function("syntra_file_exists", Linkage::Import, &sig)
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_file_exists".to_string(), fid);
+
+    // syntra_file_canonical_path(ptr) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_file_canonical_path", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_file_canonical_path".to_string(), fid);
 
     // syntra_file_read_text(ptr) -> ptr
     let mut sig = cl_module.make_signature();
@@ -689,6 +841,17 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_system_exec".to_string(), fid);
 
+    // syntra_system_exec_args(program_ptr, string_array_ptr) -> i64
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_system_exec_args", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_system_exec_args".to_string(), fid);
+
     // syntra_system_getenv(ptr) -> ptr
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -707,6 +870,15 @@ pub fn compile_module_to_object_target(
         .declare_function("syntra_system_time_ms", Linkage::Import, &sig)
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_system_time_ms".to_string(), fid);
+
+    // syntra_system_monotonic_ms() -> i64
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_system_monotonic_ms", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_system_monotonic_ms".to_string(), fid);
 
     // syntra_string_from_char_code(i64) -> ptr
     let mut sig = cl_module.make_signature();
@@ -763,6 +935,16 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_crypto_sha256".to_string(), fid);
 
+    // syntra_crypto_secure_random(i64) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_crypto_secure_random", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_crypto_secure_random".to_string(), fid);
+
     // syntra_array_set_len(ptr, i64) -> void
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -793,6 +975,73 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_map_set".to_string(), fid);
 
+    // syntra_map_set_float(ptr, ptr, f64) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::F64));
+    let fid = cl_module
+        .declare_function("syntra_map_set_float", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_map_set_float".to_string(), fid);
+
+    // syntra_map_set_bool(ptr, ptr, i64) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_map_set_bool", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_map_set_bool".to_string(), fid);
+
+    // syntra_map_set_string(ptr, ptr, ptr) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_map_set_string", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_map_set_string".to_string(), fid);
+
+    // syntra_map_set_reference(ptr, ptr, ptr) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_map_set_reference", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_map_set_reference".to_string(), fid);
+
+    // syntra_map_set_map(ptr, ptr, ptr) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_map_set_map", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_map_set_map".to_string(), fid);
+
+    // syntra_map_set_array(ptr, ptr, ptr, i64) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_map_set_array", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_map_set_array".to_string(), fid);
+
     // syntra_map_get(ptr, ptr) -> i64
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -803,6 +1052,17 @@ pub fn compile_module_to_object_target(
         .declare_function("syntra_map_get", Linkage::Import, &sig)
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_map_get".to_string(), fid);
+
+    // syntra_map_get_float(ptr, ptr) -> f64
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(types::F64));
+    let fid = cl_module
+        .declare_function("syntra_map_get_float", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_map_get_float".to_string(), fid);
 
     // syntra_map_has(ptr, ptr) -> i64
     let mut sig = cl_module.make_signature();
@@ -885,6 +1145,88 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_json_stringify".to_string(), fid);
 
+    // syntra_json_stringify_str(ptr) -> ptr
+    let fid = cl_module
+        .declare_function("syntra_json_stringify_str", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_json_stringify_str".to_string(), fid);
+
+    // syntra_json_stringify_int(i64) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_json_stringify_int", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_json_stringify_int".to_string(), fid);
+
+    // syntra_json_stringify_bool(i64) -> ptr
+    let fid = cl_module
+        .declare_function("syntra_json_stringify_bool", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_json_stringify_bool".to_string(), fid);
+
+    // syntra_json_stringify_float(f64) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(types::F64));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_json_stringify_float", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_json_stringify_float".to_string(), fid);
+
+    // syntra_json_stringify_array(ptr, i64) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_json_stringify_array", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_json_stringify_array".to_string(), fid);
+
+    // syntra_json_stringify_object(ptr) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_json_stringify_object", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_json_stringify_object".to_string(), fid);
+
+    // syntra_json_stringify_unsupported() -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_json_stringify_unsupported", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_json_stringify_unsupported".to_string(), fid);
+
+    // syntra_class_layout_register(ptr, ptr) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_class_layout_register", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_class_layout_register".to_string(), fid);
+
+    // syntra_obj_set_type(ptr, ptr) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_obj_set_type", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_obj_set_type".to_string(), fid);
+
     // syntra_schema_register(ptr, ptr) -> void
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -905,6 +1247,47 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_schema_describe".to_string(), fid);
 
+    // syntra_f64_to_bits(f64) -> i64
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(types::F64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_f64_to_bits", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_f64_to_bits".to_string(), fid);
+
+    // syntra_bits_to_f64(i64) -> f64
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::F64));
+    let fid = cl_module
+        .declare_function("syntra_bits_to_f64", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_bits_to_f64".to_string(), fid);
+
+    // syntra_bool_to_i64(i64) -> i64
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_bool_to_i64", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_bool_to_i64".to_string(), fid);
+
+    // syntra_closure_new(ptr, ptr) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_closure_new", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_closure_new".to_string(), fid);
+
     // syntra_invoke_fn0(ptr) -> i64
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -915,28 +1298,21 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_invoke_fn0".to_string(), fid);
 
-    // syntra_invoke_fn1(ptr, i64) -> i64
-    let mut sig = cl_module.make_signature();
-    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
-    sig.params.push(AbiParam::new(ptr_type));
-    sig.params.push(AbiParam::new(types::I64));
-    sig.returns.push(AbiParam::new(types::I64));
-    let fid = cl_module
-        .declare_function("syntra_invoke_fn1", Linkage::Import, &sig)
-        .map_err(|e| BackendError::Module(e.to_string()))?;
-    func_ids.insert("syntra_invoke_fn1".to_string(), fid);
-
-    // syntra_invoke_fn2(ptr, i64, i64) -> i64
-    let mut sig = cl_module.make_signature();
-    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
-    sig.params.push(AbiParam::new(ptr_type));
-    sig.params.push(AbiParam::new(types::I64));
-    sig.params.push(AbiParam::new(types::I64));
-    sig.returns.push(AbiParam::new(types::I64));
-    let fid = cl_module
-        .declare_function("syntra_invoke_fn2", Linkage::Import, &sig)
-        .map_err(|e| BackendError::Module(e.to_string()))?;
-    func_ids.insert("syntra_invoke_fn2".to_string(), fid);
+    // syntra_invoke_fn1..6
+    for arity in 1..=6usize {
+        let mut sig = cl_module.make_signature();
+        sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+        sig.params.push(AbiParam::new(ptr_type));
+        for _ in 0..arity {
+            sig.params.push(AbiParam::new(types::I64));
+        }
+        sig.returns.push(AbiParam::new(types::I64));
+        let name = format!("syntra_invoke_fn{arity}");
+        let fid = cl_module
+            .declare_function(&name, Linkage::Import, &sig)
+            .map_err(|e| BackendError::Module(e.to_string()))?;
+        func_ids.insert(name, fid);
+    }
 
     // syntra_task_spawn(ptr, ptr) -> ptr
     let mut sig = cl_module.make_signature();
@@ -948,6 +1324,31 @@ pub fn compile_module_to_object_target(
         .declare_function("syntra_task_spawn", Linkage::Import, &sig)
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_task_spawn".to_string(), fid);
+
+    // syntra_task_spawn_closure(ptr, i64, i64) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_task_spawn_closure", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_task_spawn_closure".to_string(), fid);
+
+    // syntra_threadpool_submit_closure(ptr, ptr, i64, i64) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_threadpool_submit_closure", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_threadpool_submit_closure".to_string(), fid);
 
     // syntra_task_spawn_n(ptr, i64, i64, i64, i64, i64, i64, i64) -> ptr
     let mut sig = cl_module.make_signature();
@@ -1277,10 +1678,54 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_tcp_connect".to_string(), fid);
 
+    // syntra_tcp_connect_tls(ptr, i64) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_tcp_connect_tls", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_tcp_connect_tls".to_string(), fid);
+
+    // syntra_tcp_connect_tls_ca(ptr, i64, ptr) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_tcp_connect_tls_ca", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_tcp_connect_tls_ca".to_string(), fid);
+
+    // syntra_tcp_start_tls(ptr, ptr) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_tcp_start_tls", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_tcp_start_tls".to_string(), fid);
+
+    // syntra_tcp_start_tls_ca(ptr, ptr, ptr) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_tcp_start_tls_ca", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_tcp_start_tls_ca".to_string(), fid);
+
     // 2. Define static string literals in rodata
     let mut string_data_ids: HashMap<String, DataId> = HashMap::new();
     let mut str_counter = 0;
-    for func in &air_module.functions {
+    for func in &sir_module.functions {
         for block in &func.blocks {
             for inst in &block.instructions {
                 if let Op::ConstString(s) = &inst.op {
@@ -1305,7 +1750,7 @@ pub fn compile_module_to_object_target(
     }
 
     // 3. Forward declare all user-defined functions
-    for func in &air_module.functions {
+    for func in &sir_module.functions {
         let mut sig = cl_module.make_signature();
         sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
 
@@ -1334,7 +1779,7 @@ pub fn compile_module_to_object_target(
     }
 
     // 3.5 Forward-declare any external C functions or intrinsics called but not yet declared
-    for func in &air_module.functions {
+    for func in &sir_module.functions {
         for block in &func.blocks {
             for inst in &block.instructions {
                 if let Op::Call { func_name, args } = &inst.op {
@@ -1363,7 +1808,7 @@ pub fn compile_module_to_object_target(
     let mut func_ctx = FunctionBuilderContext::new();
 
     // 4. Compile each function
-    for func in &air_module.functions {
+    for func in &sir_module.functions {
         let fid = func_ids[&func.name];
 
         let mut sig = cl_module.make_signature();
@@ -1412,6 +1857,7 @@ pub fn compile_module_to_object_target(
                     Op::ConstInt(i) => builder.ins().iconst(types::I64, *i),
                     Op::ConstFloat(f) => builder.ins().f64const(*f),
                     Op::ConstBool(b) => builder.ins().iconst(types::I8, if *b { 1 } else { 0 }),
+                    Op::ConstNull => builder.ins().iconst(ptr_type, 0),
                     Op::ConstString(s) => {
                         let did = string_data_ids[s];
                         let local_data = cl_module.declare_data_in_func(did, builder.func);
@@ -1460,7 +1906,13 @@ pub fn compile_module_to_object_target(
                                 BinaryOp::Add => builder.ins().iadd(l, r),
                                 BinaryOp::Sub => builder.ins().isub(l, r),
                                 BinaryOp::Mul => builder.ins().imul(l, r),
-                                BinaryOp::Div => builder.ins().sdiv(l, r),
+                                BinaryOp::Div => {
+                                    let div_fid = func_ids["syntra_int_div"];
+                                    let callee_ref =
+                                        cl_module.declare_func_in_func(div_fid, builder.func);
+                                    let call_inst = builder.ins().call(callee_ref, &[l, r]);
+                                    builder.inst_results(call_inst)[0]
+                                }
                                 BinaryOp::EqualEqual => builder.ins().icmp(IntCC::Equal, l, r),
                                 BinaryOp::NotEqual => builder.ins().icmp(IntCC::NotEqual, l, r),
                                 BinaryOp::Less => builder.ins().icmp(IntCC::SignedLessThan, l, r),
@@ -1475,7 +1927,13 @@ pub fn compile_module_to_object_target(
                                 }
                                 BinaryOp::And => builder.ins().band(l, r),
                                 BinaryOp::Or => builder.ins().bor(l, r),
-                                BinaryOp::Mod => builder.ins().srem(l, r),
+                                BinaryOp::Mod => {
+                                    let rem_fid = func_ids["syntra_int_rem"];
+                                    let callee_ref =
+                                        cl_module.declare_func_in_func(rem_fid, builder.func);
+                                    let call_inst = builder.ins().call(callee_ref, &[l, r]);
+                                    builder.inst_results(call_inst)[0]
+                                }
                                 BinaryOp::BitwiseAnd => builder.ins().band(l, r),
                                 BinaryOp::BitwiseOr => builder.ins().bor(l, r),
                                 BinaryOp::BitwiseXor => builder.ins().bxor(l, r),
@@ -1504,6 +1962,14 @@ pub fn compile_module_to_object_target(
                                         builder.ins().uextend(types::I64, val)
                                     } else if val_ty == types::I64 && expected_ty == types::I8 {
                                         builder.ins().ireduce(types::I8, val)
+                                    } else if func_name == "syntra_array_push"
+                                        && i == 1
+                                        && val_ty == types::F64
+                                        && expected_ty == types::I64
+                                    {
+                                        builder.ins().bitcast(types::I64, MemFlags::new(), val)
+                                    } else if val_ty == types::I64 && expected_ty == types::F64 {
+                                        builder.ins().fcvt_from_sint(types::F64, val)
                                     } else {
                                         val
                                     }
@@ -1531,7 +1997,7 @@ pub fn compile_module_to_object_target(
                     Op::NewObject { class_name, .. } => {
                         let alloc_fid = func_ids["syntra_alloc"];
                         let callee_ref = cl_module.declare_func_in_func(alloc_fid, builder.func);
-                        let alloc_size = air_module
+                        let alloc_size = sir_module
                             .class_sizes
                             .get(class_name)
                             .copied()
@@ -1562,7 +2028,7 @@ pub fn compile_module_to_object_target(
                             },
                         };
                         let alloc_size = class_name
-                            .and_then(|n| air_module.class_sizes.get(n))
+                            .and_then(|n| sir_module.class_sizes.get(n))
                             .copied()
                             .unwrap_or(8) as i64;
 
@@ -1636,12 +2102,22 @@ pub fn compile_module_to_object_target(
                         builder.inst_results(call_inst)[0]
                     }
                     Op::GetIndex { array, index } => {
-                        let get_fid = func_ids["syntra_array_get"];
+                        let get_func_name = if inst.ty == Type::Float {
+                            "syntra_array_get_float"
+                        } else {
+                            "syntra_array_get"
+                        };
+                        let get_fid = func_ids[get_func_name];
                         let callee_ref = cl_module.declare_func_in_func(get_fid, builder.func);
                         let arr_val = value_map[array];
                         let idx_val = value_map[index];
                         let call_inst = builder.ins().call(callee_ref, &[arr_val, idx_val]);
-                        builder.inst_results(call_inst)[0]
+                        let result = builder.inst_results(call_inst)[0];
+                        if inst.ty == Type::Bool {
+                            builder.ins().ireduce(types::I8, result)
+                        } else {
+                            result
+                        }
                     }
                     Op::SetIndex { array, index, val } => {
                         let set_fid = func_ids["syntra_array_set"];
@@ -1649,6 +2125,14 @@ pub fn compile_module_to_object_target(
                         let arr_val = value_map[array];
                         let idx_val = value_map[index];
                         let v_val = value_map[val];
+                        let value_ty = builder.func.dfg.value_type(v_val);
+                        let v_val = if value_ty == types::F64 {
+                            builder.ins().bitcast(types::I64, MemFlags::new(), v_val)
+                        } else if value_ty == types::I8 {
+                            builder.ins().uextend(types::I64, v_val)
+                        } else {
+                            v_val
+                        };
                         builder.ins().call(callee_ref, &[arr_val, idx_val, v_val]);
                         builder.ins().iconst(types::I64, 0)
                     }
@@ -1686,10 +2170,23 @@ pub fn compile_module_to_object_target(
             match &block.terminator {
                 Terminator::Return(val, _) => {
                     if let Some(v) = val {
-                        let ret_val = value_map[v];
+                        let mut ret_val = value_map[v];
+                        let actual_ty = builder.func.dfg.value_type(ret_val);
+                        let expected_ty = to_cl_type(&func.return_type, ptr_type);
+                        if actual_ty == types::I8 && expected_ty == types::I64 {
+                            ret_val = builder.ins().uextend(types::I64, ret_val);
+                        } else if actual_ty == types::F64 && expected_ty == types::I64 {
+                            ret_val = builder.ins().bitcast(types::I64, MemFlags::new(), ret_val);
+                        }
                         builder.ins().return_(&[ret_val]);
                     } else if func.name == "main" {
                         let zero = builder.ins().iconst(types::I32, 0);
+                        builder.ins().return_(&[zero]);
+                    } else if func.return_type == Type::Float {
+                        let zero = builder.ins().f64const(0.0);
+                        builder.ins().return_(&[zero]);
+                    } else if func.return_type == Type::Bool {
+                        let zero = builder.ins().iconst(types::I8, 0);
                         builder.ins().return_(&[zero]);
                     } else if func.return_type != Type::Void {
                         let zero = builder.ins().iconst(types::I64, 0);
@@ -1739,6 +2236,51 @@ pub fn compile_module_to_object_target(
     Ok(())
 }
 
+fn reject_unsupported_block_arguments(sir_module: &SirModule) -> Result<(), BackendError> {
+    for function in &sir_module.functions {
+        for block in &function.blocks {
+            if !block.params.is_empty() {
+                return Err(BackendError::Module(format!(
+                    "Function '{}' uses SIR block parameters, which the native backend does not support",
+                    function.name
+                )));
+            }
+            for instruction in &block.instructions {
+                if let Op::Guard { deopt_args, .. } = &instruction.op {
+                    if !deopt_args.is_empty() {
+                        return Err(BackendError::Module(format!(
+                            "Function '{}' uses guard deoptimization arguments, which the native backend does not support",
+                            function.name
+                        )));
+                    }
+                }
+            }
+            match &block.terminator {
+                Terminator::Branch(_, args, _) if !args.is_empty() => {
+                    return Err(BackendError::Module(format!(
+                        "Function '{}' uses branch arguments, which the native backend does not support",
+                        function.name
+                    )));
+                }
+                Terminator::CondBranch {
+                    then_args,
+                    else_args,
+                    ..
+                } if !then_args.is_empty() || !else_args.is_empty() => {
+                    return Err(BackendError::Module(format!(
+                        "Function '{}' uses conditional branch arguments, which the native backend does not support",
+                        function.name
+                    )));
+                }
+                Terminator::Return(_, _)
+                | Terminator::Branch(_, _, _)
+                | Terminator::CondBranch { .. } => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Links an object file into a standalone executable using the system C compiler (`cc` or `clang`).
 pub fn link_executable(obj_path: &Path, output_binary: &Path) -> Result<(), BackendError> {
     link_executable_target(obj_path, output_binary, None)
@@ -1750,18 +2292,39 @@ pub fn link_executable_target(
     target: Option<&str>,
 ) -> Result<(), BackendError> {
     const RT_SOURCE: &str = include_str!("../../runtime/native/syntra_rt.c");
+    const TLS_SOURCE: &str = include_str!("../../runtime/native/syntra_tls.c");
     let rt_c_path = obj_path.with_file_name("syntra_rt_tmp.c");
+    let tls_c_path = obj_path.with_file_name("syntra_tls_tmp.c");
     fs::write(&rt_c_path, RT_SOURCE)?;
+    fs::write(&tls_c_path, TLS_SOURCE)?;
 
     let mut cmd = Command::new("cc");
     cmd.arg(obj_path)
         .arg(&rt_c_path)
+        .arg(&tls_c_path)
+        .arg("-DSYNTRA_ENABLE_TLS")
         .arg("-O3")
         .arg("-o")
         .arg(output_binary);
 
     if let Some(t) = target {
         cmd.arg(format!("--target={t}"));
+    }
+
+    let windows_target = target.is_some_and(|triple| triple.contains("windows"))
+        || (target.is_none() && cfg!(target_os = "windows"));
+    if windows_target {
+        if target.is_some_and(|triple| triple.contains("msvc")) {
+            cmd.arg("bcrypt.lib");
+        } else {
+            cmd.arg("-lbcrypt");
+        }
+    }
+
+    let linux_target = target.is_some_and(|triple| triple.contains("linux"))
+        || (target.is_none() && cfg!(target_os = "linux"));
+    if linux_target {
+        cmd.arg("-lm").arg("-ldl");
     }
 
     #[cfg(target_os = "macos")]
@@ -1778,6 +2341,7 @@ pub fn link_executable_target(
         .map_err(|e| BackendError::Linker(format!("Failed to execute 'cc': {e}")))?;
 
     let _ = fs::remove_file(&rt_c_path);
+    let _ = fs::remove_file(&tls_c_path);
 
     if !output.status.success() {
         let err_msg = String::from_utf8_lossy(&output.stderr);

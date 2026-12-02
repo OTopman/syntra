@@ -1,5 +1,8 @@
 use std::collections::HashMap;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Write};
+
+const MAX_JSONRPC_HEADER_BYTES: usize = 8192;
+const MAX_JSONRPC_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonValue {
@@ -46,7 +49,14 @@ impl JsonValue {
 
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            JsonValue::Number(n) => Some(*n as i64),
+            JsonValue::Number(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= i64::MIN as f64
+                    && *n < i64::MAX as f64 =>
+            {
+                Some(*n as i64)
+            }
             _ => None,
         }
     }
@@ -56,27 +66,15 @@ impl JsonValue {
             JsonValue::Null => "null".to_string(),
             JsonValue::Bool(b) => b.to_string(),
             JsonValue::Number(n) => {
-                if n.fract() == 0.0 && !n.is_infinite() && !n.is_nan() {
+                if !n.is_finite() {
+                    "null".to_string()
+                } else if n.fract() == 0.0 {
                     format!("{n:.0}")
                 } else {
                     n.to_string()
                 }
             }
-            JsonValue::String(s) => {
-                let mut out = String::from("\"");
-                for c in s.chars() {
-                    match c {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\t' => out.push_str("\\t"),
-                        other => out.push(other),
-                    }
-                }
-                out.push('"');
-                out
-            }
+            JsonValue::String(s) => json_string(s),
             JsonValue::Array(arr) => {
                 let items: Vec<String> = arr.iter().map(|v| v.to_json_string()).collect();
                 format!("[{}]", items.join(","))
@@ -84,18 +82,7 @@ impl JsonValue {
             JsonValue::Object(map) => {
                 let mut pairs: Vec<String> = map
                     .iter()
-                    .map(|(k, v)| {
-                        let mut k_esc = String::from("\"");
-                        for c in k.chars() {
-                            if c == '"' {
-                                k_esc.push_str("\\\"");
-                            } else {
-                                k_esc.push(c);
-                            }
-                        }
-                        k_esc.push('"');
-                        format!("{}:{}", k_esc, v.to_json_string())
-                    })
+                    .map(|(k, v)| format!("{}:{}", json_string(k), v.to_json_string()))
                     .collect();
                 pairs.sort();
                 format!("{{{}}}", pairs.join(","))
@@ -104,190 +91,424 @@ impl JsonValue {
     }
 }
 
+fn json_u32(value: &JsonValue) -> Option<u32> {
+    u32::try_from(value.as_i64()?).ok()
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch <= '\u{1f}' => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 pub struct JsonParser<'a> {
-    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    input: &'a str,
+    position: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
     pub fn parse(input: &'a str) -> Result<JsonValue, String> {
         let mut p = Self {
-            chars: input.chars().peekable(),
+            input,
+            position: 0,
+            depth: 0,
         };
         let val = p.parse_value()?;
+        p.skip_whitespace();
+        if p.position != input.len() {
+            return Err("Trailing content after JSON value".to_string());
+        }
         Ok(val)
     }
 
     fn skip_whitespace(&mut self) {
-        while let Some(&c) = self.chars.peek() {
-            if c.is_whitespace() {
-                self.chars.next();
-            } else {
-                break;
-            }
+        while matches!(self.peek_byte(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.position += 1;
         }
     }
 
     fn parse_value(&mut self) -> Result<JsonValue, String> {
         self.skip_whitespace();
-        match self.chars.peek() {
-            Some('{') => self.parse_object(),
-            Some('[') => self.parse_array(),
-            Some('"') => self.parse_string(),
-            Some('t') | Some('f') => self.parse_bool(),
-            Some('n') => self.parse_null(),
-            Some(&c) if c.is_ascii_digit() || c == '-' => self.parse_number(),
-            Some(&other) => Err(format!("Unexpected character '{other}'")),
-            None => Ok(JsonValue::Null),
+        match self.peek_byte() {
+            Some(b'{') => self.parse_compound(true),
+            Some(b'[') => self.parse_compound(false),
+            Some(b'"') => self.parse_string().map(JsonValue::String),
+            Some(b't') => self.parse_literal(b"true", JsonValue::Bool(true)),
+            Some(b'f') => self.parse_literal(b"false", JsonValue::Bool(false)),
+            Some(b'n') => self.parse_literal(b"null", JsonValue::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(other) => Err(format!("Unexpected byte 0x{other:02x} in JSON value")),
+            None => Err("Expected a JSON value, found end of input".to_string()),
         }
     }
 
+    fn parse_compound(&mut self, object: bool) -> Result<JsonValue, String> {
+        self.depth += 1;
+        if self.depth > 128 {
+            self.depth -= 1;
+            return Err("JSON nesting exceeds the 128-level limit".to_string());
+        }
+        let result = if object {
+            self.parse_object()
+        } else {
+            self.parse_array()
+        };
+        self.depth -= 1;
+        result
+    }
+
     fn parse_object(&mut self) -> Result<JsonValue, String> {
-        self.chars.next(); // consume '{'
+        self.position += 1; // consume '{'
         let mut map = HashMap::new();
+        self.skip_whitespace();
+        if self.peek_byte() == Some(b'}') {
+            self.position += 1;
+            return Ok(JsonValue::Object(map));
+        }
         loop {
             self.skip_whitespace();
-            if let Some(&'}') = self.chars.peek() {
-                self.chars.next();
-                break;
-            }
-            let key = match self.parse_value()? {
-                JsonValue::String(s) => s,
-                _ => return Err("Expected string key in object".to_string()),
-            };
+            let key = self.parse_string()?;
             self.skip_whitespace();
-            if let Some(&':') = self.chars.peek() {
-                self.chars.next();
-            } else {
-                return Err("Expected ':' after object key".to_string());
+            if self.peek_byte() != Some(b':') {
+                return Err("Expected ':' after JSON object key".to_string());
             }
+            self.position += 1;
             let val = self.parse_value()?;
-            map.insert(key, val);
+            if map.insert(key.clone(), val).is_some() {
+                return Err(format!("Duplicate JSON object key '{key}'"));
+            }
             self.skip_whitespace();
-            if let Some(&',') = self.chars.peek() {
-                self.chars.next();
-            } else if let Some(&'}') = self.chars.peek() {
-                self.chars.next();
-                break;
-            } else {
-                break;
+            match self.peek_byte() {
+                Some(b',') => {
+                    self.position += 1;
+                    self.skip_whitespace();
+                    if self.peek_byte() == Some(b'}') {
+                        return Err("Trailing comma in JSON object".to_string());
+                    }
+                }
+                Some(b'}') => {
+                    self.position += 1;
+                    break;
+                }
+                _ => return Err("Expected ',' or '}' after JSON object member".to_string()),
             }
         }
         Ok(JsonValue::Object(map))
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
-        self.chars.next(); // consume '['
+        self.position += 1; // consume '['
         let mut arr = Vec::new();
+        self.skip_whitespace();
+        if self.peek_byte() == Some(b']') {
+            self.position += 1;
+            return Ok(JsonValue::Array(arr));
+        }
         loop {
-            self.skip_whitespace();
-            if let Some(&']') = self.chars.peek() {
-                self.chars.next();
-                break;
-            }
             let val = self.parse_value()?;
             arr.push(val);
             self.skip_whitespace();
-            if let Some(&',') = self.chars.peek() {
-                self.chars.next();
-            } else if let Some(&']') = self.chars.peek() {
-                self.chars.next();
-                break;
-            } else {
-                break;
+            match self.peek_byte() {
+                Some(b',') => {
+                    self.position += 1;
+                    self.skip_whitespace();
+                    if self.peek_byte() == Some(b']') {
+                        return Err("Trailing comma in JSON array".to_string());
+                    }
+                }
+                Some(b']') => {
+                    self.position += 1;
+                    break;
+                }
+                _ => return Err("Expected ',' or ']' after JSON array value".to_string()),
             }
         }
         Ok(JsonValue::Array(arr))
     }
 
-    fn parse_string(&mut self) -> Result<JsonValue, String> {
-        self.chars.next(); // consume '"'
-        let mut s = String::new();
-        while let Some(c) = self.chars.next() {
-            if c == '"' {
-                break;
-            } else if c == '\\' {
-                if let Some(esc) = self.chars.next() {
-                    match esc {
-                        '"' => s.push('"'),
-                        '\\' => s.push('\\'),
-                        '/' => s.push('/'),
-                        'b' => s.push('\x08'),
-                        'f' => s.push('\x0c'),
-                        'n' => s.push('\n'),
-                        'r' => s.push('\r'),
-                        't' => s.push('\t'),
-                        'u' => {
-                            let mut hex = String::new();
-                            for _ in 0..4 {
-                                if let Some(h) = self.chars.next() {
-                                    hex.push(h);
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek_byte() != Some(b'"') {
+            return Err("Expected a quoted JSON string".to_string());
+        }
+        self.position += 1;
+        let mut output = String::new();
+        loop {
+            let byte = self
+                .peek_byte()
+                .ok_or_else(|| "Unterminated JSON string".to_string())?;
+            match byte {
+                b'"' => {
+                    self.position += 1;
+                    return Ok(output);
+                }
+                b'\\' => {
+                    self.position += 1;
+                    let escape = self
+                        .peek_byte()
+                        .ok_or_else(|| "Unterminated JSON string escape".to_string())?;
+                    self.position += 1;
+                    match escape {
+                        b'"' => output.push('"'),
+                        b'\\' => output.push('\\'),
+                        b'/' => output.push('/'),
+                        b'b' => output.push('\u{08}'),
+                        b'f' => output.push('\u{0c}'),
+                        b'n' => output.push('\n'),
+                        b'r' => output.push('\r'),
+                        b't' => output.push('\t'),
+                        b'u' => {
+                            let first = self.parse_hex_quad()?;
+                            let codepoint = if (0xd800..=0xdbff).contains(&first) {
+                                if self.input.as_bytes().get(self.position..self.position + 2)
+                                    != Some(&b"\\u"[..])
+                                {
+                                    return Err("High surrogate lacks a low surrogate".to_string());
                                 }
-                            }
-                            if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                                if let Some(ch) = char::from_u32(code) {
-                                    s.push(ch);
+                                self.position += 2;
+                                let second = self.parse_hex_quad()?;
+                                if !(0xdc00..=0xdfff).contains(&second) {
+                                    return Err("Invalid low surrogate in JSON string".to_string());
                                 }
-                            }
+                                0x10000
+                                    + (((first as u32 - 0xd800) << 10) | (second as u32 - 0xdc00))
+                            } else if (0xdc00..=0xdfff).contains(&first) {
+                                return Err("Unexpected low surrogate in JSON string".to_string());
+                            } else {
+                                first as u32
+                            };
+                            output.push(char::from_u32(codepoint).ok_or_else(|| {
+                                "Invalid Unicode escape in JSON string".to_string()
+                            })?);
                         }
-                        other => s.push(other),
+                        _ => return Err("Invalid escape sequence in JSON string".to_string()),
                     }
                 }
-            } else {
-                s.push(c);
+                0x00..=0x1f => return Err("Unescaped control byte in JSON string".to_string()),
+                _ => {
+                    let ch = self.input[self.position..]
+                        .chars()
+                        .next()
+                        .ok_or_else(|| "Invalid UTF-8 in JSON string".to_string())?;
+                    output.push(ch);
+                    self.position += ch.len_utf8();
+                }
             }
         }
-        Ok(JsonValue::String(s))
+    }
+
+    fn parse_hex_quad(&mut self) -> Result<u16, String> {
+        let end = self.position + 4;
+        let digits = self
+            .input
+            .as_bytes()
+            .get(self.position..end)
+            .ok_or_else(|| "Incomplete Unicode escape in JSON string".to_string())?;
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return Err("Invalid Unicode escape in JSON string".to_string());
+        }
+        let parsed = u16::from_str_radix(std::str::from_utf8(digits).unwrap(), 16)
+            .map_err(|_| "Invalid Unicode escape in JSON string".to_string())?;
+        self.position = end;
+        Ok(parsed)
     }
 
     fn parse_number(&mut self) -> Result<JsonValue, String> {
-        let mut s = String::new();
-        while let Some(&c) = self.chars.peek() {
-            if c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E' {
-                s.push(self.chars.next().unwrap());
-            } else {
-                break;
+        let start = self.position;
+        if self.peek_byte() == Some(b'-') {
+            self.position += 1;
+        }
+        match self.peek_byte() {
+            Some(b'0') => {
+                self.position += 1;
+                if self.peek_byte().is_some_and(|byte| byte.is_ascii_digit()) {
+                    return Err("Leading zero in JSON number".to_string());
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.position += 1;
+                while self.peek_byte().is_some_and(|byte| byte.is_ascii_digit()) {
+                    self.position += 1;
+                }
+            }
+            _ => return Err("Invalid JSON number integer part".to_string()),
+        }
+        if self.peek_byte() == Some(b'.') {
+            self.position += 1;
+            let fraction_start = self.position;
+            while self.peek_byte().is_some_and(|byte| byte.is_ascii_digit()) {
+                self.position += 1;
+            }
+            if self.position == fraction_start {
+                return Err("JSON number fraction has no digits".to_string());
             }
         }
-        let num: f64 = s.parse().unwrap_or(0.0);
+        if matches!(self.peek_byte(), Some(b'e' | b'E')) {
+            self.position += 1;
+            if matches!(self.peek_byte(), Some(b'+' | b'-')) {
+                self.position += 1;
+            }
+            let exponent_start = self.position;
+            while self.peek_byte().is_some_and(|byte| byte.is_ascii_digit()) {
+                self.position += 1;
+            }
+            if self.position == exponent_start {
+                return Err("JSON number exponent has no digits".to_string());
+            }
+        }
+        let num: f64 = self.input[start..self.position]
+            .parse()
+            .map_err(|_| "JSON number is outside the supported numeric range".to_string())?;
+        if !num.is_finite() {
+            return Err("JSON number is outside the supported numeric range".to_string());
+        }
         Ok(JsonValue::Number(num))
     }
 
-    fn parse_bool(&mut self) -> Result<JsonValue, String> {
-        if self.chars.peek() == Some(&'t') {
-            for _ in 0..4 {
-                self.chars.next();
-            }
-            Ok(JsonValue::Bool(true))
-        } else {
-            for _ in 0..5 {
-                self.chars.next();
-            }
-            Ok(JsonValue::Bool(false))
+    fn parse_literal(&mut self, literal: &[u8], value: JsonValue) -> Result<JsonValue, String> {
+        if self
+            .input
+            .as_bytes()
+            .get(self.position..self.position + literal.len())
+            != Some(literal)
+        {
+            return Err("Invalid JSON literal".to_string());
         }
+        self.position += literal.len();
+        Ok(value)
     }
 
-    fn parse_null(&mut self) -> Result<JsonValue, String> {
-        for _ in 0..4 {
-            self.chars.next();
-        }
-        Ok(JsonValue::Null)
+    fn peek_byte(&self) -> Option<u8> {
+        self.input.as_bytes().get(self.position).copied()
     }
 }
 
+/// Reads one bounded Content-Length framed JSON-RPC message.
+pub fn read_jsonrpc_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<JsonValue>> {
+    let mut header = Vec::with_capacity(128);
+    loop {
+        let mut byte = [0u8; 1];
+        let read = reader.read(&mut byte)?;
+        if read == 0 {
+            if header.is_empty() {
+                return Ok(None);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF inside JSON-RPC header",
+            ));
+        }
+        header.push(byte[0]);
+        if header.len() > MAX_JSONRPC_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "JSON-RPC header exceeds the 8 KiB limit",
+            ));
+        }
+        if header.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+
+    if header.iter().any(|byte| !byte.is_ascii()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "JSON-RPC header contains non-ASCII bytes",
+        ));
+    }
+    let header_text = std::str::from_utf8(&header[..header.len() - 4])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut content_length = None;
+    for line in header_text.split("\r\n") {
+        let (name, value) = line.split_once(':').ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Malformed JSON-RPC header")
+        })?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Duplicate JSON-RPC Content-Length header",
+                ));
+            }
+            let value = value.trim();
+            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Invalid JSON-RPC Content-Length header",
+                ));
+            }
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if parsed > MAX_JSONRPC_BODY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "JSON-RPC body exceeds the 8 MiB limit",
+                ));
+            }
+            content_length = Some(parsed);
+        }
+    }
+    let length = content_length.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Missing JSON-RPC Content-Length header",
+        )
+    })?;
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body)?;
+    let body = String::from_utf8(body)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    JsonParser::parse(&body)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 pub fn offset_to_position(source: &str, offset: usize) -> (u32, u32) {
-    let mut line = 0;
-    let mut col = 0;
+    let mut line: u32 = 0;
+    let mut col: u32 = 0;
     let clamped_offset = offset.min(source.len());
+    let mut skip_lf = false;
 
     for (idx, ch) in source.char_indices() {
         if idx >= clamped_offset {
             break;
         }
-        if ch == '\n' {
-            line += 1;
-            col = 0;
-        } else {
-            col += 1;
+        if skip_lf && ch == '\n' {
+            skip_lf = false;
+            continue;
+        }
+        skip_lf = false;
+        match ch {
+            '\r' => {
+                line = line.saturating_add(1);
+                col = 0;
+                skip_lf = source.as_bytes().get(idx + 1) == Some(&b'\n');
+            }
+            '\n' => {
+                line = line.saturating_add(1);
+                col = 0;
+            }
+            _ => {
+                if idx + ch.len_utf8() > clamped_offset {
+                    break;
+                }
+                col = col.saturating_add(ch.len_utf16() as u32);
+            }
         }
     }
 
@@ -296,24 +517,55 @@ pub fn offset_to_position(source: &str, offset: usize) -> (u32, u32) {
 
 pub fn position_to_offset(source: &str, line: u32, col: u32) -> usize {
     let mut cur_line = 0;
-    let mut cur_col = 0;
+    let mut line_start = 0;
+    let mut skip_lf = false;
 
     for (idx, ch) in source.char_indices() {
-        if cur_line == line && cur_col == col {
-            return idx;
+        if skip_lf && ch == '\n' {
+            skip_lf = false;
+            continue;
         }
-        if ch == '\n' {
+        skip_lf = false;
+        if ch == '\r' || ch == '\n' {
             if cur_line == line {
-                return idx;
+                return position_in_line(source, line_start, idx, col);
             }
-            cur_line += 1;
-            cur_col = 0;
+            cur_line = cur_line.saturating_add(1);
+            line_start = idx + ch.len_utf8();
+            if ch == '\r' && source.as_bytes().get(idx + 1) == Some(&b'\n') {
+                line_start += 1;
+                skip_lf = true;
+            }
         } else {
-            cur_col += 1;
+            continue;
         }
     }
 
-    source.len()
+    if cur_line == line {
+        position_in_line(source, line_start, source.len(), col)
+    } else {
+        source.len()
+    }
+}
+
+fn position_in_line(source: &str, line_start: usize, line_end: usize, col: u32) -> usize {
+    let mut current_col = 0u32;
+    for (relative_idx, ch) in source[line_start..line_end].char_indices() {
+        if col <= current_col {
+            return line_start + relative_idx;
+        }
+        let next_col = current_col.saturating_add(ch.len_utf16() as u32);
+        if col < next_col {
+            // A position inside a UTF-16 surrogate pair resolves to the start
+            // of the scalar value instead of an invalid UTF-8 byte.
+            return line_start + relative_idx;
+        }
+        if col == next_col {
+            return line_start + relative_idx + ch.len_utf8();
+        }
+        current_col = next_col;
+    }
+    line_end
 }
 
 pub struct LspServer {
@@ -340,55 +592,24 @@ impl LspServer {
         let mut writer = stdout.lock();
 
         loop {
-            // Read headers (Content-Length: <len>\r\n\r\n)
-            let mut content_length: Option<usize> = None;
-            loop {
-                let mut line = String::new();
-                match reader.read_line(&mut line) {
-                    Ok(0) => return, // EOF
-                    Ok(_) => {}
-                    Err(_) => return,
+            let request = match read_jsonrpc_frame(&mut reader) {
+                Ok(Some(request)) => request,
+                Ok(None) => return,
+                Err(error) => {
+                    eprintln!("LSP transport rejected an invalid frame: {error}");
+                    return;
                 }
-
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    break;
-                }
-
-                let lower = trimmed.to_ascii_lowercase();
-                if let Some(rest) = lower.strip_prefix("content-length:") {
-                    if let Ok(len) = rest.trim().parse::<usize>() {
-                        content_length = Some(len);
-                    }
-                }
-            }
-
-            let len = match content_length {
-                Some(l) => l,
-                None => continue,
-            };
-
-            let mut body = vec![0u8; len];
-            if reader.read_exact(&mut body).is_err() {
-                return;
-            }
-
-            let body_str = match String::from_utf8(body) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-
-            let request = match JsonParser::parse(&body_str) {
-                Ok(v) => v,
-                Err(_) => continue,
             };
 
             if let Some(resp) = self.handle_message(&request) {
                 let resp_str = resp.to_json_string();
                 let header = format!("Content-Length: {}\r\n\r\n", resp_str.len());
-                let _ = writer.write_all(header.as_bytes());
-                let _ = writer.write_all(resp_str.as_bytes());
-                let _ = writer.flush();
+                if writer.write_all(header.as_bytes()).is_err()
+                    || writer.write_all(resp_str.as_bytes()).is_err()
+                    || writer.flush().is_err()
+                {
+                    return;
+                }
             }
         }
     }
@@ -401,7 +622,7 @@ impl LspServer {
         match method {
             "initialize" => {
                 let mut capabilities = HashMap::new();
-                capabilities.insert("textDocumentSync".to_string(), JsonValue::Number(1.0));
+                capabilities.insert("textDocumentSync".to_string(), JsonValue::Number(2.0));
                 capabilities.insert("hoverProvider".to_string(), JsonValue::Bool(true));
                 capabilities.insert("definitionProvider".to_string(), JsonValue::Bool(true));
                 capabilities.insert("documentSymbolProvider".to_string(), JsonValue::Bool(true));
@@ -459,13 +680,42 @@ impl LspServer {
                     params.get("textDocument"),
                     params.get("contentChanges").and_then(|c| c.as_array()),
                 ) {
-                    if let (Some(uri), Some(first_change)) =
-                        (doc.get("uri").and_then(|u| u.as_str()), changes.first())
-                    {
-                        if let Some(text) = first_change.get("text").and_then(|t| t.as_str()) {
-                            self.documents.insert(uri.to_string(), text.to_string());
-                            return self.publish_diagnostics(uri, text);
+                    if let Some(uri) = doc.get("uri").and_then(|u| u.as_str()) {
+                        let mut text = self.documents.get(uri).cloned().unwrap_or_default();
+                        for change in changes {
+                            let replacement = change.get("text").and_then(|t| t.as_str())?;
+                            if let Some(range) = change.get("range") {
+                                let start = range.get("start")?;
+                                let end = range.get("end")?;
+                                let (
+                                    Some(start_line),
+                                    Some(start_character),
+                                    Some(end_line),
+                                    Some(end_character),
+                                ) = (
+                                    start.get("line").and_then(json_u32),
+                                    start.get("character").and_then(json_u32),
+                                    end.get("line").and_then(json_u32),
+                                    end.get("character").and_then(json_u32),
+                                )
+                                else {
+                                    return None;
+                                };
+                                let range_start =
+                                    position_to_offset(&text, start_line, start_character);
+                                let range_end = position_to_offset(&text, end_line, end_character);
+                                if range_start > range_end || range_end > text.len() {
+                                    return None;
+                                }
+                                text.replace_range(range_start..range_end, replacement);
+                            } else {
+                                // A change without a range replaces the whole document.
+                                text.clear();
+                                text.push_str(replacement);
+                            }
                         }
+                        self.documents.insert(uri.to_string(), text.clone());
+                        return self.publish_diagnostics(uri, &text);
                     }
                 }
                 None
@@ -485,8 +735,8 @@ impl LspServer {
                     .and_then(|d| d.get("uri"))
                     .and_then(|u| u.as_str())?;
                 let pos = params.get("position")?;
-                let line = pos.get("line").and_then(|l| l.as_i64())? as u32;
-                let col = pos.get("character").and_then(|c| c.as_i64())? as u32;
+                let line = pos.get("line").and_then(json_u32)?;
+                let col = pos.get("character").and_then(json_u32)?;
 
                 let text = self.documents.get(uri)?;
                 let hover_info = self.compute_hover(text, line, col);
@@ -520,14 +770,8 @@ impl LspServer {
                     .and_then(|d| d.get("uri"))
                     .and_then(|u| u.as_str());
                 let pos = params.get("position");
-                let line = pos
-                    .and_then(|p| p.get("line"))
-                    .and_then(|l| l.as_i64())
-                    .map(|l| l as u32);
-                let col = pos
-                    .and_then(|p| p.get("character"))
-                    .and_then(|c| c.as_i64())
-                    .map(|c| c as u32);
+                let line = pos.and_then(|p| p.get("line")).and_then(json_u32);
+                let col = pos.and_then(|p| p.get("character")).and_then(json_u32);
 
                 let completions = self.compute_completions(uri, line, col);
 
@@ -548,8 +792,8 @@ impl LspServer {
                     .and_then(|d| d.get("uri"))
                     .and_then(|u| u.as_str())?;
                 let pos = params.get("position")?;
-                let line = pos.get("line").and_then(|l| l.as_i64())? as u32;
-                let col = pos.get("character").and_then(|c| c.as_i64())? as u32;
+                let line = pos.get("line").and_then(json_u32)?;
+                let col = pos.get("character").and_then(json_u32)?;
 
                 let text = self.documents.get(uri)?;
                 let def_location = self.compute_definition(uri, text, line, col);
@@ -1216,4 +1460,192 @@ fn extract_word_at(text: &str, offset: usize) -> Option<&str> {
 pub fn run_server() {
     let mut server = LspServer::new();
     server.run();
+}
+
+#[cfg(test)]
+mod jsonrpc_frame_tests {
+    use super::{
+        offset_to_position, position_to_offset, read_jsonrpc_frame, JsonParser, JsonValue,
+        LspServer, MAX_JSONRPC_HEADER_BYTES,
+    };
+    use std::io::{Cursor, ErrorKind};
+
+    fn framed(body: &[u8]) -> Vec<u8> {
+        let mut frame = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    #[test]
+    fn reads_utf8_body_using_byte_length() {
+        let body = r#"{"text":"雪"}"#.as_bytes();
+        let frame = framed(body);
+        let parsed = read_jsonrpc_frame(&mut Cursor::new(frame))
+            .expect("valid frame")
+            .expect("one message");
+
+        assert_eq!(
+            parsed.get("text"),
+            Some(&JsonValue::String("雪".to_string()))
+        );
+    }
+
+    #[test]
+    fn accepts_header_at_exact_size_limit() {
+        let body = b"{}";
+        let prefix = b"Content-Length: 2\r\nX-Pad: ";
+        let suffix = b"\r\n\r\n";
+        let padding_len = MAX_JSONRPC_HEADER_BYTES - prefix.len() - suffix.len();
+        let mut frame = prefix.to_vec();
+        frame.resize(frame.len() + padding_len, b' ');
+        frame.extend_from_slice(suffix);
+        frame.extend_from_slice(body);
+
+        let parsed = read_jsonrpc_frame(&mut Cursor::new(frame))
+            .expect("header at limit is accepted")
+            .expect("one message");
+        assert_eq!(parsed, JsonValue::Object(Default::default()));
+    }
+
+    #[test]
+    fn rejects_header_over_limit() {
+        let mut frame = b"X-Pad: ".to_vec();
+        frame.resize(MAX_JSONRPC_HEADER_BYTES + 1, b' ');
+
+        let error = read_jsonrpc_frame(&mut Cursor::new(frame)).expect_err("oversized header");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn rejects_oversized_body_before_reading_payload() {
+        let frame = b"Content-Length: 8388609\r\n\r\n";
+        let error = read_jsonrpc_frame(&mut Cursor::new(frame)).expect_err("oversized body");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn rejects_duplicate_content_length_headers() {
+        let frame = b"Content-Length: 2\r\ncontent-length: 2\r\n\r\n{}";
+        let error = read_jsonrpc_frame(&mut Cursor::new(frame)).expect_err("duplicate header");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn positions_use_utf16_code_units_for_supplementary_scalars() {
+        let source = "雪𝄞x\n";
+        let x_offset = "雪𝄞".len();
+
+        assert_eq!(offset_to_position(source, x_offset), (0, 3));
+        assert_eq!(position_to_offset(source, 0, 3), x_offset);
+        // LSP positions may identify a UTF-16 surrogate half. Clamp that to
+        // the start of the scalar instead of returning an invalid UTF-8 byte.
+        assert_eq!(position_to_offset(source, 0, 2), "雪".len());
+    }
+
+    #[test]
+    fn positions_advance_to_the_next_line_after_newline() {
+        let source = "a𝄞\nx";
+        let x_offset = "a𝄞\n".len();
+
+        assert_eq!(offset_to_position(source, x_offset), (1, 0));
+        assert_eq!(position_to_offset(source, 1, 0), x_offset);
+    }
+
+    #[test]
+    fn positions_treat_crlf_as_one_line_terminator() {
+        let source = "a\r\n𝄞";
+        let astral_start = "a\r\n".len();
+
+        assert_eq!(offset_to_position(source, astral_start), (1, 0));
+        assert_eq!(position_to_offset(source, 0, 99), 1);
+        assert_eq!(position_to_offset(source, 1, 1), astral_start);
+        assert_eq!(position_to_offset(source, 1, 2), source.len());
+    }
+
+    #[test]
+    fn document_changes_apply_every_edit_in_order() {
+        let mut server = LspServer::new();
+        let initialize =
+            JsonParser::parse(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+                .expect("valid initialize message");
+        let initialize_response = server
+            .handle_message(&initialize)
+            .expect("initialize response");
+        assert_eq!(
+            initialize_response
+                .get("result")
+                .and_then(|result| result.get("capabilities"))
+                .and_then(|capabilities| capabilities.get("textDocumentSync"))
+                .and_then(JsonValue::as_i64),
+            Some(2),
+            "the server advertises incremental synchronization"
+        );
+
+        let opened = JsonParser::parse(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///multi.syn","text":"abcdef"}}}"#,
+        )
+        .expect("valid didOpen message");
+        server.handle_message(&opened);
+
+        let changed = JsonParser::parse(
+            r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///multi.syn"},"contentChanges":[{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"text":"B"},{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":4}},"text":"D"}]}}"#,
+        )
+        .expect("valid didChange message");
+        server.handle_message(&changed);
+
+        assert_eq!(server.documents["file:///multi.syn"], "aBcDef");
+    }
+
+    #[test]
+    fn json_parser_rejects_malformed_and_trailing_input() {
+        let malformed = [
+            "",
+            "true false",
+            "nullx",
+            "tru",
+            "01",
+            "-",
+            "1.",
+            "1e+",
+            "1e9999",
+            "\"unterminated",
+            r#""\q""#,
+            r#""\uD800""#,
+            r#""\uDC00""#,
+            r#""\uD800\u0041""#,
+            "[1,]",
+            r#"{"key":1,}"#,
+            r#"{"key":1,"key":2}"#,
+            "\"raw\u{0001}control\"",
+        ];
+        for input in malformed {
+            assert!(
+                JsonParser::parse(input).is_err(),
+                "expected malformed JSON to be rejected: {input:?}"
+            );
+        }
+
+        let nested = format!("{}null{}", "[".repeat(129), "]".repeat(129));
+        assert!(
+            JsonParser::parse(&nested).is_err(),
+            "depth limit is enforced"
+        );
+    }
+
+    #[test]
+    fn json_serializer_escapes_all_controls_in_keys_and_values() {
+        let controls: String = (0u32..=0x1f)
+            .map(|code| char::from_u32(code).expect("valid control scalar"))
+            .collect();
+        let key = format!("key\"\\{controls}");
+        let value = JsonValue::Object([(key, JsonValue::String(controls))].into_iter().collect());
+
+        let encoded = value.to_json_string();
+        assert!(
+            encoded.chars().all(|ch| ch > '\u{1f}'),
+            "serialized JSON must not contain raw control characters"
+        );
+        assert_eq!(JsonParser::parse(&encoded).expect("valid JSON"), value);
+        assert_eq!(JsonValue::Number(f64::NAN).to_json_string(), "null");
+    }
 }

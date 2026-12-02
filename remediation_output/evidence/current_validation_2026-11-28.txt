@@ -1,0 +1,422 @@
+Syntra remediation validation checkpoint
+Date: 2026-11-28 (Africa/Lagos)
+Workspace: /Users/Topman/Documents/Projects/syntra
+Host: macOS 15.6 x86_64; rustc 1.88.0; Node 22.22.3; Python 3.13.5
+
+PASS — cargo test --workspace --all-targets --offline -- --test-threads=1
+Result: 179 passed, 0 failed, 0 ignored.
+Includes package-integrity, native backend, self-hosting, runtime, sandbox adversarial/isolation, syntax,
+LSP JSON-RPC framing, sandbox identifier traversal and emergency teardown, cgroup probe cleanup, frontend type-safety, and native
+Map/JSON typed-value regressions, plus AIR rejection of native async signatures outside the supported task ABI.
+The sandbox suite also includes host tests for Windows explicit-environment block sorting, Unicode values,
+protected-variable rejection, duplicate rejection, NUL rejection, and absence of inherited variables.
+
+PASS — cargo build --workspace --all-targets --offline
+PASS — cargo clippy --workspace --all-targets --offline -- -D warnings
+PASS — cargo fmt --all -- --check
+PASS — git diff --check
+PASS — python3 tests/test_dap.py
+PASS — npm run compile (editors/vscode/syntra-lang)
+Note: the extension compile printed a non-fatal RVM warning because `ps` was not permitted.
+
+PASS — targeted Rust WebSocket length regressions are included in the 179-test workspace result.
+They reject max+1, high-bit-set, `u64::MAX`, and oversized control-frame lengths before mask/payload reads,
+and confirm the configured maximum reaches the mask read without allocating an absent payload.
+
+PASS — sandbox identifier traversal regressions are included in the 179-test workspace result. Invalid
+run-ID cleanup preserves an outside sentinel, and an invalid candidate ID fails before creating its run
+directory or any compiler output path.
+
+PASS — supervisor fault-injection test forces a post-spawn wait failure and verifies emergency process-tree
+termination and verified cleanup both run; injected kill and cleanup failures remain in the returned error.
+A macOS process-group fixture kills and reaps `/bin/sleep` and confirms the group is gone. Poll/read fault
+injection remains open.
+
+PASS — five LSP JSON-RPC framing regressions are included in the 179-test workspace result.
+They cover UTF-8 byte lengths, the exact 8 KiB header boundary, header overflow, duplicate
+Content-Length rejection, and rejection of an over-limit body before payload reads.
+
+PASS — native string index and out-of-range `charCodeAt` regression is included in the 179-test result.
+It compiles and executes native code using Unicode indexing and an index beyond the string length.
+
+PASS — targeted native memory-safety regression under AddressSanitizer and UndefinedBehaviorSanitizer.
+The harness covers native WebSocket length headers over a socket pair (max+1, high-bit-set, `UINT64_MAX`,
+and configured maximum with truncated payload), confirms rejected frames leave mask bytes unread, checks the
+native OS-random path and over-limit rejection, reproduces stack-backed string length/concatenation, checks
+`charCodeAt` at zero/last/exact-length/negative/`INT64_MAX`, retains upper/lower conversion results across
+later conversions, rejects freeing non-owned stack memory, frees tracked runtime strings, and checks string
+slicing, cache reuse, self-concatenation growth, map remove/clear/reuse with 24 live maps, invalid array
+bounds, and double free behavior.
+
+PASS — native compiler integration verifies JSON object round-trip and routes malformed JSON through the
+language runtime error path. It also covers string/float/bool Map set/get, Map indexing, float/bool values
+indexing, and safe runtime rejection of unsupported array references during JSON serialization.
+
+PASS — native JSON C sanitizer regression covers escaped quotes/control bytes, Unicode escapes, bool/null/float
+round-trip serialization, strict rejection of trailing bytes, duplicate keys, malformed escapes, invalid and
+out-of-range number syntax, and safe rejection of unsupported array references. Native JSON support remains a
+bounded object subset, and the interpreter/native representation parity finding remains open.
+
+PASS — Interpreter execution of `examples/web_test.syn` asserts OpenAPI, Swagger UI, route middleware
+denial/allow behavior, and route parameter/query results before printing its success marker.
+
+PASS — Native build and execution of `examples/web_test.syn` on macOS x86_64. Application output matches
+the interpreter output: OpenAPI and Swagger checks pass, route middleware returns 401 without authorization
+and 201 with authorization, route/query results match, and the success marker is printed. This verifies the
+host path only; cross-platform native behavior and the rest of the Route builder methods remain open.
+
+PASS — Interpreter and native macOS x86_64 execution of `examples/rfc6455_interop_test.syn`. It rejects
+wrong method, missing Connection Upgrade token, invalid version, malformed nonce, and missing nonce without
+calling the handler; then accepts a valid upgrade using mixed-case header names and checks the RFC accept
+value, masked client frame decoding, and successful server unmasked frame write. The example constructs the
+request object directly; raw HTTP parser integration and client-side frame decoding remain unverified.
+
+PASS — Interpreter and native macOS x86_64 execution of `examples/crypto_test.syn`. Both paths pass the
+SHA-256 and HMAC known-answer vectors, SecureRandom token generation, existing helper checks, and new
+true/false `ConstantTime.select` cases using values above 32 bits. The example explicitly limits its claims;
+this does not establish timing resistance, entropy quality, or Linux/Windows provider behavior. Its success
+path returns code 42 by design.
+
+PASS — Interpreter and native macOS x86_64 execution of `examples/email_tls_guard_test.syn`. HTTPS-like
+GET and POST requests on port 443 return the fail-closed response without opening a socket. This verifies
+the current guard; verified TLS, certificate validation, and email delivery remain unimplemented.
+
+PASS — `test_native_case_conversion_results_do_not_alias` verifies that retained native uppercase/lowercase
+results remain unchanged after subsequent conversions. The same functions are included in the updated
+AddressSanitizer/UndefinedBehaviorSanitizer C harness.
+
+PASS — focused native AIR regression `test_native_loop_conditions_with_error_checks_keep_cfg_targets`.
+It covers a checked expression in a loop condition that creates a new success block.
+
+PASS — focused native regression `test_native_array_field_push_preserves_array_header`. It reproduces
+the Route middleware failure caused by stale hard-coded Route field offsets and verifies that the array
+length/capacity header remains valid after a field-backed append. Route special-method lowering now reads
+field offsets from the computed class layout.
+
+PASS — array-join regressions confirm `string[]` output matches in interpreter/native execution and reject `int[]` before lowering.
+
+PASS — native map-key regressions reject non-string keys at construction, `set`, `get`, `has`, `remove`, and index access. Valid string-key set/get/has/remove operations match between interpreter and native execution.
+
+PASS — `Map.get` string results remain valid after removing their source entry. Interpreter/native integration covers the retained value, and the AddressSanitizer/UndefinedBehaviorSanitizer C harness checks that the returned copy survives removal and can be freed safely.
+
+PASS — missing-file `File.readText` failures reach `try/catch` in both interpreter and native execution. The parity regression returns the caught branch in both modes instead of treating the failed read as an empty string.
+
+PASS — integer boundary regression matches in interpreter and native execution for `INT64_MIN / -1`, `INT64_MIN % -1`, `Math.abs(INT64_MIN)`, overflowing integer power/add/subtract/multiply, and catchable divide/modulo-by-zero errors.
+
+PASS — channel-close tests repeat blocked receiver and sender shutdown races 100 times, verify completion within one second, and reject sends after closure. Opposite-order equality tests complete for shared arrays, maps, and objects. WebSocket regressions cover fragmented text with interleaved ping, UTF-8 and binary policy, masking, continuation ordering, and control-frame invariants. Profiler regressions verify per-thread timing/allocation attribution and RAII frame cleanup when execution unwinds.
+
+PASS — task completion regression races two cloned waiters, then awaits the original task again and confirms the result is retained. Interpreter regressions verify async-function and `Task.spawn` thrown errors reach await catch blocks and that uncaught async task errors reach the top-level caller. Native task ABI parity remains open under RT-020.
+
+PASS — interpreter for-loop scope regression verifies cleanup after return and runtime errors in initialization, condition, body, and update; each path confirms function-local sentinels remain inaccessible afterward.
+
+PASS — debugger regression runs and awaits an async function with the debugger attached, then confirms the synchronous call stack is empty. Async task-local stepping and variable inspection remain unsupported.
+
+PASS — native WebSocket client masking uses fresh per-frame randomness. A `SYNTRA_TESTING`-only deterministic RNG feeds two client frames through a socket pair; the ASan/UBSan regression checks distinct mask keys and verifies the masked payload bytes decode to their original text.
+
+PASS — portable native SHA-256 fallback passes empty-string, `abc`, and 56-byte multi-block NIST vectors under ASan/UBSan. The C harness forces this fallback on the macOS host; Linux/Windows native execution remains unverified.
+
+PASS — unsupported HTTP-reactor target path returns `-1` with a runtime error before socket/worker setup. A test-only forced fallback C build verifies this under ASan/UBSan. Linux and Windows reactor backends remain unavailable and are documented as such.
+
+PASS — native async ABI validation regression accepts zero and six `int` parameters with an `int` result,
+and rejects seven parameters, non-`int` parameters, and non-`int`/missing results before lowering. A fully
+typed native task ABI and interpreter/native parity remain open under RT-020.
+
+PASS — complete workspace test suite, including the sandbox concurrent-run test with a 10-second test-only timeout, passes. Production sandbox timeout configuration is unchanged.
+
+PASS — cgroup cleanup regressions are included in the sandbox tests. Failed per-run setup uses
+nonrecursive removal and preserves both the setup and cleanup errors; a deterministic control-path
+collision verifies the failure evidence. Probe cleanup also uses nonrecursive removal, reports failures,
+and fails capability admissibility closed if cleanup cannot be confirmed. Linux execution remains
+unverified on this host.
+
+PASS — mount topology fixtures reject a missing or writable `/proc/sysrq-trigger` mask. Read-only
+runtime library path validation accepts approved system roots and rejects `/etc` and `/liberty` paths.
+The Linux-only supervisor branch remains uncompiled and unexecuted on this macOS host.
+
+PASS — Windows environment block builder host regression verifies only explicit runtime/configured
+values are emitted, UTF-16 sorting and Unicode values are preserved, inherited sentinel values are absent,
+and protected overrides, case-insensitive duplicates, and NUL values are rejected. Native Windows
+`CreateProcessW` launch and environment inheritance acceptance remain unverified.
+
+SOURCE REVIEW — Linux Tier 2 emits `seccomp=unavailable` on filter-install failure and emits
+`seccomp=verified` only after success. Tier 1 forwards the explicit status and aborts if it is missing;
+the Linux capability parser maps unavailable to `VerificationFailed`. Linux fault-injection execution
+remains unverified on this host.
+
+NOT VERIFIED — Linux sandbox target compile:
+cargo check -p syntra_sandbox --all-targets --target x86_64-unknown-linux-gnu --offline
+Exit 101: target `core` library is not installed (`E0463`).
+
+NOT VERIFIED — Windows sandbox target compile:
+cargo check -p syntra_sandbox --all-targets --target x86_64-pc-windows-msvc --offline
+Exit 101: target `core` library is not installed (`E0463`).
+
+NOT AVAILABLE — installing cross-target libraries. `rustup` is not installed. A Homebrew `rustup`
+installation attempt stalled while downloading Homebrew API metadata and was interrupted; the target
+libraries remain unavailable.
+
+NOT AVAILABLE — native Linux sandbox execution. Docker CLI is present, but its configured daemon socket
+`/Users/Topman/.docker/run/docker.sock` is unavailable. No Linux VM/container was run.
+
+NOT RUN — representative project-level performance benchmarks. No benchmark target directory was found in
+the workspace; existing benchmark evidence predates this implementation validation and is not treated as a
+current baseline.
+
+PASS WITH WARNING — `cc -fsyntax-only -Wall -Wextra crates/runtime/native/syntra_rt.c`; the existing `hex_pairs` constant is unused on this host build.
+
+FOCUSED MICROBENCHMARK — 20 million hot dynamic-string metadata lookups measured 3.81 ns/op with the
+safe generation-checked cache, compared with 2.90 ns/op for the old direct header read (1.31x, +0.91 ns/op).
+This narrow microbenchmark covers only the lookup path and does not establish whole-program performance.
+
+Disposition: host build/test evidence only. Findings remain open pending per-finding acceptance review.
+In particular, FIND-002 / SYNTRA-CR-SEC-001 remains open until native Linux and Windows checks and the
+independent Stage 7 acceptance review are complete. The 134-finding register and file review remain provisional.
+
+PASS — VS Code extension TypeScript compilation after the command-surface changes. A package.json-to-source audit confirms every contributed command ID has a registered handler; the unsupported Plan action was removed and Check now invokes `syn check`. Run/build/check/experiment actions use `child_process.spawn` with `shell: false`, keeping file and executable paths out of shell syntax. Native Windows argument round-trip remains unverified.
+
+PASS — DAP harness source and host smoke validation. Frames have explicit header/body bounds, response reads have deadlines, outgoing Content-Length uses UTF-8 byte lengths, and child teardown runs in `finally`. Fault-injection cases for stalled/truncated DAP children remain open.
+
+PASS — VS Code format-on-save now sends active document text to `syn fmt --stdin`. CLI stdin-format validation preserved a distinctive unsaved-buffer sentinel; the formatter stdin path is bounded to 8 MiB and does not write a file. Extension compilation passes. Direct extension-host save-event testing remains unavailable.
+
+PASS — SAR and client-completion settings are now read at action/request time. Disabling SAR hides the quick-menu entry and direct command execution omits `--sar`; disabling client completions suppresses local manifest/member/type/catalog completions while preserving LSP-provided completions. TypeScript compilation passes; extension-host setting-toggle tests remain unavailable.
+
+PASS — Latest cargo test --workspace --all-targets --offline -- --test-threads=1: 182 passed, 0 failed, 0 ignored. Includes expanded Unicode string index/iteration, Windows explicit-environment helper tests, shell-free process argument parity, and documentation HTML-injection regressions.
+
+PASS — Latest workspace build, strict Clippy with -D warnings, cargo fmt --all -- --check, and git diff --check.
+
+PASS — CLI SMTP fail-closed integration check: a local loopback listener was started; syn mail verify with username/password exited with TLS-required status, did not connect to the listener, and did not log the supplied password.
+
+PASS — examples/web_test.syn interpreter and native macOS x86_64 execution. Lowercase stored authorization is accepted by middleware using conventional Authorization; response header lookup succeeds using lowercase and uppercase variants of a mixed-case stored field. Route authorization and existing web assertions also pass.
+
+PASS — `test_system_exec_args` in interpreter and native execution. A payload containing shell separators and a `touch` command is passed to `/usr/bin/printf` as one literal argument; both paths preserve its bytes and leave the marker file absent.
+
+PASS — self-hosting compiler integration with an output filename containing an apostrophe, spaces, semicolons, and shell command syntax. The self-hosted compiler creates the exact requested executable and assembly paths, does not create the command marker, and the generated program exits with code 5.
+
+PASS — `System.execArgs` API wiring across checker, interpreter, AIR lowering, Cranelift ABI declaration, and native runtime. Both runtimes enforce the documented 4096 argument limit. `cargo build --workspace --all-targets --offline`, strict Clippy, `cargo fmt --all -- --check`, and `git diff --check` pass after these changes.
+
+NOT VERIFIED — Native Windows and Linux `System.execArgs` process launch. The host is macOS 15.6 x86_64; Windows/Linux native acceptance and broad self-hosting parity remain open.
+
+PASS — Documentation generator XSS regressions. A CLI integration test generates HTML from a `.syn` doc comment containing a script payload and verifies the page contains escaped markup, the search JavaScript contains JSON-escaped `<`/`>` and uses `textContent`, and an unsafe module filename is rejected before `index.html` is written. The checked-in `site/search.js` is also checked for text-only DOM rendering. A focused serializer unit test covers script-closing text and U+2028/U+2029 escapes.
+
+PASS — After documentation-generator changes: `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check`.
+
+NOT VERIFIED — Browser-engine execution of generated documentation and sanitization behavior of downstream Markdown consumers.
+
+PASS — Formatter symlink traversal regression. Recursive `syn fmt` skips an external `.syn` file symlink, an external directory symlink, and a directory-cycle symlink; only an in-tree regular file changes. An explicitly selected symlink target is refused. The traversal is bounded by a test timeout.
+
+PASS — Debugger selected-frame regressions. Runtime coverage verifies shadowed variables, caller-only locals, and evaluation against a selected synchronous frame. The DAP smoke test uses each returned frame-specific variables reference, queries caller locals, and evaluates against the selected caller frame.
+
+PASS — Checkpoint workspace validation after TOOL-004/005/006 changes: `cargo test --workspace --all-targets --offline -- --test-threads=1` reported 184 passed, 0 failed, 0 ignored; build, strict Clippy, formatting, diff checks, and DAP smoke passed at that checkpoint.
+
+LIMITS — Formatter concurrent parent-directory replacement and native Linux/Windows acceptance remain unverified. Debugger lambda frames and task-local async inspection remain unsupported. Generated documentation was not run in a browser engine, and downstream Markdown sanitization was not tested. The overall 134-finding register and source review remain provisional and incomplete.
+
+PASS — TOOL-001 bounded protocol framing is covered in the final workspace run. LSP and DAP share one reader with an 8 KiB header cap and an 8 MiB body cap checked before allocation; tests cover header boundary/overflow, oversized body rejection before payload reads, duplicate Content-Length, and UTF-8 byte lengths. `python3 tests/test_dap.py` passes through the same reader.
+
+PASS — Checkpoint workspace validation after the LSP position and ordered-change regressions: `cargo test --workspace --all-targets --offline -- --test-threads=1` reported 188 passed, 0 failed, 0 ignored; build, strict Clippy, formatting, diff checks, and DAP smoke passed at that checkpoint.
+
+PASS — Shared LSP/DAP codec regression suite rejects malformed and trailing JSON, invalid literals/numbers/escapes, unpaired surrogates, duplicate keys, and nesting beyond 128 levels. Serializer coverage round-trips every U+0000–U+001F control in both keys and values and confirms non-finite internal numbers serialize as `null`.
+
+PASS — Latest full validation: `cargo test --workspace --all-targets --offline -- --test-threads=1` reports 190 passed, 0 failed, 0 ignored. `cargo build --workspace --all-targets --offline`, strict Clippy with `-D warnings`, `cargo fmt --all -- --check`, `git diff --check`, and `python3 tests/test_dap.py` pass.
+
+PASS — VS Code LSP client lifecycle review: pending requests are rejected and cleared on child process error/exit, explicit stop, and protocol framing/JSON failure; ordinary responses remove matched entries. `npm run compile` passes. The shell startup printed a non-fatal RVM warning because `ps` was not permitted.
+
+NOT VERIFIED — VS Code extension-host test for an in-flight provider request during process exit; no extension-host harness is configured in this workspace.
+
+PASS — TOOL-021 offline-outline regression: `npm run test:offline-outline` compiles the extension and tests the actual symbol provider against nested blocks, a string/comment containing `}`, a later class method, class end range, and a following top-level function. The RVM startup emitted a non-fatal warning because `ps` was not permitted.
+
+PASS — TOOL-022 snippet correction: completion and JSON snippet both use `Task.spawn(() => { ... })`; the extension regression asserts the templates, and `target/debug/syn check examples/concurrency_test.syn` passes syntax and type checking. A live VS Code insertion session was not run.
+
+PASS — OPT-001 PGO AIR regressions: reversed callee operand order maps to the matching caller values; calls with mismatched arity remain calls; transformed functions pass AIR verification.
+
+PASS — Latest workspace validation after the PGO fix: `cargo test --workspace --all-targets --offline -- --test-threads=1` reports 192 passed, 0 failed, 0 ignored. `cargo build --workspace --all-targets --offline`, strict Clippy with `-D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+NOT VERIFIED — End-to-end native differential for optimized versus unoptimized execution with a loaded profile. The PGO transformation's guarded subset and AIR structure are unit-tested; broader profile-driven acceptance remains open.
+
+PASS — Latest full validation after OPT-002 and PKG-001/002 regressions: `cargo test --workspace --all-targets --offline -- --test-threads=1` reports 196 passed, 0 failed, 0 ignored. This includes wrapping constant-fold edge cases, checked DSL/TOML manifest parser rejection, and compiler-consumption rejection for invalid UTF-8 and malformed dependency declarations.
+
+PASS — `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass after these changes.
+
+NOT VERIFIED — Profile-loaded optimized/unoptimized native differential; debug/release CLI-level constant-fold parity; native Linux/Windows qualification; representative project-level performance benchmarks. The review remains provisional with substantial open findings and incomplete file coverage.
+
+PASS — FE-001 interpolation regression: `cargo test -p syntra_syntax --offline interpolation_rejects_trailing_tokens -- --nocapture` passes. Interpolation parsing rejects trailing tokens after a valid prefix expression.
+
+PASS — Latest complete host validation after FE-001: `cargo test --workspace --all-targets --offline -- --test-threads=1` reports 197 passed, 0 failed, 0 ignored. `cargo build --workspace --all-targets --offline`, strict workspace Clippy with `-D warnings`, `cargo fmt --all -- --check`, and `git diff --check` all pass.
+
+PASS — EXP-001 differential verifier regressions: matching stderr is accepted, while stderr-only divergence with matching stdout and exit status is rejected. Full workspace validation after this change reports 199 passed, 0 failed, 0 ignored; all-target build, strict Clippy, formatting, and diff checks pass.
+
+PASS — EXP-002 benchmark regressions: matching verified output/status is recorded, including a stable nonzero language return; timeout and exit/stdout/stderr divergence abort without metrics. Benchmark errors are surfaced on the candidate result. Latest full validation reports 202 passed, 0 failed, 0 ignored; all-target build and strict Clippy pass, and `cargo fmt --all -- --check` plus `git diff --check` pass.
+
+LIMIT — A benchmark sample matching a baseline execution that itself represents a program failure cannot be identified solely from process status because integer `main` return values intentionally map to that status. EXP-003 remains open pending a reliable runtime success/failure signal.
+
+PASS — EXP-004 persistence regressions verify dataset directory-creation/open failures propagate, and a two-record JSONL batch is readable after sync. `run_experiment` now returns an error if training-record batch persistence fails.
+
+PASS — Latest full host validation after EXP-004: `cargo test --workspace --all-targets --offline -- --test-threads=1` reports 204 passed, 0 failed, 0 ignored. All-target build, strict Clippy with `-D warnings`, formatting, and `git diff --check` pass.
+
+LIMIT — Mid-write/disk-full fault injection was unavailable. The `write_all` and `sync_data` error paths propagate and prevent returning a successful experiment report; a partial trailing JSONL record is ignored by the loader.
+
+PASS — TOOL-013 documentation scan: no `/Users/Topman/Documents/Projects/aether` paths or `file:///Users/Topman` references remain in user-facing README, docs, or editor README files. VS Code manual copy uses `SYNTRA_ROOT`; the development symlink derives its root from Git.
+
+PASS — TOOL-010 profile persistence hardening: `syn tune` atomically writes and parses the generated profile and exits on failure; the native build returns whether it actually loaded PGO, and tune only reports completion when true. Profile snapshots, lockfiles, and exports use atomic checked writes. Relative profile export regression passes.
+
+PASS — Latest full workspace validation after TOOL-010: 205 passed, 0 failed, 0 ignored; all-target build, strict Clippy, formatting, and diff checks pass.
+
+NOT VERIFIED — End-to-end tune write-failure/stale-profile injection and concurrent profile-file replacement. The source-controlled write failure path exits before the build; no full tune experiment was run.
+
+PASS — RT-001 Unicode slice parity: interpreter and native regression tests exercise multibyte scalar slices, negative starts, and out-of-range ends. Both implementations use scalar indices and safe clamping.
+
+PASS — Latest full workspace validation after RT-001 coverage: `cargo test --workspace --all-targets --offline -- --test-threads=1` reports 207 passed, 0 failed, 0 ignored; all-target build, strict Clippy, formatting, and `git diff --check` pass.
+
+PASS — AN-001 alias regression: allocation origins use unique SSA result values. Allocations in separate blocks and separate instruction positions are `NoAlias`; repeated references to the same allocation remain `MustAlias`.
+
+PASS — FE-006 frontend regression: float indices are rejected for `slice`, `substring`, `charAt`, and `charCodeAt`.
+
+PASS — EXP-003 signal handling: experiment baseline execution aborts when no exit status is available. Differential verification rejects missing exit status for either baseline or candidate, including matching signal terminations; Syntra integer-main nonzero returns remain observable valid results.
+
+PASS — RT-002 code-cache bounds: regressions verify zero entry capacity, oversized first insertion, same-identity replacement accounting, pinned replacement rejection, and checked byte-accounting overflow without state mutation.
+
+PASS — TOOL-012 standard-library API alignment: file/system guides and editor catalogs now use supported method names. Unsupported cancellation, idle wait, and alias APIs were removed; concurrency documentation describes per-task thread creation, bounded thread-pool queues, blocking sleep, and current native async limits. `syn check examples/concurrency_test.syn` passes and the editor catalog drift check passes.
+
+PASS — TOOL-014/015/025 documentation reconciliation: CLI command/option lists and usage examples were compared with actual `syn --help`; package manifest sample uses a clearly schematic 64-hex digest and describes SHA-256 only; SECE documentation matches the current four candidates, measured metrics, Pareto dimensions, and sandbox limits.
+
+PASS — TOOL-023 VS Code manifest activation: `syntra.toml` is associated with the Syntra language and included in activation patterns. The manifest activation regression and extension TypeScript compilation pass. Live VS Code host behavior was not exercised.
+
+PASS — TOOL-024 dependency lock alignment: package lock regenerated offline; `npm ls --package-lock-only --depth=0 --offline` resolves Node types 22.20.5, VS Code types 1.146.0, and TypeScript 5.9.3 within manifest ranges. Extension compilation passes.
+
+PASS — Latest combined workspace suite: `cargo test --workspace --all-targets --offline -- --test-threads=1` reports 215 passed, 0 failed, 0 ignored.
+
+PASS — Extension validation: `npm run compile`, `npm run test:manifest-activation`, `npm run test:offline-outline`, `npm run test:api-catalog`, and offline lockfile resolution pass. npm prints a non-fatal RVM warning because `ps` is not permitted.
+
+FOLLOW-UP — 2026-11-29, SYNTRA-CR-AIR-001: AIR verification now records unique SSA definitions, enforces same-block instruction order and cross-block dominance, includes guard deoptimization edges, validates branch/conditional-branch/guard argument arity and assignability, checks branch/guard conditions, and rejects clear constant/result type mismatches. Compact bitset dominators bound the per-block set representation. Regressions cover sibling-block leakage, forward use, valid branches and loop joins, branch argument arity/type mismatches, both conditional edges, guard deopt arguments, and malformed instruction result types.
+
+PASS — Latest full host validation after AIR verifier changes: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 229 tests, 0 failed. `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+LIMIT — Operation-specific operand/result validation is not yet comprehensive. Some existing lowering paths encode typed null/void sentinels with `Op::ConstInt(0)`, so this follow-up deliberately avoids rejecting those while the lowering representation is corrected. SYNTRA-CR-AIR-001 remains open for complete per-operation type contracts.
+
+FOLLOW-UP — 2026-11-29, SYNTRA-CR-AIR-002: lexical declaration bindings are restored after each AIR block, including early return paths. `for` initializer bindings remain available through loop lowering and are removed/restored at loop exit; `for-in` items and catch parameters are scoped to their loop/catch paths. Regressions verify that execution after then/else, loop, and try/catch/finally scopes loads the outer integer binding slot, including a shadowing `for` initializer.
+
+PASS — Latest full host validation after AIR lexical-scope changes: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 232 tests, 0 failed. `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+FOLLOW-UP — 2026-11-29, SYNTRA-CR-AIR-003: lambda lowerers now share a capture-diagnostic sink. `Lowerer::lower_program` returns `Err` when a lambda reads an enclosing local, implicit field, or `this`; `lower_and_verify` therefore never returns captured-lambda AIR to a backend. Coverage includes captured int/bool/string locals, `Task.spawn`, `this`, direct public lowering, and the existing capture-free native lambda parity case.
+
+PASS — Latest full host validation after AIR-003 fail-closed lowering: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 234 tests, 0 failed. `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+FOLLOW-UP — 2026-11-29, SYNTRA-CR-AIR-010: arithmetic lowering derives float result types from its operand metadata for add/subtract/multiply/divide; bitwise and modulo remain integer operations. The verifier checks that binary result metadata agrees. Nested float arithmetic returned from `ratio(): float` verifies and matches interpreter/native behavior on the host.
+
+PASS — Latest full host validation after AIR-010 correction: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 235 tests, 0 failed. `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+FOLLOW-UP — 2026-11-29, SYNTRA-CR-BE-003: Cranelift's public object-compilation entry point now rejects any AIR block parameters, branch/conditional edge arguments, or guard deoptimization arguments before target initialization or object-file writes. Tests cover a valid branch join, a conditional join, guard fallback arguments, and block parameters; rejected cases leave no object file.
+
+PASS — Latest full host validation after BE-003 fail-closed backend checks: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 236 tests, 0 failed. `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+FOLLOW-UP — 2026-11-29, SYNTRA-CR-FE-005: frontend control-flow analysis rejects non-void functions that can reach their closing brace. The analysis treats loops conservatively and accounts for returns/throws, exhaustive if/else, try/catch, and terminating finally blocks.
+
+PASS — Latest full host validation after FE-005 return-flow checks: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 238 tests, 0 failed. `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+FOLLOW-UP — 2026-11-29, SYNTRA-CR-FE-003: the checker now enforces declared member visibility on field reads/writes, instance and generic-instance method calls, and static method calls. Parser defaults now agree with the guide: class fields default private and methods default public. Regressions cover same-class access, cross-class reads/writes, private instance/static calls, generic fields/methods, and a derived-class method attempting to access a private base member. Inherited member lookup remains unsupported and unchanged.
+
+PASS — Latest full host validation after FE-003: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 241 tests, 0 failed. `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+FOLLOW-UP — 2026-11-29, SYNTRA-CR-FE-004: the documented array API now matches supported implementation paths. Added typed `Array.get` to the interpreter and AIR/native lowering; it requires one integer index and raises catchable bounds errors. `Array.push` checks concrete and generic element types. Native array storage explicitly bitcasts float values and widens booleans without adding checks to the existing indexed-read fast path. Documentation now lists `length`, `push`, `get`, `isEmpty`, and string-array `join`; method `pop`, `set`, and `contains` claims were removed, with indexed assignment retained. Tests cover method types/arity, generic `T`, interpreter execution, native/interpreter parity for int/bool/float/string arrays, and caught out-of-bounds `get`.
+
+PASS — Latest full host validation after FE-004: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 245 tests, 0 failed. `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+FOLLOW-UP — 2026-11-29, SYNTRA-CR-FE-007: Unsupported `build.memory_domains` remains rejected in TOML and Package.syn. The analyzer API and CLI summary now label escape results as heuristic classifications/candidates; they no longer claim arena references are safely contained or present an analysis result as proof. AIR verifier CLI/docs no longer claim named safety invariants or full AIR specification conformance. Stale generated API, language index, example, and snippet claims were corrected. MemoryAgent no longer proposes arena recycling without lifetime checks and no longer proposes stack promotion when escape-analysis evidence is absent; its remaining stack candidate description is explicitly heuristic.
+
+PASS — FE-007 follow-up validation: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 247 tests, 0 failed; `cargo build --workspace --all-targets --offline` and `cargo clippy --workspace --all-targets --offline -- -D warnings` pass. The focused intelligence suite passes 11/11, the self-hosting compiler integration passes, VS Code manifest activation and API catalog regressions pass, and `cargo fmt --all -- --check` plus `git diff --check` pass. npm emitted a non-fatal RVM `ps` permission warning. Cross-platform ownership/lifetime checks remain unimplemented and are explicitly unsupported.
+
+FOLLOW-UP — 2026-11-29, SYNTRA-CR-INT-006: Strategy preconditions now carry typed `Satisfied`/`Unsatisfied`/`Unknown` results; text-only conditions default to `Unknown`. Policy rejects unresolved/false conditions and every status except `Verified`/`Measured`. Contract lifecycle status is private; because no trusted production verifier exists, generated agent proposals remain unauthorized. Approval bindings match strategy ID, schema version, exact scope, and the active policy version; advancing the version invalidates previous approvals. Planner filters known-false and revoked candidates, plan reports show status and proof results, and an empty plan set is rejected. Audit/master and CLI docs disclose that the strategy application feature remains blocked pending a verifier.
+
+PASS — Latest full host validation after INT-006 fail-closed policy changes: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 253 tests, 0 failed; `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass. Focused intelligence tests pass 17/17, including proposed/unknown/false rejection, exact schema/scope binding, policy-version invalidation, and empty-plan rejection.
+
+LIMIT — There is no production code path to resolve strategy preconditions or mark a contract Verified. This deliberately prevents all agent-generated strategies from being authorized; a trusted verifier and durable approval workflow are required before enabling strategy application.
+
+FOLLOW-UP — 2026-11-29, SYNTRA-CR-INT-007: Inference normalizes common architecture aliases and checks request targets against the ensemble target. Incompatible and unknown targets use deterministic fallback; hardware architecture heuristics use the same normalized target. Normal and fallback predictions now follow the exact requested candidate set, including returning no predictions for an empty set. Fallback also returns no entries for unsupported candidates. Lifetime-dependent memory recommendations return `Unavailable` until ownership and arena lifetime checks exist. Regression coverage includes mismatched and unknown targets, matching aliases, restricted/empty/unsupported candidate sets, and unavailable memory advice.
+
+PASS — Latest full host validation after INT-007: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 254 tests, 0 failed. The focused intelligence suite passes 18/18. `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+LIMIT — Cross-target runtime validation was not performed. INT-006 remains fail-closed with no trusted production verifier, and INT-001..005/008 remain open.
+
+FOLLOW-UP — 2026-11-29, SYNTRA-CR-INT-008: `TrainingRecord::to_json_line` and quarantine entries now escape quotes, backslashes, and all control bytes `0x00..=0x1f`, preserve full finite `f64` round-trip precision, and serialize non-finite floats as `null` in quarantine logs. `TrainingRecord::from_json_line` uses a strict 64 KiB-bounded JSON object parser rejecting duplicate/escaped-duplicate keys, missing or unknown fields, wrong field types, non-finite numbers, invalid escapes/surrogates, unescaped control bytes, malformed numbers, and trailing bytes without applying defaults. `TrainingRecord::validate` checks all required metadata fields, positive sample count, and finite non-negative uncertainty. `ModelPredictor::train_from_dataset`, `IntelligenceCoordinator::new`, `syn tune`, and `syn learn eval` validate loaded records (`load_validated_from_file` and `validate()`) while `load_from_file` retains syntactically valid records for `syn learn train` quarantine. Regressions cover reserved/control characters, surrogate escapes, every omitted field, wrong types, duplicate keys, trailing bytes, quarantine JSON escaping, and malformed/unvalidated record exclusion from training and coordinator startup.
+
+PASS — Latest full host validation after INT-008 fixes: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 259 tests, 0 failed, 0 ignored. Focused `syntra_intelligence` suite passes 23/23. `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+LIMIT — `INT-001` through `INT-005` remain open (`IntelligenceCoordinator::new` still registers validated empirical models without held-out promotion evaluation under `INT-002`). Cross-target runtime validation was not performed.
+
+FOLLOW-UP — 2026-11-29, SYNTRA-CR-INT-001..005:
+- INT-001: `privacy_safe_identifier`, `privacy_safe_identifier_with_key_path`, and `keyed_privacy_identifier` now compute domain-separated 256-bit HMAC-SHA256 pseudonyms with explicit key lifecycle management (`load_or_create_privacy_key` using OS CSPRNG and `0o600` atomic creation on Unix; `rotate_privacy_key` for key rotation). `ExperimentalCompilationEngine::run_experiment` initializes the workspace key before writing `.syntra/datasets/training_records.jsonl` and uses SHA-256 for `candidate_digest`. RFC 4231 HMAC-SHA256 vectors, fixed-key vectors, key-lifecycle/permission checks, and a sandbox data-flow test confirm raw paths and symbol names do not appear in persisted JSONL records; `docs/advanced/sls-learning-system.md` was aligned with the implemented controls.
+- INT-002: `ModelPredictor::train_from_dataset` now initializes trained candidates as unapproved (`is_approved: false`) with SHA-256 dataset/parameter digests. `VersionedModelRegistry::promote_candidate` requires non-empty held-out evaluation (`ModelEvaluator::evaluate_for_promotion`), `IntelligenceCoordinator::new` keeps startup-discovered candidates inactive/unapproved, and `syn learn train` plus `syn tune` gate activation behind held-out promotion evaluation.
+- INT-003: `GovernanceAuditEntry` and `GovernanceAuditLog` now use the shared strict JSON codec with full control-character escaping, link every entry in a SHA-256 hash chain verified on load and before append, and return storage/verification errors instead of swallowing them (`ingest_with_quarantine_checked` and `syn learn` audit/train fail closed). `docs/advanced/sls-learning-system.md` now accurately describes the hash-chained append-only audit log.
+- INT-004 & INT-005: `VersionedModelRegistry` schema `2.0.0` persists full `ModelMetadata` and `SupervisedEnsembleModel` parameters (`base_speedup` and all `DecisionStump` weights) deterministically with a canonical SHA-256 integrity hash, validates schema/approval/integrity on load, and writes manifests atomically via temp file + `fsync` + `rename`. `rollback_to` and `revoke` record audit events before mutating active state and propagate persistence errors; `syn learn` and `syn tune` use `load_or_init` and exit nonzero on manifest/audit/save errors without printing false success. Regressions include unit prediction round-trips before/after save/load/rollback, tamper rejection, and `crates/cli/tests/test_learn_registry.rs` end-to-end CLI fault-injection (`0o555` directory preserving prior `registry.json` and failing nonzero).
+
+PASS — Latest full host validation after INT-001..005 fixes: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 266 tests, 0 failed, 0 ignored. Focused suites pass 28/28 in `syntra_intelligence`, 28/28 in `syntra_sandbox --lib`, and 1/1 in `test_learn_registry`. `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+LIMIT — `INT-006` remains fail-closed pending a trusted verifier for agent strategy preconditions, `FIND-002` remains open pending native Linux/Windows acceptance, and cross-target runtime validation was not performed.
+
+FOLLOW-UP — 2026-11-30, SYNTRA-CR-RT-004, SYNTRA-CR-RT-005, SYNTRA-CR-PROV-001, SYNTRA-CR-PROV-002, SYNTRA-CR-TOOL-009:
+- RT-004 & RT-005: `SarEngine::poll_background_compilation` returns `AdaptationAction::SpecialisationUnavailable` without populating `code_cache` or registering guards when no compiled/validated artifact exists. `SarEngine::specialisation_guards` scopes guards per `SpecialisationIdentity`, evaluates `TypeGuard`, `RangeGuard`, `NonNullGuard`, and `MonomorphicReceiverGuard`, and fails closed (`DeoptReason::GuardViolation`) for `LoopBoundGuard`, `InvariantGuard`, missing/mistyped arguments, missing receivers, and active cache entries lacking a registered guard set. Removed the fabricated `64 KiB` post-execution allocation injection from `syn run --sar` and labeled CLI `--sar` explicitly as telemetry-only governor mode with no live JIT or scheduler attached. Added 3 dedicated SAR unit regressions covering request/queue bounds (`256`), non-positive/non-finite speedups, all guard kinds, missing guard sets, same-function sibling specialization isolation, and zero cross-function interference (`syntra_runtime` 50/50).
+- PROV-001 & PROV-002: Upgraded `crates/provenance` to domain-separated canonical SHA-256 (`BUILD_MANIFEST_SCHEMA_VERSION = "2.0.0"`) hashing all sorted loaded source files (entry + imports), complete semantic `AirModule` contents (`class_sizes`, functions, params, canonical `Type`s, block params, all `Op` variants with IEEE-754 `f64::to_bits()`, and all `Terminator` variants), `target_triple`, `compiler_version`, `build_mode`, exact executed `applied_strategies`, `dependency_lock_digest`, `approval_digest`, `profile_digest`, and `policy_digest` into a 64-hex `composite_manifest_id`, with canonical JSON serialization and tamper verification (`BuildIdentity::from_manifest_json` / `verify`). Added `OptimizationPipeline::optimize_with_report` in `crates/opt` and shared `prepare_build_artifact` between `syn build` and `syn manifest` (with `--target`, `--pgo`, `--profile`, `--json` and full host triple detection), eliminating hard-coded `x86_64-apple-darwin` and unapplied pass claims. Added provenance unit tests (`syntra_provenance` 3/3) and CLI integration test `crates/cli/tests/test_provenance_manifest.rs` verifying multi-target manifests, imported-file and `Package.syn`/`Package.lock` sensitivity, approved-strategy pass reflection, and exact `syn build` / `syn manifest` Manifest ID parity.
+- TOOL-009: Replaced arbitrary-string approval with evidence-backed `ExperimentalCompilationEngine::approve_candidate` / `approve_candidate_for_source` validating candidate IDs via `validate_sandbox_identifier`, resolving against validated records in `.syntra/datasets/training_records.jsonl`, enforcing latest-record freshness (`correctness_passed == true`, `failure_reason.is_none()`), matching host OS/arch, exact `StrategyKind::from_exact_name` mapping (no prefix/substring guessing), and multi-source disambiguation (`--source`). Persisted schema `"2.0.0"` `.syntra/approved_strategy.json` atomically with strict JSON escaping and canonical SHA-256 `integrity_hash`. `syn build` and `syn manifest` verify manifest integrity, source `program_digest` binding, target compatibility, and post-optimization candidate AIR freshness (`verify_candidate_air`), failing closed on tampered, legacy, mismatched-target, or stale approvals. Updated `crates/sandbox/src/lib.rs` unit tests (`28/28`) and `crates/cli/tests/test_approval_integration.rs` (`3/3`), and isolated `test_self_hosting.rs` from repo-root `.syntra/` state.
+
+PASS — Latest full host validation after RT-004/005, PROV-001/002, and TOOL-009 fixes: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 272 tests, 0 failed, 0 ignored (`syntra_runtime` 50/50, `syntra_provenance` 3/3, `syntra_opt` 5/5, `syntra_sandbox --lib` 28/28, `syntra_cli --lib` 16/16, `test_approval_integration` 3/3, `test_provenance_manifest` 1/1, `test_self_hosting` 1/1). `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+LIMIT — Cryptographic manifest signatures (asymmetric signing keys) are not implemented (`BuildIdentity` provides canonical SHA-256 tamper detection/verification rather than key-signed attestation); SAR remains a telemetry-only governor without a live JIT compiler or OS scheduler; `INT-006` remains fail-closed pending a trusted precondition verifier; `FIND-002` remains open pending native Linux/Windows acceptance; cross-target native execution was not performed on this macOS host.
+
+FOLLOW-UP — 2026-11-30, SYNTRA-CR-RT-010, SYNTRA-CR-RT-011, SYNTRA-CR-RT-012, SYNTRA-CR-RT-027, SYNTRA-CR-TOOL-011, SYNTRA-CR-TOOL-029, SYNTRA-CR-TOOL-030, SYNTRA-CR-TOOL-031, SYNTRA-CR-TEST-003:
+- RT-010: Consolidated `ArenaHandle` state under a single `Mutex<ArenaState>` (`crates/runtime/src/value.rs`) enforcing `1..=1 GiB` configured capacities, 8-byte aligned checked reservation, atomic `reset`, and fail-closed post-`destroy` errors. Replaced unbounded multi-slab native `syntra_arena_*` and `free(arena)` UAF hazard in `crates/runtime/native/syntra_rt.c` with a bounded single-slab O(1) bump allocator that retains a 40-byte tombstone header on `destroy` (`is_destroyed = 1`) and routes capacity/overflow/post-destroy errors through `syntra_set_error`, wired via `clear_native_error` + `propagate_native_error` in `crates/air/src/lowering.rs`. Verified by `test_rt010_arena_capacity_reset_destroy_and_concurrent_races` and interpreter/native `test_arena_bounds_and_destroy_parity_interpreter_and_native`.
+- RT-011 & RT-012: `ChannelHandle::new` enforces `1..=65,536` bounded queue capacities with `Condvar` producer backpressure, bounded upfront `VecDeque` allocation, and synchronized `try_send`/`close` (`test_rt011_channel_capacity_backpressure_and_bounds`). `ThreadPoolHandle::new` caps workers at `1..=64` with bounded `mpsc::sync_channel(workers * 8)` backpressure, and `async fn` / `Task.spawn` dispatch through the shared bounded `default_task_executor()` (`test_rt012_bounded_thread_pool_queue_and_global_worker_limit`).
+- RT-027: `TcpListener.accept`, `TcpStream.read`, and `TcpStream.readWsFrame` release handle mutexes before blocking/polling I/O using cloned descriptors and `AtomicBool` closed flags, and `TcpListener.accept` explicitly clears inherited `O_NONBLOCK` on accepted streams (`crates/runtime/src/eval.rs`). Verified by `test_rt027_tcp_close_interrupts_blocked_accept_read_and_ws_read`.
+- TOOL-011: Extracted cross-platform `build_windows_command_line_utf16` (`crates/sandbox/src/security_checks.rs`, wired from `crates/sandbox/src/platform/windows.rs`) encoding backslash runs before embedded/closing quotes per Win32 CRT rules, rejecting interior NULs, and enforcing the `32,766` UTF-16 code-unit `CreateProcessW` bound. Verified on host against a full Win32 `CommandLineToArgvW` reference parser (`test_tool011_windows_command_line_quoting_roundtrip_and_bounds`).
+- TOOL-029, TOOL-030, TOOL-031, TEST-003: Added RFC 3986 / RFC 3629 UTF-8 percent-decoding (`UrlCodec.decodeComponent` in `stdlib/web.syn`) applied after `/` route splitting (`plusAsSpace = false` for `:param`, `true` for query pairs) with `400 Bad Request` rejection of malformed escapes and `%00`; routed `WebSocket.receive()` directly through `this.read()`; added O(N) bounded header (`<= 64 KiB`) and `Content-Length` body (`<= 8 MiB`, 10s budget) framing in `App.serveClient` / `App.listen` plus partial-request-line support in `HttpRequest.parse`, `Transfer-Encoding` rejection, and `Connection: close` wire headers on `HttpServer.sendResponse` (`stdlib/http.syn`, `stdlib/web.syn`); updated `examples/file_io_test.syn` to unique per-run temp filenames (`TEST-003`). Verified in interpreter and native execution (`crates/cli/tests/test_runtime_web_arena_parity.rs` 3/3, including `/tmp` legacy-path sentinels and 4-chunk streamed HTTP + WebSocket echo).
+
+PASS — Latest full host validation after RT-010/011/012/027, TOOL-011/029/030/031, and TEST-003 fixes: `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` passes 280 tests, 0 failed, 0 ignored (`syntra_runtime` 54/54, `syntra_sandbox --lib` 29/29, `test_runtime_web_arena_parity` 3/3). `cargo build --workspace --all-targets --offline`, `cargo clippy --workspace --all-targets --offline -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` pass.
+
+LIMIT — Native Windows `CreateProcessW` child execution for `TOOL-011` and `SEC-008`, native Linux/Windows network/runtime execution, non-ASCII binary HTTP request bodies (currently rejected fail-closed until a byte-array body API exists), `INT-006` precondition verification, and `FIND-002` cross-platform sandbox acceptance remain open on this macOS host.
+
+FOLLOW-UP — 2026-12-01, SYNTRA-CR-BE-001, SYNTRA-CR-BE-002, SYNTRA-CR-BE-004, SYNTRA-CR-BE-005, SYNTRA-CR-BE-006, SYNTRA-CR-AIR-011, SYNTRA-CR-AIR-008, SYNTRA-CR-RT-032:
+- BE-001: Standardized float `==` and `!=` in `crates/runtime/src/eval.rs` (`Value::Float` equality and `PartialEq`) to exact IEEE-754 semantics (`f1 == f2`, `NaN != NaN`, `-0.0 == 0.0`, `0.0 != 1e-20`), matching Cranelift `fcmp Equal`/`NotEqual` and updating `docs/language/type-system.md`.
+- BE-002: Confirmed guarded native integer division/modulo-by-zero (`syntra_checked_div_i64` / `syntra_checked_rem_i64` + `propagate_native_error`) and added end-to-end `try/catch` differential parity coverage.
+- BE-004: Added typed floating-point Math helpers (`syntra_math_abs_f64`, `syntra_math_min_f64`, `syntra_math_max_f64`, `syntra_math_clamp_f64`, `syntra_math_pow_f64`, `syntra_math_sqrt_f64`, `syntra_math_array_min_f64`, `syntra_math_array_max_f64`) across `syntra_rt.c`, `compiler.rs`, `effects.rs`, and `lowering.rs`, plus variadic/array `Math.min`/`Math.max` and global `min`/`max`/`abs` lowering parity.
+- BE-005: Implemented round-trip shortest IEEE-754 `syntra_float_to_str` (`inf`, `-inf`, `NaN`, `-0`, `0`, scientific/fixed formatting matching Rust `Value::Float`) registered in `syntra_owned_string_register`, wired across concatenation (`syntra_concat_str_new` for shared LHS values and `syntra_concat_str` for unaliased chained temporaries), string interpolation, `print`/`println`, and `System.print`/`System.println`.
+- BE-006: Unified Cranelift `SetIndex` (`bitcast` for `F64 -> I64`, `uextend` for `I8 -> I64`) and `GetIndex` (`bitcast` for `I64 -> F64`, `ireduce` for `I64 -> I8`) with `Array.push`/`Array.get` across `bool[]`, `float[]`, `string[]`, `Class[]`, and `int[]`.
+- AIR-011: Standardized `for..in` array iteration in `crates/runtime/src/eval.rs` to snapshot initial array length while reading each live element at iteration index `idx`, matching native AIR lowering.
+- AIR-008: Enforced `Task.spawn` callback arity (`0` or `1` argument matching outer arguments), parameter assignability, and native non-float ABI checks across `crates/frontend/src/checker.rs` and `crates/air/src/lib.rs`, plus 0-arg and 1-arg `Task.spawn` native lowering.
+- RT-032: Implemented UTF-8 Unicode scalar case conversion (`syntra_str_to_upper` / `syntra_str_to_lower`) in `crates/runtime/native/syntra_rt.c` covering ASCII fast paths, Latin-1/Latin Extended-A, Greek (including contextual word-final sigma `Σ -> ς`), Cyrillic, German `ß -> SS`, and `ﬁ`/`ﬂ` ligature expansions.
+- Verified in `crates/cli/tests/test_native_float_array_unicode_parity.rs` (3/3 passing).
+
+FOLLOW-UP — 2026-12-01, SYNTRA-CR-FE-002, SYNTRA-CR-AIR-007, SYNTRA-CR-AIR-005, SYNTRA-CR-AIR-009:
+- FE-002 & AIR-007: Added nested `>>` generic-close token splitting and generic array suffix parsing (`Box<float>[]`) in `crates/syntax/src/parser.rs`; added call-site generic function instantiation (`bind_generic_params`, `unify_generic_type`) and generic class constructor type-argument validation in `crates/frontend/src/checker.rs`; implemented on-demand monomorphization of generic functions (`resolve_called_function`) and generic classes (`ensure_specialized_class`, `resolve_air_type`, `specialized_class_origins`) in `crates/air/src/lowering.rs`, preserving exact specialized `I8`/`F64`/pointer field layouts, constructors, and method signatures.
+- AIR-005: Enforced callback arity/parameter types and block-bodied lambda return checking in `crates/frontend/src/checker.rs`, and unified `Array.map`, `Array.filter`, `Array.reduce`, and `Array.forEach` lowering in `crates/air/src/lowering.rs` (`eval_array_callback_body` + `InlineReturnTarget`) across typed `int[]`/`float[]`/`bool[]`/`string[]`/`Class[]` arrays, expression-bodied lambdas, block-bodied lambdas, and named top-level functions (including generic functions), sealing `self.current_block_id` cleanly across multi-block callback bodies.
+- AIR-009: Implemented reachability-clean 3-state `FinallyFrame` lowering (`exit_kind_slot`: normal/return/unhandled-error, `ret_val_slot`, `pending_err_slot`), `emit_return_value`, and `emit_throw_string` in `crates/air/src/lowering.rs`, routing normal fallthrough, `return` from `try`/`catch`, uncaught `throw`/runtime errors in `try` without `catch`, `catch` rethrows, nested `try/finally`, and overriding `finally` `return`/`throw` through every active finalizer exactly once; also fixed `eval.rs` identifier fallthrough to top-level functions inside class methods.
+- Verified across `syntra_frontend` (23/23), `syntra_air` (16/16), `syntra_backend_cranelift` (24/24), `syntra_runtime` (54/54), and `crates/cli/tests/test_generics_callbacks_finally_parity.rs` (3/3 passing).
+
+FOLLOW-UP — 2026-12-01, SYNTRA-CR-SELF-001, SYNTRA-CR-SELF-002, SYNTRA-CR-SELF-003, SYNTRA-CR-SELF-004, SYNTRA-CR-SELF-005:
+- SELF-001: Added structured `Lexer.errors` and `Parser.errors` (`hasErrors()`) in `stdlib/syntax.syn` recording unterminated strings/block comments, unknown characters, missing tokens, and unexpected primary tokens, returning `ErrorNode` from `parseProgram()`; propagated fatal diagnostics across `stdlib/loader.syn`, `stdlib/checker.syn`, `stdlib/air.syn`, `stdlib/codegen.syn`, and `src/syn_self.syn` before `.s` or binary emission.
+- SELF-002 & SELF-003: Added constructor lowering (`ClassName_new` with `alloc.obj`, default field initializers, and explicit `new(...)` body), `NewExpr -> call ClassName_new`, byte-offset `getfield`/`setfield`, typed `__builtin_print*`, and `UnaryExpr` in `stdlib/air.syn`; implemented `const.str` (escaped `.asciz` literal pool + RIP-relative `lea`), `div`/`rem` (with zero-divisor abort and `INT64_MIN / -1` guard), `alloc.obj` (`calloc` + OOM abort), null-checked multi-offset `getfield`/`setfield`, `> 6` argument System V AMD64 16-byte aligned stack calls, Darwin/ELF symbol prefixing, and fail-closed unknown-opcode/terminator errors in `stdlib/codegen.syn`.
+- SELF-004: Updated `stdlib/checker.syn` to reject unresolved global functions, unknown class/string/array/static methods, unknown fields, and constructor/method argument count or type mismatches (`validateCallArgsFrom`).
+- SELF-005: Added `File.canonicalPath(string): string` across `checker.rs`, `eval.rs`, `lowering.rs`, `compiler.rs`, `effects.rs`, and `syntra_rt.c`, and updated `stdlib/loader.syn` to canonicalize resolved files, enforce project/stdlib root containment, deduplicate canonical import aliases/cycles, and treat missing or broken nested imports as fatal errors.
+- Verified in `crates/cli/tests/test_self_hosting.rs` (3/3 passing on macOS x86_64).
+
+FOLLOW-UP — 2026-12-01, SYNTRA-CR-AIR-001, SYNTRA-CR-SEC-006, SYNTRA-CR-SEC-014, SYNTRA-CR-BE-007, SYNTRA-CR-RT-013:
+- AIR-001: Completed per-operation operand and result type contracts in `crates/air/src/verifier.rs` (`check_instruction_type`) across `ConstNull`, `Binary`, `Alloc`, `Load`, `Store`, `GetField`, `SetField`, `AllocArray`, `GetIndex`, `SetIndex`, `ArrayLength`, `NewObject`, `FuncAddr`, `Guard`, and `Call`, plus `crates/air/src/lib.rs` unit coverage (`syntra_air` 17/17 passing); fixed two exposed type-contract bugs (`crates/analysis/src/effects.rs` `TcpStream stream = ...` declaration and `retype_allocation` backpatching `ret_slot` in `eval_array_callback_body` in `crates/air/src/lowering.rs`).
+- SEC-006: Added `#[cfg(test)]` `TEST_SUPERVISOR_IO_FAULT` poll and pipe-read fault-injection hooks in `crates/sandbox/src/supervisor.rs` (`poll_and_read_failures_run_and_preserve_emergency_teardown`, `syntra_sandbox --lib` 30/30 passing) confirming emergency kill and verified cleanup execution and dual-error preservation.
+- SEC-014: Added `test_sec014_route_middleware_order_isolation_and_rest_verbs_parity` in `crates/cli/tests/test_runtime_web_arena_parity.rs` (4/4 passing) proving interpreter/native parity for `GET`/`PUT`/`DELETE` routing, multi-middleware `.with(m1).with(m2)` execution ordering, middleware short-circuiting, and unrelated route isolation on macOS x86_64.
+- BE-007 & RT-013: Unified Map indexed/method set/get and generic `Map<string, V>` resolution (`resolve_map_value_type`, `GenericInstance("Array", [T])` normalization, empty `[]` `Type::Unknown` inference) in `crates/air/src/lowering.rs`; added `syntra_map_dup_owned_str` retained-element cloning in `keys()`/`values()`, nested JSON arrays (`syntra_json_array_meta_t` / `syntra_json_parse_array`), deterministic sorted object keys, `syntra_float_to_str`-based float formatting, and typed `syntra_json_stringify_{int,float,bool,str,array,unsupported}` dispatch across `syntra_rt.c`, `compiler.rs`, `effects.rs`, and `lowering.rs`, while preserving fail-closed rejection of untyped `syntra_map_set_reference`; verified via ASan/UBSan C harness (`syntra_backend_cranelift` 24/24) and `test_be007_rt013_map_indexed_generic_ownership_and_json_parity` (`test_native_float_array_unicode_parity` 4/4).
+
+FOLLOW-UP — 2026-12-01 (Section 3 Local Hardening & Sync), SYNTRA-CR-OPT-001, SYNTRA-CR-RT-007, SYNTRA-CR-SEC-006, SYNTRA-CR-SEC-015, SYNTRA-CR-TEST-002:
+- OPT-001: Added `test_opt001_syn_tune_and_pgo_native_differential_parity` in `crates/cli/tests/test_provenance_manifest.rs` verifying CLI `syn profile --lock` + `syn build --pgo --profile profile.synlock` + `syn manifest --pgo` parity against unoptimized builds and interpreter output, plus direct `PgoOptimizationPass::run_on_module` (`subtract_reversed(a, b) = b - a`, verifier clean) Cranelift compilation and differential native execution (`2/2` passing).
+- RT-007 & C Warning: Guarded non-SSSE3/non-x86_64 `hex_pairs` table cleanly in `crates/runtime/native/syntra_rt.c` (`cc -fsyntax-only -Wall -Wextra` passes with 0 warnings on host) and added `#ifdef SYNTRA_TESTING` `syntra_test_force_array_realloc_fail` + ASan/UBSan `realloc == NULL` fault-injection assertions across `syntra_array_set`, `syntra_array_set_len`, and `syntra_array_push` in `crates/backend_cranelift/src/lib.rs` (verifying intact length, capacity, elements, error flags, and recovery).
+- SEC-006: Added 10-iteration real `/bin/sleep` process-group teardown stress coverage (`repeated_macos_child_teardown_leaves_no_surviving_process_group_members` in `crates/sandbox/src/platform/macos.rs`, `syntra_sandbox --lib` 31/31 passing) confirming 0 surviving PIDs and `ESRCH` on `kill(-pgid, 0)` after every iteration.
+- SEC-015: Updated `App.serveClient` in `stdlib/web.syn` so rejected WebSocket upgrade attempts targeting a registered `wsRoutes` path fail closed with `400 Bad Request` rather than falling through to HTTP handlers/404, and added `test_sec015_raw_http_parser_feeds_websocket_upgrade_validation` in `crates/cli/tests/test_runtime_web_arena_parity.rs` (5/5 passing).
+- TEST-002 & Doc Sync: Tightened assertions and honest diagnostic labels in `examples/{pgo_manifest_test,autonomous_experiment_test,email_test,websocket_realtime_test,self_hosting_codegen_test,http_server_test}.syn` (removing hardcoded `/tmp/self_hosted_gen.s` and fixed `examples/email_test.syn`'s broken emoji subject round-trip by upgrading `Base64.encodeString`/`decodeString` in `stdlib/crypto.syn` to iterate Unicode scalars with `cp < 0` interpreter-byte-length guard and full UTF-8 encoding/decoding); updated `stdlib/{json,map,net,file,io,concurrency,system}.syn` doc examples to valid Syntra types/closures and regenerated all 16 `site/*.html` pages + `site/search.js` via `syn doc stdlib --format html --output site`.
+
+PASS — Latest full host validation (2026-12-01):
+- `cargo fmt --all` -> PASS
+- `cargo test --workspace --all-targets --offline -- --test-threads=1 --quiet` -> PASS (295 passed, 0 failed, 0 ignored)
+- `cargo build --workspace --all-targets --offline` -> PASS
+- `cargo clippy --workspace --all-targets --offline -- -D warnings` -> PASS
+- `cargo fmt --all -- --check` -> PASS
+- `git diff --check` -> PASS
+- `cc -fsyntax-only -Wall -Wextra crates/runtime/native/syntra_rt.c` -> PASS (0 warnings)
+- `python3 tests/test_dap.py` -> PASS
+
+LIMIT — `FIND-002` / `SYNTRA-CR-SEC-001` remains OPEN pending native Linux and Windows sandbox acceptance and independent Stage 7 sign-off; `SYNTRA-CR-INT-006` remains fail-closed pending a trusted precondition verifier; self-hosted x86_64 codegen targets macOS/Linux System V AMD64 (ARM64/Windows self-host targets and non-ASCII Unicode planes outside implemented `syntra_rt.c` case tables remain outside current host scope); cross-platform Linux and Windows native execution was not performed on this macOS x86_64 host.

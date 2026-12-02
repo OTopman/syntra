@@ -1,0 +1,768 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Module: sir - Syntra Documentation</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top-nav">
+<div class="nav-left">
+<button class="mobile-toggle" id="mobileToggle" aria-label="Toggle Navigation">☰</button>
+<a href="index.html" class="brand-link">
+<span class="brand-logo">🔮</span>
+<span class="brand-name">Syntra</span>
+<span class="brand-badge">Docs</span>
+</a>
+</div>
+<div class="nav-center">
+<div class="search-container">
+<span class="search-icon">🔍</span>
+<input type="text" id="searchInput" placeholder="Search in sir or all symbols... (/)" autocomplete="off">
+<span class="search-shortcut">/</span>
+<div id="searchResults" class="search-dropdown hidden"></div>
+</div>
+</div>
+<div class="nav-right">
+<a href="index.html" class="nav-link">Modules</a>
+<button id="themeToggle" class="theme-toggle" title="Toggle Dark / Light theme">🌙</button>
+</div>
+</header>
+<div class="layout-wrapper">
+<aside class="sidebar" id="sidebar">
+<div class="sidebar-section">
+<h4 class="sidebar-title">Standard Library</h4>
+<ul class="sidebar-nav">
+<li><a href="checker.html">checker</a></li>
+<li><a href="codegen.html">codegen</a></li>
+<li><a href="concurrency.html">concurrency</a></li>
+<li><a href="crypto.html">crypto</a></li>
+<li><a href="email.html">email</a></li>
+<li><a href="file.html">file</a></li>
+<li><a href="http.html">http</a></li>
+<li><a href="io.html">io</a></li>
+<li><a href="json.html">json</a></li>
+<li><a href="loader.html">loader</a></li>
+<li><a href="map.html">map</a></li>
+<li><a href="net.html">net</a></li>
+<li><a href="sir.html" class="active">sir</a></li>
+<li><a href="syntax.html">syntax</a></li>
+<li><a href="system.html">system</a></li>
+<li><a href="web.html">web</a></li>
+</ul>
+</div>
+<div class="sidebar-section toc-section">
+<h4 class="sidebar-title">On This Page</h4>
+<ul class="sidebar-toc">
+<li><span class="toc-group">Classes</span><ul>
+<li><a href="#class-SirValue">SirValue</a></li>
+<li><a href="#class-SirInstruction">SirInstruction</a></li>
+<li><a href="#class-SirTerminator">SirTerminator</a></li>
+<li><a href="#class-SirBlock">SirBlock</a></li>
+<li><a href="#class-SirFunction">SirFunction</a></li>
+<li><a href="#class-SirModule">SirModule</a></li>
+<li><a href="#class-SsaVar">SsaVar</a></li>
+<li><a href="#class-SirLowering">SirLowering</a></li>
+</ul></li>
+</ul>
+</div>
+</aside>
+<main class="content-main">
+<nav class="breadcrumbs">
+<a href="index.html">Home</a> &gt; <a href="index.html#modules">Standard Library</a> &gt; <span class="current">sir</span>
+</nav>
+<header class="page-header">
+<div class="page-title-row">
+<span class="header-icon">🧬</span>
+<h1>sir</h1>
+<span class="badge category">Intermediate Representation</span>
+</div>
+<div class="module-lead"><p>Conforms to Specification 03: SIR-001 - SIR-032. Implements SSA Intermediate Representation generation, block branching, object layout, and SIR serialization in Syntra.</p>
+</div>
+</header>
+<section id="class-SirValue" class="api-section card-section">
+<div class="section-title-bar">
+<span class="kind-tag class">class</span>
+<h2>SirValue</h2>
+</div>
+<div class="doc-text"><p>SSA Value Identifier (e.g. <code class="inline-code">v0</code>, <code class="inline-code">v1</code>, <code class="inline-code">v2</code>).</p>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Fields</h3>
+<div class="table-responsive">
+<table class="api-table">
+<thead><tr><th>Field</th><th>Type</th><th>Access</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>id</code></td>
+<td><span class="type-pill">int</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>ty</code></td>
+<td><span class="type-pill">Type</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Methods</h3>
+<div id="method-SirValue-toString" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirValue-toString" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">toString</span>() -&gt; <span class="return-type">string</span>
+</div>
+</div>
+</div>
+</section>
+<section id="class-SirInstruction" class="api-section card-section">
+<div class="section-title-bar">
+<span class="kind-tag class">class</span>
+<h2>SirInstruction</h2>
+</div>
+<div class="doc-text"><p>Low-level Static Single Assignment (SSA) instruction in SIR.</p>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Fields</h3>
+<div class="table-responsive">
+<table class="api-table">
+<thead><tr><th>Field</th><th>Type</th><th>Access</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>result</code></td>
+<td><span class="type-pill">SirValue</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>op</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>operand1</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>operand2</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>extra</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>span</code></td>
+<td><span class="type-pill">Span</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Methods</h3>
+<div id="method-SirInstruction-toString" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirInstruction-toString" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">toString</span>() -&gt; <span class="return-type">string</span>
+</div>
+</div>
+</div>
+</section>
+<section id="class-SirTerminator" class="api-section card-section">
+<div class="section-title-bar">
+<span class="kind-tag class">class</span>
+<h2>SirTerminator</h2>
+</div>
+<div class="doc-text"><p>Basic block control-flow terminator instruction.</p>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Fields</h3>
+<div class="table-responsive">
+<table class="api-table">
+<thead><tr><th>Field</th><th>Type</th><th>Access</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>kind</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>value</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>targetBlock1</code></td>
+<td><span class="type-pill">int</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>targetBlock2</code></td>
+<td><span class="type-pill">int</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Methods</h3>
+<div id="method-SirTerminator-toString" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirTerminator-toString" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">toString</span>() -&gt; <span class="return-type">string</span>
+</div>
+</div>
+</div>
+</section>
+<section id="class-SirBlock" class="api-section card-section">
+<div class="section-title-bar">
+<span class="kind-tag class">class</span>
+<h2>SirBlock</h2>
+</div>
+<div class="doc-text"><p>Basic Block in the SSA control-flow graph (CFG).</p>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Fields</h3>
+<div class="table-responsive">
+<table class="api-table">
+<thead><tr><th>Field</th><th>Type</th><th>Access</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>id</code></td>
+<td><span class="type-pill">int</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>instructions</code></td>
+<td><span class="type-pill">SirInstruction[]</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>terminator</code></td>
+<td><span class="type-pill">SirTerminator</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Methods</h3>
+<div id="method-SirBlock-addInstruction" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirBlock-addInstruction" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">addInstruction</span>(<span class="param-type">SirInstruction</span> <span class="param-name">inst</span>) -&gt; <span class="return-type">void</span>
+</div>
+</div>
+<div id="method-SirBlock-setTerminator" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirBlock-setTerminator" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">setTerminator</span>(<span class="param-type">SirTerminator</span> <span class="param-name">term</span>) -&gt; <span class="return-type">void</span>
+</div>
+</div>
+<div id="method-SirBlock-toString" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirBlock-toString" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">toString</span>() -&gt; <span class="return-type">string</span>
+</div>
+</div>
+</div>
+</section>
+<section id="class-SirFunction" class="api-section card-section">
+<div class="section-title-bar">
+<span class="kind-tag class">class</span>
+<h2>SirFunction</h2>
+</div>
+<div class="doc-text"><p>Lowered SIR SSA Function representation.</p>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Fields</h3>
+<div class="table-responsive">
+<table class="api-table">
+<thead><tr><th>Field</th><th>Type</th><th>Access</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>name</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>paramNames</code></td>
+<td><span class="type-pill">string[]</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>paramTypes</code></td>
+<td><span class="type-pill">Type[]</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>returnType</code></td>
+<td><span class="type-pill">Type</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>blocks</code></td>
+<td><span class="type-pill">SirBlock[]</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Methods</h3>
+<div id="method-SirFunction-addParam" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirFunction-addParam" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">addParam</span>(<span class="param-type">string</span> <span class="param-name">name</span>, <span class="param-type">Type</span> <span class="param-name">ty</span>) -&gt; <span class="return-type">void</span>
+</div>
+</div>
+<div id="method-SirFunction-addBlock" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirFunction-addBlock" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">addBlock</span>(<span class="param-type">SirBlock</span> <span class="param-name">block</span>) -&gt; <span class="return-type">void</span>
+</div>
+</div>
+<div id="method-SirFunction-toString" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirFunction-toString" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">toString</span>() -&gt; <span class="return-type">string</span>
+</div>
+</div>
+</div>
+</section>
+<section id="class-SirModule" class="api-section card-section">
+<div class="section-title-bar">
+<span class="kind-tag class">class</span>
+<h2>SirModule</h2>
+</div>
+<div class="doc-text"><p>Top-level compilation module containing SSA functions.</p>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Fields</h3>
+<div class="table-responsive">
+<table class="api-table">
+<thead><tr><th>Field</th><th>Type</th><th>Access</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>name</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>functions</code></td>
+<td><span class="type-pill">SirFunction[]</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Methods</h3>
+<div id="method-SirModule-addFunction" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirModule-addFunction" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">addFunction</span>(<span class="param-type">SirFunction</span> <span class="param-name">sirFn</span>) -&gt; <span class="return-type">void</span>
+</div>
+</div>
+<div id="method-SirModule-toString" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirModule-toString" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">toString</span>() -&gt; <span class="return-type">string</span>
+</div>
+</div>
+</div>
+</section>
+<section id="class-SsaVar" class="api-section card-section">
+<div class="section-title-bar">
+<span class="kind-tag class">class</span>
+<h2>SsaVar</h2>
+</div>
+<div class="doc-text"><p>Variable-to-SSA register mapping binding.</p>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Fields</h3>
+<div class="table-responsive">
+<table class="api-table">
+<thead><tr><th>Field</th><th>Type</th><th>Access</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>name</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>value</code></td>
+<td><span class="type-pill">SirValue</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+</section>
+<section id="class-SirLowering" class="api-section card-section">
+<div class="section-title-bar">
+<span class="kind-tag class">class</span>
+<h2>SirLowering</h2>
+</div>
+<div class="doc-text"><p>SIR Lowering Engine: converts type-checked AST nodes to SSA SIR modules.</p>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Fields</h3>
+<div class="table-responsive">
+<table class="api-table">
+<thead><tr><th>Field</th><th>Type</th><th>Access</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>checker</code></td>
+<td><span class="type-pill">TypeChecker</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>module</code></td>
+<td><span class="type-pill">SirModule</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>nextValueId</code></td>
+<td><span class="type-pill">int</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>nextBlockId</code></td>
+<td><span class="type-pill">int</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>currentBlock</code></td>
+<td><span class="type-pill">SirBlock</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>varBindings</code></td>
+<td><span class="type-pill">SsaVar[]</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>currentClassName</code></td>
+<td><span class="type-pill">string</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>inConstructor</code></td>
+<td><span class="type-pill">bool</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+<tr>
+<td><code>errors</code></td>
+<td><span class="type-pill">string[]</span></td>
+<td><span class="badge pub">public</span></td>
+<td>-</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+<div class="members-group">
+<h3 class="members-heading">Methods</h3>
+<div id="method-SirLowering-hasErrors" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-hasErrors" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">hasErrors</span>() -&gt; <span class="return-type">bool</span>
+</div>
+</div>
+<div id="method-SirLowering-addError" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-addError" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">addError</span>(<span class="param-type">string</span> <span class="param-name">msg</span>) -&gt; <span class="return-type">void</span>
+</div>
+</div>
+<div id="method-SirLowering-newValue" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-newValue" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">newValue</span>(<span class="param-type">Type</span> <span class="param-name">ty</span>) -&gt; <span class="return-type">SirValue</span>
+</div>
+</div>
+<div id="method-SirLowering-newBlock" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-newBlock" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">newBlock</span>() -&gt; <span class="return-type">SirBlock</span>
+</div>
+</div>
+<div id="method-SirLowering-bindVar" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-bindVar" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">bindVar</span>(<span class="param-type">string</span> <span class="param-name">name</span>, <span class="param-type">SirValue</span> <span class="param-name">val</span>) -&gt; <span class="return-type">void</span>
+</div>
+</div>
+<div id="method-SirLowering-lookupVar" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-lookupVar" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">lookupVar</span>(<span class="param-type">string</span> <span class="param-name">name</span>) -&gt; <span class="return-type">SirValue</span>
+</div>
+</div>
+<div id="method-SirLowering-emit" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-emit" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">emit</span>(<span class="param-type">string</span> <span class="param-name">op</span>, <span class="param-type">string</span> <span class="param-name">op1</span>, <span class="param-type">string</span> <span class="param-name">op2</span>, <span class="param-type">string</span> <span class="param-name">extra</span>, <span class="param-type">Type</span> <span class="param-name">ty</span>, <span class="param-type">Span</span> <span class="param-name">span</span>) -&gt; <span class="return-type">SirValue</span>
+</div>
+</div>
+<div id="method-SirLowering-lowerProgram" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-lowerProgram" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">lowerProgram</span>(<span class="param-type">AstNode</span> <span class="param-name">program</span>) -&gt; <span class="return-type">SirModule</span>
+</div>
+</div>
+<div id="method-SirLowering-lowerFunction" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-lowerFunction" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">lowerFunction</span>(<span class="param-type">AstNode</span> <span class="param-name">funcNode</span>) -&gt; <span class="return-type">SirFunction</span>
+</div>
+</div>
+<div id="method-SirLowering-lowerClass" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-lowerClass" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">lowerClass</span>(<span class="param-type">AstNode</span> <span class="param-name">classNode</span>) -&gt; <span class="return-type">void</span>
+</div>
+<div class="doc-text"><p>Lowers class constructor (<code class="inline-code">ClassName_new</code> with heap allocation + field init) and methods.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>classNode</code></td>
+<td><span class="type-pill">AstNode</span></td>
+<td>-</td>
+</tr>
+</tbody></table></div>
+</div>
+</div>
+<div id="method-SirLowering-lowerBlock" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-lowerBlock" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">lowerBlock</span>(<span class="param-type">AstNode</span> <span class="param-name">blockNode</span>, <span class="param-type">SirFunction</span> <span class="param-name">sirFn</span>) -&gt; <span class="return-type">void</span>
+</div>
+</div>
+<div id="method-SirLowering-lowerBranchBody" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-lowerBranchBody" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">lowerBranchBody</span>(<span class="param-type">AstNode</span> <span class="param-name">node</span>, <span class="param-type">SirFunction</span> <span class="param-name">sirFn</span>) -&gt; <span class="return-type">void</span>
+</div>
+</div>
+<div id="method-SirLowering-lowerStatement" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-lowerStatement" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">lowerStatement</span>(<span class="param-type">AstNode</span> <span class="param-name">stmt</span>, <span class="param-type">SirFunction</span> <span class="param-name">sirFn</span>) -&gt; <span class="return-type">void</span>
+</div>
+</div>
+<div id="method-SirLowering-lowerIfStmt" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-lowerIfStmt" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">lowerIfStmt</span>(<span class="param-type">AstNode</span> <span class="param-name">ifNode</span>, <span class="param-type">SirFunction</span> <span class="param-name">sirFn</span>) -&gt; <span class="return-type">void</span>
+</div>
+</div>
+<div id="method-SirLowering-lowerWhileStmt" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-lowerWhileStmt" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">lowerWhileStmt</span>(<span class="param-type">AstNode</span> <span class="param-name">whileNode</span>, <span class="param-type">SirFunction</span> <span class="param-name">sirFn</span>) -&gt; <span class="return-type">void</span>
+</div>
+</div>
+<div id="method-SirLowering-lowerExpression" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-SirLowering-lowerExpression" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">lowerExpression</span>(<span class="param-type">AstNode</span> <span class="param-name">expr</span>) -&gt; <span class="return-type">SirValue</span>
+</div>
+</div>
+</div>
+</section>
+</main>
+</div>
+<footer class="site-footer">
+<div class="footer-inner">
+<p>Built with ❤️ by the Syntra Language Team • Version 0.1.0 • Spec 2026</p>
+<p class="footer-sub">High-performance Whole-Program Adaptive Programming Platform</p>
+</div>
+</footer>
+<script src="search.js"></script>
+</body>
+</html>

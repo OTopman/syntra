@@ -2,11 +2,10 @@
 // Key-Value dictionary data structure
 
 /// Generic key-value pair container representing an entry in a `Map`.
-///
-/// Encapsulates immutable key references and associated values.
+/// Native `Map<string, V>` requires `string` keys (primitive `int`, `float`, `bool`, and `string` values).
 ///
 /// ```syntra
-/// let entry = new MapEntry<string, int>("counter", 42);
+/// MapEntry<string, int> entry = new MapEntry<string, int>("counter", 42);
 /// System.println("Key: " + entry.getKey() + " -> " + entry.getValue());
 /// ```
 ///

@@ -1,31 +1,139 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use syntra_syntax::ast::{Block, Expr};
 
 static NEXT_TASK_ID: AtomicUsize = AtomicUsize::new(1);
 static NEXT_CHAN_ID: AtomicUsize = AtomicUsize::new(1);
 
+pub type TaskResult = Result<Value, String>;
+pub const MAX_SECURE_RANDOM_BYTES: usize = 1_048_576;
+
+pub fn publish_task_result(shared: &(Mutex<Option<TaskResult>>, Condvar), result: TaskResult) {
+    let (lock, cvar) = shared;
+    let mut result_guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *result_guard = Some(result);
+    cvar.notify_all();
+}
+
+/// Read random bytes from the operating system CSPRNG. The limit keeps the
+/// public API from turning one request into an unbounded allocation.
+pub fn secure_random_bytes(count: usize) -> Result<Vec<u8>, String> {
+    if count > MAX_SECURE_RANDOM_BYTES {
+        return Err(format!(
+            "SecureRandom request exceeds the {MAX_SECURE_RANDOM_BYTES}-byte limit"
+        ));
+    }
+    let mut bytes = vec![0; count];
+    if bytes.is_empty() {
+        return Ok(bytes);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut source| source.read_exact(&mut bytes))
+            .map_err(|err| format!("operating system random source failed: {err}"))?;
+        Ok(bytes)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                algorithm: *mut c_void,
+                buffer: *mut u8,
+                length: u32,
+                flags: u32,
+            ) -> i32;
+        }
+
+        let length = u32::try_from(bytes.len())
+            .map_err(|_| "SecureRandom request is too large for the platform API".to_string())?;
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+        let status = unsafe {
+            BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), length, 0x00000002)
+        };
+        if status >= 0 {
+            Ok(bytes)
+        } else {
+            Err(format!(
+                "operating system random source failed with NTSTATUS {status:#x}"
+            ))
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err("operating system random source is unsupported on this platform".to_string())
+    }
+}
+
 #[derive(Debug)]
 pub struct ChannelState {
-    pub queue: Mutex<Vec<Value>>,
+    pub queue: Mutex<VecDeque<Value>>,
     pub cond: Condvar,
+    pub not_full: Condvar,
+    pub capacity: usize,
     pub closed: AtomicBool,
 }
 
 impl ChannelState {
-    pub fn send(&self, val: Value) {
+    pub fn send(&self, val: Value) -> bool {
         let mut q = self.queue.lock().unwrap();
-        q.push(val);
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        while q.len() >= self.capacity && !self.closed.load(Ordering::SeqCst) {
+            q = self.not_full.wait(q).unwrap();
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        q.push_back(val);
         self.cond.notify_one();
+        true
+    }
+
+    pub fn send_with_help<F>(&self, val: Value, mut help: F) -> bool
+    where
+        F: FnMut(),
+    {
+        let mut pending = Some(val);
+        loop {
+            let q = self.queue.lock().unwrap();
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            if q.len() < self.capacity {
+                let mut q = q;
+                q.push_back(pending.take().expect("pending channel value"));
+                self.cond.notify_one();
+                return true;
+            }
+            let (q, _) = self
+                .not_full
+                .wait_timeout(q, std::time::Duration::from_millis(10))
+                .unwrap();
+            drop(q);
+            help();
+        }
     }
 
     pub fn recv(&self) -> Option<Value> {
         let mut q = self.queue.lock().unwrap();
         loop {
             if !q.is_empty() {
-                return Some(q.remove(0));
+                let val = q.pop_front().expect("queue checked non-empty");
+                self.not_full.notify_one();
+                return Some(val);
             }
             if self.closed.load(Ordering::SeqCst) {
                 return None;
@@ -34,9 +142,34 @@ impl ChannelState {
         }
     }
 
+    pub fn recv_with_help<F>(&self, mut help: F) -> Option<Value>
+    where
+        F: FnMut(),
+    {
+        loop {
+            let mut q = self.queue.lock().unwrap();
+            if !q.is_empty() {
+                let val = q.pop_front().expect("queue checked non-empty");
+                self.not_full.notify_one();
+                return Some(val);
+            }
+            if self.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            let (q, _) = self
+                .cond
+                .wait_timeout(q, std::time::Duration::from_millis(10))
+                .unwrap();
+            drop(q);
+            help();
+        }
+    }
+
     pub fn close(&self) {
+        let _q = self.queue.lock().unwrap();
         self.closed.store(true, Ordering::SeqCst);
         self.cond.notify_all();
+        self.not_full.notify_all();
     }
 
     pub fn len(&self) -> usize {
@@ -50,18 +183,23 @@ impl ChannelState {
     pub fn try_recv(&self) -> Option<Value> {
         let mut q = self.queue.lock().unwrap();
         if !q.is_empty() {
-            Some(q.remove(0))
+            let val = q.pop_front().expect("queue checked non-empty");
+            self.not_full.notify_one();
+            Some(val)
         } else {
             None
         }
     }
 
     pub fn try_send(&self, val: Value) -> bool {
+        let mut q = self.queue.lock().unwrap();
         if self.closed.load(Ordering::SeqCst) {
             return false;
         }
-        let mut q = self.queue.lock().unwrap();
-        q.push(val);
+        if q.len() >= self.capacity {
+            return false;
+        }
+        q.push_back(val);
         self.cond.notify_one();
         true
     }
@@ -74,12 +212,17 @@ pub struct ChannelHandle {
 }
 
 impl ChannelHandle {
-    pub fn new() -> Self {
+    pub const DEFAULT_CAPACITY: usize = 1024;
+
+    pub fn new(capacity: usize) -> Self {
+        let bounded_cap = capacity.max(1);
         Self {
             id: NEXT_CHAN_ID.fetch_add(1, Ordering::Relaxed),
             state: Arc::new(ChannelState {
-                queue: Mutex::new(Vec::new()),
+                queue: Mutex::new(VecDeque::with_capacity(bounded_cap.min(64))),
                 cond: Condvar::new(),
+                not_full: Condvar::new(),
+                capacity: bounded_cap,
                 closed: AtomicBool::new(false),
             }),
         }
@@ -88,7 +231,132 @@ impl ChannelHandle {
 
 impl Default for ChannelHandle {
     fn default() -> Self {
-        Self::new()
+        Self::new(Self::DEFAULT_CAPACITY)
+    }
+}
+
+#[cfg(test)]
+mod channel_close_tests {
+    use super::{ChannelHandle, Value};
+    use std::sync::{mpsc, Arc, Barrier};
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn close_wakes_blocked_receiver_and_rejects_later_sends() {
+        for _ in 0..100 {
+            let channel = ChannelHandle::new(1);
+            let barrier = Arc::new(Barrier::new(2));
+            let (result_tx, result_rx) = mpsc::channel();
+            let receiver_state = channel.state.clone();
+            let receiver_barrier = barrier.clone();
+
+            let receiver = thread::spawn(move || {
+                receiver_barrier.wait();
+                result_tx.send(receiver_state.recv()).unwrap();
+            });
+
+            barrier.wait();
+            channel.state.close();
+            assert_eq!(
+                result_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                None
+            );
+            receiver.join().unwrap();
+            assert!(!channel.state.try_send(Value::Int(1)));
+            assert!(!channel.state.send(Value::Int(2)));
+        }
+    }
+
+    #[test]
+    fn close_wakes_blocked_sender_without_enqueueing_after_close() {
+        for _ in 0..100 {
+            let channel = ChannelHandle::new(1);
+            assert!(channel.state.try_send(Value::Int(0)));
+            let barrier = Arc::new(Barrier::new(2));
+            let (result_tx, result_rx) = mpsc::channel();
+            let sender_state = channel.state.clone();
+            let sender_barrier = barrier.clone();
+
+            let sender = thread::spawn(move || {
+                sender_barrier.wait();
+                result_tx.send(sender_state.send(Value::Int(1))).unwrap();
+            });
+
+            barrier.wait();
+            channel.state.close();
+            assert!(!result_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+            sender.join().unwrap();
+            assert_eq!(channel.state.len(), 1);
+            assert_eq!(channel.state.try_recv(), Some(Value::Int(0)));
+            assert_eq!(channel.state.try_recv(), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod value_equality_tests {
+    use super::{Instance, Value};
+    use std::collections::HashMap;
+    use std::sync::{mpsc, Arc, Barrier, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn opposite_order_container_equality_completes_without_lock_inversion() {
+        let left_array = Value::Array(Arc::new(Mutex::new(vec![Value::Int(1)])));
+        let right_array = Value::Array(Arc::new(Mutex::new(vec![Value::Int(1)])));
+
+        let left_map = Value::Map(Arc::new(Mutex::new(HashMap::from([(
+            "value".to_string(),
+            Value::Int(1),
+        )]))));
+        let right_map = Value::Map(Arc::new(Mutex::new(HashMap::from([(
+            "value".to_string(),
+            Value::Int(1),
+        )]))));
+
+        let left_object = Value::Object(Arc::new(Mutex::new(Instance {
+            class_name: "Box".to_string(),
+            fields: HashMap::from([("value".to_string(), Value::Int(1))]),
+        })));
+        let right_object = Value::Object(Arc::new(Mutex::new(Instance {
+            class_name: "Box".to_string(),
+            fields: HashMap::from([("value".to_string(), Value::Int(1))]),
+        })));
+
+        let pairs = Arc::new(vec![
+            (left_array, right_array),
+            (left_map, right_map),
+            (left_object, right_object),
+        ]);
+        let barrier = Arc::new(Barrier::new(3));
+        let (done_tx, done_rx) = mpsc::channel();
+
+        for reverse in [false, true] {
+            let pairs = pairs.clone();
+            let barrier = barrier.clone();
+            let done_tx = done_tx.clone();
+            thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..1_000 {
+                    for (left, right) in pairs.iter().map(|(left, right)| {
+                        if reverse {
+                            (right, left)
+                        } else {
+                            (left, right)
+                        }
+                    }) {
+                        assert!(left == right);
+                    }
+                }
+                done_tx.send(()).unwrap();
+            });
+        }
+
+        barrier.wait();
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 }
 
@@ -107,55 +375,103 @@ impl fmt::Debug for ChannelHandle {
 #[derive(Clone)]
 pub struct TaskHandle {
     pub id: usize,
-    pub handle: Arc<Mutex<Option<std::thread::JoinHandle<Value>>>>,
-    pub shared_result: Option<Arc<(Mutex<Option<Value>>, Condvar)>>,
+    pub handle: Arc<Mutex<Option<std::thread::JoinHandle<TaskResult>>>>,
+    pub shared_result: Arc<(Mutex<Option<TaskResult>>, Condvar)>,
+    executor: Option<ThreadPoolHandle>,
 }
 
 impl TaskHandle {
-    pub fn new(h: std::thread::JoinHandle<Value>) -> Self {
+    pub fn new(h: std::thread::JoinHandle<TaskResult>) -> Self {
         Self {
             id: NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
             handle: Arc::new(Mutex::new(Some(h))),
-            shared_result: None,
+            shared_result: Arc::new((Mutex::new(None), Condvar::new())),
+            executor: None,
         }
     }
 
-    pub fn new_pool(shared: Arc<(Mutex<Option<Value>>, Condvar)>) -> Self {
+    pub fn new_pool(
+        shared: Arc<(Mutex<Option<TaskResult>>, Condvar)>,
+        executor: ThreadPoolHandle,
+    ) -> Self {
         Self {
             id: NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
             handle: Arc::new(Mutex::new(None)),
-            shared_result: Some(shared),
+            shared_result: shared,
+            executor: Some(executor),
         }
     }
 
     pub fn await_result(&self) -> Result<Value, String> {
-        let mut lock = self.handle.lock().unwrap();
-        if let Some(h) = lock.take() {
-            match h.join() {
-                Ok(val) => Ok(val),
-                Err(_) => Err("Task execution panicked".to_string()),
+        let join_handle = self.handle.lock().unwrap().take();
+        if let Some(handle) = join_handle {
+            let result = handle
+                .join()
+                .unwrap_or_else(|_| Err("Task execution panicked".to_string()));
+            let (result_lock, cvar) = &*self.shared_result;
+            let mut result_guard = result_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if result_guard.is_none() {
+                *result_guard = Some(result.clone());
+                cvar.notify_all();
             }
-        } else if let Some(ref shared) = self.shared_result {
-            let (lock, cvar) = &**shared;
-            let mut res_guard = lock.lock().unwrap();
-            while res_guard.is_none() {
-                res_guard = cvar.wait(res_guard).unwrap();
+            return result;
+        }
+
+        let (result_lock, cvar) = &*self.shared_result;
+        if self.executor.is_none() {
+            let mut result_guard = result_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while result_guard.is_none() {
+                result_guard = cvar
+                    .wait(result_guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-            Ok(res_guard.clone().unwrap())
-        } else {
-            Ok(Value::Void)
+            return result_guard.clone().unwrap();
+        }
+        loop {
+            if let Some(result) = result_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            {
+                return result;
+            }
+            if self
+                .executor
+                .as_ref()
+                .is_some_and(ThreadPoolHandle::try_run_one)
+            {
+                continue;
+            }
+            let result_guard = result_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(result) = result_guard.as_ref() {
+                return result.clone();
+            }
+            let _ = cvar
+                .wait_timeout(result_guard, std::time::Duration::from_millis(10))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
     pub fn is_done(&self) -> bool {
+        let (result_lock, _) = &*self.shared_result;
+        if result_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return true;
+        }
         let lock = self.handle.lock().unwrap();
         if let Some(ref h) = *lock {
             h.is_finished()
-        } else if let Some(ref shared) = self.shared_result {
-            let (lock, _) = &**shared;
-            lock.lock().unwrap().is_some()
         } else {
-            true
+            false
         }
     }
 }
@@ -173,8 +489,70 @@ impl fmt::Debug for TaskHandle {
 }
 
 static NEXT_POOL_ID: AtomicUsize = AtomicUsize::new(1);
+static ACTIVE_POOL_WORKERS: AtomicUsize = AtomicUsize::new(0);
+const MAX_ACTIVE_POOL_WORKERS: usize = 128;
+
+struct WorkerCountGuard;
+
+impl Drop for WorkerCountGuard {
+    fn drop(&mut self) {
+        ACTIVE_POOL_WORKERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub type Job = Option<Box<dyn FnOnce() + Send + 'static>>;
+
+#[derive(Clone)]
+struct WorkerPoolContext {
+    receiver: Arc<Mutex<std::sync::mpsc::Receiver<Job>>>,
+    queued_jobs: Arc<AtomicUsize>,
+    sender: Arc<std::sync::mpsc::Sender<Job>>,
+}
+
+impl WorkerPoolContext {
+    fn try_run_one(&self) -> bool {
+        let receiver = match self.receiver.try_lock() {
+            Ok(receiver) => receiver,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        match receiver.try_recv() {
+            Ok(Some(job)) => {
+                self.queued_jobs.fetch_sub(1, Ordering::SeqCst);
+                drop(receiver);
+                run_job_in_pool(self.clone(), job);
+                true
+            }
+            Ok(None) => {
+                drop(receiver);
+                let _ = self.sender.send(None);
+                false
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT_WORKER_POOL: std::cell::RefCell<Option<WorkerPoolContext>> = const { std::cell::RefCell::new(None) };
+}
+
+fn run_job_in_pool(context: WorkerPoolContext, job: Box<dyn FnOnce() + Send + 'static>) {
+    let previous = CURRENT_WORKER_POOL.with(|current| current.replace(Some(context)));
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+    CURRENT_WORKER_POOL.with(|current| {
+        current.replace(previous);
+    });
+}
+
+pub(crate) fn current_thread_is_runtime_worker() -> bool {
+    CURRENT_WORKER_POOL.with(|current| current.borrow().is_some())
+}
+
+pub(crate) fn current_worker_try_run_one() -> bool {
+    let context = CURRENT_WORKER_POOL.with(|current| current.borrow().clone());
+    context.is_some_and(|context| context.try_run_one())
+}
 
 #[derive(Clone)]
 pub struct ThreadPoolHandle {
@@ -182,38 +560,204 @@ pub struct ThreadPoolHandle {
     pub workers: usize,
     pub sender: Arc<std::sync::mpsc::Sender<Job>>,
     pub threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    receiver: Arc<Mutex<std::sync::mpsc::Receiver<Job>>>,
+    queued_jobs: Arc<AtomicUsize>,
+    queue_capacity: usize,
+    shutdown: Arc<AtomicBool>,
+    submission_lock: Arc<Mutex<()>>,
 }
 
 impl ThreadPoolHandle {
-    pub fn new(workers: usize) -> Self {
-        let workers = if workers == 0 { 4 } else { workers };
-        let (tx, rx) = std::sync::mpsc::channel::<Option<Box<dyn FnOnce() + Send + 'static>>>();
+    pub fn new(workers: usize) -> Result<Self, String> {
+        let workers = if workers == 0 {
+            4
+        } else {
+            workers.clamp(1, 64)
+        };
+        let mut active = ACTIVE_POOL_WORKERS.load(Ordering::SeqCst);
+        loop {
+            let next = active
+                .checked_add(workers)
+                .filter(|next| *next <= MAX_ACTIVE_POOL_WORKERS)
+                .ok_or_else(|| {
+                    format!("Runtime worker limit ({MAX_ACTIVE_POOL_WORKERS}) would be exceeded")
+                })?;
+            match ACTIVE_POOL_WORKERS.compare_exchange(
+                active,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => active = observed,
+            }
+        }
+        let queue_capacity = workers.saturating_mul(8).max(1);
+        // The channel itself is unbounded so shutdown markers can always be
+        // delivered, including when shutdown is called from a worker. Task
+        // submissions are bounded separately with `queued_jobs` below.
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let tx = Arc::new(tx);
         let rx = Arc::new(Mutex::new(rx));
+        let queued_jobs = Arc::new(AtomicUsize::new(0));
         let mut threads = Vec::with_capacity(workers);
 
-        for _ in 0..workers {
+        for worker_index in 0..workers {
             let rx = Arc::clone(&rx);
-            let h = std::thread::spawn(move || {
-                while let Ok(msg) = {
-                    let lock = rx.lock().unwrap();
-                    lock.recv()
-                } {
-                    match msg {
-                        Some(job) => job(),
-                        None => break,
+            let queued_jobs = Arc::clone(&queued_jobs);
+            let sender = Arc::clone(&tx);
+            let h = std::thread::Builder::new()
+                .name(format!("syntra-worker-{worker_index}"))
+                .spawn(move || {
+                    let context = WorkerPoolContext {
+                        receiver: Arc::clone(&rx),
+                        queued_jobs: Arc::clone(&queued_jobs),
+                        sender,
+                    };
+                    let _count_guard = WorkerCountGuard;
+                    while let Ok(msg) = {
+                        let lock = rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        lock.recv()
+                    } {
+                        match msg {
+                            Some(job) => {
+                                queued_jobs.fetch_sub(1, Ordering::SeqCst);
+                                run_job_in_pool(context.clone(), job);
+                            }
+                            None => break,
+                        }
                     }
+                });
+            match h {
+                Ok(handle) => threads.push(handle),
+                Err(err) => {
+                    let unstarted = workers - threads.len();
+                    ACTIVE_POOL_WORKERS.fetch_sub(unstarted, Ordering::SeqCst);
+                    for _ in 0..threads.len() {
+                        let _ = tx.send(None);
+                    }
+                    for handle in threads {
+                        let _ = handle.join();
+                    }
+                    return Err(format!("Could not start runtime worker: {err}"));
                 }
-            });
-            threads.push(h);
+            }
         }
 
-        Self {
+        Ok(Self {
             id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
             workers,
-            sender: Arc::new(tx),
+            sender: tx,
             threads: Arc::new(Mutex::new(threads)),
+            receiver: rx,
+            queued_jobs,
+            queue_capacity,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            submission_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    pub fn try_submit(&self, job: Box<dyn FnOnce() + Send + 'static>) -> Result<(), String> {
+        let _guard = self.submission_lock.lock().unwrap();
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err("ThreadPool is shut down".to_string());
+        }
+        let mut queued = self.queued_jobs.load(Ordering::SeqCst);
+        loop {
+            if queued >= self.queue_capacity {
+                return Err("ThreadPool queue is full; task was not accepted".to_string());
+            }
+            match self.queued_jobs.compare_exchange(
+                queued,
+                queued + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => queued = observed,
+            }
+        }
+        if self.sender.send(Some(job)).is_err() {
+            self.queued_jobs.fetch_sub(1, Ordering::SeqCst);
+            return Err("ThreadPool is shut down".to_string());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_run_one(&self) -> bool {
+        let Ok(receiver) = self.receiver.try_lock() else {
+            return false;
+        };
+        match receiver.try_recv() {
+            Ok(Some(job)) => {
+                self.queued_jobs.fetch_sub(1, Ordering::SeqCst);
+                drop(receiver);
+                run_job_in_pool(
+                    WorkerPoolContext {
+                        receiver: Arc::clone(&self.receiver),
+                        queued_jobs: Arc::clone(&self.queued_jobs),
+                        sender: Arc::clone(&self.sender),
+                    },
+                    job,
+                );
+                true
+            }
+            Ok(None) => {
+                drop(receiver);
+                let _ = self.sender.send(None);
+                false
+            }
+            Err(_) => false,
         }
     }
+
+    pub fn shutdown(&self) {
+        {
+            let _guard = self.submission_lock.lock().unwrap();
+            if self.shutdown.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            for _ in 0..self.workers {
+                if self.sender.send(None).is_err() {
+                    break;
+                }
+            }
+        }
+
+        let current = std::thread::current().id();
+        let mut threads = self.threads.lock().unwrap();
+        for handle in threads.drain(..) {
+            if handle.thread().id() != current {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for ThreadPoolHandle {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.threads) == 1 {
+            self.shutdown();
+        }
+    }
+}
+
+static DEFAULT_TASK_EXECUTOR: OnceLock<Mutex<Option<ThreadPoolHandle>>> = OnceLock::new();
+
+pub fn default_task_executor() -> Result<ThreadPoolHandle, String> {
+    let executor = DEFAULT_TASK_EXECUTOR.get_or_init(|| Mutex::new(None));
+    let mut executor = executor.lock().unwrap();
+    if let Some(pool) = executor.as_ref() {
+        return Ok(pool.clone());
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(2)
+        .clamp(1, 8);
+    let pool = ThreadPoolHandle::new(workers)?;
+    *executor = Some(pool.clone());
+    Ok(pool)
 }
 
 impl PartialEq for ThreadPoolHandle {
@@ -231,13 +775,17 @@ impl fmt::Debug for ThreadPoolHandle {
 static NEXT_NET_ID: AtomicUsize = AtomicUsize::new(1);
 static NEXT_ARENA_ID: AtomicUsize = AtomicUsize::new(1);
 
+struct ArenaState {
+    allocated_bytes: usize,
+    is_destroyed: bool,
+    allocations: Vec<Value>,
+}
+
 #[derive(Clone)]
 pub struct ArenaHandle {
     pub id: usize,
     pub capacity: usize,
-    pub allocated_bytes: Arc<Mutex<usize>>,
-    pub is_destroyed: Arc<Mutex<bool>>,
-    pub allocations: Arc<Mutex<Vec<Value>>>,
+    state: Arc<Mutex<ArenaState>>,
 }
 
 impl ArenaHandle {
@@ -245,39 +793,79 @@ impl ArenaHandle {
         Self {
             id: NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed),
             capacity: if capacity == 0 { 65536 } else { capacity },
-            allocated_bytes: Arc::new(Mutex::new(0)),
-            is_destroyed: Arc::new(Mutex::new(false)),
-            allocations: Arc::new(Mutex::new(Vec::new())),
+            state: Arc::new(Mutex::new(ArenaState {
+                allocated_bytes: 0,
+                is_destroyed: false,
+                allocations: Vec::new(),
+            })),
         }
     }
 
     pub fn alloc(&self, val: Value) -> Result<Value, String> {
-        if *self.is_destroyed.lock().unwrap() {
+        let size = match &val {
+            Value::Object(_) => 64usize,
+            Value::Array(a) => 32usize
+                .checked_add(
+                    a.lock()
+                        .unwrap()
+                        .len()
+                        .checked_mul(8)
+                        .ok_or_else(|| "Arena allocation size overflow".to_string())?,
+                )
+                .ok_or_else(|| "Arena allocation size overflow".to_string())?,
+            Value::String(s) => 24usize
+                .checked_add(s.len())
+                .ok_or_else(|| "Arena allocation size overflow".to_string())?,
+            _ => 16usize,
+        };
+        let aligned_size = size
+            .checked_add(7)
+            .map(|n| n & !7)
+            .ok_or_else(|| "Arena allocation size overflow".to_string())?;
+
+        let mut state = self.state.lock().unwrap();
+        if state.is_destroyed {
             return Err("Cannot allocate in destroyed Arena domain".to_string());
         }
-        let size = match &val {
-            Value::Object(_) => 64,
-            Value::Array(a) => 32 + a.lock().unwrap().len() * 8,
-            Value::String(s) => 24 + s.len(),
-            _ => 16,
-        };
-        *self.allocated_bytes.lock().unwrap() += (size + 7) & !7;
-        self.allocations.lock().unwrap().push(val.clone());
+        let next = state
+            .allocated_bytes
+            .checked_add(aligned_size)
+            .ok_or_else(|| "Arena allocation accounting overflow".to_string())?;
+        if next > self.capacity {
+            let used = state.allocated_bytes;
+            return Err(format!(
+                "Arena capacity exceeded: requested {aligned_size} bytes with {used} of {} used",
+                self.capacity
+            ));
+        }
+        state
+            .allocations
+            .try_reserve(1)
+            .map_err(|_| "Arena allocation bookkeeping failed".to_string())?;
+        state.allocations.push(val.clone());
+        state.allocated_bytes = next;
         Ok(val)
     }
 
     pub fn reset(&self) {
-        *self.allocated_bytes.lock().unwrap() = 0;
-        self.allocations.lock().unwrap().clear();
+        let mut state = self.state.lock().unwrap();
+        state.allocations.clear();
+        state.allocated_bytes = 0;
     }
 
     pub fn destroy(&self) {
-        *self.is_destroyed.lock().unwrap() = true;
-        self.reset();
+        let mut state = self.state.lock().unwrap();
+        state.is_destroyed = true;
+        state.allocations.clear();
+        state.allocated_bytes = 0;
+    }
+
+    pub fn is_destroyed(&self) -> bool {
+        self.state.lock().unwrap().is_destroyed
     }
 
     pub fn allocated_bytes(&self) -> usize {
-        *self.allocated_bytes.lock().unwrap()
+        self.state.lock().unwrap().allocated_bytes
     }
 }
 
@@ -303,6 +891,7 @@ pub struct TcpListenerHandle {
     pub id: usize,
     pub port: u16,
     pub listener: Arc<Mutex<Option<std::net::TcpListener>>>,
+    pub closed: Arc<AtomicBool>,
 }
 
 impl TcpListenerHandle {
@@ -311,6 +900,7 @@ impl TcpListenerHandle {
             id: NEXT_NET_ID.fetch_add(1, Ordering::Relaxed),
             port,
             listener: Arc::new(Mutex::new(Some(listener))),
+            closed: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -327,18 +917,114 @@ impl fmt::Debug for TcpListenerHandle {
     }
 }
 
+pub enum TcpTransport {
+    Plain(std::net::TcpStream),
+    Tls(Arc<Mutex<crate::tls::TlsTcpStream>>),
+}
+
+impl std::io::Read for TcpTransport {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            TcpTransport::Plain(s) => s.read(buf),
+            TcpTransport::Tls(t) => t.lock().unwrap().read(buf),
+        }
+    }
+}
+
+impl std::io::Write for TcpTransport {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            TcpTransport::Plain(s) => s.write(buf),
+            TcpTransport::Tls(t) => t.lock().unwrap().write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            TcpTransport::Plain(s) => s.flush(),
+            TcpTransport::Tls(t) => t.lock().unwrap().flush(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TcpStreamHandle {
     pub id: usize,
-    pub stream: Arc<Mutex<Option<std::net::TcpStream>>>,
+    pub stream: Arc<Mutex<Option<TcpTransport>>>,
+    pub read_lock: Arc<Mutex<()>>,
+    pub write_lock: Arc<Mutex<()>>,
 }
 
 impl TcpStreamHandle {
     pub fn new(stream: std::net::TcpStream) -> Self {
         Self {
             id: NEXT_NET_ID.fetch_add(1, Ordering::Relaxed),
-            stream: Arc::new(Mutex::new(Some(stream))),
+            stream: Arc::new(Mutex::new(Some(TcpTransport::Plain(stream)))),
+            read_lock: Arc::new(Mutex::new(())),
+            write_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    pub fn new_tls(tls_stream: crate::tls::TlsTcpStream) -> Self {
+        Self {
+            id: NEXT_NET_ID.fetch_add(1, Ordering::Relaxed),
+            stream: Arc::new(Mutex::new(Some(TcpTransport::Tls(Arc::new(Mutex::new(
+                tls_stream,
+            )))))),
+            read_lock: Arc::new(Mutex::new(())),
+            write_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn try_clone_stream(&self) -> std::io::Result<TcpTransport> {
+        let lock = self.stream.lock().unwrap();
+        match lock.as_ref() {
+            Some(TcpTransport::Plain(s)) => Ok(TcpTransport::Plain(s.try_clone()?)),
+            Some(TcpTransport::Tls(t)) => Ok(TcpTransport::Tls(Arc::clone(t))),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "TcpStream is closed",
+            )),
+        }
+    }
+
+    pub fn upgrade_to_tls(
+        &self,
+        host: &str,
+        ca_pem_path: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        let mut lock = self.stream.lock().unwrap();
+        let current = lock.take();
+        match current {
+            Some(TcpTransport::Plain(stream)) => {
+                let timeout = std::time::Duration::from_secs(15);
+                let _ = stream.set_read_timeout(Some(timeout));
+                let _ = stream.set_write_timeout(Some(timeout));
+                let tls = crate::tls::TlsTcpStream::upgrade(stream, host, ca_pem_path)?;
+                *lock = Some(TcpTransport::Tls(Arc::new(Mutex::new(tls))));
+                Ok(())
+            }
+            Some(TcpTransport::Tls(existing)) => {
+                *lock = Some(TcpTransport::Tls(existing));
+                Err("TcpStream is already upgraded to TLS".to_string())
+            }
+            None => Err("TcpStream is closed".to_string()),
+        }
+    }
+
+    pub fn close(&self) {
+        let mut lock = self.stream.lock().unwrap();
+        if let Some(transport) = lock.as_ref() {
+            match transport {
+                TcpTransport::Plain(stream) => {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+                TcpTransport::Tls(tls) => {
+                    tls.lock().unwrap().shutdown();
+                }
+            }
+        }
+        *lock = None;
     }
 }
 
@@ -395,21 +1081,27 @@ impl PartialEq for Value {
                 if Arc::ptr_eq(a, b) {
                     true
                 } else {
-                    *a.lock().unwrap() == *b.lock().unwrap()
+                    let left = a.lock().unwrap().clone();
+                    let right = b.lock().unwrap().clone();
+                    left == right
                 }
             }
             (Value::Map(a), Value::Map(b)) => {
                 if Arc::ptr_eq(a, b) {
                     true
                 } else {
-                    *a.lock().unwrap() == *b.lock().unwrap()
+                    let left = a.lock().unwrap().clone();
+                    let right = b.lock().unwrap().clone();
+                    left == right
                 }
             }
             (Value::Object(a), Value::Object(b)) => {
                 if Arc::ptr_eq(a, b) {
                     true
                 } else {
-                    *a.lock().unwrap() == *b.lock().unwrap()
+                    let left = a.lock().unwrap().clone();
+                    let right = b.lock().unwrap().clone();
+                    left == right
                 }
             }
             (Value::Task(a), Value::Task(b)) => a == b,

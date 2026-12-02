@@ -1,9 +1,9 @@
 // Syntra Standard Library: Email & MIME Subsystem (stdlib/email.syn)
-// Enterprise-grade, RFC-compliant email composition, MIME serialization, inbound parsing,
-// DKIM canonicalization, SMTP client, Cloud REST API transports, and in-memory test runner.
+// Email composition, MIME serialization, inbound parsing, DKIM canonicalization,
+// verified-TLS SMTP & authenticated cloud provider transports, and an in-memory test runner.
 //
 // Standards compliant:
-// - RFC 5321: Simple Mail Transfer Protocol (SMTP client, EHLO, AUTH LOGIN/PLAIN)
+// - RFC 5321 / 3207 / 4616: SMTP delivery over implicit TLS (465) or mandatory STARTTLS + AUTH PLAIN
 // - RFC 5322: Internet Message Format (Headers, Date, Message-ID, Address specs)
 // - RFC 2045/2046/2047: MIME Multipart, Attachments, UTF-8 Encoded-Words
 // - RFC 6376: DomainKeys Identified Mail (DKIM) Canonicalization & Body Hashing
@@ -940,7 +940,7 @@ class EmailParser {
 
     /// Verifies the HMAC-SHA256 signature of an inbound webhook payload.
     ///
-    /// Protects incoming email webhook endpoints from spoofing using constant-time comparison.
+    /// Checks an inbound webhook HMAC. This comparison does not guarantee constant-time execution.
     ///
     /// @param payload Raw HTTP request body string.
     /// @param signature Expected hex HMAC signature provided in request headers.
@@ -1179,25 +1179,22 @@ class TestInboxTransport {
     }
 }
 
-/// High-performance RFC 5321 SMTP client transport.
-///
-/// Connects via raw TCP sockets, negotiates `EHLO`, performs `AUTH LOGIN` or `AUTH PLAIN`
-/// credentials exchange, handles recipient routing, streams MIME payloads, and incorporates
-/// exponential backoff retry resiliency for transient errors.
+/// SMTP transport placeholder. SMTP delivery is disabled until this runtime
+/// provides verified TLS with STARTTLS/implicit-TLS support.
+/// Verified-TLS SMTP transport supporting implicit TLS (port 465) and mandatory STARTTLS.
+/// Fails closed before transmitting credentials or mail payloads if TLS or STARTTLS fails.
 ///
 /// @example
 /// ```syntra
 /// let smtp = SmtpTransport.of("smtp.mailgun.org", 587, "user", "secret");
-/// if (smtp.verify()) {
-///     let res = smtp.send(msg);
-/// }
+/// let ok = smtp.verify();
 /// ```
 /// @since v0.1.0
 class SmtpTransport {
     /// Remote SMTP relay server hostname or IP address (e.g. `"smtp.mailgun.org"`).
     public string host;
 
-    /// Remote SMTP TCP port (conventionally 587 for submission, 465 for SMTPS, 25 for relay).
+    /// Remote SMTP TCP port (conventionally 587 for STARTTLS submission, 465 for implicit SMTPS).
     public int port;
 
     /// SMTP authentication username.
@@ -1205,6 +1202,9 @@ class SmtpTransport {
 
     /// SMTP authentication password.
     public string password;
+
+    /// Optional custom CA PEM file path for private/test TLS verification.
+    public string caPemPath;
 
     /// Maximum retry attempts on transient network errors.
     public int maxRetries;
@@ -1222,192 +1222,251 @@ class SmtpTransport {
     /// @since v0.1.0
     public static func of(string host, int port, string username, string password): SmtpTransport {
         SmtpTransport t = new SmtpTransport();
-        t.host = host;
+        t.host = EmailAddress.cleanHeader(host);
         t.port = port;
         t.username = username;
         t.password = password;
+        t.caPemPath = "";
         t.maxRetries = 3;
         t.retryDelayMs = 500;
         return t;
     }
 
-    /// Verifies connectivity and credentials against the SMTP server.
-    ///
-    /// Executes handshake (`EHLO`), performs authentication, and cleanly disconnects (`QUIT`).
-    ///
-    /// @returns `true` if server accepted handshake and credentials; otherwise `false`.
-    /// @since v0.1.0
-    public func verify(): bool {
-        TcpStream stream = connect(this.host, this.port);
-        string banner = stream.read();
-        if (banner.startsWith("220") == false) {
-            stream.close();
-            return false;
-        }
-
-        stream.write("EHLO localhost\r\n");
-        string ehloRes = stream.read();
-        if (ehloRes.startsWith("250") == false) {
-            stream.close();
-            return false;
-        }
-
-        if (this.username.length() > 0) {
-            stream.write("AUTH LOGIN\r\n");
-            string authRes = stream.read();
-            if (authRes.startsWith("334") == false) {
-                stream.close();
-                return false;
-            }
-
-            stream.write(Base64.encodeString(this.username) + "\r\n");
-            string uRes = stream.read();
-            if (uRes.startsWith("334") == false) {
-                stream.close();
-                return false;
-            }
-
-            stream.write(Base64.encodeString(this.password) + "\r\n");
-            string pRes = stream.read();
-            if (pRes.startsWith("235") == false) {
-                stream.close();
-                return false;
-            }
-        }
-
-        stream.write("QUIT\r\n");
-        stream.close();
-        return true;
+    /// Configures a custom CA PEM bundle for verifying private SMTP servers.
+    public func withCa(string caPemPath): SmtpTransport {
+        this.caPemPath = caPemPath;
+        return this;
     }
 
-    /// Sends an `EmailMessage` via SMTP with automatic exponential backoff retries.
-    ///
-    /// @param msg The message to transmit.
-    /// @returns `EmailSendResult` indicating delivery status.
-    /// @since v0.1.0
-    public func send(EmailMessage msg): EmailSendResult {
-        int attempt = 0;
-        string lastError = "Delivery failed";
-
-        while (attempt < this.maxRetries) {
-            EmailSendResult res = this.sendOnce(msg);
-            if (res.success) {
-                return res;
+    private static func readSmtpResponse(TcpStream stream): string {
+        string buf = "";
+        int reads = 0;
+        while (reads < 64 && buf.length() < 65536) {
+            string chunk = stream.read();
+            if (chunk.length() == 0) {
+                return buf;
             }
-            lastError = res.error;
-            attempt = attempt + 1;
+            buf = buf + chunk;
+            if (buf.endsWith("\n")) {
+                string[] lines = buf.split("\n");
+                int lastIdx = lines.length() - 2;
+                if (lastIdx >= 0) {
+                    string lastLine = lines[lastIdx].trim();
+                    if (lastLine.length() >= 4 && lastLine.slice(3, 4) != "-") {
+                        return buf;
+                    }
+                } else {
+                    return buf;
+                }
+            }
+            reads = reads + 1;
         }
-
-        return EmailSendResult.fail("SMTP delivery failed after " + this.maxRetries + " attempts: " + lastError, 500);
+        return buf;
     }
 
-    /// Executes a single SMTP delivery transaction.
-    ///
-    /// @param msg The message to transmit.
-    /// @returns Result of the delivery transaction.
-    /// @since v0.1.0
-    public func sendOnce(EmailMessage msg): EmailSendResult {
-        TcpStream stream = connect(this.host, this.port);
-        string banner = stream.read();
-        if (banner.startsWith("220") == false) {
-            stream.close();
-            return EmailSendResult.fail("Invalid SMTP greeting: " + banner.trim(), 421);
-        }
-
-        stream.write("EHLO localhost\r\n");
-        string ehloRes = stream.read();
-        if (ehloRes.startsWith("250") == false) {
-            stream.close();
-            return EmailSendResult.fail("EHLO rejected: " + ehloRes.trim(), 500);
-        }
-
-        if (this.username.length() > 0) {
-            stream.write("AUTH LOGIN\r\n");
-            string authPrompt = stream.read();
-            if (authPrompt.startsWith("334") == false) {
-                stream.close();
-                return EmailSendResult.fail("AUTH LOGIN unsupported or rejected: " + authPrompt.trim(), 535);
-            }
-
-            stream.write(Base64.encodeString(this.username) + "\r\n");
-            string uRes = stream.read();
-            if (uRes.startsWith("334") == false) {
-                stream.close();
-                return EmailSendResult.fail("Invalid username: " + uRes.trim(), 535);
-            }
-
-            stream.write(Base64.encodeString(this.password) + "\r\n");
-            string pRes = stream.read();
-            if (pRes.startsWith("235") == false) {
-                stream.close();
-                return EmailSendResult.fail("Authentication failed: " + pRes.trim(), 535);
-            }
-        }
-
-        // MAIL FROM
-        string senderAddr = "mailer@syntra.local";
-        if (msg.from.address.length() > 0) {
-            senderAddr = msg.from.address;
-        }
-        stream.write("MAIL FROM:<" + senderAddr + ">\r\n");
-        string mfRes = stream.read();
-        if (mfRes.startsWith("250") == false) {
-            stream.close();
-            return EmailSendResult.fail("MAIL FROM rejected: " + mfRes.trim(), 550);
-        }
-
-        // RCPT TO (Primary recipients, CC, and BCC)
+    private static func encodeSaslPlain(string user, string pass): string {
+        int[] raw = [0];
+        int[] userBytes = Base64.decode(Base64.encodeString(user));
         int i = 0;
-        while (i < msg.to.length()) {
-            stream.write("RCPT TO:<" + msg.to[i].address + ">\r\n");
-            string rcptRes = stream.read();
-            if (rcptRes.startsWith("250") == false && rcptRes.startsWith("251") == false) {
+        while (i < userBytes.length()) {
+            raw.push(userBytes[i]);
+            i = i + 1;
+        }
+        raw.push(0);
+        int[] passBytes = Base64.decode(Base64.encodeString(pass));
+        int j = 0;
+        while (j < passBytes.length()) {
+            raw.push(passBytes[j]);
+            j = j + 1;
+        }
+        return Base64.encode(raw);
+    }
+
+    private func openVerifiedTlsSession(): TcpStream {
+        if (this.host.length() == 0) {
+            throw "SMTP host cannot be empty";
+        }
+        if (this.port == 465) {
+            TcpStream tlsStream = TcpStream.connectTls(this.host, this.port);
+            if (this.caPemPath.length() > 0) {
+                tlsStream.close();
+                tlsStream = TcpStream.connectTlsWithCa(this.host, this.port, this.caPemPath);
+            }
+            string greet = SmtpTransport.readSmtpResponse(tlsStream);
+            if (greet.startsWith("220") == false) {
+                tlsStream.close();
+                throw "SMTP implicit TLS greeting rejected";
+            }
+            tlsStream.write("EHLO localhost\r\n");
+            string ehlo = SmtpTransport.readSmtpResponse(tlsStream);
+            if (ehlo.startsWith("250") == false) {
+                tlsStream.close();
+                throw "SMTP EHLO failed over TLS";
+            }
+            if (this.username.length() > 0 || this.password.length() > 0) {
+                string authTok = SmtpTransport.encodeSaslPlain(this.username, this.password);
+                tlsStream.write("AUTH PLAIN " + authTok + "\r\n");
+                string authResp = SmtpTransport.readSmtpResponse(tlsStream);
+                if (authResp.startsWith("235") == false) {
+                    tlsStream.close();
+                    throw "SMTP authentication failed";
+                }
+            }
+            return tlsStream;
+        }
+
+        TcpStream stream = TcpStream.connect(this.host, this.port);
+        string greeting = SmtpTransport.readSmtpResponse(stream);
+        if (greeting.startsWith("220") == false) {
+            stream.close();
+            throw "SMTP greeting rejected";
+        }
+        stream.write("EHLO localhost\r\n");
+        string caps = SmtpTransport.readSmtpResponse(stream);
+        if (caps.startsWith("250") == false || caps.toUpperCase().contains("STARTTLS") == false) {
+            stream.close();
+            throw "SMTP server does not advertise STARTTLS; aborted before sending credentials";
+        }
+        stream.write("STARTTLS\r\n");
+        string stlsResp = SmtpTransport.readSmtpResponse(stream);
+        if (stlsResp.startsWith("220") == false) {
+            stream.close();
+            throw "SMTP server rejected STARTTLS upgrade";
+        }
+        if (this.caPemPath.length() > 0) {
+            stream.startTlsWithCa(this.host, this.caPemPath);
+        } else {
+            stream.startTls(this.host);
+        }
+        stream.write("EHLO localhost\r\n");
+        string postEhlo = SmtpTransport.readSmtpResponse(stream);
+        if (postEhlo.startsWith("250") == false) {
+            stream.close();
+            throw "SMTP EHLO failed after STARTTLS";
+        }
+        if (this.username.length() > 0 || this.password.length() > 0) {
+            string authTok = SmtpTransport.encodeSaslPlain(this.username, this.password);
+            stream.write("AUTH PLAIN " + authTok + "\r\n");
+            string authResp = SmtpTransport.readSmtpResponse(stream);
+            if (authResp.startsWith("235") == false) {
                 stream.close();
-                return EmailSendResult.fail("Recipient rejected: " + msg.to[i].address, 550);
+                throw "SMTP authentication failed";
+            }
+        }
+        return stream;
+    }
+
+    private static func dotStuffMime(string mime): string {
+        string[] lines = mime.split("\n");
+        string out = "";
+        int i = 0;
+        while (i < lines.length()) {
+            string line = lines[i].replace("\r", "");
+            if (line.startsWith(".")) {
+                out = out + "." + line + "\r\n";
+            } else {
+                out = out + line + "\r\n";
             }
             i = i + 1;
         }
+        return out;
+    }
 
-        int c = 0;
-        while (c < msg.cc.length()) {
-            stream.write("RCPT TO:<" + msg.cc[c].address + ">\r\n");
-            stream.read();
-            c = c + 1;
-        }
-
-        int b = 0;
-        while (b < msg.bcc.length()) {
-            stream.write("RCPT TO:<" + msg.bcc[b].address + ">\r\n");
-            stream.read();
-            b = b + 1;
-        }
-
-        // DATA command
-        stream.write("DATA\r\n");
-        string dataPrompt = stream.read();
-        if (dataPrompt.startsWith("354") == false) {
+    /// Verifies verified-TLS / STARTTLS handshake and optional SMTP AUTH credentials.
+    public func verify(): bool {
+        try {
+            TcpStream stream = this.openVerifiedTlsSession();
+            stream.write("QUIT\r\n");
             stream.close();
-            return EmailSendResult.fail("DATA command rejected: " + dataPrompt.trim(), 500);
+            return true;
+        } catch (err) {
+            return false;
         }
+    }
 
-        // Stream MIME payload + final period
-        string rawMime = msg.toMime();
-        stream.write(rawMime + "\r\n.\r\n");
-        string finalRes = stream.read();
+    /// Sends an `EmailMessage` over a verified TLS SMTP session with bounded retries.
+    public func send(EmailMessage msg): EmailSendResult {
+        int attempts = 0;
+        int limit = this.maxRetries;
+        if (limit < 1) {
+            limit = 1;
+        }
+        EmailSendResult lastRes = EmailSendResult.fail("SMTP delivery failed", 503);
+        while (attempts < limit) {
+            lastRes = this.sendOnce(msg);
+            if (lastRes.success) {
+                return lastRes;
+            }
+            attempts = attempts + 1;
+        }
+        return lastRes;
+    }
 
-        stream.write("QUIT\r\n");
-        stream.close();
+    /// Performs one SMTP delivery transaction over implicit TLS (465) or verified STARTTLS.
+    public func sendOnce(EmailMessage msg): EmailSendResult {
+        try {
+            if (msg.from.address.length() == 0 || msg.to.length() == 0) {
+                return EmailSendResult.fail("SMTP delivery requires sender and at least one recipient", 400);
+            }
+            TcpStream stream = this.openVerifiedTlsSession();
+            string senderAddr = EmailAddress.cleanHeader(msg.from.address);
+            stream.write("MAIL FROM:<" + senderAddr + ">\r\n");
+            string mailResp = SmtpTransport.readSmtpResponse(stream);
+            if (mailResp.startsWith("250") == false) {
+                stream.close();
+                return EmailSendResult.fail("SMTP MAIL FROM rejected", 502);
+            }
 
-        if (finalRes.startsWith("250")) {
+            int i = 0;
+            while (i < msg.to.length()) {
+                string rcpt = EmailAddress.cleanHeader(msg.to[i].address);
+                stream.write("RCPT TO:<" + rcpt + ">\r\n");
+                string rcptResp = SmtpTransport.readSmtpResponse(stream);
+                if (rcptResp.startsWith("250") == false) {
+                    stream.close();
+                    return EmailSendResult.fail("SMTP RCPT TO rejected", 502);
+                }
+                i = i + 1;
+            }
+
+            stream.write("DATA\r\n");
+            string dataResp = SmtpTransport.readSmtpResponse(stream);
+            if (dataResp.startsWith("354") == false) {
+                stream.close();
+                return EmailSendResult.fail("SMTP DATA command rejected", 502);
+            }
+            stream.write(SmtpTransport.dotStuffMime(msg.toMime()) + ".\r\n");
+            string sendResp = SmtpTransport.readSmtpResponse(stream);
+            stream.write("QUIT\r\n");
+            stream.close();
+            if (sendResp.startsWith("250") == false) {
+                return EmailSendResult.fail("SMTP server rejected message payload", 502);
+            }
             return EmailSendResult.ok(msg.messageId, 250);
+        } catch (err) {
+            return EmailSendResult.fail("SMTP verified TLS delivery failed: " + err, 503);
         }
-        return EmailSendResult.fail("Message content rejected by SMTP: " + finalRes.trim(), 554);
     }
 }
 
-/// Cloud REST API transport for Resend (https://resend.com).
-///
-/// Delivers emails natively over HTTPS with zero third-party dependencies.
+class EmailJsonHelper {
+    public static func escape(string s): string {
+        return s.replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\r", "\\r")
+            .replace("\n", "\\n")
+            .replace("\t", "\\t");
+    }
+
+    public static func urlEncodeBasic(string s): string {
+        return s.replace("%", "%25")
+            .replace("&", "%26")
+            .replace("=", "%3D")
+            .replace("+", "%2B");
+    }
+}
+
+/// Resend API transport over verified HTTPS with Bearer authorization.
 ///
 /// @example
 /// ```syntra
@@ -1419,6 +1478,13 @@ class ResendTransport {
     /// Resend API authorization token (`re_...`).
     public string apiKey;
 
+    /// Optional custom CA PEM path for private/test verification.
+    public string caPemPath;
+
+    /// Target host and port (default: `"api.resend.com"`, `443`).
+    public string endpointHost;
+    public int endpointPort;
+
     /// Constructs a `ResendTransport`.
     ///
     /// @param apiKey Resend API Bearer token.
@@ -1427,15 +1493,24 @@ class ResendTransport {
     public static func of(string apiKey): ResendTransport {
         ResendTransport r = new ResendTransport();
         r.apiKey = apiKey;
+        r.caPemPath = "";
+        r.endpointHost = "api.resend.com";
+        r.endpointPort = 443;
         return r;
     }
 
-    /// Dispatches an email via Resend's REST API.
-    ///
-    /// @param msg Message to deliver.
-    /// @returns Delivery result status.
-    /// @since v0.1.0
+    public func withEndpoint(string host, int port, string caPemPath): ResendTransport {
+        this.endpointHost = host;
+        this.endpointPort = port;
+        this.caPemPath = caPemPath;
+        return this;
+    }
+
+    /// Sends an email via the Resend HTTPS API using Bearer authentication.
     public func send(EmailMessage msg): EmailSendResult {
+        if (this.apiKey.length() == 0) {
+            return EmailSendResult.fail("Resend API key is required before network transmission", 401);
+        }
         string fromStr = "onboarding@resend.dev";
         if (msg.from.address.length() > 0) {
             fromStr = msg.from.format();
@@ -1444,36 +1519,46 @@ class ResendTransport {
         string toArrayJson = "[";
         int i = 0;
         while (i < msg.to.length()) {
+            string addrJson = "\"" + EmailJsonHelper.escape(msg.to[i].address) + "\"";
             if (i > 0) {
-                toArrayJson = toArrayJson + ",\"" + msg.to[i].address + "\"";
+                toArrayJson = toArrayJson + "," + addrJson;
             } else {
-                toArrayJson = toArrayJson + "\"" + msg.to[i].address + "\"";
+                toArrayJson = toArrayJson + addrJson;
             }
             i = i + 1;
         }
         toArrayJson = toArrayJson + "]";
 
-        string payload = "{\"from\":\"" + fromStr + "\",\"to\":" + toArrayJson + ",\"subject\":\"" + msg.subject + "\"";
+        string payload = "{\"from\":\"" + EmailJsonHelper.escape(fromStr) + "\",\"to\":" + toArrayJson + ",\"subject\":\"" + EmailJsonHelper.escape(msg.subject) + "\"";
         if (msg.html.length() > 0) {
-            payload = payload + ",\"html\":\"" + msg.html.replace("\"", "\\\"").replace("\n", "\\n") + "\"";
+            payload = payload + ",\"html\":\"" + EmailJsonHelper.escape(msg.html) + "\"";
         }
         if (msg.text.length() > 0) {
-            payload = payload + ",\"text\":\"" + msg.text.replace("\"", "\\\"").replace("\n", "\\n") + "\"";
+            payload = payload + ",\"text\":\"" + EmailJsonHelper.escape(msg.text) + "\"";
         }
         payload = payload + "}";
 
-        // Execute HTTPS POST to api.resend.com:443
-        HttpResponse res = HttpClient.post("api.resend.com", 443, "/emails", payload, "application/json");
-        if (res.statusCode >= 200 && res.statusCode < 300) {
-            return EmailSendResult.ok(msg.messageId, res.statusCode);
+        Map<string, string> headers = new Map<string, string>();
+        headers.set("Authorization", "Bearer " + this.apiKey);
+
+        try {
+            HttpResponse res = new HttpResponse();
+            if (this.caPemPath.length() > 0) {
+                res = HttpClient.requestTlsWithCaHeaders("POST", this.endpointHost, this.endpointPort, "/emails", payload, "application/json", headers, this.caPemPath);
+            } else {
+                res = HttpClient.requestTlsWithHeaders("POST", this.endpointHost, this.endpointPort, "/emails", payload, "application/json", headers);
+            }
+            if (res.statusCode >= 200 && res.statusCode < 300) {
+                return EmailSendResult.ok(msg.messageId, res.statusCode);
+            }
+            return EmailSendResult.fail("Resend API rejected request: HTTP " + res.statusCode, res.statusCode);
+        } catch (err) {
+            return EmailSendResult.fail("Resend HTTPS delivery failed", 503);
         }
-        return EmailSendResult.fail("Resend API rejected request: HTTP " + res.statusCode + " " + res.body, res.statusCode);
     }
 }
 
-/// Cloud REST API transport for Twilio SendGrid v3 Mail Send API.
-///
-/// Delivers emails natively over HTTPS with zero third-party dependencies.
+/// SendGrid API transport over verified HTTPS with Bearer authorization.
 ///
 /// @example
 /// ```syntra
@@ -1484,6 +1569,9 @@ class ResendTransport {
 class SendGridTransport {
     /// SendGrid API authorization token (`SG....`).
     public string apiKey;
+    public string caPemPath;
+    public string endpointHost;
+    public int endpointPort;
 
     /// Constructs a `SendGridTransport`.
     ///
@@ -1493,15 +1581,24 @@ class SendGridTransport {
     public static func of(string apiKey): SendGridTransport {
         SendGridTransport s = new SendGridTransport();
         s.apiKey = apiKey;
+        s.caPemPath = "";
+        s.endpointHost = "api.sendgrid.com";
+        s.endpointPort = 443;
         return s;
     }
 
-    /// Dispatches an email via the SendGrid v3 Mail Send API.
-    ///
-    /// @param msg Message to deliver.
-    /// @returns Delivery result status.
-    /// @since v0.1.0
+    public func withEndpoint(string host, int port, string caPemPath): SendGridTransport {
+        this.endpointHost = host;
+        this.endpointPort = port;
+        this.caPemPath = caPemPath;
+        return this;
+    }
+
+    /// Sends an email via the SendGrid HTTPS API using Bearer authentication.
     public func send(EmailMessage msg): EmailSendResult {
+        if (this.apiKey.length() == 0) {
+            return EmailSendResult.fail("SendGrid API key is required before network transmission", 401);
+        }
         string fromEmail = "no-reply@syntra.local";
         if (msg.from.address.length() > 0) {
             fromEmail = msg.from.address;
@@ -1510,36 +1607,47 @@ class SendGridTransport {
         string toListJson = "[";
         int i = 0;
         while (i < msg.to.length()) {
+            string entry = "{\"email\":\"" + EmailJsonHelper.escape(msg.to[i].address) + "\"}";
             if (i > 0) {
-                toListJson = toListJson + ",{\"email\":\"" + msg.to[i].address + "\"}";
+                toListJson = toListJson + "," + entry;
             } else {
-                toListJson = toListJson + "{\"email\":\"" + msg.to[i].address + "\"}";
+                toListJson = toListJson + entry;
             }
             i = i + 1;
         }
         toListJson = toListJson + "]";
 
-        string payload = "{\"personalizations\":[{\"to\":" + toListJson + ",\"subject\":\"" + msg.subject + "\"}],";
-        payload = payload + "\"from\":{\"email\":\"" + fromEmail + "\"},\"content\":[";
+        string payload = "{\"personalizations\":[{\"to\":" + toListJson + ",\"subject\":\"" + EmailJsonHelper.escape(msg.subject) + "\"}],";
+        payload = payload + "\"from\":{\"email\":\"" + EmailJsonHelper.escape(fromEmail) + "\"},\"content\":[";
 
         if (msg.html.length() > 0) {
-            payload = payload + "{\"type\":\"text/html\",\"value\":\"" + msg.html.replace("\"", "\\\"").replace("\n", "\\n") + "\"}";
+            payload = payload + "{\"type\":\"text/html\",\"value\":\"" + EmailJsonHelper.escape(msg.html) + "\"}";
         } else {
-            payload = payload + "{\"type\":\"text/plain\",\"value\":\"" + msg.text.replace("\"", "\\\"").replace("\n", "\\n") + "\"}";
+            payload = payload + "{\"type\":\"text/plain\",\"value\":\"" + EmailJsonHelper.escape(msg.text) + "\"}";
         }
         payload = payload + "]}";
 
-        HttpResponse res = HttpClient.post("api.sendgrid.com", 443, "/v3/mail/send", payload, "application/json");
-        if (res.statusCode == 202 || res.statusCode == 200) {
-            return EmailSendResult.ok(msg.messageId, res.statusCode);
+        Map<string, string> headers = new Map<string, string>();
+        headers.set("Authorization", "Bearer " + this.apiKey);
+
+        try {
+            HttpResponse res = new HttpResponse();
+            if (this.caPemPath.length() > 0) {
+                res = HttpClient.requestTlsWithCaHeaders("POST", this.endpointHost, this.endpointPort, "/v3/mail/send", payload, "application/json", headers, this.caPemPath);
+            } else {
+                res = HttpClient.requestTlsWithHeaders("POST", this.endpointHost, this.endpointPort, "/v3/mail/send", payload, "application/json", headers);
+            }
+            if (res.statusCode == 202 || res.statusCode == 200) {
+                return EmailSendResult.ok(msg.messageId, res.statusCode);
+            }
+            return EmailSendResult.fail("SendGrid API rejected request: HTTP " + res.statusCode, res.statusCode);
+        } catch (err) {
+            return EmailSendResult.fail("SendGrid HTTPS delivery failed", 503);
         }
-        return EmailSendResult.fail("SendGrid API rejected request: HTTP " + res.statusCode + " " + res.body, res.statusCode);
     }
 }
 
-/// Cloud REST API transport for Postmark (https://postmarkapp.com).
-///
-/// Delivers transactional emails over HTTPS via the Postmark `/email` API.
+/// Postmark API transport over verified HTTPS with `X-Postmark-Server-Token`.
 ///
 /// @example
 /// ```syntra
@@ -1550,6 +1658,9 @@ class SendGridTransport {
 class PostmarkTransport {
     /// Postmark server API token.
     public string serverToken;
+    public string caPemPath;
+    public string endpointHost;
+    public int endpointPort;
 
     /// Constructs a `PostmarkTransport`.
     ///
@@ -1559,15 +1670,24 @@ class PostmarkTransport {
     public static func of(string token): PostmarkTransport {
         PostmarkTransport p = new PostmarkTransport();
         p.serverToken = token;
+        p.caPemPath = "";
+        p.endpointHost = "api.postmarkapp.com";
+        p.endpointPort = 443;
         return p;
     }
 
-    /// Dispatches an email via the Postmark REST API.
-    ///
-    /// @param msg Message to deliver.
-    /// @returns Delivery result status.
-    /// @since v0.1.0
+    public func withEndpoint(string host, int port, string caPemPath): PostmarkTransport {
+        this.endpointHost = host;
+        this.endpointPort = port;
+        this.caPemPath = caPemPath;
+        return this;
+    }
+
+    /// Sends an email via the Postmark HTTPS API with `X-Postmark-Server-Token`.
     public func send(EmailMessage msg): EmailSendResult {
+        if (this.serverToken.length() == 0) {
+            return EmailSendResult.fail("Postmark server token is required before network transmission", 401);
+        }
         string fromStr = "notifications@syntra.local";
         if (msg.from.address.length() > 0) {
             fromStr = msg.from.format();
@@ -1584,26 +1704,36 @@ class PostmarkTransport {
             i = i + 1;
         }
 
-        string payload = "{\"From\":\"" + fromStr + "\",\"To\":\"" + toList + "\",\"Subject\":\"" + msg.subject + "\"";
+        string payload = "{\"From\":\"" + EmailJsonHelper.escape(fromStr) + "\",\"To\":\"" + EmailJsonHelper.escape(toList) + "\",\"Subject\":\"" + EmailJsonHelper.escape(msg.subject) + "\"";
         if (msg.html.length() > 0) {
-            payload = payload + ",\"HtmlBody\":\"" + msg.html.replace("\"", "\\\"").replace("\n", "\\n") + "\"";
+            payload = payload + ",\"HtmlBody\":\"" + EmailJsonHelper.escape(msg.html) + "\"";
         }
         if (msg.text.length() > 0) {
-            payload = payload + ",\"TextBody\":\"" + msg.text.replace("\"", "\\\"").replace("\n", "\\n") + "\"";
+            payload = payload + ",\"TextBody\":\"" + EmailJsonHelper.escape(msg.text) + "\"";
         }
         payload = payload + "}";
 
-        HttpResponse res = HttpClient.post("api.postmarkapp.com", 443, "/email", payload, "application/json");
-        if (res.statusCode == 200) {
-            return EmailSendResult.ok(msg.messageId, res.statusCode);
+        Map<string, string> headers = new Map<string, string>();
+        headers.set("X-Postmark-Server-Token", this.serverToken);
+
+        try {
+            HttpResponse res = new HttpResponse();
+            if (this.caPemPath.length() > 0) {
+                res = HttpClient.requestTlsWithCaHeaders("POST", this.endpointHost, this.endpointPort, "/email", payload, "application/json", headers, this.caPemPath);
+            } else {
+                res = HttpClient.requestTlsWithHeaders("POST", this.endpointHost, this.endpointPort, "/email", payload, "application/json", headers);
+            }
+            if (res.statusCode == 200) {
+                return EmailSendResult.ok(msg.messageId, res.statusCode);
+            }
+            return EmailSendResult.fail("Postmark API rejected request: HTTP " + res.statusCode, res.statusCode);
+        } catch (err) {
+            return EmailSendResult.fail("Postmark HTTPS delivery failed", 503);
         }
-        return EmailSendResult.fail("Postmark API rejected request: HTTP " + res.statusCode + " " + res.body, res.statusCode);
     }
 }
 
-/// Cloud REST API transport for Mailgun (https://mailgun.com).
-///
-/// Delivers high-volume emails over HTTPS via the Mailgun v3 Messages API.
+/// Mailgun API transport over verified HTTPS with HTTP Basic authentication.
 ///
 /// @example
 /// ```syntra
@@ -1617,6 +1747,9 @@ class MailgunTransport {
 
     /// Mailgun API key.
     public string apiKey;
+    public string caPemPath;
+    public string endpointHost;
+    public int endpointPort;
 
     /// Constructs a `MailgunTransport`.
     ///
@@ -1626,17 +1759,26 @@ class MailgunTransport {
     /// @since v0.1.0
     public static func of(string domain, string apiKey): MailgunTransport {
         MailgunTransport m = new MailgunTransport();
-        m.domain = domain;
+        m.domain = EmailAddress.cleanHeader(domain);
         m.apiKey = apiKey;
+        m.caPemPath = "";
+        m.endpointHost = "api.mailgun.net";
+        m.endpointPort = 443;
         return m;
     }
 
-    /// Dispatches an email via the Mailgun v3 Messages API.
-    ///
-    /// @param msg Message to deliver.
-    /// @returns Delivery result status.
-    /// @since v0.1.0
+    public func withEndpoint(string host, int port, string caPemPath): MailgunTransport {
+        this.endpointHost = host;
+        this.endpointPort = port;
+        this.caPemPath = caPemPath;
+        return this;
+    }
+
+    /// Sends an email via the Mailgun HTTPS API with HTTP Basic authentication.
     public func send(EmailMessage msg): EmailSendResult {
+        if (this.apiKey.length() == 0 || this.domain.length() == 0) {
+            return EmailSendResult.fail("Mailgun domain and API key are required before network transmission", 401);
+        }
         string fromStr = "postmaster@" + this.domain;
         if (msg.from.address.length() > 0) {
             fromStr = msg.from.format();
@@ -1653,19 +1795,33 @@ class MailgunTransport {
             i = i + 1;
         }
 
-        string payload = "from=" + fromStr + "&to=" + toList + "&subject=" + msg.subject;
+        string payload = "from=" + EmailJsonHelper.urlEncodeBasic(fromStr)
+            + "&to=" + EmailJsonHelper.urlEncodeBasic(toList)
+            + "&subject=" + EmailJsonHelper.urlEncodeBasic(msg.subject);
         if (msg.text.length() > 0) {
-            payload = payload + "&text=" + msg.text;
+            payload = payload + "&text=" + EmailJsonHelper.urlEncodeBasic(msg.text);
         }
         if (msg.html.length() > 0) {
-            payload = payload + "&html=" + msg.html;
+            payload = payload + "&html=" + EmailJsonHelper.urlEncodeBasic(msg.html);
         }
 
-        string path = "/v3/" + this.domain + "/messages";
-        HttpResponse res = HttpClient.post("api.mailgun.net", 443, path, payload, "application/x-www-form-urlencoded");
-        if (res.statusCode == 200) {
-            return EmailSendResult.ok(msg.messageId, res.statusCode);
+        string path = "/v3/" + EmailAddress.cleanHeader(this.domain) + "/messages";
+        Map<string, string> headers = new Map<string, string>();
+        headers.set("Authorization", "Basic " + Base64.encodeString("api:" + this.apiKey));
+
+        try {
+            HttpResponse res = new HttpResponse();
+            if (this.caPemPath.length() > 0) {
+                res = HttpClient.requestTlsWithCaHeaders("POST", this.endpointHost, this.endpointPort, path, payload, "application/x-www-form-urlencoded", headers, this.caPemPath);
+            } else {
+                res = HttpClient.requestTlsWithHeaders("POST", this.endpointHost, this.endpointPort, path, payload, "application/x-www-form-urlencoded", headers);
+            }
+            if (res.statusCode == 200) {
+                return EmailSendResult.ok(msg.messageId, res.statusCode);
+            }
+            return EmailSendResult.fail("Mailgun API rejected request: HTTP " + res.statusCode, res.statusCode);
+        } catch (err) {
+            return EmailSendResult.fail("Mailgun HTTPS delivery failed", 503);
         }
-        return EmailSendResult.fail("Mailgun API rejected request: HTTP " + res.statusCode + " " + res.body, res.statusCode);
     }
 }

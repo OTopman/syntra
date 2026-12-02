@@ -653,23 +653,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "syntra_air"
-version = "0.1.0"
-dependencies = [
- "syntra_diagnostics",
- "syntra_frontend",
- "syntra_syntax",
- "thiserror",
-]
-
-[[package]]
 name = "syntra_analysis"
 version = "0.1.0"
 dependencies = [
- "syntra_air",
  "syntra_diagnostics",
  "syntra_frontend",
  "syntra_runtime",
+ "syntra_sir",
  "syntra_syntax",
 ]
 
@@ -682,10 +672,10 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",
- "syntra_air",
  "syntra_diagnostics",
  "syntra_frontend",
  "syntra_runtime",
+ "syntra_sir",
  "syntra_syntax",
  "target-lexicon",
  "thiserror",
@@ -698,7 +688,6 @@ dependencies = [
  "clap",
  "serde",
  "sha2",
- "syntra_air",
  "syntra_analysis",
  "syntra_backend_cranelift",
  "syntra_diagnostics",
@@ -708,6 +697,7 @@ dependencies = [
  "syntra_provenance",
  "syntra_runtime",
  "syntra_sandbox",
+ "syntra_sir",
  "syntra_syntax",
  "toml",
 ]
@@ -726,17 +716,19 @@ dependencies = [
  "syntra_diagnostics",
  "syntra_syntax",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
 name = "syntra_intelligence"
 version = "0.1.0"
 dependencies = [
- "syntra_air",
+ "sha2",
  "syntra_analysis",
  "syntra_diagnostics",
  "syntra_opt",
  "syntra_runtime",
+ "syntra_sir",
  "syntra_syntax",
 ]
 
@@ -744,10 +736,10 @@ dependencies = [
 name = "syntra_opt"
 version = "0.1.0"
 dependencies = [
- "syntra_air",
  "syntra_analysis",
  "syntra_diagnostics",
  "syntra_frontend",
+ "syntra_sir",
  "syntra_syntax",
 ]
 
@@ -755,13 +747,21 @@ dependencies = [
 name = "syntra_provenance"
 version = "0.1.0"
 dependencies = [
- "syntra_air",
+ "sha2",
+ "syntra_diagnostics",
+ "syntra_frontend",
+ "syntra_sir",
+ "syntra_syntax",
 ]
 
 [[package]]
 name = "syntra_runtime"
 version = "0.1.0"
 dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-native",
+ "sha2",
  "syntra_diagnostics",
  "syntra_syntax",
  "thiserror",
@@ -772,7 +772,6 @@ name = "syntra_sandbox"
 version = "0.1.0"
 dependencies = [
  "libc",
- "syntra_air",
  "syntra_analysis",
  "syntra_backend_cranelift",
  "syntra_diagnostics",
@@ -780,8 +779,19 @@ dependencies = [
  "syntra_intelligence",
  "syntra_opt",
  "syntra_provenance",
+ "syntra_sir",
  "syntra_syntax",
  "windows-sys",
+]
+
+[[package]]
+name = "syntra_sir"
+version = "0.1.0"
+dependencies = [
+ "syntra_diagnostics",
+ "syntra_frontend",
+ "syntra_syntax",
+ "thiserror",
 ]
 
 [[package]]

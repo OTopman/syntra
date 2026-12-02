@@ -1,11 +1,11 @@
-# 4. Aether Intelligence Engine Specification
+# 4. Syntra Intelligence Engine Specification
 ## Agents, planning, strategy contracts and developer policy
 
 **Status:** Normative autonomy and decision-governance contract
 
 ## 1. Purpose and limits
 
-The Aether Intelligence Engine (AIE) discovers optimisation opportunities, generates structured strategy candidates, estimates costs, coordinates experiments and explains recommendations. It is not a semantic authority, code generator with unrestricted privileges, or safety verifier.
+The Syntra Intelligence Engine (AIE) discovers optimisation opportunities, generates structured strategy candidates, estimates costs, coordinates experiments and explains recommendations. It is not a semantic authority, code generator with unrestricted privileges, or safety verifier.
 
 The six initial agents are logical components: Programme, Memory, Execution, Hardware, Performance and Research. They need not be separate processes or LLMs.
 

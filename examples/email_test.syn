@@ -105,11 +105,19 @@ func main(): void {
 
     PostmarkTransport postmark = PostmarkTransport.of("pm_test_token");
     MailgunTransport mailgun = MailgunTransport.of("mg.syntra.dev", "key-test");
-    System.println("  ✓ Postmark Transport:  Ready (Token: " + postmark.serverToken + ")");
-    System.println("  ✓ Mailgun Transport:   Ready (Domain: " + mailgun.domain + ")");
+    System.println("  ✓ Postmark Transport:  Constructed offline (Domain/Token: " + postmark.serverToken + ")");
+    System.println("  ✓ Mailgun Transport:   Constructed offline (Domain: " + mailgun.domain + ")");
     System.println("  ✓ Attachment Size:     " + msg.attachments[0].size() + " bytes");
 
+    if (parsedMsg.subject != msg.subject || parsedMsg.attachments.length() != 1 ||
+        sigValid == false || sigInvalid || bodyHash.length() == 0 ||
+        dkimHeader.contains("d=syntra.dev;") == false ||
+        postmark.serverToken != "pm_test_token" || mailgun.domain != "mg.syntra.dev") {
+        System.println("❌ Email offline serialization/DKIM/HMAC assertion failed!");
+        System.exit(1);
+    }
+
     System.println("\n===============================================================");
-    System.println("✅ All Email Subsystem Verification Checks PASSED Successfully!");
+    System.println("✅ Offline Email Parsing, DKIM Format & Webhook HMAC Checks Passed (no live network send)");
     System.println("===============================================================");
 }

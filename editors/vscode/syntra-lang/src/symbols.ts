@@ -12,6 +12,39 @@ import * as vscode from 'vscode';
 import { SyntraLspClient } from './client';
 import { isManifestDocument, getManifestSymbols } from './manifest';
 
+function structuralBraceDelta(line: string): { delta: number; closingCount: number } {
+    let openingCount = 0;
+    let closingCount = 0;
+    let inString = false;
+    let escaped = false;
+
+    for (let index = 0; index < line.length; index++) {
+        const character = line[index];
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            } else if (character === '\\') {
+                escaped = true;
+            } else if (character === '"') {
+                inString = false;
+            }
+            continue;
+        }
+
+        if (character === '"') {
+            inString = true;
+        } else if (character === '/' && line[index + 1] === '/') {
+            break;
+        } else if (character === '{') {
+            openingCount++;
+        } else if (character === '}') {
+            closingCount++;
+        }
+    }
+
+    return { delta: openingCount - closingCount, closingCount };
+}
+
 /**
  * Document symbol provider for Syntra source code and `Package.syn` manifests.
  *
@@ -87,13 +120,23 @@ export class SyntraDocumentSymbolProvider implements vscode.DocumentSymbolProvid
         const lines = text.split('\n');
 
         let currentClass: vscode.DocumentSymbol | null = null;
+        let currentClassBraceDepth = 0;
 
         for (let l = 0; l < lines.length; l++) {
             const line = lines[l];
             const trimmed = line.trim();
+            const braceDelta = structuralBraceDelta(line);
+            const classMatch = trimmed.match(/^class\s+([a-zA-Z0-9_]+)/);
+            const ifaceMatch = classMatch ? null : trimmed.match(/^interface\s+([a-zA-Z0-9_]+)/);
+            const nsMatch = classMatch || ifaceMatch ? null : trimmed.match(/^namespace\s+([a-zA-Z0-9_]+)/);
+            const fnMatch = classMatch || ifaceMatch || nsMatch
+                ? null
+                : trimmed.match(/(?:public\s+|private\s+|static\s+)*func\s+([a-zA-Z0-9_]+)\s*\(/);
+            const ctorMatch = classMatch || ifaceMatch || nsMatch || fnMatch
+                ? null
+                : trimmed.match(/^new\s*\(/);
 
             // Classes: class Name ...
-            const classMatch = trimmed.match(/^class\s+([a-zA-Z0-9_]+)/);
             if (classMatch) {
                 const name = classMatch[1];
                 const range = new vscode.Range(l, 0, l, line.length);
@@ -106,12 +149,9 @@ export class SyntraDocumentSymbolProvider implements vscode.DocumentSymbolProvid
                 );
                 symbols.push(sym);
                 currentClass = sym;
-                continue;
-            }
-
-            // Interfaces: interface Name ...
-            const ifaceMatch = trimmed.match(/^interface\s+([a-zA-Z0-9_]+)/);
-            if (ifaceMatch) {
+                currentClassBraceDepth = 0;
+            } else if (ifaceMatch) {
+                // Interfaces use the same member nesting as classes.
                 const name = ifaceMatch[1];
                 const range = new vscode.Range(l, 0, l, line.length);
                 const sym = new vscode.DocumentSymbol(
@@ -123,12 +163,9 @@ export class SyntraDocumentSymbolProvider implements vscode.DocumentSymbolProvid
                 );
                 symbols.push(sym);
                 currentClass = sym;
-                continue;
-            }
-
-            // Namespaces: namespace Name ...
-            const nsMatch = trimmed.match(/^namespace\s+([a-zA-Z0-9_]+)/);
-            if (nsMatch) {
+                currentClassBraceDepth = 0;
+            } else if (nsMatch) {
+                // Namespaces are top-level in this fallback outline.
                 const name = nsMatch[1];
                 const range = new vscode.Range(l, 0, l, line.length);
                 const sym = new vscode.DocumentSymbol(
@@ -139,12 +176,8 @@ export class SyntraDocumentSymbolProvider implements vscode.DocumentSymbolProvid
                     range
                 );
                 symbols.push(sym);
-                continue;
-            }
-
-            // Functions / Methods: func name(...) or fn name(...)
-            const fnMatch = trimmed.match(/(?:public\s+|private\s+|static\s+)*func\s+([a-zA-Z0-9_]+)\s*\(/);
-            if (fnMatch) {
+            } else if (fnMatch) {
+                // Functions / Methods: func name(...) or fn name(...)
                 const name = fnMatch[1];
                 const range = new vscode.Range(l, 0, l, line.length);
                 const kind = currentClass ? vscode.SymbolKind.Method : vscode.SymbolKind.Function;
@@ -154,22 +187,22 @@ export class SyntraDocumentSymbolProvider implements vscode.DocumentSymbolProvid
                 } else {
                     symbols.push(sym);
                 }
-                continue;
-            }
-
-            // Constructor: new(...) {
-            const ctorMatch = trimmed.match(/^new\s*\(/);
-            if (ctorMatch && currentClass) {
+            } else if (ctorMatch && currentClass) {
+                // Constructor: new(...) {
                 const range = new vscode.Range(l, 0, l, line.length);
                 const sym = new vscode.DocumentSymbol('constructor', 'new()', vscode.SymbolKind.Constructor, range, range);
                 currentClass.children.push(sym);
-                continue;
             }
 
-            // End of class body
-            if (trimmed === '}' && currentClass) {
+            if (currentClass) {
+                currentClassBraceDepth += braceDelta.delta;
+            }
+
+            // Close the container only when its outer brace depth reaches zero.
+            if (currentClass && currentClassBraceDepth <= 0 && braceDelta.closingCount > 0) {
                 currentClass.range = new vscode.Range(currentClass.range.start.line, 0, l, line.length);
                 currentClass = null;
+                currentClassBraceDepth = 0;
             }
         }
 

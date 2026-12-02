@@ -13,18 +13,18 @@ pub use alias::{AliasAnalyzer, AliasReport, AliasResult};
 pub use callgraph::{CallGraph, CallNode};
 pub use effects::{EffectAnalyzer, EffectReport, EffectSet};
 pub use escape::{
-    AllocationFact, EscapeAnalyzer, EscapeReason, EscapeReport, EscapeState, ProofStatus,
+    AllocationFact, AnalysisStatus, EscapeAnalyzer, EscapeReason, EscapeReport, EscapeState,
 };
 pub use invalidation::{AnalysisCache, CachedFunctionFacts, InvalidationReport};
 
-use syntra_air::ir::AirModule;
+use syntra_sir::ir::SirModule;
 
 /// Comprehensive analysis report capturing whole-program static and dynamic properties.
 #[derive(Debug, Clone)]
 pub struct AnalysisReport {
     /// Whole-program call graph and invocation hierarchy.
     pub call_graph: CallGraph,
-    /// Object escape analysis proving heap allocation vs stack promotion facts.
+    /// Local escape-analysis classifications used as optimization inputs; these do not prove memory safety.
     pub escape_report: EscapeReport,
     /// Function side-effect summaries (purity, I/O, mutation).
     pub effect_report: EffectReport,
@@ -104,27 +104,27 @@ impl AnalysisReport {
             self.invalidation_report.invalidated_and_recomputed
         ));
 
-        // Escape & Memory Invariants
-        out.push_str("\n--- Escape & Memory Domain Analysis ---\n");
+        // Escape analysis estimates
+        out.push_str("\n--- Escape Analysis Estimates (incomplete heuristic) ---\n");
         out.push_str(&format!(
-            "  • Total Heap/Arena Allocations: {}\n",
+            "  • Allocations examined: {}\n",
             self.escape_report.total_allocations
         ));
         out.push_str(&format!(
-            "  • Proven Non-Escaping (Stack-Promotable): {}\n",
-            self.escape_report.proven_non_escaping
+            "  • Classified as non-escaping (stack-promotion candidates): {}\n",
+            self.escape_report.classified_non_escaping
         ));
         out.push_str(&format!(
-            "  • Escaped Allocations: {}\n",
+            "  • Classified as escaped: {}\n",
             self.escape_report.escaped_allocations
         ));
-        if self.escape_report.arena_violations > 0 {
+        if self.escape_report.potential_arena_escapes > 0 {
             out.push_str(&format!(
-                "  • ⚠️  [MEM-023] Arena Domain Invariant Violations: {}\n",
-                self.escape_report.arena_violations
+                "  • Potential arena escape candidates detected by this analysis: {}\n",
+                self.escape_report.potential_arena_escapes
             ));
         } else {
-            out.push_str("  • [MEM-023] Arena Domain Invariants: All arena references safely contained within region lifetime.\n");
+            out.push_str("  • No arena escape candidates detected by this analysis; ownership and lifetime safety are not established.\n");
         }
 
         // PGO Feedback
@@ -155,19 +155,19 @@ impl AnalysisReport {
             }
         }
 
-        // Allocation Proof Registry
+        // Allocation analysis registry
         if !self.escape_report.facts.is_empty() {
-            out.push_str("\n--- Allocation Proof Registry ---\n");
+            out.push_str("\n--- Allocation Analysis Registry ---\n");
             for fact in &self.escape_report.facts {
                 let status_str = match fact.status {
-                    escape::ProofStatus::Proven => "PROVEN",
-                    escape::ProofStatus::Checked => "CHECKED",
-                    escape::ProofStatus::Observed => "OBSERVED",
-                    escape::ProofStatus::Predicted => "PREDICTED",
+                    escape::AnalysisStatus::Heuristic => "HEURISTIC",
+                    escape::AnalysisStatus::Checked => "CHECKED",
+                    escape::AnalysisStatus::Observed => "OBSERVED",
+                    escape::AnalysisStatus::Predicted => "PREDICTED",
                 };
                 let escape_str = match &fact.escape_state {
                     escape::EscapeState::NoEscape => {
-                        "NON-ESCAPING -> Promoted to Stack".to_string()
+                        "NO ESCAPE DETECTED -> eligible for stack promotion".to_string()
                     }
                     escape::EscapeState::Escaped(reason) => format!("ESCAPED ({reason:?})"),
                 };
@@ -182,12 +182,12 @@ impl AnalysisReport {
     }
 }
 
-pub fn analyze_module(module: &AirModule) -> AnalysisReport {
+pub fn analyze_module(module: &SirModule) -> AnalysisReport {
     analyze_module_with_profile(module, None)
 }
 
 pub fn analyze_module_with_profile(
-    module: &AirModule,
+    module: &SirModule,
     profile_data: Option<syntra_runtime::RuntimeProfileData>,
 ) -> AnalysisReport {
     let call_graph = CallGraph::build(module);
@@ -211,7 +211,7 @@ pub fn analyze_module_with_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use syntra_air::lower_and_verify;
+    use syntra_sir::lower_and_verify;
 
     #[test]
     fn test_escape_analysis_and_callgraph() {
@@ -232,13 +232,17 @@ func main(): int {
 }
 "#;
         let prog = syntra_syntax::parse(code).expect("Parse failed");
-        let module = lower_and_verify(&prog).expect("AIR failed");
+        let module = lower_and_verify(&prog).expect("SIR failed");
         let report = analyze_module(&module);
 
         assert!(report.call_graph.nodes.contains_key("main"));
         assert!(report.call_graph.nodes.contains_key("compute"));
-        assert_eq!(report.escape_report.proven_non_escaping, 1);
+        assert_eq!(report.escape_report.classified_non_escaping, 1);
         assert!(!report.effect_report.get_effects("compute").io);
+        let summary = report.print_summary();
+        assert!(summary.contains("incomplete heuristic"));
+        assert!(summary.contains("ownership and lifetime safety are not established"));
+        assert!(!summary.contains("safely contained within region lifetime"));
     }
 
     #[test]
@@ -258,7 +262,7 @@ func main(): int {
 }
 "#;
         let prog = syntra_syntax::parse(code).expect("Parse failed");
-        let module = lower_and_verify(&prog).expect("AIR failed");
+        let module = lower_and_verify(&prog).expect("SIR failed");
         let report = analyze_module(&module);
 
         assert!(report.effect_report.is_function_pure("pure_add"));
@@ -275,7 +279,7 @@ func add(int a, int b): int { return a + b; }
 func main(): int { return add(1, 2); }
 "#;
         let prog = syntra_syntax::parse(code).expect("Parse failed");
-        let module = lower_and_verify(&prog).expect("AIR failed");
+        let module = lower_and_verify(&prog).expect("SIR failed");
         let call_graph = CallGraph::build(&module);
 
         let mut cache = AnalysisCache::new();

@@ -1,7 +1,9 @@
 use crate::dataset::ProgramFeatures;
+use std::collections::HashSet;
 use std::time::Instant;
 
-/// Memory strategy prediction recommendation (Specification 08 Section 2)
+/// Memory strategy prediction. Lifetime-dependent recommendations remain disabled until
+/// the compiler can validate ownership and region lifetime constraints.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MemoryDomainRecommendation {
     StackPromotion {
@@ -18,6 +20,9 @@ pub enum MemoryDomainRecommendation {
     },
     StandardHeapGC {
         confidence: f64,
+    },
+    Unavailable {
+        reason: String,
     },
 }
 
@@ -120,6 +125,50 @@ pub struct SupervisedEnsembleModel {
 }
 
 impl SupervisedEnsembleModel {
+    fn normalize_architecture(value: &str) -> Option<String> {
+        let arch = value
+            .trim()
+            .split(['-', '/', ',', '|'])
+            .next()?
+            .trim()
+            .to_ascii_lowercase();
+        if arch.is_empty() {
+            return None;
+        }
+        Some(match arch.as_str() {
+            "amd64" | "x64" => "x86_64".to_string(),
+            "arm64" => "aarch64".to_string(),
+            "i386" | "i486" | "i586" | "i686" => "x86".to_string(),
+            _ => arch,
+        })
+    }
+
+    fn supports_target(&self, requested: &str) -> bool {
+        let Some(requested_arch) = Self::normalize_architecture(requested) else {
+            return false;
+        };
+        if matches!(
+            self.target_arch.trim().to_ascii_lowercase().as_str(),
+            "any" | "generic"
+        ) {
+            return true;
+        }
+
+        self.target_arch
+            .split(['/', ',', '|'])
+            .filter_map(Self::normalize_architecture)
+            .any(|model_arch| model_arch == requested_arch)
+    }
+
+    fn requested_candidates(req: &InferenceRequest) -> Vec<String> {
+        let mut seen = HashSet::with_capacity(req.candidate_strategies.len());
+        req.candidate_strategies
+            .iter()
+            .filter(|&candidate| seen.insert(candidate.clone()))
+            .cloned()
+            .collect()
+    }
+
     pub fn new_default_baseline(arch: &str) -> Self {
         // Hand-curated analytical priors as baseline ensemble stumps
         let stumps = vec![
@@ -191,7 +240,8 @@ impl SupervisedEnsembleModel {
         // Check for Out-of-Distribution (OOD) or Schema Incompatibility
         let is_ood = req.feature_schema_version != "1.0.0"
             || req.features.total_instructions > 1_000_000
-            || req.features.total_allocations > 500_000;
+            || req.features.total_allocations > 500_000
+            || !self.supports_target(&req.target_hardware);
 
         let elapsed_us = start.elapsed().as_micros() as u64;
         let timeout = elapsed_us > req.max_budget_us;
@@ -204,19 +254,8 @@ impl SupervisedEnsembleModel {
         let feat_vec = Self::to_feature_vec(&req.features);
         let (raw_speedup, std_dev) = self.raw_predict(&feat_vec);
 
-        // 1. Memory Strategy Prediction
-        let memory_recommendation = if req.features.allocation_density() > 0.08 {
-            MemoryDomainRecommendation::StackPromotion {
-                confidence: 0.94,
-                estimated_alloc_reduction_pct: (req.features.allocation_density() * 60.0).min(85.0),
-            }
-        } else if req.features.total_allocations > 100 {
-            MemoryDomainRecommendation::ArenaBump {
-                confidence: 0.88,
-                estimated_alloc_reduction_pct: 45.0,
-            }
-        } else {
-            MemoryDomainRecommendation::StandardHeapGC { confidence: 0.95 }
+        let memory_recommendation = MemoryDomainRecommendation::Unavailable {
+            reason: "ownership and arena lifetime checks are not implemented".to_string(),
         };
 
         // 2. Execution Strategy Tuning
@@ -248,8 +287,8 @@ impl SupervisedEnsembleModel {
         };
 
         // 3. Hardware Cost Estimation
-        let is_arm =
-            req.target_hardware.contains("aarch64") || req.target_hardware.contains("arm64");
+        let is_arm = Self::normalize_architecture(&req.target_hardware)
+            .is_some_and(|architecture| architecture == "aarch64");
         let hardware_costs = HardwareCostScores {
             target_arch: req.target_hardware.clone(),
             cache_pressure_score: (req.features.total_instructions as f64 * 0.0005).min(1.0),
@@ -264,15 +303,7 @@ impl SupervisedEnsembleModel {
 
         // 4. Optimization Strategy Ranking with Uncertainty Intervals
         let mut predictions = Vec::new();
-        let candidates = if req.candidate_strategies.is_empty() {
-            vec![
-                "EscapePromoted".to_string(),
-                "ConstantFolded".to_string(),
-                "AggressiveCombined".to_string(),
-            ]
-        } else {
-            req.candidate_strategies.clone()
-        };
+        let candidates = Self::requested_candidates(req);
 
         for strat in &candidates {
             let strat_multiplier = match strat.as_str() {
@@ -331,24 +362,33 @@ impl SupervisedEnsembleModel {
         _is_ood: bool,
         _timeout: bool,
     ) -> InferenceResponse {
+        let candidates = Self::requested_candidates(req);
+        let fallback_predictions = [
+            StrategyPrediction {
+                strategy_name: "ConstantFolded".to_string(),
+                predicted_speedup_pct: 3.0,
+                uncertainty_lower_pct: 1.0,
+                uncertainty_upper_pct: 5.0,
+                confidence: 0.70,
+            },
+            StrategyPrediction {
+                strategy_name: "EscapePromoted".to_string(),
+                predicted_speedup_pct: 2.0,
+                uncertainty_lower_pct: 0.5,
+                uncertainty_upper_pct: 4.0,
+                confidence: 0.65,
+            },
+        ];
+        let predictions = fallback_predictions
+            .into_iter()
+            .filter(|prediction| candidates.contains(&prediction.strategy_name))
+            .collect();
+
         InferenceResponse {
-            predictions: vec![
-                StrategyPrediction {
-                    strategy_name: "ConstantFolded".to_string(),
-                    predicted_speedup_pct: 3.0,
-                    uncertainty_lower_pct: 1.0,
-                    uncertainty_upper_pct: 5.0,
-                    confidence: 0.70,
-                },
-                StrategyPrediction {
-                    strategy_name: "EscapePromoted".to_string(),
-                    predicted_speedup_pct: 2.0,
-                    uncertainty_lower_pct: 0.5,
-                    uncertainty_upper_pct: 4.0,
-                    confidence: 0.65,
-                },
-            ],
-            memory_recommendation: MemoryDomainRecommendation::StandardHeapGC { confidence: 0.80 },
+            predictions,
+            memory_recommendation: MemoryDomainRecommendation::Unavailable {
+                reason: "ownership and arena lifetime checks are not implemented".to_string(),
+            },
             execution_tuning: ExecutionTuningRecommendation {
                 inline_threshold: InlineThreshold::Conservative,
                 loop_unroll_factor: 1,

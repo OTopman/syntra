@@ -1,4 +1,4 @@
-use syntra_air::ir::{AirFunction, AirModule, Op, ValueId};
+use syntra_sir::ir::{Op, SirFunction, SirModule, ValueId};
 
 /// Relationship between two pointer / reference values
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,7 +14,7 @@ pub enum AliasResult {
 /// The provenance origin of a pointer value
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PointerOrigin {
-    LocalAlloc(usize), // Instruction index of Alloc/NewObject
+    LocalAlloc(ValueId), // Globally unique SSA result of Alloc/NewObject
     Field {
         base: ValueId,
         field_name: String,
@@ -41,7 +41,7 @@ pub struct AliasReport {
 pub struct AliasAnalyzer;
 
 impl AliasAnalyzer {
-    pub fn query_alias(func: &AirFunction, v1: ValueId, v2: ValueId) -> AliasResult {
+    pub fn query_alias(func: &SirFunction, v1: ValueId, v2: ValueId) -> AliasResult {
         if v1 == v2 {
             return AliasResult::MustAlias;
         }
@@ -50,8 +50,8 @@ impl AliasAnalyzer {
         let origin2 = Self::trace_origin(func, v2);
 
         match (&origin1, &origin2) {
-            (PointerOrigin::LocalAlloc(i1), PointerOrigin::LocalAlloc(i2)) => {
-                if i1 != i2 {
+            (PointerOrigin::LocalAlloc(v1), PointerOrigin::LocalAlloc(v2)) => {
+                if v1 != v2 {
                     AliasResult::NoAlias
                 } else {
                     AliasResult::MustAlias
@@ -90,13 +90,13 @@ impl AliasAnalyzer {
         }
     }
 
-    pub fn trace_origin(func: &AirFunction, val: ValueId) -> PointerOrigin {
+    pub fn trace_origin(func: &SirFunction, val: ValueId) -> PointerOrigin {
         for block in &func.blocks {
-            for (idx, inst) in block.instructions.iter().enumerate() {
+            for inst in &block.instructions {
                 if inst.result == val {
                     return match &inst.op {
                         Op::Alloc { .. } | Op::AllocArray { .. } | Op::NewObject { .. } => {
-                            PointerOrigin::LocalAlloc(idx)
+                            PointerOrigin::LocalAlloc(inst.result)
                         }
                         Op::GetField {
                             object,
@@ -128,7 +128,7 @@ impl AliasAnalyzer {
         PointerOrigin::Unknown
     }
 
-    pub fn analyze_module(module: &AirModule) -> AliasReport {
+    pub fn analyze_module(module: &SirModule) -> AliasReport {
         let mut report = AliasReport::default();
 
         for func in &module.functions {
@@ -160,5 +160,68 @@ impl AliasAnalyzer {
         }
 
         report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syntra_diagnostics::Span;
+    use syntra_frontend::Type;
+    use syntra_sir::ir::{BasicBlock, Instruction, MemoryDomain, Terminator};
+
+    fn allocation(result: usize) -> Instruction {
+        Instruction {
+            result: ValueId(result),
+            ty: Type::Class("Box".to_string()),
+            op: Op::Alloc {
+                domain: MemoryDomain::TracingManaged,
+                ty: Type::Class("Box".to_string()),
+            },
+            span: Span::default(),
+        }
+    }
+
+    fn function_with_block_local_allocations() -> SirFunction {
+        SirFunction {
+            name: "allocations".to_string(),
+            params: Vec::new(),
+            return_type: Type::Void,
+            blocks: vec![
+                BasicBlock {
+                    id: syntra_sir::ir::BlockId(0),
+                    params: Vec::new(),
+                    instructions: vec![allocation(1), allocation(3)],
+                    terminator: Terminator::Return(None, Span::default()),
+                },
+                BasicBlock {
+                    id: syntra_sir::ir::BlockId(1),
+                    params: Vec::new(),
+                    instructions: vec![allocation(2)],
+                    terminator: Terminator::Return(None, Span::default()),
+                },
+            ],
+            entry_block: syntra_sir::ir::BlockId(0),
+        }
+    }
+
+    #[test]
+    fn distinct_allocations_do_not_alias_across_or_within_blocks() {
+        let function = function_with_block_local_allocations();
+
+        assert_eq!(
+            AliasAnalyzer::query_alias(&function, ValueId(1), ValueId(2)),
+            AliasResult::NoAlias,
+            "same-index allocations in separate blocks are distinct"
+        );
+        assert_eq!(
+            AliasAnalyzer::query_alias(&function, ValueId(1), ValueId(3)),
+            AliasResult::NoAlias,
+            "distinct allocations in one block are distinct"
+        );
+        assert_eq!(
+            AliasAnalyzer::query_alias(&function, ValueId(1), ValueId(1)),
+            AliasResult::MustAlias
+        );
     }
 }

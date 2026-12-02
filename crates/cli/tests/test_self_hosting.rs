@@ -1,45 +1,64 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn syn_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_syn"))
 }
 
-#[test]
-#[allow(clippy::zombie_processes)]
-fn test_self_hosting_loop_variable_codegen_and_execution() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let syn_self_src = repo_root.join("src/syn_self.syn");
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn unique_temp_dir(prefix: &str) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock must be after the Unix epoch")
+        .as_nanos();
+    let temp_dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nonce));
+    fs::create_dir_all(&temp_dir).expect("create unique self-hosting test directory");
+    temp_dir
+}
+
+fn build_syn_self(temp_dir: &Path) -> PathBuf {
+    let syn_self_src = repo_root().join("src/syn_self.syn");
     assert!(syn_self_src.exists(), "src/syn_self.syn must exist");
-
-    let temp_dir = std::env::temp_dir().join(format!("syntra_self_host_{}", std::process::id()));
-    let _ = fs::create_dir_all(&temp_dir);
-
-    let syn_self_bin = temp_dir.join("syn_self_test");
-    let cf_src = repo_root.join("examples/control_flow_test.syn");
-    let cf_bin = temp_dir.join("cf_via_self");
-    let cf_asm = temp_dir.join("cf_via_self.s");
-
-    // 1. Compile src/syn_self.syn using the Rust bootstrap compiler (syn build)
-    let build_status = Command::new(syn_bin())
+    let syn_self_bin = temp_dir.join("syn_self_bin");
+    let build_out = Command::new(syn_bin())
         .arg("build")
         .arg(&syn_self_src)
         .arg("-o")
         .arg(&syn_self_bin)
-        .current_dir(&repo_root)
-        .status()
+        .current_dir(temp_dir)
+        .output()
         .expect("Failed to invoke bootstrap compiler on syn_self.syn");
-    assert!(build_status.success(), "Failed to build syn_self compiler");
+    assert!(
+        build_out.status.success(),
+        "Failed to build syn_self compiler:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
     assert!(syn_self_bin.exists(), "syn_self binary must be created");
+    syn_self_bin
+}
 
-    // 2. Use syn_self to compile examples/control_flow_test.syn
+#[test]
+#[allow(clippy::zombie_processes)]
+fn test_self_hosting_loop_variable_codegen_and_execution() {
+    let temp_dir = unique_temp_dir("syntra_self_host");
+    let syn_self_bin = build_syn_self(&temp_dir);
+
+    let cf_src = repo_root().join("examples/control_flow_test.syn");
+    let sentinel = temp_dir.join("shell_injection_marker");
+    let output_arg = "cf_via_self'; touch shell_injection_marker; #";
+    let cf_bin = temp_dir.join(output_arg);
+
     let self_compile_status = Command::new(&syn_self_bin)
         .arg(&cf_src)
         .arg("-o")
-        .arg(&cf_bin)
-        .current_dir(&repo_root)
+        .arg(output_arg)
+        .current_dir(&temp_dir)
         .status()
         .expect("Failed to invoke syn_self binary on control_flow_test.syn");
     assert!(
@@ -47,16 +66,19 @@ fn test_self_hosting_loop_variable_codegen_and_execution() {
         "syn_self failed to compile control_flow_test.syn"
     );
     assert!(cf_bin.exists(), "cf_via_self executable must exist");
-    assert!(cf_asm.exists(), "cf_via_self.s assembly must exist");
+    let cf_asm = PathBuf::from(format!("{}.s", cf_bin.display()));
+    assert!(cf_asm.exists(), "self-hosted assembly must exist");
+    assert!(
+        !sentinel.exists(),
+        "self-hosted output path was interpreted as shell syntax"
+    );
 
-    // 3. Verify that emitted assembly contains the write-back store instruction (FIND-008 fix)
     let asm_content = fs::read_to_string(&cf_asm).expect("Read emitted assembly");
     assert!(
         asm_content.contains("mov qword ptr [rbp - 8], rax"),
         "Emitted assembly must write updated variable back to [rbp - 8]"
     );
 
-    // 4. Execute cf_via_self with a strict timeout and verify termination with exit code 5
     let start = Instant::now();
     let mut child = Command::new(&cf_bin)
         .spawn()
@@ -85,6 +107,397 @@ fn test_self_hosting_loop_variable_codegen_and_execution() {
         "cf_via_self must terminate with exit code 5 (15 -> loop to 10 -> loop to 5)"
     );
 
-    // Cleanup
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_self_hosting_div_rem_strings_classes_ctors_and_stack_args_parity() {
+    let temp_dir = unique_temp_dir("syntra_self_host_parity");
+    let syn_self_bin = build_syn_self(&temp_dir);
+
+    // 1. Positive end-to-end parity: div, rem, const.str, println, classes, constructors,
+    //    field initializers, setfield/getfield at multiple offsets, methods, and >6 stack args.
+    let prog_src = r#"
+class Counter {
+    public int value;
+    public int step = 3;
+    public string label;
+
+    new(int startVal, string label) {
+        this.value = startVal;
+        this.label = label;
+    }
+
+    func bump(int times): int {
+        int i = 0;
+        while (i < times) {
+            this.value = this.value + this.step;
+            i = i + 1;
+        }
+        return this.value;
+    }
+
+    func getLabel(): string {
+        return this.label;
+    }
+}
+
+class DefaultPair {
+    public int left;
+    public int right;
+}
+
+func weightedSum9(int a, int b, int c, int d, int e, int f, int g, int h, int k): int {
+    return a + b + c + d + e + f + (g * 2) + (h * 3) + (k * 4);
+}
+
+func main(): int {
+    int q = 85 / 7;
+    int r = 85 % 7;
+    int nq = -29 / 6;
+    int nr = -29 % 6;
+    println("self-host-banner");
+    println(q);
+    println(r);
+    println(nq);
+    println(nr);
+    println(true);
+    println(false);
+
+    Counter c = new Counter(10, "ctr-alpha");
+    int bumped = c.bump(4);
+    c.step = 5;
+    int bumped2 = c.bump(2);
+    println(c.getLabel());
+    println(bumped);
+    println(bumped2);
+
+    DefaultPair dp = new DefaultPair();
+    dp.left = 14;
+    dp.right = 28;
+    println(dp.left + dp.right);
+
+    int many = weightedSum9(1, 2, 3, 4, 5, 6, 7, 8, 9);
+    println(many);
+
+    if (q != 12 || r != 1 || bumped != 22 || bumped2 != 32 || many != 95) {
+        return 99;
+    }
+    return 42;
+}
+"#;
+    let src_path = temp_dir.join("rich_self.syn");
+    let out_bin = temp_dir.join("rich_self_bin");
+    fs::write(&src_path, prog_src).unwrap();
+
+    let compile_out = Command::new(&syn_self_bin)
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&out_bin)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(
+        compile_out.status.success(),
+        "syn_self failed on rich_self.syn:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&compile_out.stdout),
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+    assert!(out_bin.exists(), "rich_self_bin must exist");
+
+    let self_run = Command::new(&out_bin)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    let interp_run = Command::new(syn_bin())
+        .arg("run")
+        .arg(&src_path)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(interp_run.status.success());
+    assert_eq!(self_run.status.code(), Some(42));
+
+    let self_stdout = String::from_utf8_lossy(&self_run.stdout).into_owned();
+    let interp_stdout = String::from_utf8_lossy(&interp_run.stdout).into_owned();
+    let stripped_interp = interp_stdout
+        .strip_suffix("\n[Program exited with code: 42]\n")
+        .unwrap_or(&interp_stdout);
+    assert_eq!(self_stdout, stripped_interp);
+
+    // 2. Division by zero in self-hosted output aborts cleanly with exit code 1 (no SIGFPE)
+    let div_zero_src = "func hideZero(int x): int { return x - x; }\nfunc main(): int { int z = hideZero(5); return 10 / z; }\n";
+    let dz_path = temp_dir.join("div_zero.syn");
+    let dz_bin = temp_dir.join("div_zero_bin");
+    fs::write(&dz_path, div_zero_src).unwrap();
+    let dz_build = Command::new(&syn_self_bin)
+        .arg(&dz_path)
+        .arg("-o")
+        .arg(&dz_bin)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(dz_build.status.success());
+    let dz_run = Command::new(&dz_bin)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert_eq!(dz_run.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&dz_run.stdout).contains("Division by zero"));
+
+    // 3. Unknown SIR opcode in NativeCodegen fails closed instead of silently omitting instructions
+    let codegen_guard_src = format!(
+        r#"
+import "{}/stdlib/codegen.syn";
+
+func main(): int {{
+    SirModule m = new SirModule("bad_sir");
+    SirFunction f = new SirFunction("main", Type.Int());
+    SirBlock b = new SirBlock(0);
+    SirValue v = new SirValue(0, Type.Int());
+    Span sp = new Span(0, 0, 1, 1);
+    b.addInstruction(new SirInstruction(v, "unsupported.custom.op", "1", "", "", sp));
+    b.setTerminator(new SirTerminator("ret", "v0", 0, 0));
+    f.addBlock(b);
+    m.addFunction(f);
+
+    NativeCodegen cg = new NativeCodegen(m);
+    string out = cg.generateModule();
+    if (cg.hasErrors()) {{
+        return 0;
+    }}
+    return 1;
+}}
+"#,
+        repo_root().display()
+    );
+    let cg_path = temp_dir.join("cg_unknown_op.syn");
+    fs::write(&cg_path, codegen_guard_src).unwrap();
+    let cg_run = Command::new(syn_bin())
+        .arg("run")
+        .arg(&cg_path)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(cg_run.status.success());
+    assert!(String::from_utf8_lossy(&cg_run.stdout).contains("[Program exited with code: 0]"));
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_self_hosting_diagnostics_imports_containment_and_checker_rejections() {
+    let temp_dir = unique_temp_dir("syntra_self_host_neg");
+    let syn_self_bin = build_syn_self(&temp_dir);
+
+    // 1. SELF-001 & SELF-004: Syntax errors, lexer errors, unresolved functions, and bad method/ctor calls
+    //    must exit nonzero and produce NO .s or executable output.
+    let invalid_programs = [
+        (
+            "malformed_delimiter",
+            "func main(): int { int x = (1 + 2; return x; }\n",
+        ),
+        (
+            "unknown_lexer_char",
+            "func main(): int { int x = 1 @ 2; return x; }\n",
+        ),
+        (
+            "unterminated_string",
+            "func main(): int { string s = \"unterminated; return 0; }\n",
+        ),
+        (
+            "unterminated_comment",
+            "/* comment never ends\nfunc main(): int { return 0; }\n",
+        ),
+        (
+            "unresolved_global_call",
+            "func main(): int { return missingGlobalFn(1, 2); }\n",
+        ),
+        (
+            "unknown_class_method",
+            "class Item { public int x; }\nfunc main(): int { Item it = new Item(); return it.noSuchMethod(); }\n",
+        ),
+        (
+            "method_arity_mismatch",
+            "class Calc { func add(int a, int b): int { return a + b; } }\nfunc main(): int { Calc c = new Calc(); return c.add(10); }\n",
+        ),
+        (
+            "method_arg_type_mismatch",
+            "class Calc { func inc(int a): int { return a + 1; } }\nfunc main(): int { Calc c = new Calc(); return c.inc(\"not_an_int\"); }\n",
+        ),
+        (
+            "ctor_arity_mismatch",
+            "class Boxed { new(int a) {} }\nfunc main(): int { Boxed b = new Boxed(1, 2); return 0; }\n",
+        ),
+    ];
+
+    for (name, bad_src) in invalid_programs {
+        let src_file = temp_dir.join(format!("neg_{name}.syn"));
+        let out_bin = temp_dir.join(format!("neg_{name}_bin"));
+        let out_asm = temp_dir.join(format!("neg_{name}_bin.s"));
+        fs::write(&src_file, bad_src).unwrap();
+
+        let out = Command::new(&syn_self_bin)
+            .arg(&src_file)
+            .arg("-o")
+            .arg(&out_bin)
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "syn_self should reject invalid case '{name}', stdout:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            !out_bin.exists(),
+            "syn_self must not produce binary for invalid case '{name}'"
+        );
+        assert!(
+            !out_asm.exists(),
+            "syn_self must not produce assembly for invalid case '{name}'"
+        );
+    }
+
+    // 2. SELF-005 (Positive): Dot-segment aliases, symlink aliases, and mutual cycles deduplicate canonically
+    let pkg_dir = temp_dir.join("pkg");
+    let sub_dir = pkg_dir.join("sub");
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    fs::write(
+        pkg_dir.join("shared.syn"),
+        "func sharedVal(): int { return 21; }\n",
+    )
+    .unwrap();
+    fs::write(
+        sub_dir.join("cycle_b.syn"),
+        "import \"../cycle_a.syn\";\nimport \".././shared.syn\";\nfunc fromB(): int { return sharedVal() + 10; }\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("cycle_a.syn"),
+        "import \"./sub/cycle_b.syn\";\nfunc fromA(): int { return fromB() + 11; }\n",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(pkg_dir.join("shared.syn"), pkg_dir.join("alias_shared.syn"))
+            .unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::copy(pkg_dir.join("shared.syn"), pkg_dir.join("alias_shared.syn")).unwrap();
+    }
+
+    let alias_main = pkg_dir.join("main.syn");
+    fs::write(
+        &alias_main,
+        "import \"./shared.syn\";\nimport \"./sub/../shared.syn\";\nimport \"./alias_shared.syn\";\nimport \"./cycle_a.syn\";\nfunc main(): int { return fromA(); }\n",
+    )
+    .unwrap();
+    let alias_bin = temp_dir.join("alias_cycle_bin");
+    let alias_out = Command::new(&syn_self_bin)
+        .arg(&alias_main)
+        .arg("-o")
+        .arg(&alias_bin)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(
+        alias_out.status.success(),
+        "canonical alias/cycle program should compile:\n{}",
+        String::from_utf8_lossy(&alias_out.stdout)
+    );
+    let alias_run = Command::new(&alias_bin)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert_eq!(alias_run.status.code(), Some(42));
+
+    // 3. SELF-005 (Negative): Missing nested import must fail closed
+    let broken_dir = temp_dir.join("broken_nested");
+    fs::create_dir_all(&broken_dir).unwrap();
+    fs::write(
+        broken_dir.join("mid.syn"),
+        "import \"./does_not_exist.syn\";\nfunc midVal(): int { return 1; }\n",
+    )
+    .unwrap();
+    let broken_main = broken_dir.join("main.syn");
+    fs::write(
+        &broken_main,
+        "import \"./mid.syn\";\nfunc main(): int { return midVal(); }\n",
+    )
+    .unwrap();
+    let broken_bin = temp_dir.join("broken_nested_bin");
+    let broken_out = Command::new(&syn_self_bin)
+        .arg(&broken_main)
+        .arg("-o")
+        .arg(&broken_bin)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(
+        !broken_out.status.success(),
+        "missing nested import must fail compilation"
+    );
+    assert!(!broken_bin.exists());
+
+    // 4. SELF-005 (Negative): '..' traversal and symlink escaping rootProjectDir must fail closed
+    fs::write(
+        temp_dir.join("outside_secret.syn"),
+        "func secret(): int { return 7; }\n",
+    )
+    .unwrap();
+    let confined_dir = temp_dir.join("confined_app");
+    fs::create_dir_all(&confined_dir).unwrap();
+    let traversal_main = confined_dir.join("escape_dots.syn");
+    fs::write(
+        &traversal_main,
+        "import \"../outside_secret.syn\";\nfunc main(): int { return secret(); }\n",
+    )
+    .unwrap();
+    let traversal_bin = temp_dir.join("traversal_bin");
+    let traversal_out = Command::new(&syn_self_bin)
+        .arg(&traversal_main)
+        .arg("-o")
+        .arg(&traversal_bin)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(
+        !traversal_out.status.success(),
+        "parent traversal escaping project root must fail closed"
+    );
+    assert!(!traversal_bin.exists());
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            temp_dir.join("outside_secret.syn"),
+            confined_dir.join("escape_link.syn"),
+        )
+        .unwrap();
+        let symlink_escape_main = confined_dir.join("escape_sym.syn");
+        fs::write(
+            &symlink_escape_main,
+            "import \"./escape_link.syn\";\nfunc main(): int { return secret(); }\n",
+        )
+        .unwrap();
+        let sym_bin = temp_dir.join("sym_escape_bin");
+        let sym_out = Command::new(&syn_self_bin)
+            .arg(&symlink_escape_main)
+            .arg("-o")
+            .arg(&sym_bin)
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        assert!(
+            !sym_out.status.success(),
+            "symlink escaping project root must fail closed"
+        );
+        assert!(!sym_bin.exists());
+    }
+
     let _ = fs::remove_dir_all(&temp_dir);
 }

@@ -1,47 +1,23 @@
-// Syntra Standard Library: Self-Hosting Native Code Generator (Milestone 4)
-// Translates Syntra AIR (SSA Intermediate Representation) into native machine assembly (x86-64 / AMD64 System V ABI).
-// Fully self-hosting, zero external dependencies, operating within Arena memory domains.
+// Syntra Standard Library: Self-Hosted x86-64 System V Assembly Code Generator
+// Emits x86-64 Intel-syntax assembly for the verified SIR subset and fails closed
+// on any unsupported SIR opcode or terminator.
 
 import "../stdlib/syntax.syn";
 import "../stdlib/checker.syn";
-import "../stdlib/air.syn";
+import "../stdlib/sir.syn";
 
 /// Native Assembly Instruction representation.
-///
-/// Encapsulates mnemonic, destination operand, and source operand formatted for Intel syntax.
-///
-/// @example
-/// ```syntra
-/// AsmInstruction inst = new AsmInstruction("mov", "rax", "42");
-/// println(inst.toString()); // "    mov rax, 42"
-/// ```
-/// @since v0.1.0
 class AsmInstruction {
-    /// Assembly mnemonic (e.g. `"mov"`, `"add"`, `"call"`, `"ret"`).
     public string mnemonic;
-
-    /// Primary destination or first operand.
     public string op1;
-
-    /// Secondary source operand.
     public string op2;
 
-    /// Creates a new assembly instruction.
-    ///
-    /// @param mnemonic Operation mnemonic string.
-    /// @param op1 First operand string.
-    /// @param op2 Second operand string (or empty if unary/nullary).
-    /// @since v0.1.0
     new(string mnemonic, string op1, string op2) {
         this.mnemonic = mnemonic;
         this.op1 = op1;
         this.op2 = op2;
     }
 
-    /// Formats the instruction as an indented assembly code line.
-    ///
-    /// @returns Formatted assembly string.
-    /// @since v0.1.0
     func toString(): string {
         if (this.op2.length() > 0) {
             return "    " + this.mnemonic + " " + this.op1 + ", " + this.op2;
@@ -54,45 +30,33 @@ class AsmInstruction {
 }
 
 /// Native Assembly Basic Block with label and sequential instruction stream.
-///
-/// Represents an un-branched linear sequence of instructions terminated by a branch or jump.
-///
-/// @since v0.1.0
 class AsmBlock {
-    /// Unique label marking the entry point of this block.
     public string label;
-
-    /// Ordered sequence of emitted native instructions.
     public AsmInstruction[] instructions;
 
-    /// Creates a new assembly block labeled with `label`.
-    ///
-    /// @param label Symbolic label string (e.g. `".L_main_bb0"`).
-    /// @since v0.1.0
     new(string label) {
         this.label = label;
         this.instructions = [];
     }
 
-    /// Emits and appends a new instruction into this block.
-    ///
-    /// @param mnemonic Instruction mnemonic.
-    /// @param op1 First operand.
-    /// @param op2 Second operand.
-    /// @since v0.1.0
     func emit(string mnemonic, string op1, string op2) {
         this.instructions.push(new AsmInstruction(mnemonic, op1, op2));
     }
 
-    /// Serializes the block with its header label and all constituent instructions.
-    ///
-    /// @returns Assembly text representation of the block.
-    /// @since v0.1.0
+    func emitLabel(string subLabel) {
+        this.instructions.push(new AsmInstruction(subLabel + ":", "", ""));
+    }
+
     func toString(): string {
         string res = this.label + ":\n";
         int i = 0;
         while (i < this.instructions.length()) {
-            res = res + this.instructions[i].toString() + "\n";
+            AsmInstruction inst = this.instructions[i];
+            if (inst.mnemonic.endsWith(":") && inst.op1.length() == 0 && inst.op2.length() == 0) {
+                res = res + inst.mnemonic + "\n";
+            } else {
+                res = res + inst.toString() + "\n";
+            }
             i = i + 1;
         }
         return res;
@@ -100,52 +64,29 @@ class AsmBlock {
 }
 
 /// Native Assembly Function representation.
-///
-/// Manages stack frame size allocation, calling convention prologue/epilogue emission,
-/// and block sequence assembly.
-///
-/// @since v0.1.0
 class AsmFunction {
-    /// Function name identifier.
     public string name;
-
-    /// Total stack frame byte allocation size (16-byte aligned).
+    public string symPrefix;
     public int stackSize;
-
-    /// Basic blocks comprising the function body.
     public AsmBlock[] blocks;
 
-    /// Creates a new assembly function container.
-    ///
-    /// @param name Function name symbol.
-    /// @param stackSize Stack frame reservation in bytes.
-    /// @since v0.1.0
-    new(string name, int stackSize) {
+    new(string name, string symPrefix, int stackSize) {
         this.name = name;
+        this.symPrefix = symPrefix;
         this.stackSize = stackSize;
         this.blocks = [];
     }
 
-    /// Appends a basic block into the function.
-    ///
-    /// @param block The block to attach.
-    /// @since v0.1.0
     func addBlock(AsmBlock block) {
         this.blocks.push(block);
     }
 
-    /// Emits the function definition including Mach-O / ELF export symbol, prologue, body blocks, and epilogue.
-    ///
-    /// @returns Formatted assembly text for the complete function.
-    /// @since v0.1.0
     func toString(): string {
         string res = "";
-        // Mach-O symbol naming convention (leading underscore)
-        string symName = "_" + this.name;
+        string symName = this.symPrefix + this.name;
         res = res + ".globl " + symName + "\n";
         res = res + symName + ":\n";
 
-        // Function Prologue: setup stack frame
         res = res + "    push rbp\n";
         res = res + "    mov rbp, rsp\n";
         if (this.stackSize > 0) {
@@ -162,86 +103,130 @@ class AsmFunction {
     }
 }
 
-/// Self-Hosting Native Machine Code Generator.
-///
-/// Translates SSA AIR basic blocks and instructions into x86-64 / AMD64 System V assembly code.
-///
-/// Features:
-/// - Register allocation / stack spilling
-/// - System V AMD64 calling convention argument passing (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9`)
-/// - 16-byte stack frame alignment
-/// - Mach-O / ELF interoperability
-///
-/// @example
-/// ```syntra
-/// NativeCodegen codegen = new NativeCodegen(airModule);
-/// string asm = codegen.generateModule();
-/// File.writeText("out.s", asm);
-/// ```
-/// @since v0.1.0
+/// Native x86-64 System V code generator over the self-hosted SIR SSA representation.
 class NativeCodegen {
-    /// Source SSA AIR module being compiled.
-    public AirModule airModule;
-
-    /// Emitted assembly functions.
+    public SirModule sirModule;
     public AsmFunction[] functions;
-
-    /// Hardware registers used for passing incoming function arguments under System V ABI.
     public string[] argRegs;
+    public string[] stringPool;
+    public string[] errors;
+    public int nextLabelId;
+    public bool isDarwin;
+    public string symPrefix;
 
-    /// Initializes a native code generator targeting the given AIR module.
-    ///
-    /// @param airModule The AIR module to compile.
-    /// @since v0.1.0
-    new(AirModule airModule) {
-        this.airModule = airModule;
+    new(SirModule sirModule) {
+        this.sirModule = sirModule;
         this.functions = [];
         this.argRegs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        this.stringPool = [];
+        this.errors = [];
+        this.nextLabelId = 0;
+        this.isDarwin = File.exists("/usr/lib/libSystem.B.dylib") || File.exists("/System/Library");
+        if (this.isDarwin) {
+            this.symPrefix = "_";
+        } else {
+            this.symPrefix = "";
+        }
     }
 
-    /// Computes the stack memory slot displacement string for a virtual SSA value ID.
-    ///
-    /// @param valueId Numeric SSA value index.
-    /// @returns Memory pointer operand string (e.g. `"qword ptr [rbp - 16]"`).
-    /// @since v0.1.0
+    func hasErrors(): bool {
+        return this.errors.length() > 0;
+    }
+
+    func addError(string msg) {
+        this.errors.push(msg);
+        println("❌ Codegen Error: " + msg);
+    }
+
+    func allocLabelId(): int {
+        int id = this.nextLabelId;
+        this.nextLabelId = this.nextLabelId + 1;
+        return id;
+    }
+
+    func internString(string text): int {
+        int i = 0;
+        while (i < this.stringPool.length()) {
+            if (this.stringPool[i] == text) {
+                return i;
+            }
+            i = i + 1;
+        }
+        int idx = this.stringPool.length();
+        this.stringPool.push(text);
+        return idx;
+    }
+
+    func escapeAsciz(string raw): string {
+        string out = "";
+        int i = 0;
+        while (i < raw.length()) {
+            int code = raw.charCodeAt(i);
+            if (code == 10) {
+                out = out + "\\n";
+            } else if (code == 13) {
+                out = out + "\\r";
+            } else if (code == 9) {
+                out = out + "\\t";
+            } else if (code == 34) {
+                out = out + "\\\"";
+            } else if (code == 92) {
+                out = out + "\\\\";
+            } else {
+                out = out + raw.charAt(i);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
     func getSlot(int valueId): string {
         int offset = (valueId + 1) * 8;
         return "qword ptr [rbp - " + offset + "]";
     }
 
-    /// Compiles all functions in the AIR module into a standalone assembly source text.
-    ///
-    /// @returns Complete x86-64 assembly program string formatted in `.intel_syntax noprefix`.
-    /// @since v0.1.0
-    func generateModule(): string {
+    public func generateModule(): string {
         string asmText = ".intel_syntax noprefix\n.text\n\n";
 
         int f = 0;
-        while (f < this.airModule.functions.length()) {
-            AirFunction airFn = this.airModule.functions[f];
-            AsmFunction asmFn = this.generateFunction(airFn);
+        while (f < this.sirModule.functions.length()) {
+            SirFunction sirFn = this.sirModule.functions[f];
+            AsmFunction asmFn = this.generateFunction(sirFn);
             this.functions.push(asmFn);
             asmText = asmText + asmFn.toString() + "\n";
             f = f + 1;
         }
 
+        if (this.isDarwin) {
+            asmText = asmText + ".section __TEXT,__cstring,cstring_literals\n";
+        } else {
+            asmText = asmText + ".section .rodata\n";
+        }
+
+        asmText = asmText + ".L_fmt_int_nl:\n    .asciz \"%lld\\n\"\n";
+        asmText = asmText + ".L_fmt_int:\n    .asciz \"%lld\"\n";
+        asmText = asmText + ".L_fmt_str:\n    .asciz \"%s\"\n";
+        asmText = asmText + ".L_str_true:\n    .asciz \"true\"\n";
+        asmText = asmText + ".L_str_false:\n    .asciz \"false\"\n";
+        asmText = asmText + ".L_err_div_zero:\n    .asciz \"Division by zero\"\n";
+        asmText = asmText + ".L_err_rem_zero:\n    .asciz \"Modulo by zero\"\n";
+        asmText = asmText + ".L_err_null:\n    .asciz \"Null pointer dereference\"\n";
+        asmText = asmText + ".L_err_oom:\n    .asciz \"Out of memory\"\n";
+
+        int s = 0;
+        while (s < this.stringPool.length()) {
+            asmText = asmText + ".L_str_" + s + ":\n    .asciz \"" + this.escapeAsciz(this.stringPool[s]) + "\"\n";
+            s = s + 1;
+        }
+
         return asmText;
     }
 
-    /// Lowers a single AIR function into its native assembly function representation.
-    ///
-    /// Computes stack frame requirements, copies parameter registers to stack spill slots,
-    /// and lowers instructions and block branch terminators.
-    ///
-    /// @param airFn The AIR function to compile.
-    /// @returns The assembled `AsmFunction`.
-    /// @since v0.1.0
-    func generateFunction(AirFunction airFn): AsmFunction {
-        // Find maximum value ID to calculate stack frame size
-        int maxValueId = airFn.paramNames.length();
+    func generateFunction(SirFunction sirFn): AsmFunction {
+        int maxValueId = sirFn.paramNames.length();
         int bi = 0;
-        while (bi < airFn.blocks.length()) {
-            AirBlock ab = airFn.blocks[bi];
+        while (bi < sirFn.blocks.length()) {
+            SirBlock ab = sirFn.blocks[bi];
             int ii = 0;
             while (ii < ab.instructions.length()) {
                 if (ab.instructions[ii].result.id > maxValueId) {
@@ -252,7 +237,6 @@ class NativeCodegen {
             bi = bi + 1;
         }
 
-        // Align stack frame to 16 bytes
         int totalSlots = maxValueId + 4;
         int frameSize = totalSlots * 8;
         int rem = frameSize - ((frameSize / 16) * 16);
@@ -260,35 +244,37 @@ class NativeCodegen {
             frameSize = frameSize + 8;
         }
 
-        AsmFunction asmFn = new AsmFunction(airFn.name, frameSize);
+        AsmFunction asmFn = new AsmFunction(sirFn.name, this.symPrefix, frameSize);
 
-        // Lower each basic block
         int b = 0;
-        while (b < airFn.blocks.length()) {
-            AirBlock airBlock = airFn.blocks[b];
-            string blockLabel = ".L_" + airFn.name + "_bb" + airBlock.id;
+        while (b < sirFn.blocks.length()) {
+            SirBlock sirBlock = sirFn.blocks[b];
+            string blockLabel = ".L_" + sirFn.name + "_bb" + sirBlock.id;
             AsmBlock asmBlock = new AsmBlock(blockLabel);
 
-            // In entry block (bb0), copy incoming parameter registers to stack slots
-            if (airBlock.id == 0) {
+            if (sirBlock.id == 0) {
                 int p = 0;
-                while (p < airFn.paramNames.length() && p < this.argRegs.length()) {
+                while (p < sirFn.paramNames.length()) {
                     string slot = this.getSlot(p);
-                    asmBlock.emit("mov", slot, this.argRegs[p]);
+                    if (p < this.argRegs.length()) {
+                        asmBlock.emit("mov", slot, this.argRegs[p]);
+                    } else {
+                        int callerOff = 16 + ((p - 6) * 8);
+                        asmBlock.emit("mov", "rax", "qword ptr [rbp + " + callerOff + "]");
+                        asmBlock.emit("mov", slot, "rax");
+                    }
                     p = p + 1;
                 }
             }
 
-            // Lower instructions
             int i = 0;
-            while (i < airBlock.instructions.length()) {
-                AirInstruction inst = airBlock.instructions[i];
+            while (i < sirBlock.instructions.length()) {
+                SirInstruction inst = sirBlock.instructions[i];
                 this.lowerInstruction(inst, asmBlock);
                 i = i + 1;
             }
 
-            // Lower terminator
-            this.lowerTerminator(airBlock.terminator, airFn.name, asmBlock);
+            this.lowerTerminator(sirBlock.terminator, sirFn.name, asmBlock);
 
             asmFn.addBlock(asmBlock);
             b = b + 1;
@@ -297,11 +283,6 @@ class NativeCodegen {
         return asmFn;
     }
 
-    /// Parses a comma-separated list of value references into an integer array of value IDs.
-    ///
-    /// @param argsStr Value reference string (e.g. `"v0, v1"`).
-    /// @returns Array of integer value IDs.
-    /// @since v0.1.0
     func parseArgList(string argsStr): int[] {
         int[] res = [];
         int i = 0;
@@ -321,15 +302,9 @@ class NativeCodegen {
         return res;
     }
 
-    /// Parses an SSA value token (e.g. `"v4"`) into its integer ID (`4`).
-    ///
-    /// @param vStr Value token string.
-    /// @returns Numeric value identifier.
-    /// @since v0.1.0
     func parseValueId(string vStr): int {
         if (vStr.startsWith("v")) {
             string numStr = vStr.substring(1, vStr.length());
-            // Fast integer parser
             int val = 0;
             int idx = 0;
             while (idx < numStr.length()) {
@@ -344,26 +319,18 @@ class NativeCodegen {
         return 0;
     }
 
-    /// Lowers an individual SSA AIR instruction into one or more native x86-64 instructions.
-    ///
-    /// Handles constant loading, arithmetic (`add`, `sub`, `mul`), relational comparisons (`cmp.gt`,
-    /// `cmp.lt`, `cmp.eq`, `cmp.ne`, `cmp.le`, `cmp.ge`), logical operations (`and`, `or`),
-    /// field accesses, and function calls.
-    ///
-    /// @param inst The AIR instruction to lower.
-    /// @param block The target assembly block receiving emitted instructions.
-    /// @since v0.1.0
-    func lowerInstruction(AirInstruction inst, AsmBlock block) {
+    func emitRuntimeAbort(AsmBlock block, string errLabel) {
+        block.emit("lea", "rdi", "[rip + " + errLabel + "]");
+        block.emit("call", this.symPrefix + "puts", "");
+        block.emit("mov", "edi", "1");
+        block.emit("call", this.symPrefix + "exit", "");
+    }
+
+    func lowerInstruction(SirInstruction inst, AsmBlock block) {
         string resSlot = this.getSlot(inst.result.id);
 
         if (inst.op == "const.int") {
             block.emit("mov", "rax", inst.operand1);
-            block.emit("mov", resSlot, "rax");
-        } else if (inst.op == "mov") {
-            int srcId = this.parseValueId(inst.operand1);
-            int dstId = this.parseValueId(inst.operand2);
-            block.emit("mov", "rax", this.getSlot(srcId));
-            block.emit("mov", this.getSlot(dstId), "rax");
             block.emit("mov", resSlot, "rax");
         } else if (inst.op == "const.bool") {
             if (inst.operand1 == "true") {
@@ -371,6 +338,16 @@ class NativeCodegen {
             } else {
                 block.emit("mov", resSlot, "0");
             }
+        } else if (inst.op == "const.str") {
+            int strId = this.internString(inst.extra);
+            block.emit("lea", "rax", "[rip + .L_str_" + strId + "]");
+            block.emit("mov", resSlot, "rax");
+        } else if (inst.op == "mov") {
+            int srcId = this.parseValueId(inst.operand1);
+            int dstId = this.parseValueId(inst.operand2);
+            block.emit("mov", "rax", this.getSlot(srcId));
+            block.emit("mov", this.getSlot(dstId), "rax");
+            block.emit("mov", resSlot, "rax");
         } else if (inst.op == "add") {
             int leftId = this.parseValueId(inst.operand1);
             int rightId = this.parseValueId(inst.operand2);
@@ -389,6 +366,48 @@ class NativeCodegen {
             block.emit("mov", "rax", this.getSlot(leftId));
             block.emit("imul", "rax", this.getSlot(rightId));
             block.emit("mov", resSlot, "rax");
+        } else if (inst.op == "div" || inst.op == "rem") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            int lbl = this.allocLabelId();
+            string zeroLbl = ".L_div_zero_" + lbl;
+            string doIdivLbl = ".L_do_idiv_" + lbl;
+            string doneLbl = ".L_div_done_" + lbl;
+
+            block.emit("mov", "rax", this.getSlot(leftId));
+            block.emit("mov", "rcx", this.getSlot(rightId));
+            block.emit("test", "rcx", "rcx");
+            block.emit("je", zeroLbl, "");
+
+            // Guard INT64_MIN / -1 signed overflow
+            block.emit("cmp", "rcx", "-1");
+            block.emit("jne", doIdivLbl, "");
+            block.emit("mov", "rdx", "1");
+            block.emit("shl", "rdx", "63");
+            block.emit("cmp", "rax", "rdx");
+            block.emit("jne", doIdivLbl, "");
+            if (inst.op == "rem") {
+                block.emit("xor", "edx", "edx");
+            }
+            block.emit("jmp", doneLbl, "");
+
+            block.emitLabel(zeroLbl);
+            if (inst.op == "div") {
+                this.emitRuntimeAbort(block, ".L_err_div_zero");
+            } else {
+                this.emitRuntimeAbort(block, ".L_err_rem_zero");
+            }
+
+            block.emitLabel(doIdivLbl);
+            block.emit("cqo", "", "");
+            block.emit("idiv", "rcx", "");
+
+            block.emitLabel(doneLbl);
+            if (inst.op == "div") {
+                block.emit("mov", resSlot, "rax");
+            } else {
+                block.emit("mov", resSlot, "rdx");
+            }
         } else if (inst.op == "cmp.gt") {
             int leftId = this.parseValueId(inst.operand1);
             int rightId = this.parseValueId(inst.operand2);
@@ -449,40 +468,145 @@ class NativeCodegen {
             block.emit("mov", "rax", this.getSlot(leftId));
             block.emit("or", "rax", this.getSlot(rightId));
             block.emit("mov", resSlot, "rax");
-        } else if (inst.op == "getfield") {
-            // For zero-GC class structures, retrieve field from object pointer
-            int objId = this.parseValueId(inst.operand1);
-            block.emit("mov", "rax", this.getSlot(objId));
-            // Offset 0 for demo/prototype field slot
-            block.emit("mov", "rax", "qword ptr [rax]");
+        } else if (inst.op == "alloc.obj") {
+            int lbl = this.allocLabelId();
+            string okLbl = ".L_alloc_ok_" + lbl;
+            block.emit("mov", "rdi", "1");
+            block.emit("mov", "rsi", inst.operand1);
+            block.emit("call", this.symPrefix + "calloc", "");
+            block.emit("test", "rax", "rax");
+            block.emit("jne", okLbl, "");
+            this.emitRuntimeAbort(block, ".L_err_oom");
+            block.emitLabel(okLbl);
             block.emit("mov", resSlot, "rax");
+        } else if (inst.op == "getfield") {
+            int objId = this.parseValueId(inst.operand1);
+            int fieldOff = inst.operand2.toInt();
+            int lbl = this.allocLabelId();
+            string okLbl = ".L_gf_ok_" + lbl;
+            block.emit("mov", "rax", this.getSlot(objId));
+            block.emit("test", "rax", "rax");
+            block.emit("jne", okLbl, "");
+            this.emitRuntimeAbort(block, ".L_err_null");
+            block.emitLabel(okLbl);
+            block.emit("mov", "rax", "qword ptr [rax + " + fieldOff + "]");
+            block.emit("mov", resSlot, "rax");
+        } else if (inst.op == "setfield") {
+            int objId = this.parseValueId(inst.operand1);
+            int valId = this.parseValueId(inst.operand2);
+            int fieldOff = inst.extra.toInt();
+            int lbl = this.allocLabelId();
+            string okLbl = ".L_sf_ok_" + lbl;
+            block.emit("mov", "rax", this.getSlot(objId));
+            block.emit("test", "rax", "rax");
+            block.emit("jne", okLbl, "");
+            this.emitRuntimeAbort(block, ".L_err_null");
+            block.emitLabel(okLbl);
+            block.emit("mov", "rcx", this.getSlot(valId));
+            block.emit("mov", "qword ptr [rax + " + fieldOff + "]", "rcx");
+            block.emit("mov", resSlot, "rcx");
         } else if (inst.op == "call") {
             string callee = inst.extra;
-            if (inst.operand1.length() > 0) {
-                int[] argIds = this.parseArgList(inst.operand1);
+            int[] argIds = this.parseArgList(inst.operand1);
+
+            if (callee == "__builtin_println_str" || callee == "println") {
+                if (argIds.length() > 0) {
+                    block.emit("mov", "rdi", this.getSlot(argIds[0]));
+                    block.emit("call", this.symPrefix + "puts", "");
+                }
+                block.emit("xor", "eax", "eax");
+                block.emit("mov", resSlot, "rax");
+            } else if (callee == "__builtin_print_str" || callee == "print") {
+                if (argIds.length() > 0) {
+                    block.emit("lea", "rdi", "[rip + .L_fmt_str]");
+                    block.emit("mov", "rsi", this.getSlot(argIds[0]));
+                    block.emit("xor", "eax", "eax");
+                    block.emit("call", this.symPrefix + "printf", "");
+                }
+                block.emit("xor", "eax", "eax");
+                block.emit("mov", resSlot, "rax");
+            } else if (callee == "__builtin_println_int") {
+                if (argIds.length() > 0) {
+                    block.emit("lea", "rdi", "[rip + .L_fmt_int_nl]");
+                    block.emit("mov", "rsi", this.getSlot(argIds[0]));
+                    block.emit("xor", "eax", "eax");
+                    block.emit("call", this.symPrefix + "printf", "");
+                }
+                block.emit("xor", "eax", "eax");
+                block.emit("mov", resSlot, "rax");
+            } else if (callee == "__builtin_print_int") {
+                if (argIds.length() > 0) {
+                    block.emit("lea", "rdi", "[rip + .L_fmt_int]");
+                    block.emit("mov", "rsi", this.getSlot(argIds[0]));
+                    block.emit("xor", "eax", "eax");
+                    block.emit("call", this.symPrefix + "printf", "");
+                }
+                block.emit("xor", "eax", "eax");
+                block.emit("mov", resSlot, "rax");
+            } else if (callee == "__builtin_println_bool" || callee == "__builtin_print_bool") {
+                if (argIds.length() > 0) {
+                    int lbl = this.allocLabelId();
+                    string falseLbl = ".L_bool_f_" + lbl;
+                    string printLbl = ".L_bool_p_" + lbl;
+                    block.emit("mov", "rax", this.getSlot(argIds[0]));
+                    block.emit("test", "rax", "rax");
+                    block.emit("je", falseLbl, "");
+                    block.emit("lea", "rsi", "[rip + .L_str_true]");
+                    block.emit("jmp", printLbl, "");
+                    block.emitLabel(falseLbl);
+                    block.emit("lea", "rsi", "[rip + .L_str_false]");
+                    block.emitLabel(printLbl);
+                    if (callee == "__builtin_println_bool") {
+                        block.emit("mov", "rdi", "rsi");
+                        block.emit("call", this.symPrefix + "puts", "");
+                    } else {
+                        block.emit("lea", "rdi", "[rip + .L_fmt_str]");
+                        block.emit("xor", "eax", "eax");
+                        block.emit("call", this.symPrefix + "printf", "");
+                    }
+                }
+                block.emit("xor", "eax", "eax");
+                block.emit("mov", resSlot, "rax");
+            } else {
+                int extraCount = 0;
+                int stackCleanup = 0;
+                if (argIds.length() > 6) {
+                    extraCount = argIds.length() - 6;
+                    stackCleanup = extraCount * 8;
+                    if ((extraCount - ((extraCount / 2) * 2)) != 0) {
+                        block.emit("sub", "rsp", "8");
+                        stackCleanup = stackCleanup + 8;
+                    }
+                    int sIdx = argIds.length() - 1;
+                    while (sIdx >= 6) {
+                        block.emit("mov", "rax", this.getSlot(argIds[sIdx]));
+                        block.emit("push", "rax", "");
+                        sIdx = sIdx - 1;
+                    }
+                }
+
+                int regCount = argIds.length();
+                if (regCount > 6) {
+                    regCount = 6;
+                }
                 int a = 0;
-                while (a < argIds.length() && a < this.argRegs.length()) {
-                    int aId = argIds[a];
-                    block.emit("mov", this.argRegs[a], this.getSlot(aId));
+                while (a < regCount) {
+                    block.emit("mov", this.argRegs[a], this.getSlot(argIds[a]));
                     a = a + 1;
                 }
+
+                block.emit("call", this.symPrefix + callee, "");
+                if (stackCleanup > 0) {
+                    block.emit("add", "rsp", "" + stackCleanup);
+                }
+                block.emit("mov", resSlot, "rax");
             }
-            if (callee == "println") {
-                block.emit("call", "_puts", "");
-            } else {
-                block.emit("call", "_" + callee, "");
-            }
-            block.emit("mov", resSlot, "rax");
+        } else {
+            this.addError("Unsupported SIR opcode '" + inst.op + "'");
         }
     }
 
-    /// Lowers an SSA block terminator into control-flow branches, jumps, or function epilogue return.
-    ///
-    /// @param term The block terminator (`ret`, `br`, or `br_if`).
-    /// @param fnName Enclosing function name used for block labels.
-    /// @param block The target assembly block.
-    /// @since v0.1.0
-    func lowerTerminator(AirTerminator term, string fnName, AsmBlock block) {
+    func lowerTerminator(SirTerminator term, string fnName, AsmBlock block) {
         if (term.kind == "ret") {
             if (term.value.length() > 0) {
                 int retId = this.parseValueId(term.value);
@@ -490,7 +614,6 @@ class NativeCodegen {
             } else {
                 block.emit("xor", "rax", "rax");
             }
-            // Function Epilogue
             block.emit("mov", "rsp", "rbp");
             block.emit("pop", "rbp", "");
             block.emit("ret", "", "");
@@ -506,6 +629,8 @@ class NativeCodegen {
             block.emit("cmp", "rax", "0");
             block.emit("jne", thenLabel, "");
             block.emit("jmp", elseLabel, "");
+        } else {
+            this.addError("Unsupported SIR terminator '" + term.kind + "'");
         }
     }
 }

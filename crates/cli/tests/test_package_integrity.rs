@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use syntra_cli::package::{
     generate_lock_content, hash_bytes_sha256, hash_directory_tree_sha256,
-    verify_locked_dependencies, Lockfile,
+    load_verified_package_manifest, verify_locked_dependencies, Lockfile,
 };
 use syntra_frontend::{PackageDependency, PackageManifest};
 
@@ -21,6 +21,60 @@ fn test_sha256_known_vectors() {
         hash_bytes_sha256(b"hello world"),
         "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
     );
+}
+
+#[test]
+fn package_consumption_fails_closed_for_unreadable_manifest_text() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock");
+    let temp = std::env::temp_dir().join(format!(
+        "syntra_invalid_utf8_manifest_{}_{}",
+        std::process::id(),
+        unique.as_nanos()
+    ));
+    fs::create_dir_all(&temp).expect("temporary package directory");
+    let source = temp.join("main.syn");
+    fs::write(&source, "fn main(): int { return 0; }").expect("source file");
+    fs::write(temp.join("Package.syn"), [0xff, 0xfe]).expect("invalid UTF-8 manifest");
+
+    let result = load_verified_package_manifest(&source);
+    assert!(result.is_err(), "invalid UTF-8 manifest must fail closed");
+    assert!(result
+        .unwrap_err()
+        .iter()
+        .any(|error| error.contains("Failed to read package manifest")));
+
+    fs::remove_dir_all(temp).expect("remove temporary package directory");
+}
+
+#[test]
+fn package_consumption_rejects_malformed_dependency_declarations() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock");
+    let temp = std::env::temp_dir().join(format!(
+        "syntra_malformed_dependency_manifest_{}_{}",
+        std::process::id(),
+        unique.as_nanos()
+    ));
+    fs::create_dir_all(&temp).expect("temporary package directory");
+    let source = temp.join("main.syn");
+    fs::write(&source, "fn main(): int { return 0; }").expect("source file");
+    fs::write(
+        temp.join("Package.syn"),
+        "package demo {\nname = \"demo\"\nversion = \"1.0\"\ndependencies = [\nnot-a-dependency\n]\n}\n",
+    )
+    .expect("malformed manifest");
+
+    let result = load_verified_package_manifest(&source);
+    assert!(result.is_err(), "malformed dependency must fail closed");
+    assert!(result
+        .unwrap_err()
+        .iter()
+        .any(|error| error.contains("Invalid package manifest")));
+
+    fs::remove_dir_all(temp).expect("remove temporary package directory");
 }
 
 #[test]

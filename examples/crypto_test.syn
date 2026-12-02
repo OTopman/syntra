@@ -4,7 +4,7 @@
 /// - RFC 4648 Hexadecimal and Base64 encoders and decoders
 /// - NIST FIPS PUB 180-4 SHA-256 secure hash digests
 /// - RFC 2104 / RFC 4231 HMAC-SHA256 message authentication codes
-/// - Constant-time comparison and branchless selection for timing attack resistance
+/// - Legacy comparison and selection helpers, which have no constant-time guarantee
 /// - Secure zeroization of cryptographic memory buffers
 ///
 /// @example
@@ -122,15 +122,15 @@ func main(): int {
     println("SecureRandom test: PASSED");
 
     // -----------------------------------------------------------------
-    // Test 8: Constant-Time Operations (Side-Channel Defense)
+    // Test 8: Legacy Equality and Selection Helpers (No Timing Guarantee)
     // -----------------------------------------------------------------
-    println("\n--- [Test 8] Constant-Time Operations ---");
+    println("\n--- [Test 8] Legacy Equality and Selection Helpers ---");
     int[] sigA = [1, 2, 3, 4, 5, 6, 7, 8];
     int[] sigB = [1, 2, 3, 4, 5, 6, 7, 8];
     int[] sigC = [1, 2, 3, 4, 5, 6, 7, 9];
 
     if (ConstantTime.equals(sigA, sigB) == false) {
-        println("FAILED: sigA and sigB should match in constant-time");
+        println("FAILED: sigA and sigB should compare equal");
         return 1;
     }
     if (ConstantTime.equals(sigA, sigC)) {
@@ -147,7 +147,17 @@ func main(): int {
         println("FAILED: ConstantTime.select expected 200, got: " + selectedFalse);
         return 1;
     }
-    println("ConstantTime operations: PASSED (Side-channel hardened)");
+    int selectedHighTrue = ConstantTime.select(2, 4294967297, 8589934594);
+    if (selectedHighTrue != 4294967297) {
+        println("FAILED: select did not preserve a 64-bit true value");
+        return 1;
+    }
+    int selectedHighFalse = ConstantTime.select(0, 4294967297, 8589934594);
+    if (selectedHighFalse != 8589934594) {
+        println("FAILED: select did not preserve a 64-bit false value");
+        return 1;
+    }
+    println("Legacy helper behavior: PASSED (not a side-channel defense)");
 
     // -----------------------------------------------------------------
     // Test 9: In-Memory Key Zeroization
@@ -163,9 +173,9 @@ func main(): int {
     println("Zeroize buffer scrubbing: PASSED");
 
     // -----------------------------------------------------------------
-    // Test 10: Timing-Resistant HMAC Verification
+    // Test 10: HMAC Verification (No Timing Guarantee)
     // -----------------------------------------------------------------
-    println("\n--- [Test 10] Timing-Resistant HMAC Verification ---");
+    println("\n--- [Test 10] HMAC Verification ---");
     bool hmacValid = HmacSha256.verify(hmacKey, hmacMsg, expectedHmac);
     if (hmacValid == false) {
         println("FAILED: HmacSha256.verify returned false for valid HMAC");
@@ -176,10 +186,10 @@ func main(): int {
         println("FAILED: HmacSha256.verify returned true for tampered HMAC");
         return 1;
     }
-    println("Timing-resistant HMAC verification: PASSED");
+    println("HMAC verification behavior: PASSED (timing resistance not guaranteed)");
 
     println("\n===============================================================");
-    println("ALL CRYPTOGRAPHIC TESTS PASSED (100% FIPS & RFC COMPLIANT)     ");
+    println("All listed vector and API behavior checks passed; this is not a full conformance claim.");
     println("===============================================================");
     return 42;
 }

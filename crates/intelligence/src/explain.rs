@@ -67,10 +67,12 @@ impl ExplainabilityReporter {
 
                 for (s_idx, s) in plan.strategies.iter().enumerate() {
                     out.push_str(&format!(
-                        "    {}.{} [{}] {} (by {})\n",
+                        "    {}.{} [{} v{} {:?}] {} (by {})\n",
                         p_idx + 1,
                         s_idx + 1,
                         s.id,
+                        s.schema_version,
+                        s.status(),
                         s.name,
                         s.agent_origin
                     ));
@@ -87,7 +89,11 @@ impl ExplainabilityReporter {
                     if !s.preconditions.is_empty() {
                         out.push_str(&format!(
                             "        Preconditions:       {}\n",
-                            s.preconditions.join("; ")
+                            s.preconditions
+                                .iter()
+                                .map(|pre| format!("{} [{:?}]", pre.description, pre.result))
+                                .collect::<Vec<_>>()
+                                .join("; ")
                         ));
                     }
                     if !s.safety_obligations.is_empty() {

@@ -5,15 +5,12 @@
 /// process lifecycle management, standard console I/O, execution timers, and
 /// access to the host environment.
 ///
-/// All functions in this namespace interface directly with the runtime kernel
-/// without intermediate allocation overhead.
+/// All functions in this namespace delegate to the runtime OS bindings.
 ///
 /// ```syntra
-/// import System;
-///
 /// func main(): void {
 ///     System.println("Application started at " + System.timeMs() + " ms");
-///     let user = System.getEnv("USER");
+///     string user = System.getEnv("USER");
 ///     System.println("Running as user: " + user);
 /// }
 /// ```
@@ -26,7 +23,7 @@ namespace System {
     /// followed by any user-supplied flags, arguments, and switches.
     ///
     /// ```syntra
-    /// let args = System.args();
+    /// string[] args = System.args();
     /// for arg in args {
     ///     System.println("Arg: " + arg);
     /// }
@@ -93,8 +90,8 @@ namespace System {
     /// an empty string (`""`) rather than throwing an exception.
     ///
     /// ```syntra
-    /// let path = System.getEnv("PATH");
-    /// let port = System.getEnv("PORT");
+    /// string path = System.getEnv("PATH");
+    /// string port = System.getEnv("PORT");
     /// ```
     ///
     /// @param key The case-sensitive name of the environment variable to look up.
@@ -106,13 +103,11 @@ namespace System {
 
     /// Returns the current Unix epoch time in milliseconds.
     ///
-    /// Measures monotonic wall-clock elapsed time since 00:00:00 UTC, January 1, 1970.
+    /// Returns a wall-clock timestamp. The system clock can move, so this is not suitable for measuring elapsed time.
     ///
     /// ```syntra
-    /// let start = System.timeMs();
-    /// doComputation();
-    /// let elapsed = System.timeMs() - start;
-    /// System.println("Duration: " + elapsed + " ms");
+    /// int timestamp = System.timeMs();
+    /// System.println("Unix timestamp: " + timestamp + " ms");
     /// ```
     ///
     /// @return 64-bit integer timestamp in milliseconds.
@@ -121,12 +116,22 @@ namespace System {
         return System.timeMs();
     }
 
+    /// Returns milliseconds from an unspecified monotonic clock origin.
+    /// Use differences between readings to measure elapsed time; do not interpret
+    /// the returned value as a wall-clock timestamp.
+    ///
+    /// @return 64-bit monotonic millisecond reading.
+    /// @since v0.1.0
+    func monotonicMs(): int {
+        return System.monotonicMs();
+    }
+
     /// Spawns a subshell process executing the specified command and returns its termination exit code.
     ///
     /// Blocks the current fiber until the child process terminates.
     ///
     /// ```syntra
-    /// let status = System.exec("git status --short");
+    /// int status = System.exec("git status --short");
     /// if (status != 0) {
     ///     System.println("Git command failed.");
     /// }
@@ -138,6 +143,20 @@ namespace System {
     /// @since v0.1.0
     func exec(string cmd): int {
         return System.exec(cmd);
+    }
+
+    /// Runs a program directly with separate arguments and no shell parsing.
+    ///
+    /// Use this API when any argument contains a path or other untrusted text.
+    /// The program receives the current process environment. At most 4096 string arguments are
+    /// accepted. A process-start failure returns `-1`; otherwise the child exit status is returned.
+    ///
+    /// @param program Executable name or path.
+    /// @param args Argument vector, with each value passed as one argument.
+    /// @return Child process exit status, or `-1` if it could not start.
+    /// @since v0.1.0
+    func execArgs(string program, string[] args): int {
+        return System.execArgs(program, args);
     }
 
     /// Frees or recycles the allocated memory of an object or dynamic string.

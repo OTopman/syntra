@@ -34,7 +34,6 @@
 <div class="sidebar-section">
 <h4 class="sidebar-title">Standard Library</h4>
 <ul class="sidebar-nav">
-<li><a href="air.html">air</a></li>
 <li><a href="checker.html">checker</a></li>
 <li><a href="codegen.html">codegen</a></li>
 <li><a href="concurrency.html">concurrency</a></li>
@@ -47,6 +46,7 @@
 <li><a href="loader.html">loader</a></li>
 <li><a href="map.html">map</a></li>
 <li><a href="net.html">net</a></li>
+<li><a href="sir.html">sir</a></li>
 <li><a href="syntax.html" class="active">syntax</a></li>
 <li><a href="system.html">system</a></li>
 <li><a href="web.html">web</a></li>
@@ -75,7 +75,7 @@
 <h1>syntax</h1>
 <span class="badge category">AST & Lexer Engine</span>
 </div>
-<div class="module-lead"><p>Provides a zero-GC self-hosting Lexer, AST, and recursive-descent Parser utilizing Syntra Memory Domains (Scoped Arenas) for high-performance compilation.</p>
+<div class="module-lead"><p>Experimental Syntra source for lexer, AST, and recursive-descent parser components.</p>
 </div>
 </header>
 <section id="class-Span" class="api-section card-section">
@@ -137,6 +137,7 @@ println(span.toString()); // &quot;1:1&quot;</code></pre>
 <div id="method-Span-toString" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Span-toString" class="anchor-link" title="Permanent link">#</a>
@@ -205,6 +206,7 @@ println(tok.toString());</code></pre>
 <div id="method-Token-toString" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Token-toString" class="anchor-link" title="Permanent link">#</a>
@@ -285,6 +287,7 @@ println(node.toSExpr());</code></pre>
 <div id="method-AstNode-addChild" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-AstNode-addChild" class="anchor-link" title="Permanent link">#</a>
@@ -310,6 +313,7 @@ println(node.toSExpr());</code></pre>
 <div id="method-AstNode-childCount" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-AstNode-childCount" class="anchor-link" title="Permanent link">#</a>
@@ -326,6 +330,7 @@ println(node.toSExpr());</code></pre>
 <div id="method-AstNode-getChild" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-AstNode-getChild" class="anchor-link" title="Permanent link">#</a>
@@ -354,6 +359,7 @@ println(node.toSExpr());</code></pre>
 <div id="method-AstNode-hasChildren" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-AstNode-hasChildren" class="anchor-link" title="Permanent link">#</a>
@@ -370,6 +376,7 @@ println(node.toSExpr());</code></pre>
 <div id="method-AstNode-printTree" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-AstNode-printTree" class="anchor-link" title="Permanent link">#</a>
@@ -398,6 +405,7 @@ println(node.toSExpr());</code></pre>
 <div id="method-AstNode-toSExpr" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-AstNode-toSExpr" class="anchor-link" title="Permanent link">#</a>
@@ -469,15 +477,35 @@ Token[] tokens = lexer.tokenize();</code></pre>
 <td><span class="badge pub">public</span></td>
 <td>Current 1-based source column.</td>
 </tr>
+<tr>
+<td><code>errors</code></td>
+<td><span class="type-pill">string[]</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Lexical error diagnostics accumulated during scanning.</td>
+</tr>
 </tbody>
 </table>
 </div>
 </div>
 <div class="members-group">
 <h3 class="members-heading">Methods</h3>
+<div id="method-Lexer-hasErrors" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-Lexer-hasErrors" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">hasErrors</span>() -&gt; <span class="return-type">bool</span>
+</div>
+<div class="doc-text"><p>Checks whether any lexical errors were recorded.</p>
+</div>
+</div>
 <div id="method-Lexer-isEof" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Lexer-isEof" class="anchor-link" title="Permanent link">#</a>
@@ -494,6 +522,7 @@ Token[] tokens = lexer.tokenize();</code></pre>
 <div id="method-Lexer-peek" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Lexer-peek" class="anchor-link" title="Permanent link">#</a>
@@ -510,6 +539,7 @@ Token[] tokens = lexer.tokenize();</code></pre>
 <div id="method-Lexer-peekAhead" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Lexer-peekAhead" class="anchor-link" title="Permanent link">#</a>
@@ -538,6 +568,7 @@ Token[] tokens = lexer.tokenize();</code></pre>
 <div id="method-Lexer-advance" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Lexer-advance" class="anchor-link" title="Permanent link">#</a>
@@ -554,6 +585,7 @@ Token[] tokens = lexer.tokenize();</code></pre>
 <div id="method-Lexer-skipWhitespaceAndComments" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Lexer-skipWhitespaceAndComments" class="anchor-link" title="Permanent link">#</a>
@@ -567,6 +599,7 @@ Token[] tokens = lexer.tokenize();</code></pre>
 <div id="method-Lexer-lexNumber" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Lexer-lexNumber" class="anchor-link" title="Permanent link">#</a>
@@ -583,6 +616,7 @@ Token[] tokens = lexer.tokenize();</code></pre>
 <div id="method-Lexer-lexString" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Lexer-lexString" class="anchor-link" title="Permanent link">#</a>
@@ -599,6 +633,7 @@ Token[] tokens = lexer.tokenize();</code></pre>
 <div id="method-Lexer-lexIdentifier" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Lexer-lexIdentifier" class="anchor-link" title="Permanent link">#</a>
@@ -615,6 +650,7 @@ Token[] tokens = lexer.tokenize();</code></pre>
 <div id="method-Lexer-nextToken" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Lexer-nextToken" class="anchor-link" title="Permanent link">#</a>
@@ -631,6 +667,7 @@ Token[] tokens = lexer.tokenize();</code></pre>
 <div id="method-Lexer-tokenize" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Lexer-tokenize" class="anchor-link" title="Permanent link">#</a>
@@ -697,15 +734,60 @@ AstNode ast = parser.parseProgram();</code></pre>
 <td><span class="badge pub">public</span></td>
 <td>Scoped memory arena allocating AST node lifetimes.</td>
 </tr>
+<tr>
+<td><code>errors</code></td>
+<td><span class="type-pill">string[]</span></td>
+<td><span class="badge pub">public</span></td>
+<td>Syntax error diagnostics accumulated during parsing.</td>
+</tr>
 </tbody>
 </table>
 </div>
 </div>
 <div class="members-group">
 <h3 class="members-heading">Methods</h3>
+<div id="method-Parser-hasErrors" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-Parser-hasErrors" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">hasErrors</span>() -&gt; <span class="return-type">bool</span>
+</div>
+<div class="doc-text"><p>Checks whether any syntax errors were recorded.</p>
+</div>
+</div>
+<div id="method-Parser-addError" class="method-card">
+<div class="method-card-header">
+<div class="method-badges">
+<span class="badge pub">public</span>
+</div>
+<a href="#method-Parser-addError" class="anchor-link" title="Permanent link">#</a>
+</div>
+<div class="method-signature">
+<span class="keyword">func</span> <span class="method-name">addError</span>(<span class="param-type">string</span> <span class="param-name">msg</span>) -&gt; <span class="return-type">void</span>
+</div>
+<div class="doc-text"><p>Records and prints a parser diagnostic error.</p>
+</div>
+<div class="params-section">
+<h5 class="sub-title">Parameters</h5>
+<div class="table-responsive"><table class="params-table">
+<thead><tr><th>Name</th><th>Type</th><th>Description</th></tr></thead>
+<tbody>
+<tr>
+<td><code>msg</code></td>
+<td><span class="type-pill">string</span></td>
+<td>-</td>
+</tr>
+</tbody></table></div>
+</div>
+</div>
 <div id="method-Parser-allocNode" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-allocNode" class="anchor-link" title="Permanent link">#</a>
@@ -749,6 +831,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-isEof" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-isEof" class="anchor-link" title="Permanent link">#</a>
@@ -765,6 +848,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-peek" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-peek" class="anchor-link" title="Permanent link">#</a>
@@ -781,6 +865,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-peekKind" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-peekKind" class="anchor-link" title="Permanent link">#</a>
@@ -797,6 +882,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-advance" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-advance" class="anchor-link" title="Permanent link">#</a>
@@ -813,6 +899,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-check" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-check" class="anchor-link" title="Permanent link">#</a>
@@ -841,6 +928,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-matchToken" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-matchToken" class="anchor-link" title="Permanent link">#</a>
@@ -869,6 +957,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-consume" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-consume" class="anchor-link" title="Permanent link">#</a>
@@ -902,6 +991,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseExpression" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseExpression" class="anchor-link" title="Permanent link">#</a>
@@ -918,6 +1008,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseAssignment" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseAssignment" class="anchor-link" title="Permanent link">#</a>
@@ -934,6 +1025,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseLogicalOr" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseLogicalOr" class="anchor-link" title="Permanent link">#</a>
@@ -950,6 +1042,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseLogicalAnd" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseLogicalAnd" class="anchor-link" title="Permanent link">#</a>
@@ -966,6 +1059,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseEquality" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseEquality" class="anchor-link" title="Permanent link">#</a>
@@ -982,6 +1076,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseComparison" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseComparison" class="anchor-link" title="Permanent link">#</a>
@@ -998,6 +1093,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseTerm" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseTerm" class="anchor-link" title="Permanent link">#</a>
@@ -1014,6 +1110,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseFactor" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseFactor" class="anchor-link" title="Permanent link">#</a>
@@ -1030,6 +1127,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseUnary" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseUnary" class="anchor-link" title="Permanent link">#</a>
@@ -1046,6 +1144,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parsePostfix" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parsePostfix" class="anchor-link" title="Permanent link">#</a>
@@ -1062,6 +1161,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parsePrimary" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parsePrimary" class="anchor-link" title="Permanent link">#</a>
@@ -1078,6 +1178,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseStatement" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseStatement" class="anchor-link" title="Permanent link">#</a>
@@ -1094,6 +1195,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseVarDecl" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseVarDecl" class="anchor-link" title="Permanent link">#</a>
@@ -1110,6 +1212,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseIfStatement" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseIfStatement" class="anchor-link" title="Permanent link">#</a>
@@ -1126,6 +1229,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseWhileStatement" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseWhileStatement" class="anchor-link" title="Permanent link">#</a>
@@ -1142,6 +1246,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseImportDecl" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseImportDecl" class="anchor-link" title="Permanent link">#</a>
@@ -1158,6 +1263,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseNamespaceDecl" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseNamespaceDecl" class="anchor-link" title="Permanent link">#</a>
@@ -1174,6 +1280,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseReturnStatement" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseReturnStatement" class="anchor-link" title="Permanent link">#</a>
@@ -1190,6 +1297,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseBlock" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseBlock" class="anchor-link" title="Permanent link">#</a>
@@ -1206,6 +1314,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseFunctionDecl" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseFunctionDecl" class="anchor-link" title="Permanent link">#</a>
@@ -1222,6 +1331,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseClassDecl" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseClassDecl" class="anchor-link" title="Permanent link">#</a>
@@ -1238,6 +1348,7 @@ AstNode ast = parser.parseProgram();</code></pre>
 <div id="method-Parser-parseProgram" class="method-card">
 <div class="method-card-header">
 <div class="method-badges">
+<span class="badge pub">public</span>
 <span class="badge since">Since v0.1.0</span>
 </div>
 <a href="#method-Parser-parseProgram" class="anchor-link" title="Permanent link">#</a>

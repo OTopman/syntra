@@ -1,11 +1,7 @@
-/// @fileoverview Syntra Memory Domains Subsystem: Scoped Arena Allocation & Bulk Reclamation.
+/// @fileoverview Syntra runtime Arena API: allocation, byte tracking, reset, and destruction.
 ///
-/// Demonstrates:
-/// - Arena creation with configurable slab sizes (`Arena.create(32768)`)
-/// - High-throughput batch allocation inside Arena domain with zero GC pauses
-/// - Accurate byte tracking (`arena.allocatedBytes()`)
-/// - Instant bulk memory reset and reuse (`arena.reset()`)
-/// - Permanent slab release on domain destruction (`arena.destroy()`)
+/// Arena handles provide allocation and reset operations. They do not enforce
+/// compile-time ownership, borrow lifetimes, or memory-domain isolation.
 ///
 /// @example
 /// ```bash
@@ -26,7 +22,7 @@ class AstNode {
 }
 
 func main(): int {
-    println("=== Syntra Memory Domains Subsystem: Scoped Arenas (Specification 02) ===");
+    println("=== Syntra Runtime Arena API ===");
 
     // 1. Explicit Arena Creation
     println("--- Test 1: Arena Creation & Slab Allocation ---");
@@ -114,7 +110,7 @@ func main(): int {
     arena2.destroy();
 
     println("=========================================================================");
-    println("SUCCESS: ALL MEMORY DOMAIN & SCOPED ARENA INVARIANTS VERIFIED (SPEC 02)");
+    println("SUCCESS: RUNTIME ARENA API OPERATIONS VERIFIED");
     println("=========================================================================");
     return 0;
 }

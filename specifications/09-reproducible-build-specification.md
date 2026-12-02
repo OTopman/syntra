@@ -1,11 +1,11 @@
-# 9. Aether Reproducible Build Specification
+# 9. Syntra Reproducible Build Specification
 ## Build identities, provenance and deterministic output
 
 **Status:** Normative build integrity contract
 
 ## 1. Objective
 
-Aether builds MUST be identifiable, traceable and reproducible to the extent supported by the target toolchain and environment. Adaptive intelligence MUST NOT silently mutate a build's strategy after its identity has been established.
+Syntra builds MUST be identifiable, traceable and reproducible to the extent supported by the target toolchain and environment. Adaptive intelligence MUST NOT silently mutate a build's strategy after its identity has been established.
 
 ## 2. Build identity
 
@@ -14,7 +14,7 @@ BuildIdentity MUST cover all inputs that can affect generated output or strategy
 - Module graph and exact dependency lock.
 - Language edition/specification version.
 - Compiler, optimiser, backend and linker versions.
-- AIR schema/version and relevant AIR digest.
+- SIR schema/version and relevant SIR digest.
 - Target architecture, ABI and enabled CPU features.
 - Build flags and environment-derived configuration.
 - Strategy IDs/versions and optimisation pass order.

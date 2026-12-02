@@ -171,7 +171,7 @@ fn test_verifier_rejects_timed_out_candidate() {
         name: "HangingCandidate".to_string(),
         strategy: syntra_sandbox::candidate::StrategyKind::Baseline,
         description: "Candidate that hangs in loop".to_string(),
-        air_module: syntra_air::ir::AirModule {
+        sir_module: syntra_sir::ir::SirModule {
             name: "test".to_string(),
             functions: Vec::new(),
             class_sizes: std::collections::HashMap::new(),

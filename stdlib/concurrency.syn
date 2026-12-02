@@ -1,9 +1,7 @@
 // Standard Library: Concurrency & Thread Synchronization
 // Provides Task, Channel, ThreadPool, and Select primitives
 
-/// Suspends execution of the current fiber or thread for the specified duration.
-///
-/// Yields CPU execution to other concurrent fibers during the sleep period.
+/// Blocks the calling thread for the specified duration.
 ///
 /// ```syntra
 /// System.println("Pausing for 500ms...");
@@ -18,17 +16,17 @@ fn sleepMs(int ms): void {
     Task.sleep(ms);
 }
 
-/// Creates a new unbounded FIFO synchronization channel for message passing.
+/// Creates a FIFO synchronization channel with a bounded 1024-item buffer.
 ///
-/// Channels provide thread-safe communication between concurrent tasks without
-/// shared-memory synchronization locks.
+/// Channels provide thread-safe communication between concurrent tasks. Use
+/// `Channel.new(capacity)` to choose a buffer size from 1 through 65536.
 ///
 /// ```syntra
-/// let ch = createChannel();
-/// Task.spawn(fn() {
+/// Channel ch = createChannel();
+/// Task.spawn(() => {
 ///     ch.send("Worker message");
 /// });
-/// let response = ch.recv();
+/// any response = ch.recv();
 /// ```
 ///
 /// @return A new `Channel` instance.
@@ -39,16 +37,17 @@ fn createChannel(): Channel {
 
 /// Creates a bounded worker thread pool for parallel CPU-bound compute tasks.
 ///
-/// Worker threads are pooled and reused across tasks, eliminating thread creation overhead.
+/// Each pool has a bounded pending-job queue. Submission returns a task handle;
+/// a full or shut down pool reports a runtime error.
 ///
 /// ```syntra
-/// let pool = createThreadPool(4);
+/// ThreadPool pool = createThreadPool(4);
 /// for i in 0..10 {
-///     pool.submit(fn() {
+///     Task task = pool.submit(() => {
 ///         computeItem(i);
 ///     });
+///     task.join();
 /// }
-/// pool.wait_idle();
 /// ```
 ///
 /// @param workers Number of dedicated background execution threads.
@@ -65,13 +64,13 @@ fn createThreadPool(int workers): ThreadPool {
 /// first channel that contains an available message ready for receiving.
 ///
 /// ```syntra
-/// let ch1 = createChannel();
-/// let ch2 = createChannel();
+/// Channel ch1 = createChannel();
+/// Channel ch2 = createChannel();
 /// ch2.send("Alert");
 ///
-/// let readyIndex = selectChannels([ch1, ch2]);
+/// int readyIndex = selectChannels([ch1, ch2]);
 /// if (readyIndex == 1) {
-///     let msg = ch2.recv();
+///     any msg = ch2.recv();
 ///     System.println("Received: " + msg);
 /// }
 /// ```

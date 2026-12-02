@@ -1,5 +1,7 @@
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -45,6 +47,23 @@ pub struct ProfileLockfile {
     pub functions: HashMap<String, LockedFunctionProfile>,
 }
 
+impl ProfileLockfile {
+    /// Returns whether this profile's architecture matches a target triple.
+    pub fn matches_target_triple(&self, target_triple: &str) -> bool {
+        fn normalize_arch(arch: &str) -> &str {
+            match arch {
+                "arm64" => "aarch64",
+                "amd64" => "x86_64",
+                "i386" | "i486" | "i586" | "i686" => "x86",
+                other => other,
+            }
+        }
+
+        let target_arch = target_triple.split('-').next().unwrap_or_default();
+        normalize_arch(&self.target_arch) == normalize_arch(target_arch)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeProfileData {
     pub total_runtime: Duration,
@@ -52,6 +71,41 @@ pub struct RuntimeProfileData {
     pub total_calls: u64,
     pub functions: HashMap<String, FunctionProfile>,
     pub hardware: HardwareProfile,
+}
+
+fn profile_lock_integrity_hash(
+    version: &str,
+    target_arch: &str,
+    functions: &HashMap<String, LockedFunctionProfile>,
+) -> String {
+    fn add_text(hasher: &mut Sha256, text: &str) {
+        hasher.update((text.len() as u64).to_le_bytes());
+        hasher.update(text.as_bytes());
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"SyntraProfileLock\0v1");
+    add_text(&mut hasher, version);
+    add_text(&mut hasher, target_arch);
+
+    let mut entries: Vec<_> = functions.iter().collect();
+    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    hasher.update((entries.len() as u64).to_le_bytes());
+    for (key, profile) in entries {
+        add_text(&mut hasher, key);
+        add_text(&mut hasher, &profile.name);
+        hasher.update(profile.call_count.to_le_bytes());
+        hasher.update([u8::from(profile.is_hot)]);
+        hasher.update(profile.weight_pct.to_bits().to_le_bytes());
+    }
+
+    let digest = hasher.finalize();
+    let mut encoded = String::with_capacity(64);
+    for &byte in digest.iter() {
+        encoded.push(char::from_digit((byte >> 4) as u32, 16).unwrap());
+        encoded.push(char::from_digit((byte & 0x0F) as u32, 16).unwrap());
+    }
+    encoded
 }
 
 impl Default for RuntimeProfileData {
@@ -105,33 +159,37 @@ impl RuntimeProfileData {
         sorted_funcs.sort_by(|a, b| a.name.cmp(&b.name));
 
         let total_micros = self.total_runtime.as_micros().max(1) as f64;
-
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        "profile.synlock".hash(&mut hasher);
-        self.hardware.arch.hash(&mut hasher);
-        for fp in &sorted_funcs {
-            fp.name.hash(&mut hasher);
-            fp.call_count.hash(&mut hasher);
-            self.is_hot(&fp.name).hash(&mut hasher);
-        }
-        let integrity_hash = format!("{:016x}", hasher.finish());
-
+        let mut functions = HashMap::new();
         let mut funcs_entries = Vec::new();
-        for fp in sorted_funcs {
+        for fp in &sorted_funcs {
             let func_micros = fp.total_duration.as_micros() as f64;
-            let pct = (func_micros / total_micros) * 100.0;
+            let raw_pct = (func_micros / total_micros) * 100.0;
+            let pct = if raw_pct.is_finite() {
+                (raw_pct * 10.0).round() / 10.0
+            } else {
+                0.0
+            };
             let is_hot = self.is_hot(&fp.name);
+            functions.insert(
+                fp.name.clone(),
+                LockedFunctionProfile {
+                    name: fp.name.clone(),
+                    call_count: fp.call_count,
+                    is_hot,
+                    weight_pct: pct,
+                },
+            );
             funcs_entries.push(format!(
                 r#"    "{}": {{ "calls": {}, "is_hot": {}, "weight_pct": {:.1} }}"#,
                 fp.name, fp.call_count, is_hot, pct
             ));
         }
 
+        let integrity_hash = profile_lock_integrity_hash("1.1", &self.hardware.arch, &functions);
+
         format!(
             r#"{{
-  "version": "1.0",
+  "version": "1.1",
   "integrity_hash": "{}",
   "hardware_arch": "{}",
   "functions": {{
@@ -146,43 +204,71 @@ impl RuntimeProfileData {
     }
 
     pub fn from_synlock(content: &str) -> Option<ProfileLockfile> {
-        let mut version = "1.0".to_string();
-        let mut integrity_hash = String::new();
-        let mut target_arch = String::new();
+        const MAX_PROFILE_LOCK_BYTES: usize = 16 * 1024 * 1024;
+        if content.len() > MAX_PROFILE_LOCK_BYTES {
+            return None;
+        }
+        let mut nonempty_lines = content
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
+        if nonempty_lines.next() != Some("{") || nonempty_lines.next_back() != Some("}") {
+            return None;
+        }
+        let mut version = None;
+        let mut integrity_hash = None;
+        let mut target_arch = None;
         let mut functions = HashMap::new();
 
         let mut in_functions = false;
+        let mut saw_functions = false;
 
         for line in content.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("\"version\":") {
+                if version.is_some() {
+                    return None;
+                }
                 if let Some((_, v)) = trimmed.split_once(':') {
-                    version = v
-                        .trim()
-                        .trim_matches(',')
-                        .trim()
-                        .trim_matches('"')
-                        .to_string();
+                    version = Some(
+                        v.trim()
+                            .trim_matches(',')
+                            .trim()
+                            .trim_matches('"')
+                            .to_string(),
+                    );
                 }
             } else if trimmed.starts_with("\"integrity_hash\":") {
+                if integrity_hash.is_some() {
+                    return None;
+                }
                 if let Some((_, v)) = trimmed.split_once(':') {
-                    integrity_hash = v
-                        .trim()
-                        .trim_matches(',')
-                        .trim()
-                        .trim_matches('"')
-                        .to_string();
+                    integrity_hash = Some(
+                        v.trim()
+                            .trim_matches(',')
+                            .trim()
+                            .trim_matches('"')
+                            .to_string(),
+                    );
                 }
             } else if trimmed.starts_with("\"hardware_arch\":") {
+                if target_arch.is_some() {
+                    return None;
+                }
                 if let Some((_, v)) = trimmed.split_once(':') {
-                    target_arch = v
-                        .trim()
-                        .trim_matches(',')
-                        .trim()
-                        .trim_matches('"')
-                        .to_string();
+                    target_arch = Some(
+                        v.trim()
+                            .trim_matches(',')
+                            .trim()
+                            .trim_matches('"')
+                            .to_string(),
+                    );
                 }
             } else if trimmed.starts_with("\"functions\":") {
+                if saw_functions {
+                    return None;
+                }
+                saw_functions = true;
                 in_functions = true;
             } else if in_functions {
                 if trimmed.starts_with('}') {
@@ -197,37 +283,64 @@ impl RuntimeProfileData {
                                     .split_once(',')
                                     .or_else(|| rest[p + 8..].split_once('}'))
                             })
-                            .and_then(|(v, _)| v.trim().parse::<u64>().ok())
-                            .unwrap_or(0);
+                            .and_then(|(v, _)| v.trim().parse::<u64>().ok())?;
 
-                        let is_hot = rest.contains("\"is_hot\": true");
-                        let weight_pct = rest
-                            .find("\"weight_pct\":")
-                            .and_then(|p| {
-                                let after = &rest[p + 13..];
-                                let num_str = after.split_whitespace().next().unwrap_or("0");
-                                num_str
-                                    .trim_matches(',')
-                                    .trim_matches('}')
-                                    .parse::<f64>()
-                                    .ok()
-                            })
-                            .unwrap_or(0.0);
+                        let is_hot = if rest.contains("\"is_hot\": true") {
+                            true
+                        } else if rest.contains("\"is_hot\": false") {
+                            false
+                        } else {
+                            return None;
+                        };
+                        let weight_pct = rest.find("\"weight_pct\":").and_then(|p| {
+                            let after = &rest[p + 13..];
+                            let num_str = after.split_whitespace().next().unwrap_or("0");
+                            num_str
+                                .trim_matches(',')
+                                .trim_matches('}')
+                                .parse::<f64>()
+                                .ok()
+                        })?;
+                        if !weight_pct.is_finite() || weight_pct < 0.0 || name.is_empty() {
+                            return None;
+                        }
 
-                        functions.insert(
-                            name.clone(),
-                            LockedFunctionProfile {
-                                name,
-                                call_count: calls,
-                                is_hot,
-                                weight_pct,
-                            },
-                        );
+                        if functions
+                            .insert(
+                                name.clone(),
+                                LockedFunctionProfile {
+                                    name,
+                                    call_count: calls,
+                                    is_hot,
+                                    weight_pct,
+                                },
+                            )
+                            .is_some()
+                        {
+                            return None;
+                        }
                     }
+                } else {
+                    return None;
                 }
+            } else if trimmed != "{" && trimmed != "}" {
+                return None;
             }
         }
 
+        let version = version?;
+        let target_arch = target_arch?;
+        let integrity_hash = integrity_hash?;
+        if in_functions
+            || !saw_functions
+            || version != "1.1"
+            || target_arch.is_empty()
+            || integrity_hash.len() != 64
+            || !integrity_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || profile_lock_integrity_hash(&version, &target_arch, &functions) != integrity_hash
+        {
+            return None;
+        }
         Some(ProfileLockfile {
             version,
             target_arch,
@@ -338,7 +451,7 @@ pub struct RuntimeProfileCollector {
     function_times: HashMap<String, Duration>,
     function_allocs: HashMap<String, u64>,
     total_allocations: u64,
-    call_stack: Vec<(String, Instant)>,
+    call_stacks: HashMap<ThreadId, Vec<(String, Instant)>>,
 }
 
 impl Default for RuntimeProfileCollector {
@@ -356,7 +469,7 @@ impl RuntimeProfileCollector {
             function_times: HashMap::new(),
             function_allocs: HashMap::new(),
             total_allocations: 0,
-            call_stack: Vec::new(),
+            call_stacks: HashMap::new(),
         }
     }
 }
@@ -386,14 +499,19 @@ impl SharedProfileCollector {
         self.0.lock().map(|c| c.enabled).unwrap_or(false)
     }
 
-    pub fn record_call_enter(&self, name: &str) {
+    pub fn record_call_enter(&self, name: &str) -> bool {
         if let Ok(mut c) = self.0.lock() {
             if !c.enabled {
-                return;
+                return false;
             }
             *c.function_calls.entry(name.to_string()).or_insert(0) += 1;
-            c.call_stack.push((name.to_string(), Instant::now()));
+            c.call_stacks
+                .entry(std::thread::current().id())
+                .or_default()
+                .push((name.to_string(), Instant::now()));
+            return true;
         }
+        false
     }
 
     pub fn record_call_exit(&self, name: &str) {
@@ -401,15 +519,29 @@ impl SharedProfileCollector {
             if !c.enabled {
                 return;
             }
-            if let Some((stack_name, enter_time)) = c.call_stack.pop() {
-                if stack_name == name {
-                    let dur = enter_time.elapsed();
-                    *c.function_times
-                        .entry(name.to_string())
-                        .or_insert(Duration::ZERO) += dur;
-                }
+            let thread_id = std::thread::current().id();
+            let (duration, empty) = if let Some(stack) = c.call_stacks.get_mut(&thread_id) {
+                let duration = stack.pop().and_then(|(stack_name, enter_time)| {
+                    (stack_name == name).then(|| enter_time.elapsed())
+                });
+                (duration, stack.is_empty())
+            } else {
+                (None, false)
+            };
+            if let Some(duration) = duration {
+                *c.function_times
+                    .entry(name.to_string())
+                    .or_insert(Duration::ZERO) += duration;
+            }
+            if empty {
+                c.call_stacks.remove(&thread_id);
             }
         }
+    }
+
+    pub(crate) fn scoped_call<'a>(&self, name: &'a str) -> ProfileCallGuard<'a> {
+        let profiler = self.record_call_enter(name).then(|| self.clone());
+        ProfileCallGuard { profiler, name }
     }
 
     pub fn record_alloc(&self, _class_name: &str) {
@@ -418,7 +550,11 @@ impl SharedProfileCollector {
                 return;
             }
             c.total_allocations += 1;
-            let current_func = c.call_stack.last().map(|(f, _)| f.clone());
+            let current_func = c
+                .call_stacks
+                .get(&std::thread::current().id())
+                .and_then(|stack| stack.last())
+                .map(|(function, _)| function.clone());
             if let Some(func) = current_func {
                 *c.function_allocs.entry(func).or_insert(0) += 1;
             }
@@ -460,9 +596,48 @@ impl SharedProfileCollector {
     }
 }
 
+pub(crate) struct ProfileCallGuard<'a> {
+    profiler: Option<SharedProfileCollector>,
+    name: &'a str,
+}
+
+impl Drop for ProfileCallGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(profiler) = &self.profiler {
+            profiler.record_call_exit(self.name);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn sample_lock_profile() -> RuntimeProfileData {
+        let mut functions = HashMap::new();
+        functions.insert(
+            "calculate".to_string(),
+            FunctionProfile {
+                name: "calculate".to_string(),
+                call_count: 500,
+                total_duration: Duration::from_micros(80),
+                allocation_count: 0,
+            },
+        );
+        RuntimeProfileData {
+            total_runtime: Duration::from_micros(100),
+            total_allocations: 0,
+            total_calls: 500,
+            functions,
+            hardware: HardwareProfile {
+                os: "macos".to_string(),
+                arch: "arm64".to_string(),
+                num_cpus: 8,
+            },
+        }
+    }
 
     #[test]
     fn test_profile_synlock_roundtrip() {
@@ -499,18 +674,143 @@ mod tests {
         };
 
         let synlock = data.to_synlock();
-        assert!(synlock.contains("\"version\": \"1.0\""));
+        assert!(synlock.contains("\"version\": \"1.1\""));
         assert!(synlock.contains("\"integrity_hash\":"));
         assert!(synlock.contains("\"calculate\":"));
         assert!(synlock.contains("\"is_hot\": true"));
 
         let parsed = RuntimeProfileData::from_synlock(&synlock).expect("failed to parse synlock");
-        assert_eq!(parsed.version, "1.0");
+        assert_eq!(parsed.version, "1.1");
         assert_eq!(parsed.target_arch, "arm64");
         assert_eq!(parsed.functions.len(), 2);
         assert_eq!(parsed.functions["calculate"].call_count, 500);
         assert!(parsed.functions["calculate"].is_hot);
         assert_eq!(parsed.functions["add"].call_count, 20);
         assert!(!parsed.functions["add"].is_hot);
+    }
+
+    #[test]
+    fn synlock_rejects_mutations_to_integrity_bound_fields() {
+        let serialized = sample_lock_profile().to_synlock();
+        let lock_hash_start = serialized
+            .find("\"integrity_hash\": \"")
+            .expect("serialized lock should contain integrity hash")
+            + "\"integrity_hash\": \"".len();
+        let mut bad_hash = serialized.clone();
+        let replacement = if &serialized[lock_hash_start..lock_hash_start + 1] == "0" {
+            "1"
+        } else {
+            "0"
+        };
+        bad_hash.replace_range(lock_hash_start..lock_hash_start + 1, replacement);
+
+        let mutations = [
+            serialized.replace("\"version\": \"1.1\"", "\"version\": \"1.2\""),
+            serialized.replace(
+                "\"hardware_arch\": \"arm64\"",
+                "\"hardware_arch\": \"x86_64\"",
+            ),
+            serialized.replace("\"calls\": 500", "\"calls\": 501"),
+            serialized.replace("\"is_hot\": true", "\"is_hot\": false"),
+            serialized.replace("\"weight_pct\": 80.0", "\"weight_pct\": 81.0"),
+            serialized.replace("\"calculate\":", "\"recalculate\":"),
+            bad_hash,
+        ];
+        for mutated in mutations {
+            assert!(
+                RuntimeProfileData::from_synlock(&mutated).is_none(),
+                "mutated profile should be rejected: {mutated}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_lockfile_checks_build_target_architecture() {
+        let serialized = sample_lock_profile().to_synlock();
+        let lock = RuntimeProfileData::from_synlock(&serialized).expect("valid profile parses");
+        assert!(lock.matches_target_triple("aarch64-apple-darwin"));
+        assert!(lock.matches_target_triple("arm64-apple-darwin"));
+        assert!(!lock.matches_target_triple("x86_64-unknown-linux-gnu"));
+    }
+
+    #[test]
+    fn concurrent_profile_frames_are_scoped_to_their_worker_thread() {
+        let profiler = SharedProfileCollector::new();
+        profiler.start();
+
+        let (alpha_entered_tx, alpha_entered_rx) = mpsc::channel();
+        let (alpha_exit_tx, alpha_exit_rx) = mpsc::channel();
+        let (alpha_done_tx, alpha_done_rx) = mpsc::channel();
+        let (beta_entered_tx, beta_entered_rx) = mpsc::channel();
+        let alpha_profiler = profiler.clone();
+        let beta_profiler = profiler.clone();
+
+        let alpha = thread::spawn(move || {
+            alpha_profiler.record_call_enter("alpha");
+            alpha_profiler.record_alloc("AlphaObject");
+            alpha_entered_tx.send(()).unwrap();
+            alpha_exit_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            thread::sleep(Duration::from_millis(1));
+            alpha_profiler.record_call_exit("alpha");
+            alpha_done_tx.send(()).unwrap();
+        });
+
+        let beta = thread::spawn(move || {
+            alpha_entered_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap();
+            beta_profiler.record_call_enter("beta");
+            beta_profiler.record_alloc("BetaObject");
+            beta_entered_tx.send(()).unwrap();
+            alpha_done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            thread::sleep(Duration::from_millis(1));
+            beta_profiler.record_call_exit("beta");
+        });
+
+        beta_entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        alpha_exit_tx.send(()).unwrap();
+        alpha.join().unwrap();
+        beta.join().unwrap();
+
+        let profile = profiler.finish();
+        assert_eq!(profile.total_calls, 2);
+        assert_eq!(profile.total_allocations, 2);
+        assert_eq!(profile.functions["alpha"].call_count, 1);
+        assert_eq!(profile.functions["alpha"].allocation_count, 1);
+        assert!(!profile.functions["alpha"].total_duration.is_zero());
+        assert_eq!(profile.functions["beta"].call_count, 1);
+        assert_eq!(profile.functions["beta"].allocation_count, 1);
+        assert!(!profile.functions["beta"].total_duration.is_zero());
+    }
+
+    #[test]
+    fn profile_call_guard_cleans_up_frames_during_unwind() {
+        let profiler = SharedProfileCollector::new();
+        profiler.start();
+
+        let panic_profiler = profiler.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _call = panic_profiler.scoped_call("panicking");
+            panic_profiler.record_alloc("PanickingObject");
+            panic!("exercise profile frame cleanup");
+        }));
+        assert!(result.is_err());
+
+        {
+            let _call = profiler.scoped_call("after_panic");
+            profiler.record_alloc("AfterPanicObject");
+        }
+
+        let profile = profiler.finish();
+        assert_eq!(profile.total_calls, 2);
+        assert_eq!(profile.total_allocations, 2);
+        assert_eq!(profile.functions["panicking"].call_count, 1);
+        assert_eq!(profile.functions["panicking"].allocation_count, 1);
+        assert!(!profile.functions["panicking"].total_duration.is_zero());
+        assert_eq!(profile.functions["after_panic"].call_count, 1);
+        assert_eq!(profile.functions["after_panic"].allocation_count, 1);
+        assert!(!profile.functions["after_panic"].total_duration.is_zero());
     }
 }

@@ -7,7 +7,7 @@ use std::time::Instant;
 pub struct SpecialisationIdentity {
     pub function_name: String,
     pub strategy_id: String,
-    pub air_digest: String,
+    pub sir_digest: String,
     pub target_triple: String,
     pub guard_fingerprint: String,
 }
@@ -16,14 +16,14 @@ impl SpecialisationIdentity {
     pub fn new(
         function_name: &str,
         strategy_id: &str,
-        air_digest: &str,
+        sir_digest: &str,
         target_triple: &str,
         guard_fingerprint: &str,
     ) -> Self {
         Self {
             function_name: function_name.to_string(),
             strategy_id: strategy_id.to_string(),
-            air_digest: air_digest.to_string(),
+            sir_digest: sir_digest.to_string(),
             target_triple: target_triple.to_string(),
             guard_fingerprint: guard_fingerprint.to_string(),
         }
@@ -93,6 +93,10 @@ impl CodeCache {
         self.current_memory_bytes
     }
 
+    pub fn contains_active(&self, id: &SpecialisationIdentity) -> bool {
+        self.entries.get(id).is_some_and(|entry| !entry.is_retired)
+    }
+
     /// Lookup a specialization entry and update its access statistics
     pub fn lookup(&mut self, id: &SpecialisationIdentity) -> Option<&CodeCacheEntry> {
         if let Some(entry) = self.entries.get_mut(id) {
@@ -108,7 +112,10 @@ impl CodeCache {
     /// Pin an entry to protect it from eviction while executing (Specification 06, RUN-025)
     pub fn pin(&mut self, id: &SpecialisationIdentity) -> Result<(), CodeCacheError> {
         if let Some(entry) = self.entries.get_mut(id) {
-            entry.active_pins += 1;
+            entry.active_pins = entry
+                .active_pins
+                .checked_add(1)
+                .ok_or(CodeCacheError::CapacityExceeded)?;
             entry.last_access = Instant::now();
             Ok(())
         } else {
@@ -130,48 +137,74 @@ impl CodeCache {
         }
     }
 
+    pub fn retire_function_strategy(&mut self, function: &str, strategy: &str) {
+        for entry in self.entries.values_mut() {
+            if entry.identity.function_name == function && entry.identity.strategy_id == strategy {
+                entry.is_retired = true;
+            }
+        }
+    }
+
     /// Inserts a new code specialization, evicting unpinned LRU entries if capacity is reached
     pub fn insert(&mut self, entry: CodeCacheEntry) -> Result<(), CodeCacheError> {
         let size = entry.bytecode_or_native_size;
-
-        // Evict LRU entries if at entry or memory limit
-        while (self.entries.len() >= self.max_entries
-            || self.current_memory_bytes + size > self.max_memory_bytes)
-            && !self.entries.is_empty()
-        {
-            if self.evict_one_lru().is_none() {
-                // All entries are currently pinned (RUN-025)
-                return Err(CodeCacheError::CapacityExceeded);
-            }
+        if self.max_entries == 0 || size > self.max_memory_bytes {
+            return Err(CodeCacheError::CapacityExceeded);
         }
 
-        self.current_memory_bytes += size;
+        let existing = self.entries.get(&entry.identity);
+        if existing.is_some_and(|current| current.active_pins > 0) {
+            return Err(CodeCacheError::EntryPinned(
+                entry.identity.function_name.clone(),
+            ));
+        }
+        let replaced_size = existing.map_or(0, |current| current.bytecode_or_native_size);
+        let replaced_count = if existing.is_some() { 1 } else { 0 };
+        let mut future_len = self
+            .entries
+            .len()
+            .checked_sub(replaced_count)
+            .and_then(|len| len.checked_add(1))
+            .ok_or(CodeCacheError::CapacityExceeded)?;
+        let mut future_bytes = self
+            .current_memory_bytes
+            .checked_sub(replaced_size)
+            .and_then(|bytes| bytes.checked_add(size))
+            .ok_or(CodeCacheError::CapacityExceeded)?;
+        let mut evictions = Vec::new();
+
+        // Plan evictions first so a failed insertion leaves the old cache contents intact.
+        while future_len > self.max_entries || future_bytes > self.max_memory_bytes {
+            let candidate = self
+                .entries
+                .iter()
+                .filter(|(id, current)| {
+                    let id = *id;
+                    id != &entry.identity
+                        && current.active_pins == 0
+                        && !evictions.iter().any(|evicted| evicted == id)
+                })
+                .min_by_key(|(_, current)| current.last_access)
+                .map(|(id, current)| (id.clone(), current.bytecode_or_native_size));
+            let Some((id, removed_size)) = candidate else {
+                return Err(CodeCacheError::CapacityExceeded);
+            };
+            future_len = future_len.saturating_sub(1);
+            future_bytes = future_bytes
+                .checked_sub(removed_size)
+                .ok_or(CodeCacheError::CapacityExceeded)?;
+            evictions.push(id);
+        }
+
+        for id in evictions {
+            self.entries.remove(&id);
+        }
+        if let Some(old) = self.entries.remove(&entry.identity) {
+            debug_assert_eq!(old.active_pins, 0);
+        }
+        self.current_memory_bytes = future_bytes;
         self.entries.insert(entry.identity.clone(), entry);
         Ok(())
-    }
-
-    /// Evicts the least-recently-used entry that has zero active pins (RUN-025)
-    fn evict_one_lru(&mut self) -> Option<SpecialisationIdentity> {
-        let mut oldest_key: Option<SpecialisationIdentity> = None;
-        let mut oldest_time = Instant::now();
-
-        for (id, entry) in &self.entries {
-            // Cannot evict code currently in use by any thread (RUN-025)
-            if entry.active_pins == 0 && (oldest_key.is_none() || entry.last_access < oldest_time) {
-                oldest_time = entry.last_access;
-                oldest_key = Some(id.clone());
-            }
-        }
-
-        if let Some(key) = oldest_key {
-            if let Some(removed) = self.entries.remove(&key) {
-                self.current_memory_bytes = self
-                    .current_memory_bytes
-                    .saturating_sub(removed.bytecode_or_native_size);
-                return Some(key);
-            }
-        }
-        None
     }
 }
 
@@ -219,5 +252,94 @@ mod tests {
             cache.lookup(&id1).is_none(),
             "Retired entry must not be returned by lookup"
         );
+    }
+
+    #[test]
+    fn rejects_zero_entry_capacity_and_oversized_first_entry() {
+        let mut zero_entries = CodeCache::new(0, 1024);
+        let id = SpecialisationIdentity::new("fn", "opt", "digest", "target", "guard");
+        assert_eq!(
+            zero_entries.insert(CodeCacheEntry::new(id.clone(), 0)),
+            Err(CodeCacheError::CapacityExceeded)
+        );
+        assert!(zero_entries.is_empty());
+
+        let mut too_small = CodeCache::new(1, 8);
+        assert_eq!(
+            too_small.insert(CodeCacheEntry::new(id, 9)),
+            Err(CodeCacheError::CapacityExceeded)
+        );
+        assert!(too_small.is_empty());
+        assert_eq!(too_small.current_memory(), 0);
+    }
+
+    #[test]
+    fn replacement_updates_entry_count_and_memory_accounting() {
+        let mut cache = CodeCache::new(1, 100);
+        let id = SpecialisationIdentity::new("fn", "opt", "digest", "target", "guard");
+
+        cache
+            .insert(CodeCacheEntry::new(id.clone(), 60))
+            .expect("initial entry should fit");
+        cache
+            .insert(CodeCacheEntry::new(id.clone(), 40))
+            .expect("smaller replacement should fit");
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.current_memory(), 40);
+
+        cache
+            .insert(CodeCacheEntry::new(id.clone(), 100))
+            .expect("replacement at the byte limit should fit");
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.current_memory(), 100);
+
+        assert_eq!(
+            cache.insert(CodeCacheEntry::new(id.clone(), 101)),
+            Err(CodeCacheError::CapacityExceeded)
+        );
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.current_memory(), 100);
+        assert_eq!(
+            cache
+                .entries
+                .get(&id)
+                .map(|entry| entry.bytecode_or_native_size),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn pinned_entry_cannot_be_replaced() {
+        let mut cache = CodeCache::new(1, 100);
+        let id = SpecialisationIdentity::new("fn", "opt", "digest", "target", "guard");
+        cache
+            .insert(CodeCacheEntry::new(id.clone(), 60))
+            .expect("initial entry should fit");
+        cache.pin(&id).expect("entry should pin");
+
+        assert_eq!(
+            cache.insert(CodeCacheEntry::new(id.clone(), 40)),
+            Err(CodeCacheError::EntryPinned("fn".to_string()))
+        );
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.current_memory(), 60);
+    }
+
+    #[test]
+    fn memory_accounting_overflow_rejects_insertion_without_mutation() {
+        let mut cache = CodeCache::new(usize::MAX, usize::MAX);
+        let id1 = SpecialisationIdentity::new("fn1", "opt", "d1", "target", "guard");
+        let id2 = SpecialisationIdentity::new("fn2", "opt", "d2", "target", "guard");
+        cache
+            .insert(CodeCacheEntry::new(id1.clone(), usize::MAX))
+            .expect("maximum representable entry should fit");
+
+        assert_eq!(
+            cache.insert(CodeCacheEntry::new(id2, 1)),
+            Err(CodeCacheError::CapacityExceeded)
+        );
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.current_memory(), usize::MAX);
+        assert!(cache.entries.contains_key(&id1));
     }
 }

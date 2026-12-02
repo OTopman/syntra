@@ -10,7 +10,7 @@ SLS maintains 5 specialized model families:
 
 | Model Family | Target Prediction | Optimization Impact |
 | :--- | :--- | :--- |
-| `Memory` | Peak memory usage and allocation volume | Arena sizing and escape analysis decisions |
+| `Memory` | Peak memory usage and allocation volume | Lifetime-dependent recommendations are disabled until ownership checks exist |
 | `Execution` | Runtime speedup ($\Delta$) of optimization candidates | Optimization pass ordering and inlining |
 | `HardwareCost` | Cache misses and branch mispredictions | Loop unrolling and data alignment |
 | `Ranking` | Comparative preference between multiple candidates | Selection along Pareto frontiers |
@@ -22,44 +22,47 @@ SLS maintains 5 specialized model families:
 
 SLS uses a pure-Rust, deterministic supervised ensemble model:
 * **Calibrated Confidence Intervals:** Computes both point predictions and empirical continuous confidence intervals.
-* **Feature Encodings:** Encodes loop nesting depth, call count, branch complexity, memory domain mode, and instruction density.
+* **Feature Encodings:** Encodes loop nesting depth, call count, branch complexity, and instruction density.
 * **Zero External Dependencies:** Runs natively in Rust with zero Python, C++, or GPU dependencies.
 
 ---
 
 ## 🎯 Production Promotion Gate (`crates/intelligence/src/evaluation.rs`)
 
-Before any newly trained model version can be promoted to active production use, it must satisfy strict empirical evaluation criteria:
+Before any newly trained model version can be promoted to active production use, it must satisfy empirical held-out evaluation (`ModelEvaluator::evaluate_for_promotion`):
 
 ```rust
-pub struct EvaluationMetrics {
-    pub rmse: f64,               // Root Mean Squared Error
-    pub mae: f64,                // Mean Absolute Error
-    pub spearman_rho: f64,       // Rank correlation coefficient
-    pub expected_calibration_error: f64, // ECE calibration metric
-    pub baseline_speedup_ratio: f64,
+pub struct ModelEvaluationReport {
+    pub test_samples_count: usize,
+    pub rmse_speedup_pct: f64,
+    pub mae_speedup_pct: f64,
+    pub expected_calibration_error: f64,
+    pub spearman_rank_correlation: f64,
+    pub baseline_rmse_speedup_pct: f64,
+    pub relative_improvement_pct: f64,
+    pub passed_gate: bool,
 }
 ```
 
 Promotion requirements:
-1. **ECE Calibration:** Expected Calibration Error $\le 0.55$ for small sample sizes and $\le 0.15$ for production datasets.
-2. **Speedup Superiority:** Model recommendations must outperform the heuristic baseline by at least $+5\%$.
-3. **Correlation:** Spearman $\rho \ge 0.60$, ensuring reliable ranking of optimization candidates.
+1. **Non-Empty Held-Out Partition:** At least one valid held-out test sample from a disjoint `workload_id`.
+2. **No RMSE Regression:** Candidate RMSE must not exceed $1.05 \times$ the deterministic baseline RMSE (`rmse <= baseline_rmse * 1.05`).
+3. **Rank Correlation & Calibration:** Spearman rank correlation $\rho \ge 0.0$ and Expected Calibration Error $\le 0.55$.
 
 ---
 
 ## 🔒 Dataset Governance & Privacy (`crates/intelligence/src/governance.rs`)
 
-SLS enforces rigorous data governance rules:
+SLS enforces explicit data validation and local audit controls:
 * **Leakage-Free Splitting:** Training and test datasets are partitioned strictly by workload identifier (`workload_id`) rather than random rows, preventing data leakage.
-* **Poison Data Quarantine:** Anomalous telemetry (negative latencies, NaN metrics, or extreme outliers) is quarantined in `.syntra/quarantine/` with signed reason codes (`QuarantineReason`).
-* **Privacy-Safe Hashing:** All file paths, symbols, and identifier names are anonymized using one-way SHA-256 digests before training record ingestion.
-* **Governance Audit Log:** All training runs, promotions, rollbacks, and revocations are immutably appended to `.syntra/governance_audit.log`.
+* **Poison Data Quarantine:** Invalid or anomalous telemetry (schema mismatches, missing metadata, non-positive latencies, NaN/Inf metrics, extreme anomalies, or contradictory verifier states) is quarantined in `.syntra/datasets/quarantine.jsonl` with structured reason codes (`QuarantineReason`).
+* **Privacy-Safe Pseudonymization:** Source file paths and workload identifiers emitted by `ExperimentalCompilationEngine` / `privacy_safe_identifier` are pseudonymized using keyed 256-bit HMAC-SHA256 with a local key (`.syntra/datasets/privacy.key`, created with `0o600` permissions on Unix and rotatable via `rotate_privacy_key`). Explicit `TrainingRecord` callers must invoke the helper before persisting records.
+* **Governance Audit Log:** Dataset ingestion, quarantine events, promotions, rollbacks, and revocations are appended as SHA-256 hash-chained JSONL entries to `.syntra/models/audit.log` and verified on load (`GovernanceAuditLog::load_from_file`); host filesystem permissions govern OS-level file immutability.
 
 ---
 
 ## 🔄 Model Rollback & Revocation (`crates/intelligence/src/registry.rs`)
 
-Model versions are tracked in `.syntra/models/registry.json`:
-* `syn learn rollback <version>`: Atomically reverts active production tier to a prior version.
-* `syn learn revoke <version>`: Marks a degraded model as permanently revoked, preventing accidental promotion.
+Model versions, full ensemble parameters (stumps and base speedup), and a canonical SHA-256 integrity hash are atomically persisted in `.syntra/models/registry.json`:
+* `syn learn rollback <version>`: Atomically reverts active production tier to a prior approved version, failing closed if audit logging or atomic replacement fails.
+* `syn learn revoke <version>`: Marks a degraded model as permanently revoked and reverts to an approved fallback, failing closed if audit logging or atomic replacement fails.

@@ -1,6 +1,6 @@
 # Native Cranelift Backend
 
-The native compilation backend (`crates/backend_cranelift/`) compiles Syntra Intermediate Representation (AIR) into stripped, standalone native machine executables using the Cranelift code generator.
+The native compilation backend (`crates/backend_cranelift/`) compiles Syntra Intermediate Representation (SIR) into stripped, standalone native machine executables using the Cranelift code generator.
 
 ---
 
@@ -8,7 +8,7 @@ The native compilation backend (`crates/backend_cranelift/`) compiles Syntra Int
 
 ```
             ┌────────────────────────────────────────┐
-            │          Lowered AIR Module            │
+            │          Lowered SIR Module            │
             └───────────────────┬────────────────────┘
                                 │
                    [Cranelift Context & ISA Builder]

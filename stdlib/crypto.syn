@@ -1,11 +1,11 @@
 // Syntra Standard Library: Cryptographic Subsystem (stdlib/crypto.syn)
-// 100% Pure Syntra Implementation with ZERO external C or OpenSSL dependencies.
+// SHA, HMAC, encoding, entropy, and comparison primitives have runtime-backed paths.
 // Standards compliant:
 // - SHA-256: FIPS PUB 180-4 Secure Hash Standard
 // - HMAC-SHA256: RFC 2104 Keyed-Hashing for Message Authentication
 // - Hex & Base64: RFC 4648 Encoders & Decoders
-// - SecureRandom: Cryptographically secure entropy source
-// - ConstantTime: Timing-attack resistant operations
+// - SecureRandom: Operating-system CSPRNG with bounded requests
+// - ConstantTime: Legacy equality and selection API without a constant-time guarantee
 
 /// High-performance hexadecimal serialization and deserialization utilities.
 ///
@@ -145,8 +145,31 @@ class Base64 {
         int[] bytes = [];
         int i = 0;
         while (i < str.length()) {
-            bytes.push(str.charCodeAt(i) & 255);
-            i = i + 1;
+            int cp = str.charCodeAt(i);
+            if (cp < 0) {
+                i = str.length();
+            } else {
+                if (cp < 128) {
+                    bytes.push(cp);
+                } else if (cp < 2048) {
+                    bytes.push(192 | ((cp >> 6) & 31));
+                    bytes.push(128 | (cp & 63));
+                } else if (cp < 65536) {
+                    bytes.push(224 | ((cp >> 12) & 15));
+                    bytes.push(128 | ((cp >> 6) & 63));
+                    bytes.push(128 | (cp & 63));
+                } else if (cp <= 1114111) {
+                    bytes.push(240 | ((cp >> 18) & 7));
+                    bytes.push(128 | ((cp >> 12) & 63));
+                    bytes.push(128 | ((cp >> 6) & 63));
+                    bytes.push(128 | (cp & 63));
+                } else {
+                    bytes.push(239);
+                    bytes.push(191);
+                    bytes.push(189);
+                }
+                i = i + 1;
+            }
         }
         return Base64.encode(bytes);
     }
@@ -204,9 +227,28 @@ class Base64 {
         int[] bytes = Base64.decode(b64);
         string res = "";
         int i = 0;
-        while (i < bytes.length()) {
-            res = res + String.fromCharCode(bytes[i]);
-            i = i + 1;
+        int n = bytes.length();
+        while (i < n) {
+            int b0 = bytes[i];
+            if (b0 < 128) {
+                res = res + String.fromCharCode(b0);
+                i = i + 1;
+            } else if ((b0 & 224) == 192 && i + 1 < n && (bytes[i + 1] & 192) == 128) {
+                int cp2 = ((b0 & 31) << 6) | (bytes[i + 1] & 63);
+                res = res + String.fromCharCode(cp2);
+                i = i + 2;
+            } else if ((b0 & 240) == 224 && i + 2 < n && (bytes[i + 1] & 192) == 128 && (bytes[i + 2] & 192) == 128) {
+                int cp3 = ((b0 & 15) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63);
+                res = res + String.fromCharCode(cp3);
+                i = i + 3;
+            } else if ((b0 & 248) == 240 && i + 3 < n && (bytes[i + 1] & 192) == 128 && (bytes[i + 2] & 192) == 128 && (bytes[i + 3] & 192) == 128) {
+                int cp4 = ((b0 & 7) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63);
+                res = res + String.fromCharCode(cp4);
+                i = i + 4;
+            } else {
+                res = res + String.fromCharCode(65533);
+                i = i + 1;
+            }
         }
         return res;
     }
@@ -594,7 +636,9 @@ class HmacSha256 {
         return Hex.encode(hmacBytes);
     }
 
-    /// Verifies an HMAC-SHA256 signature using constant-time comparison immune to timing attacks.
+    /// Verifies an HMAC-SHA256 signature using a best-effort equality check.
+    /// This API does not guarantee constant-time execution; use a vetted cryptographic provider
+    /// when comparison timing is part of the threat model.
     ///
     /// @param key Shared secret key string.
     /// @param message Message payload string.
@@ -609,8 +653,8 @@ class HmacSha256 {
 
 /// Cryptographically Secure Pseudorandom Number Generator (CSPRNG).
 ///
-/// Implements Hash_DRBG-style entropy pooling based on nanosecond timers, process metrics,
-/// and SHA-256 state folding for generating cryptographically robust session tokens and salts.
+/// Uses the operating system CSPRNG and fails if the platform entropy source is unavailable.
+/// Requests are limited to 1 MiB to bound allocation and system-call cost.
 ///
 /// @example
 /// ```syntra
@@ -619,44 +663,18 @@ class HmacSha256 {
 /// ```
 /// @since v0.1.0
 class SecureRandom {
-    /// Generates an array of cryptographically strong pseudo-random bytes.
+    /// Generates bytes from the operating system CSPRNG.
     ///
     /// @param count The number of random bytes to produce.
     /// @returns Array of integer byte values (0-255) of length `count`.
     /// @since v0.1.0
     public static func bytes(int count): int[] {
-        int[] res = [];
-        int counter = 0;
-        int seed = System.timeMs() & 2147483647;
-
-        while (res.length() < count) {
-            int[] seedData = [
-                (seed >> 24) & 255,
-                (seed >> 16) & 255,
-                (seed >> 8) & 255,
-                seed & 255,
-                (counter >> 24) & 255,
-                (counter >> 16) & 255,
-                (counter >> 8) & 255,
-                counter & 255,
-                res.length() & 255
-            ];
-            int[] block = Sha256.digest(seedData);
-            int i = 0;
-            while (i < block.length() && res.length() < count) {
-                res.push(block[i]);
-                i = i + 1;
-            }
-            counter = counter + 1;
-            seed = (seed * 1103515245 + 12345) & 2147483647;
-        }
-
-        return res;
+        return System.secureRandomBytes(count);
     }
 
     /// Generates a random lowercase hexadecimal string of the requested byte length.
     ///
-    /// @param byteCount Number of random entropy bytes (produces string of length `byteCount * 2`).
+    /// @param byteCount Number of random entropy bytes (up to 1 MiB; output length is `byteCount * 2`).
     /// @returns Random hex string.
     /// @since v0.1.0
     public static func hex(int byteCount): string {
@@ -665,13 +683,14 @@ class SecureRandom {
     }
 }
 
-/// Constant-Time Comparison and Selection Utilities for Timing-Attack Mitigation.
+/// Legacy comparison and integer-selection helpers.
 ///
-/// Prevents side-channel timing attacks by ensuring comparison runtime is independent of data contents.
+/// These operations do not provide a constant-time execution guarantee. Use a vetted
+/// cryptographic provider when timing resistance is required.
 ///
 /// @since v0.1.0
 class ConstantTime {
-    /// Compares two byte arrays in constant time.
+    /// Compares two byte arrays for equality.
     ///
     /// @param a First byte array.
     /// @param b Second byte array.
@@ -690,7 +709,7 @@ class ConstantTime {
         return diff == 0;
     }
 
-    /// Compares two strings in constant time.
+    /// Compares two strings for equality.
     ///
     /// @param a First string.
     /// @param b Second string.
@@ -709,21 +728,19 @@ class ConstantTime {
         return diff == 0;
     }
 
-    /// Branchless conditional multiplexer selecting `x` when `cond != 0`, otherwise `y`.
-    ///
-    /// Executes without branching instructions to resist speculative execution and timing leakage.
+    /// Selects `x` when `cond != 0`, otherwise `y`.
+    /// This ordinary integer selection is not a constant-time primitive.
     ///
     /// @param cond Non-zero for truthy selection; zero for falsy selection.
     /// @param x Value returned when condition is true.
     /// @param y Value returned when condition is false.
-    /// @returns The selected 32-bit integer value.
+    /// @returns The selected 64-bit integer value.
     /// @since v0.1.0
     public static func select(int cond, int x, int y): int {
-        int mask = 0;
         if (cond != 0) {
-            mask = 4294967295;
+            return x;
         }
-        return (x & mask) | (y & (~mask & 4294967295));
+        return y;
     }
 }
 

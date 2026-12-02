@@ -33,13 +33,40 @@ impl ProcessSupervisor {
         streams: &StreamBudgetConfig,
         wall_clock_timeout: Duration,
     ) -> Result<SupervisedExecution, SandboxError> {
-        #[cfg(unix)]
-        {
-            Self::supervise_unix(child, streams, wall_clock_timeout)
-        }
-        #[cfg(not(unix))]
-        {
-            Self::supervise_generic(child, streams, wall_clock_timeout)
+        let result = {
+            #[cfg(unix)]
+            {
+                Self::supervise_unix(child, streams, wall_clock_timeout)
+            }
+            #[cfg(not(unix))]
+            {
+                Self::supervise_generic(child, streams, wall_clock_timeout)
+            }
+        };
+
+        match result {
+            Ok(execution) => Ok(execution),
+            Err(primary) => {
+                // Inner supervision can fail during poll/read/wait before its normal
+                // teardown point. Retry both process-tree termination and verified
+                // cleanup here, retaining every failure alongside the original cause.
+                let kill_error = child.kill_tree().err();
+                let cleanup_error = child.verify_and_cleanup().err();
+                if kill_error.is_some() || cleanup_error.is_some() {
+                    let mut details = format!("supervision failed: {primary}");
+                    if let Some(error) = kill_error {
+                        details.push_str(&format!(
+                            "; emergency process-tree termination failed: {error}"
+                        ));
+                    }
+                    if let Some(error) = cleanup_error {
+                        details.push_str(&format!("; emergency verified cleanup failed: {error}"));
+                    }
+                    Err(SandboxError::TeardownFailure(details))
+                } else {
+                    Err(primary)
+                }
+            }
         }
     }
 
@@ -121,6 +148,7 @@ impl ProcessSupervisor {
         }
 
         // Bounded post-exit / post-kill drain window (default 500 ms).
+        let mut kill_error: Option<SandboxError> = None;
         let drain_deadline = Instant::now() + streams.drain_timeout;
         while (stdout_fd.is_some() || stderr_fd.is_some()) && Instant::now() < drain_deadline {
             let rem = drain_deadline.saturating_duration_since(Instant::now());
@@ -138,13 +166,17 @@ impl ProcessSupervisor {
             if stdout_overflow && stream_overflow.is_none() {
                 stream_overflow = Some(("stdout", streams.stdout_limit_bytes));
                 if streams.terminate_on_overflow {
-                    let _ = child.kill_tree();
+                    if let Err(e) = child.kill_tree() {
+                        kill_error = Some(e);
+                    }
                 }
             }
             if stderr_overflow && stream_overflow.is_none() {
                 stream_overflow = Some(("stderr", streams.stderr_limit_bytes));
                 if streams.terminate_on_overflow {
-                    let _ = child.kill_tree();
+                    if let Err(e) = child.kill_tree() {
+                        kill_error = Some(e);
+                    }
                 }
             }
         }
@@ -158,7 +190,11 @@ impl ProcessSupervisor {
             if let Ok(Some(code)) = child.try_wait() {
                 exit_code = Some(code);
             } else {
-                let _ = child.kill_tree();
+                if let Err(e) = child.kill_tree() {
+                    if kill_error.is_none() {
+                        kill_error = Some(e);
+                    }
+                }
                 if let Ok(Some(code)) = child.try_wait() {
                     exit_code = Some(code);
                 }
@@ -169,6 +205,9 @@ impl ProcessSupervisor {
         let telemetry_error = child.post_run_telemetry();
         let evidence = child.capability_evidence();
         let cleanup = child.verify_and_cleanup()?;
+        if let Some(err) = kill_error {
+            return Err(err);
+        }
 
         Ok(SupervisedExecution {
             stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
@@ -191,67 +230,118 @@ impl ProcessSupervisor {
     ) -> Result<SupervisedExecution, SandboxError> {
         use std::sync::mpsc;
 
+        enum StreamChunk {
+            Data(Vec<u8>),
+            Overflow,
+            Eof,
+        }
+
+        fn spawn_bounded_reader(
+            mut reader: Option<Box<dyn std::io::Read + Send>>,
+            limit: usize,
+        ) -> (
+            mpsc::Receiver<StreamChunk>,
+            Option<std::thread::JoinHandle<()>>,
+        ) {
+            let (tx, rx) = mpsc::channel();
+            if let Some(mut r) = reader.take() {
+                let handle = std::thread::spawn(move || {
+                    let mut total = 0usize;
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match r.read(&mut tmp) {
+                            Ok(0) | Err(_) => {
+                                let _ = tx.send(StreamChunk::Eof);
+                                break;
+                            }
+                            Ok(n) => {
+                                let rem = limit.saturating_sub(total);
+                                if rem == 0 {
+                                    let _ = tx.send(StreamChunk::Overflow);
+                                    break;
+                                }
+                                let take = n.min(rem);
+                                total += take;
+                                if tx.send(StreamChunk::Data(tmp[..take].to_vec())).is_err() {
+                                    break;
+                                }
+                                if n > rem {
+                                    let _ = tx.send(StreamChunk::Overflow);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                (rx, Some(handle))
+            } else {
+                let _ = tx.send(StreamChunk::Eof);
+                (rx, None)
+            }
+        }
+
         let t0 = Instant::now();
         let wall_deadline = t0 + wall_clock_timeout;
-
-        let stdout_reader = child.take_stdout_reader();
-        let stderr_reader = child.take_stderr_reader();
-
         let stdout_limit = streams.stdout_limit_bytes;
         let stderr_limit = streams.stderr_limit_bytes;
 
-        let (tx_out, rx_out) = mpsc::channel();
-        if let Some(mut r) = stdout_reader {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let mut overflow = false;
-                let mut tmp = [0u8; 4096];
-                while let Ok(n) = r.read(&mut tmp) {
-                    if n == 0 {
-                        break;
-                    }
-                    let rem = stdout_limit.saturating_sub(buf.len());
-                    let take = n.min(rem);
-                    buf.extend_from_slice(&tmp[..take]);
-                    if n > rem {
-                        overflow = true;
-                        break;
-                    }
-                }
-                let _ = tx_out.send((buf, overflow));
-            });
-        } else {
-            let _ = tx_out.send((Vec::new(), false));
-        }
+        let (rx_out, h_out) = spawn_bounded_reader(child.take_stdout_reader(), stdout_limit);
+        let (rx_err, h_err) = spawn_bounded_reader(child.take_stderr_reader(), stderr_limit);
 
-        let (tx_err, rx_err) = mpsc::channel();
-        if let Some(mut r) = stderr_reader {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let mut overflow = false;
-                let mut tmp = [0u8; 4096];
-                while let Ok(n) = r.read(&mut tmp) {
-                    if n == 0 {
-                        break;
-                    }
-                    let rem = stderr_limit.saturating_sub(buf.len());
-                    let take = n.min(rem);
-                    buf.extend_from_slice(&tmp[..take]);
-                    if n > rem {
-                        overflow = true;
-                        break;
-                    }
-                }
-                let _ = tx_err.send((buf, overflow));
-            });
-        } else {
-            let _ = tx_err.send((Vec::new(), false));
-        }
-
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let mut out_eof = false;
+        let mut err_eof = false;
+        let mut stream_overflow: Option<(&'static str, usize)> = None;
         let mut timed_out = false;
         let mut exit_code = None;
 
+        let drain_channel = |rx: &mpsc::Receiver<StreamChunk>,
+                             buf: &mut Vec<u8>,
+                             eof: &mut bool,
+                             name: &'static str,
+                             limit: usize,
+                             ov: &mut Option<(&'static str, usize)>| {
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    StreamChunk::Data(chunk) => buf.extend_from_slice(&chunk),
+                    StreamChunk::Overflow => {
+                        if ov.is_none() {
+                            *ov = Some((name, limit));
+                        }
+                        *eof = true;
+                        break;
+                    }
+                    StreamChunk::Eof => {
+                        *eof = true;
+                        break;
+                    }
+                }
+            }
+        };
+
         loop {
+            drain_channel(
+                &rx_out,
+                &mut stdout_buf,
+                &mut out_eof,
+                "stdout",
+                stdout_limit,
+                &mut stream_overflow,
+            );
+            drain_channel(
+                &rx_err,
+                &mut stderr_buf,
+                &mut err_eof,
+                "stderr",
+                stderr_limit,
+                &mut stream_overflow,
+            );
+
+            if stream_overflow.is_some() && streams.terminate_on_overflow {
+                child.kill_tree()?;
+                break;
+            }
             if Instant::now() >= wall_deadline {
                 timed_out = true;
                 child.kill_tree()?;
@@ -264,25 +354,45 @@ impl ProcessSupervisor {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        let (stdout_buf, out_ov) = rx_out
-            .recv_timeout(streams.drain_timeout)
-            .unwrap_or_else(|_| (Vec::new(), false));
-        let (stderr_buf, err_ov) = rx_err
-            .recv_timeout(streams.drain_timeout)
-            .unwrap_or_else(|_| (Vec::new(), false));
+        let drain_deadline = Instant::now() + streams.drain_timeout;
+        while (!out_eof || !err_eof) && Instant::now() < drain_deadline {
+            drain_channel(
+                &rx_out,
+                &mut stdout_buf,
+                &mut out_eof,
+                "stdout",
+                stdout_limit,
+                &mut stream_overflow,
+            );
+            drain_channel(
+                &rx_err,
+                &mut stderr_buf,
+                &mut err_eof,
+                "stderr",
+                stderr_limit,
+                &mut stream_overflow,
+            );
+            if !out_eof || !err_eof {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
 
-        let stream_overflow = if out_ov {
-            Some(("stdout", stdout_limit))
-        } else if err_ov {
-            Some(("stderr", stderr_limit))
-        } else {
-            None
-        };
-
+        // Verify cleanup (which kills Job / process tree, closing child pipe ends so readers finish).
         let duration = t0.elapsed();
         let telemetry_error = child.post_run_telemetry();
         let evidence = child.capability_evidence();
         let cleanup = child.verify_and_cleanup()?;
+
+        if let Some(h) = h_out {
+            if out_eof {
+                let _ = h.join();
+            }
+        }
+        if let Some(h) = h_err {
+            if err_eof {
+                let _ = h.join();
+            }
+        }
 
         Ok(SupervisedExecution {
             stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
@@ -316,6 +426,31 @@ fn set_nonblocking(fd: libc::c_int) -> Result<(), SandboxError> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static TEST_SUPERVISOR_IO_FAULT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(unix)]
+fn take_injected_io_fault(expected: u8) -> bool {
+    #[cfg(test)]
+    {
+        TEST_SUPERVISOR_IO_FAULT.with(|cell| {
+            if cell.get() == expected {
+                cell.set(0);
+                true
+            } else {
+                false
+            }
+        })
+    }
+    #[cfg(not(test))]
+    {
+        let _ = expected;
+        false
+    }
 }
 
 #[cfg(unix)]
@@ -352,6 +487,10 @@ fn poll_and_drain_once(
 
     if fds.is_empty() {
         return Ok(());
+    }
+
+    if take_injected_io_fault(1) {
+        return Err(SandboxError::IoFailure("injected poll failure".to_string()));
     }
 
     let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
@@ -403,6 +542,11 @@ fn drain_nonblocking_fd(
 ) -> Result<bool, SandboxError> {
     let mut chunk = [0u8; 4096];
     loop {
+        if take_injected_io_fault(2) {
+            return Err(SandboxError::IoFailure(
+                "injected pipe read failure".to_string(),
+            ));
+        }
         let rem = limit_bytes.saturating_sub(out.len());
         let max_read = if rem == 0 { 1 } else { chunk.len().min(rem) };
         let n = unsafe { libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, max_read) };
@@ -425,5 +569,242 @@ fn drain_nonblocking_fd(
                 _ => return Err(SandboxError::IoFailure(format!("read(pipe) failed: {err}"))),
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod emergency_teardown_tests {
+    use super::*;
+    use crate::capabilities::CapabilityEvidenceRecord;
+    use crate::config::StreamBudgetConfig;
+    use std::os::unix::io::OwnedFd;
+
+    struct FailingWaitChild {
+        kill_calls: usize,
+        cleanup_calls: usize,
+        fail_kill: bool,
+        fail_cleanup: bool,
+    }
+
+    impl IsolatedChild for FailingWaitChild {
+        fn root_pid(&self) -> u32 {
+            42
+        }
+
+        fn try_wait(&mut self) -> Result<Option<i32>, SandboxError> {
+            Err(SandboxError::IoFailure("injected wait failure".to_string()))
+        }
+
+        fn kill_tree(&mut self) -> Result<(), SandboxError> {
+            self.kill_calls += 1;
+            if self.fail_kill {
+                Err(SandboxError::TeardownFailure(
+                    "injected process-tree kill failure".to_string(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn take_stdout_fd(&mut self) -> Option<OwnedFd> {
+            None
+        }
+
+        fn take_stderr_fd(&mut self) -> Option<OwnedFd> {
+            None
+        }
+
+        fn capability_evidence(&self) -> Vec<CapabilityEvidenceRecord> {
+            Vec::new()
+        }
+
+        fn verify_and_cleanup(&mut self) -> Result<CleanupVerification, SandboxError> {
+            self.cleanup_calls += 1;
+            if self.fail_cleanup {
+                Err(SandboxError::TeardownFailure(
+                    "injected verified-cleanup failure".to_string(),
+                ))
+            } else {
+                Ok(CleanupVerification {
+                    cgroup_procs_empty: None,
+                    cgroup_removed: None,
+                    temp_dir_removed: true,
+                    surviving_pids: Vec::new(),
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn post_spawn_wait_failure_runs_and_reports_emergency_teardown() {
+        let mut child = FailingWaitChild {
+            kill_calls: 0,
+            cleanup_calls: 0,
+            fail_kill: false,
+            fail_cleanup: false,
+        };
+        let error = ProcessSupervisor::supervise(
+            &mut child,
+            &StreamBudgetConfig::default(),
+            Duration::from_secs(1),
+        )
+        .expect_err("injected wait failure should reach the caller");
+        assert!(
+            matches!(error, SandboxError::IoFailure(message) if message.contains("injected wait failure"))
+        );
+        assert_eq!(child.kill_calls, 1, "emergency process-tree kill must run");
+        assert_eq!(child.cleanup_calls, 1, "verified cleanup must run");
+
+        let mut cleanup_failure = FailingWaitChild {
+            kill_calls: 0,
+            cleanup_calls: 0,
+            fail_kill: true,
+            fail_cleanup: true,
+        };
+        let error = ProcessSupervisor::supervise(
+            &mut cleanup_failure,
+            &StreamBudgetConfig::default(),
+            Duration::from_secs(1),
+        )
+        .expect_err("teardown failures must not be swallowed");
+        let message = error.to_string();
+        assert!(message.contains("injected wait failure"));
+        assert!(message.contains("injected process-tree kill failure"));
+        assert!(message.contains("injected verified-cleanup failure"));
+        assert_eq!(cleanup_failure.kill_calls, 1);
+        assert_eq!(cleanup_failure.cleanup_calls, 1);
+    }
+
+    struct PipeStreamFaultChild {
+        stdout_fd: Option<OwnedFd>,
+        _write_keepalive: OwnedFd,
+        kill_calls: usize,
+        cleanup_calls: usize,
+        fail_kill: bool,
+        fail_cleanup: bool,
+    }
+
+    impl PipeStreamFaultChild {
+        fn with_initial_byte(initial: Option<&[u8]>, fail_kill: bool, fail_cleanup: bool) -> Self {
+            use std::os::unix::io::FromRawFd;
+            let mut fds = [0 as libc::c_int; 2];
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            if let Some(bytes) = initial {
+                let written = unsafe {
+                    libc::write(
+                        write_fd.as_raw_fd(),
+                        bytes.as_ptr() as *const libc::c_void,
+                        bytes.len(),
+                    )
+                };
+                assert_eq!(written, bytes.len() as isize);
+            }
+            Self {
+                stdout_fd: Some(read_fd),
+                _write_keepalive: write_fd,
+                kill_calls: 0,
+                cleanup_calls: 0,
+                fail_kill,
+                fail_cleanup,
+            }
+        }
+    }
+
+    impl IsolatedChild for PipeStreamFaultChild {
+        fn root_pid(&self) -> u32 {
+            43
+        }
+
+        fn try_wait(&mut self) -> Result<Option<i32>, SandboxError> {
+            Ok(None)
+        }
+
+        fn kill_tree(&mut self) -> Result<(), SandboxError> {
+            self.kill_calls += 1;
+            if self.fail_kill {
+                Err(SandboxError::TeardownFailure(
+                    "injected pipe-fault kill failure".to_string(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn take_stdout_fd(&mut self) -> Option<OwnedFd> {
+            self.stdout_fd.take()
+        }
+
+        fn take_stderr_fd(&mut self) -> Option<OwnedFd> {
+            None
+        }
+
+        fn capability_evidence(&self) -> Vec<CapabilityEvidenceRecord> {
+            Vec::new()
+        }
+
+        fn verify_and_cleanup(&mut self) -> Result<CleanupVerification, SandboxError> {
+            self.cleanup_calls += 1;
+            if self.fail_cleanup {
+                Err(SandboxError::TeardownFailure(
+                    "injected pipe-fault cleanup failure".to_string(),
+                ))
+            } else {
+                Ok(CleanupVerification {
+                    cgroup_procs_empty: None,
+                    cgroup_removed: None,
+                    temp_dir_removed: true,
+                    surviving_pids: Vec::new(),
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn poll_and_read_failures_run_and_preserve_emergency_teardown() {
+        TEST_SUPERVISOR_IO_FAULT.with(|c| c.set(1));
+        let mut poll_child = PipeStreamFaultChild::with_initial_byte(None, false, false);
+        let poll_err = ProcessSupervisor::supervise(
+            &mut poll_child,
+            &StreamBudgetConfig::default(),
+            Duration::from_secs(1),
+        )
+        .expect_err("poll failure must abort supervision");
+        assert!(
+            matches!(poll_err, SandboxError::IoFailure(msg) if msg.contains("injected poll failure"))
+        );
+        assert_eq!(poll_child.kill_calls, 1);
+        assert_eq!(poll_child.cleanup_calls, 1);
+
+        TEST_SUPERVISOR_IO_FAULT.with(|c| c.set(2));
+        let mut read_child = PipeStreamFaultChild::with_initial_byte(Some(b"hi"), false, false);
+        let read_err = ProcessSupervisor::supervise(
+            &mut read_child,
+            &StreamBudgetConfig::default(),
+            Duration::from_secs(1),
+        )
+        .expect_err("pipe read failure must abort supervision");
+        assert!(
+            matches!(read_err, SandboxError::IoFailure(msg) if msg.contains("injected pipe read failure"))
+        );
+        assert_eq!(read_child.kill_calls, 1);
+        assert_eq!(read_child.cleanup_calls, 1);
+
+        TEST_SUPERVISOR_IO_FAULT.with(|c| c.set(2));
+        let mut read_teardown_fail =
+            PipeStreamFaultChild::with_initial_byte(Some(b"hi"), true, true);
+        let combined = ProcessSupervisor::supervise(
+            &mut read_teardown_fail,
+            &StreamBudgetConfig::default(),
+            Duration::from_secs(1),
+        )
+        .expect_err("teardown failure after read failure must combine both errors");
+        let combined_msg = combined.to_string();
+        assert!(combined_msg.contains("injected pipe read failure"));
+        assert!(combined_msg.contains("injected pipe-fault kill failure"));
+        assert!(combined_msg.contains("injected pipe-fault cleanup failure"));
+        assert_eq!(read_teardown_fail.kill_calls, 1);
+        assert_eq!(read_teardown_fail.cleanup_calls, 1);
     }
 }

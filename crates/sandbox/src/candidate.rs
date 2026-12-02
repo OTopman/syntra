@@ -1,5 +1,5 @@
-use syntra_air::ir::AirModule;
 use syntra_opt::{ConstantFoldingPass, DeadCodeEliminationPass, EscapePromotionPass};
+use syntra_sir::ir::SirModule;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StrategyKind {
@@ -9,29 +9,52 @@ pub enum StrategyKind {
     AggressiveCombined,
 }
 
+impl StrategyKind {
+    /// Returns the canonical serialized strategy name used in experiment records and approvals.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StrategyKind::Baseline => "Baseline",
+            StrategyKind::EscapePromoted => "EscapePromoted",
+            StrategyKind::ConstantFolded => "ConstantFolded",
+            StrategyKind::AggressiveCombined => "AggressiveCombined",
+        }
+    }
+
+    /// Parses only exact canonical strategy names; never guesses by prefix or substring.
+    pub fn from_exact_name(name: &str) -> Option<Self> {
+        match name {
+            "Baseline" => Some(StrategyKind::Baseline),
+            "EscapePromoted" => Some(StrategyKind::EscapePromoted),
+            "ConstantFolded" => Some(StrategyKind::ConstantFolded),
+            "AggressiveCombined" => Some(StrategyKind::AggressiveCombined),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub id: String,
     pub name: String,
     pub strategy: StrategyKind,
     pub description: String,
-    pub air_module: AirModule,
+    pub sir_module: SirModule,
 }
 
 pub struct CandidateGenerator;
 
 impl CandidateGenerator {
-    pub fn generate_candidates(baseline: &AirModule) -> Vec<Candidate> {
+    pub fn generate_candidates(baseline: &SirModule) -> Vec<Candidate> {
         let mut candidates = Vec::new();
 
         // 1. Baseline Candidate
         candidates.push(Candidate {
             id: format!("cand_0_{:x}", Self::hash_name("baseline")),
-            name: "Baseline".to_string(),
+            name: StrategyKind::Baseline.as_str().to_string(),
             strategy: StrategyKind::Baseline,
-            description: "Standard unoptimized AIR module emitted from compiler frontend"
+            description: "Standard unoptimized SIR module emitted from compiler frontend"
                 .to_string(),
-            air_module: baseline.clone(),
+            sir_module: baseline.clone(),
         });
 
         // 2. Escape-Promoted Candidate (Whole-Program Analysis)
@@ -39,12 +62,12 @@ impl CandidateGenerator {
         let promoted_count = EscapePromotionPass::new().run_on_module(&mut escape_module);
         candidates.push(Candidate {
             id: format!("cand_1_{:x}", Self::hash_name("escape_promoted")),
-            name: "EscapePromoted".to_string(),
+            name: StrategyKind::EscapePromoted.as_str().to_string(),
             strategy: StrategyKind::EscapePromoted,
             description: format!(
                 "Promotes non-escaping heap allocations to stack slots (promoted: {promoted_count})"
             ),
-            air_module: escape_module,
+            sir_module: escape_module,
         });
 
         // 3. Constant Folded & DCE Candidate
@@ -57,11 +80,11 @@ impl CandidateGenerator {
         }
         candidates.push(Candidate {
             id: format!("cand_2_{:x}", Self::hash_name("constant_folded")),
-            name: "ConstantFolded".to_string(),
+            name: StrategyKind::ConstantFolded.as_str().to_string(),
             strategy: StrategyKind::ConstantFolded,
             description: "Canonical constant propagation, folding, and dead code elimination"
                 .to_string(),
-            air_module: fold_module,
+            sir_module: fold_module,
         });
 
         // 4. Aggressive Combined Strategy (WPA Escape Promotion + Constant Folding + DCE)
@@ -73,12 +96,12 @@ impl CandidateGenerator {
         }
         candidates.push(Candidate {
             id: format!("cand_3_{:x}", Self::hash_name("aggressive_combined")),
-            name: "AggressiveCombined".to_string(),
+            name: StrategyKind::AggressiveCombined.as_str().to_string(),
             strategy: StrategyKind::AggressiveCombined,
             description:
                 "Full optimization pipeline: WPA stack promotion, folding & dead-code elimination"
                     .to_string(),
-            air_module: aggressive_module,
+            sir_module: aggressive_module,
         });
 
         candidates

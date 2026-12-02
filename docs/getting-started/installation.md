@@ -6,16 +6,12 @@ This guide covers building and installing the Syntra compiler and runtime toolch
 
 ## 💻 System Requirements
 
-Syntra is engineered for cross-platform portability. Supported operating systems and architectures include:
-
-* **macOS:** Apple Silicon (ARM64) and Intel (x86_64) — macOS 12+
-* **Linux:** Ubuntu, Debian, Fedora, Arch Linux, Alpine (x86_64 and aarch64) — glibc 2.28+ or musl
-* **Windows:** Windows 10/11 (x86_64)
+The current workspace has been built and tested on macOS x86_64. Native Linux and Windows sandbox acceptance is still open, so this guide does not claim those targets are fully verified.
 
 ### Prerequisites
 
 To compile the Syntra toolchain from source, ensure you have:
-* **Rust & Cargo:** Version 1.75.0 or newer. Install via [rustup.rs](https://rustup.rs):
+* **Rust & Cargo:** Install a current stable toolchain via [rustup.rs](https://rustup.rs):
   ```bash
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
   ```
@@ -39,10 +35,9 @@ To compile the Syntra toolchain from source, ensure you have:
 
    The resulting executable will be placed in `target/release/syn`.
 
-3. Verify the build:
+3. Verify the CLI starts:
    ```bash
-   ./target/release/syn --version
-   # Expected output: syntra 0.1.0 (syntra-lang 2026 edition)
+   ./target/release/syn --help
    ```
 
 ---
@@ -77,12 +72,12 @@ Copy-Item target\release\syn.exe "$env:USERPROFILE\.cargo\bin\syn.exe"
 
 ## 🧪 Validating Your Installation
 
-Execute the test suite to ensure all 11 workspace crates operate cleanly on your system:
+Run the workspace test suite on your system:
 
 ```bash
 cargo test --workspace
 ```
 
-All 59 tests should pass, confirming that the parser, type-checker, intermediate representation (AIR), runtime engine, Cranelift native backend, machine learning system (SLS), and Self-Adapting Runtime (SAR) are fully functional.
+The workspace contains 12 crates. Test coverage and platform-specific acceptance continue to evolve; the current passing test count is reported by Cargo rather than hard-coded here.
 
 Next, continue to the [**Quickstart Tutorial**](quickstart.md) to create your first Syntra project.

@@ -1,6 +1,6 @@
 # Type System
 
-Syntra features a static, nominal, and structural type system designed for strict memory safety, zero-cost abstraction, and runtime predictability.
+Syntra provides static type checking with nominal class types and selected structural features. Type checking does not establish the open memory-safety guarantees described in [Memory Domains & Safety](memory-domains.md), and zero-cost abstraction is not a verified performance guarantee.
 
 ---
 
@@ -13,6 +13,10 @@ Syntra features a static, nominal, and structural type system designed for stric
 | `bool` | Boolean truth value (`true` or `false`) | 1 byte | `let ready: bool = true;` |
 | `string` | Immutable UTF-8 text string | 16 bytes (ptr + len) | `let label: string = "Syntra";` |
 | `void` | Unit type representing absence of value | 0 bytes | `func log(): void {}` |
+
+### Integer arithmetic
+
+Syntra `int` operations use signed 64-bit two's-complement values. Addition, subtraction, multiplication, `Math.abs`, and integer `Math.pow` wrap modulo 2⁶⁴. Integer division and remainder truncate toward zero; a zero divisor raises a catchable runtime error. `INT64_MIN / -1` wraps to `INT64_MIN`, `INT64_MIN % -1` is zero, and `Math.abs(INT64_MIN)` remains `INT64_MIN`.
 
 ---
 
@@ -27,6 +31,8 @@ numbers.push(6);
 let first = numbers.get(0);
 let count = numbers.length();
 ```
+
+`push` accepts only values assignable to the array's element type and returns the new length. `get` requires an integer index and returns the array's element type.
 
 ### Hash Maps (`Map<K, V>`)
 Generic key-value hash map storage:

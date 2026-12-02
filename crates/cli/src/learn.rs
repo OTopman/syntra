@@ -76,20 +76,31 @@ pub fn handle_learn_command(cmd: LearnCommand) {
                 }
             };
 
-            let mut audit_log =
-                GovernanceAuditLog::load_from_file(&audit_default).unwrap_or_default();
+            let mut audit_log = match GovernanceAuditLog::load_from_file(&audit_default) {
+                Ok(log) => log,
+                Err(e) => {
+                    eprintln!("❌ Failed to verify governance audit log: {e}");
+                    exit(1);
+                }
+            };
             let mut validated_dataset = OptimizationDataset::new();
 
             // 1. Validation & Quarantining (LEARN-002)
             println!(
                 "🛡️  Validating records & filtering poisoned/contradictory data (LEARN-002)..."
             );
-            let (accepted, quarantined) = validated_dataset.ingest_with_quarantine(
+            let (accepted, quarantined) = match validated_dataset.ingest_with_quarantine_checked(
                 raw_dataset.records,
                 Some(&quarantine_default),
                 &mut audit_log,
                 Some(&audit_default),
-            );
+            ) {
+                Ok(counts) => counts,
+                Err(e) => {
+                    eprintln!("❌ Failed to persist validation audit/quarantine state: {e}");
+                    exit(1);
+                }
+            };
             println!("   Accepted records:    {accepted}");
             if quarantined > 0 {
                 println!(
@@ -126,11 +137,25 @@ pub fn handle_learn_command(cmd: LearnCommand) {
 
             // 4. Held-Out Evaluation & Promotion Gate (LEARN-011)
             println!("📊 Running held-out evaluation and promotion gate (LEARN-011)...");
-            let gate_decision = ModelEvaluator::evaluate_for_promotion(
-                &trained_model.ensemble,
+            let mut registry = match VersionedModelRegistry::load_or_init(&registry_default) {
+                Ok(reg) => reg,
+                Err(e) => {
+                    eprintln!("❌ Failed to load model registry: {e}");
+                    exit(1);
+                }
+            };
+            let gate_decision = match registry.promote_candidate(
+                trained_model,
                 &baseline,
                 &test_set,
-            );
+                Some(&audit_default),
+            ) {
+                Ok(decision) => decision,
+                Err(e) => {
+                    eprintln!("❌ Failed to record promotion gate decision: {e}");
+                    exit(1);
+                }
+            };
 
             match gate_decision {
                 PromotionGateDecision::Approved(report) => {
@@ -159,18 +184,20 @@ pub fn handle_learn_command(cmd: LearnCommand) {
                         report.expected_calibration_error
                     );
 
-                    let mut registry = VersionedModelRegistry::load_or_default(&registry_default);
-                    registry.register_model(trained_model, Some(&audit_default));
                     if let Err(e) = registry.save_registry_manifest(&registry_default) {
-                        eprintln!("⚠️  Warning: Failed to save registry manifest: {e}");
-                    } else {
-                        println!(
-                            "💾 Active model registered in {}",
-                            registry_default.display()
-                        );
+                        eprintln!("❌ Failed to save registry manifest: {e}");
+                        exit(1);
                     }
+                    println!(
+                        "💾 Active model registered in {}",
+                        registry_default.display()
+                    );
                 }
                 PromotionGateDecision::Rejected { reason, report } => {
+                    if let Err(e) = registry.save_registry_manifest(&registry_default) {
+                        eprintln!("❌ Failed to save registry manifest: {e}");
+                        exit(1);
+                    }
                     println!(
                         "\n⛔ PROMOTION GATE REJECTED: Model candidate failed acceptance criteria!"
                     );
@@ -202,8 +229,20 @@ pub fn handle_learn_command(cmd: LearnCommand) {
                 exit(1);
             }
 
-            let ds = OptimizationDataset::load_from_file(&path).unwrap_or_default();
-            let registry = VersionedModelRegistry::load_or_default(&registry_default);
+            let ds = match OptimizationDataset::load_validated_from_file(&path) {
+                Ok(ds) => ds,
+                Err(e) => {
+                    eprintln!("❌ Failed to load evaluation dataset: {e}");
+                    exit(1);
+                }
+            };
+            let registry = match VersionedModelRegistry::load_or_init(&registry_default) {
+                Ok(reg) => reg,
+                Err(e) => {
+                    eprintln!("❌ Failed to load model registry: {e}");
+                    exit(1);
+                }
+            };
 
             let target_version = version.as_deref().unwrap_or(registry.active_version());
             let model = match registry.get_model(target_version) {
@@ -260,7 +299,13 @@ pub fn handle_learn_command(cmd: LearnCommand) {
             );
             println!("──────────────────────────────────────────────────────────────────────────────────");
 
-            let registry = VersionedModelRegistry::load_or_default(&registry_default);
+            let registry = match VersionedModelRegistry::load_or_init(&registry_default) {
+                Ok(reg) => reg,
+                Err(e) => {
+                    eprintln!("❌ Failed to load model registry: {e}");
+                    exit(1);
+                }
+            };
             let models = registry.list_models();
             let active = registry.active_version();
 
@@ -300,10 +345,19 @@ pub fn handle_learn_command(cmd: LearnCommand) {
             println!("⏪ Syntra Learning System (Model Rollback - LEARN-013)");
             println!("═════════════════════════════════════════════════════════════");
 
-            let mut registry = VersionedModelRegistry::load_or_default(&registry_default);
+            let mut registry = match VersionedModelRegistry::load_or_init(&registry_default) {
+                Ok(reg) => reg,
+                Err(e) => {
+                    eprintln!("❌ Failed to load model registry: {e}");
+                    exit(1);
+                }
+            };
             match registry.rollback_to(&version, Some(&audit_default)) {
                 Ok(()) => {
-                    let _ = registry.save_registry_manifest(&registry_default);
+                    if let Err(err) = registry.save_registry_manifest(&registry_default) {
+                        eprintln!("❌ Failed to save registry manifest after rollback: {err}");
+                        exit(1);
+                    }
                     println!("✅ Successfully rolled back active model to version '{version}'");
                     println!("📝 Audit trail logged to {}", audit_default.display());
                 }
@@ -317,10 +371,19 @@ pub fn handle_learn_command(cmd: LearnCommand) {
             println!("🚫 Syntra Learning System (Model Revocation - LEARN-013)");
             println!("═════════════════════════════════════════════════════════════");
 
-            let mut registry = VersionedModelRegistry::load_or_default(&registry_default);
+            let mut registry = match VersionedModelRegistry::load_or_init(&registry_default) {
+                Ok(reg) => reg,
+                Err(e) => {
+                    eprintln!("❌ Failed to load model registry: {e}");
+                    exit(1);
+                }
+            };
             match registry.revoke(&version, &reason, Some(&audit_default)) {
                 Ok(()) => {
-                    let _ = registry.save_registry_manifest(&registry_default);
+                    if let Err(err) = registry.save_registry_manifest(&registry_default) {
+                        eprintln!("❌ Failed to save registry manifest after revocation: {err}");
+                        exit(1);
+                    }
                     println!("✅ Successfully revoked model version '{version}'");
                     println!("   Reason: {reason}");
                     println!("   Active model reverted to: {}", registry.active_version());
@@ -351,8 +414,13 @@ pub fn handle_learn_command(cmd: LearnCommand) {
             println!("\n📜 Governance Audit Trail ({}):", audit_default.display());
             println!("─────────────────────────────────────────────────────────────────────────");
             if audit_default.is_file() {
-                let audit_log =
-                    GovernanceAuditLog::load_from_file(&audit_default).unwrap_or_default();
+                let audit_log = match GovernanceAuditLog::load_from_file(&audit_default) {
+                    Ok(log) => log,
+                    Err(e) => {
+                        eprintln!("❌ Failed to verify governance audit log: {e}");
+                        exit(1);
+                    }
+                };
                 if audit_log.entries.is_empty() {
                     println!("   No audit entries recorded yet.");
                 } else {

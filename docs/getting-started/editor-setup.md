@@ -1,6 +1,6 @@
 # Editor Setup (VS Code & Cursor)
 
-Syntra provides a first-class editor extension written in 100% TypeScript with full IntelliSense, syntax autocomplete, parameter hints, hover documentation, breadcrumbs, and package manifest intelligence.
+Syntra includes a TypeScript editor extension with syntax completion, parameter hints, hover documentation, breadcrumbs, and package-manifest completions. Feature coverage is still being reconciled with the implementation.
 
 ---
 
@@ -36,9 +36,7 @@ After running `./install_extension.sh`:
 * When editing `Package.syn`, typing `=` or `"` immediately offers autocompletions for all configuration flags:
   * `pgo = ` -> `"locked"`, `"profile"`, `"adaptive"`, `"off"`
   * `mode = ` -> `"native"`, `"interpreter"`, `"jit"`
-  * `memory_domains = ` -> `"strict"`, `"permissive"`, `"arena"`
   * `telemetry_mode = ` -> `"sampling"`, `"continuous"`, `"off"`
-  * `tls_provider = ` -> `"pure"`, `"native"`, `"rustls"`, `"openssl"`
 * In `dependencies = [`, typing `Dependency.` shows constructors for `version()`, `path()`, `package()`, `git()`, `gitBranch()`, `gitTag()`, and `gitRev()`.
 
 ### 3. Rich Markdown Hover Documentation
@@ -52,7 +50,7 @@ After running `./install_extension.sh`:
 
 ### 6. Interactive Status Bar
 * The status bar displays `$(zap) Syntra (LSP: Ready)` or `$(circle-slash) Syntra (LSP: Offline)`.
-* Clicking the status bar pill opens the **Syntra Quick Actions Menu** with one-click shortcuts to Run, Build, Check, Format, and Plan.
+* Clicking the status bar pill opens the **Syntra Quick Actions Menu** with shortcuts to Run, Run with SAR, Build, Check, Experiment, Format, and Restart Language Server.
 
 ---
 

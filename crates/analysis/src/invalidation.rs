@@ -2,9 +2,10 @@ use crate::callgraph::CallGraph;
 use crate::effects::{EffectAnalyzer, EffectSet};
 use crate::escape::{AllocationFact, EscapeAnalyzer};
 use std::collections::{HashMap, HashSet};
-use syntra_air::ir::{AirFunction, AirModule};
+use std::hash::{Hash, Hasher};
+use syntra_sir::ir::{SirFunction, SirModule};
 
-/// Cached facts for an individual AIR function
+/// Cached facts for an individual SIR function
 #[derive(Debug, Clone)]
 pub struct CachedFunctionFacts {
     pub function_name: String,
@@ -34,26 +35,15 @@ impl AnalysisCache {
         Self::default()
     }
 
-    /// Computes a structural content hash for an AIR function
-    pub fn compute_function_hash(func: &AirFunction) -> u64 {
-        let mut hash: u64 = 5381;
-        for b in func.name.as_bytes() {
-            hash = hash.wrapping_mul(33).wrapping_add(*b as u64);
-        }
-        hash = hash.wrapping_mul(33).wrapping_add(func.blocks.len() as u64);
-        for block in &func.blocks {
-            hash = hash
-                .wrapping_mul(33)
-                .wrapping_add(block.instructions.len() as u64);
-            for inst in &block.instructions {
-                hash = hash.wrapping_mul(33).wrapping_add(inst.result.0 as u64);
-            }
-        }
-        hash
+    /// Computes a structural content hash for an SIR function
+    pub fn compute_function_hash(func: &SirFunction) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        func.hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Incrementally updates facts, invalidating only modified functions and their callers
-    pub fn update(&mut self, module: &AirModule, call_graph: &CallGraph) -> InvalidationReport {
+    pub fn update(&mut self, module: &SirModule, call_graph: &CallGraph) -> InvalidationReport {
         let mut report = InvalidationReport {
             total_functions: module.functions.len(),
             ..Default::default()
@@ -73,6 +63,16 @@ impl AnalysisCache {
                 }
             }
         }
+
+        // Functions removed from the module must not leave stale facts reachable
+        // through the public cache map.
+        let current_names: HashSet<&str> = module
+            .functions
+            .iter()
+            .map(|function| function.name.as_str())
+            .collect();
+        self.entries
+            .retain(|name, _| current_names.contains(name.as_str()));
 
         // 2. Transitive invalidation: Invalidate all callers of modified functions
         let mut to_invalidate = HashSet::new();
@@ -131,5 +131,110 @@ impl AnalysisCache {
         }
 
         report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AnalysisCache;
+    use crate::CallGraph;
+    use syntra_sir::ir::{BlockId, Op};
+    use syntra_sir::lower_and_verify;
+    use syntra_syntax::parse;
+
+    fn lower(source: &str) -> syntra_sir::ir::SirModule {
+        let program = parse(source).expect("test source should parse");
+        lower_and_verify(&program).expect("test source should lower to valid SIR")
+    }
+
+    fn function_hash(source: &str) -> u64 {
+        let module = lower(source);
+        AnalysisCache::compute_function_hash(&module.functions[0])
+    }
+
+    #[test]
+    fn function_hash_includes_operations_operands_and_types() {
+        let add = "func f(int a, int b): int { return a + b; }";
+        let subtract = "func f(int a, int b): int { return a - b; }";
+        let reversed = "func f(int a, int b): int { return b + a; }";
+
+        let add_hash = function_hash(add);
+        assert_ne!(add_hash, function_hash(subtract));
+        assert_ne!(add_hash, function_hash(reversed));
+
+        let mut type_changed = lower(add).functions[0].clone();
+        type_changed.params[0].ty = syntra_frontend::Type::Float;
+        assert_ne!(
+            add_hash,
+            AnalysisCache::compute_function_hash(&type_changed)
+        );
+    }
+
+    #[test]
+    fn function_hash_includes_block_arguments_and_terminator_targets() {
+        let mut module =
+            lower("func f(int value): int { if value > 0 { return 1; } else { return 2; } }");
+        let function = &module.functions[0];
+        let initial_hash = AnalysisCache::compute_function_hash(function);
+
+        let mut block_args_changed = function.clone();
+        block_args_changed.blocks[0]
+            .params
+            .push((syntra_sir::ir::ValueId(999), syntra_frontend::Type::Int));
+        assert_ne!(
+            initial_hash,
+            AnalysisCache::compute_function_hash(&block_args_changed)
+        );
+
+        let function = &mut module.functions[0];
+        let branch = function
+            .blocks
+            .iter_mut()
+            .find(|block| {
+                matches!(
+                    &block.terminator,
+                    syntra_sir::ir::Terminator::CondBranch { .. }
+                )
+            })
+            .expect("if lowering should produce a conditional branch");
+        if let syntra_sir::ir::Terminator::CondBranch { then_block, .. } = &mut branch.terminator {
+            *then_block = BlockId(usize::MAX);
+        }
+        assert_ne!(
+            initial_hash,
+            AnalysisCache::compute_function_hash(&module.functions[0])
+        );
+
+        // Also ensure that an operation's embedded string or numeric payload contributes.
+        let module_with_constant = lower("func g(): int { return 1; }");
+        let mut changed_constant = module_with_constant.functions[0].clone();
+        let instruction = changed_constant.blocks[0]
+            .instructions
+            .iter_mut()
+            .find(|instruction| matches!(&instruction.op, Op::ConstInt(_)))
+            .expect("constant instruction should exist");
+        instruction.op = Op::ConstInt(2);
+        assert_ne!(
+            AnalysisCache::compute_function_hash(&module_with_constant.functions[0]),
+            AnalysisCache::compute_function_hash(&changed_constant)
+        );
+    }
+
+    #[test]
+    fn changed_callee_invalidates_callers_and_removed_functions_are_purged() {
+        let first = lower(
+            "func callee(): int { return 1; } func main(): int { return callee(); } func removed(): int { return 9; }",
+        );
+        let second =
+            lower("func callee(): int { return 2; } func main(): int { return callee(); }");
+        let mut cache = AnalysisCache::new();
+        cache.update(&first, &CallGraph::build(&first));
+        assert!(cache.entries.contains_key("removed"));
+
+        let report = cache.update(&second, &CallGraph::build(&second));
+        assert_eq!(report.invalidated_and_recomputed, 2);
+        assert!(report.invalidated_functions.contains(&"callee".to_string()));
+        assert!(report.invalidated_functions.contains(&"main".to_string()));
+        assert!(!cache.entries.contains_key("removed"));
     }
 }

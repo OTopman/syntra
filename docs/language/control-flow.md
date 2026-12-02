@@ -59,14 +59,14 @@ for i in 0..10 {
 
 ## ⚠️ Exception Handling (`try` / `catch` / `finally` / `throw`)
 
-Syntra provides safe exception unwinding:
+Syntra provides `try`/`catch` error handling in the interpreter. Native `finally` behavior is still under review; do not rely on `finally` for cleanup in native builds until that acceptance work is complete.
 
 ```syntra
 func read_config_file(string path): string {
     if !File.exists(path) {
         throw "Configuration file not found: " + path;
     }
-    return File.read_to_string(path);
+    return File.readText(path);
 }
 
 func main(): void {

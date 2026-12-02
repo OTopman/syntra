@@ -1,6 +1,6 @@
 use std::collections::HashSet;
-use syntra_air::ir::{AirFunction, AirModule, MemoryDomain, Op};
 use syntra_analysis::escape::EscapeAnalyzer;
+use syntra_sir::ir::{MemoryDomain, Op, SirFunction, SirModule};
 
 pub struct EscapePromotionPass;
 
@@ -15,7 +15,7 @@ impl EscapePromotionPass {
         Self
     }
 
-    pub fn run_on_module(&self, module: &mut AirModule) -> usize {
+    pub fn run_on_module(&self, module: &mut SirModule) -> usize {
         let escape_report = EscapeAnalyzer::analyze_module(module);
         let mut total_promoted = 0;
 
@@ -23,7 +23,7 @@ impl EscapePromotionPass {
             let promotable_ids: HashSet<_> = escape_report
                 .facts
                 .iter()
-                .filter(|f| f.function_name == func.name && f.promotable_to_stack)
+                .filter(|f| f.function_name == func.name && f.stack_promotion_candidate)
                 .map(|f| f.value_id)
                 .collect();
 
@@ -38,8 +38,8 @@ impl EscapePromotionPass {
     }
 
     pub fn run_on_function(
-        func: &mut AirFunction,
-        promotable_ids: &HashSet<syntra_air::ir::ValueId>,
+        func: &mut SirFunction,
+        promotable_ids: &HashSet<syntra_sir::ir::ValueId>,
     ) -> usize {
         let mut promoted = 0;
 

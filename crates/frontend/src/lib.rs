@@ -4,14 +4,16 @@
 //! and recursive multi-file package and dependency loading.
 
 pub mod checker;
+pub mod domains;
 pub mod loader;
 pub mod symbols;
 pub mod types;
 
 pub use checker::TypeChecker;
+pub use domains::verify_strict_memory_domains;
 pub use loader::{
-    find_package_manifest, find_syntra_toml, resolve_git_dependency, ModuleLoader,
-    PackageDependency, PackageManifest,
+    find_package_manifest, find_syntra_toml, read_package_manifest, resolve_git_dependency,
+    ModuleLoader, PackageDependency, PackageManifest,
 };
 pub use symbols::*;
 pub use types::Type;
@@ -30,6 +32,16 @@ use syntra_syntax::ast::Program;
 pub fn check(program: &Program) -> Result<(), Vec<Diagnostic>> {
     let mut checker = TypeChecker::new();
     checker.check_program(program)
+}
+
+/// Validates static types and, when `strict_domains` is true, enforces strict
+/// compile-time memory-domain isolation and handle/arena lifecycle safety (`MEM-001..023`).
+pub fn check_with_domains(program: &Program, strict_domains: bool) -> Result<(), Vec<Diagnostic>> {
+    check(program)?;
+    if strict_domains {
+        verify_strict_memory_domains(program)?;
+    }
+    Ok(())
 }
 
 /// Type checks a Syntra AST program and produces the populated global symbol table.
@@ -93,6 +105,195 @@ mod tests {
     }
 
     #[test]
+    fn rejects_non_void_functions_with_reachable_fallthrough() {
+        let source = r#"
+            func empty(): int { }
+            func one_sided(bool condition): int {
+                if (condition) { return 1; }
+            }
+            func main(): int { return 0; }
+        "#;
+        let program = syntra_syntax::parse(source).expect("missing-return source should parse");
+        let diagnostics = check(&program).expect_err("non-void fallthrough must be rejected");
+        let missing_returns: Vec<_> = diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic
+                    .message
+                    .contains("reach the end without returning")
+            })
+            .collect();
+        assert_eq!(missing_returns.len(), 2);
+    }
+
+    #[test]
+    fn accepts_non_void_functions_that_return_or_throw_on_every_path() {
+        let source = r#"
+            func choose(bool condition): int {
+                if (condition) { return 1; }
+                else { return 2; }
+            }
+            func fail(): int { throw "failure"; }
+            func guarded(bool condition): int {
+                try {
+                    if (condition) { return 3; }
+                    throw "failure";
+                } catch (error) {
+                    return 4;
+                } finally {
+                    int cleanup = 0;
+                }
+            }
+            func main(): int { return choose(true); }
+        "#;
+        let program = syntra_syntax::parse(source).expect("complete-return source should parse");
+        assert!(check(&program).is_ok());
+    }
+
+    #[test]
+    fn enforces_private_field_and_method_visibility() {
+        let source = r#"
+            class SecretBox {
+                private int secret;
+                private func hidden(): int { return 7; }
+                public func readInside(): int { return this.secret + this.hidden(); }
+            }
+            func main(): int {
+                SecretBox box = new SecretBox();
+                return box.secret + box.hidden();
+            }
+        "#;
+        let program = syntra_syntax::parse(source).expect("visibility source should parse");
+        let diagnostics =
+            check(&program).expect_err("private members must not be externally visible");
+        assert!(diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("Member 'secret'")
+                && diagnostic.message.contains("is private")));
+        assert!(diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("Member 'hidden'")
+                && diagnostic.message.contains("is private")));
+    }
+
+    #[test]
+    fn enforces_visibility_for_static_generic_and_derived_accesses() {
+        let source = r#"
+            class SecretBox {
+                private int secret;
+                private static func hiddenStatic(): int { return 9; }
+                public func readInside(): int {
+                    this.secret = 3;
+                    return this.secret + SecretBox.hiddenStatic();
+                }
+            }
+            class Box<T> {
+                private T secret;
+                private func hidden(): T { return this.secret; }
+                public func readInside(): T { return this.secret; }
+            }
+            class Parent {
+                private int secret;
+            }
+            class Child extends Parent {
+                public func readParent(Parent other): int { return other.secret; }
+            }
+            func main(): int {
+                SecretBox box = new SecretBox();
+                box.secret = 4;
+                int value = box.secret + box.hidden() + SecretBox.hiddenStatic();
+                Box<int> genericBox = new Box<int>();
+                genericBox.secret = value;
+                value = value + genericBox.secret + genericBox.hidden();
+                return value;
+            }
+        "#;
+        let program = syntra_syntax::parse(source).expect("visibility source should parse");
+        let errors = check(&program).expect_err("private access must be rejected in all forms");
+
+        for member in ["secret", "hidden", "hiddenStatic"] {
+            assert!(
+                errors.iter().any(
+                    |error| error.message.contains(&format!("Member '{member}'"))
+                        && error.message.contains("is private")
+                ),
+                "expected a private-access diagnostic for {member}; got {errors:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn array_methods_match_supported_signatures() {
+        let valid_source = r#"
+            class TypedBuffer<T> {
+                public T[] items;
+                public func append(T item): int { return this.items.push(item); }
+            }
+            func main(): int {
+                int[] numbers = [1, 2];
+                int first = numbers.get(0);
+                int length = numbers.push(3);
+                int count = numbers.length();
+                bool empty = numbers.isEmpty();
+                string[] words = ["safe", "fast"];
+                words.push("checked");
+                string joined = words.join(" ");
+                return first + length + count + joined.length;
+            }
+        "#;
+        let valid_program = syntra_syntax::parse(valid_source).expect("array source should parse");
+        assert!(check(&valid_program).is_ok());
+
+        let invalid_source = r#"
+            class InvalidBuffer<T> {
+                public T[] items;
+                public func appendString(): int { return this.items.push("wrong"); }
+                public func appendInt(): int { return this.items.push(1); }
+            }
+            func main(): int {
+                int[] numbers = [1, 2];
+                numbers.push("wrong element type");
+                numbers.get(1.5);
+                numbers.push();
+                numbers.get(0, 1);
+                numbers.length(0);
+                string[] words = ["one"];
+                words.join();
+                return numbers.length();
+            }
+        "#;
+        let invalid_program =
+            syntra_syntax::parse(invalid_source).expect("array source should parse");
+        let errors = check(&invalid_program).expect_err("invalid array method types must fail");
+        assert!(errors
+            .iter()
+            .any(|error| error.message.contains("Array.push value type 'string'")));
+        assert!(errors.iter().any(|error| error
+            .message
+            .contains("Array.push value type 'string'")
+            && error.message.contains("element type 'T'")));
+        assert!(errors.iter().any(
+            |error| error.message.contains("Array.push value type 'int'")
+                && error.message.contains("element type 'T'")
+        ));
+        assert!(errors
+            .iter()
+            .any(|error| error.message.contains("Array.get expects an int index")));
+        assert!(errors
+            .iter()
+            .any(|error| error.message.contains("Array.push(val) expects 1 argument")));
+        assert!(errors.iter().any(|error| error
+            .message
+            .contains("Array.get(index) expects 1 argument")));
+        assert!(errors
+            .iter()
+            .any(|error| error.message.contains("Array.length() expects 0 arguments")));
+        assert!(errors.iter().any(|error| error
+            .message
+            .contains("Array.join(separator) expects 1 argument")));
+    }
+
+    #[test]
     fn test_string_methods_type_check() {
         let src = r#"
         func main(): int {
@@ -112,6 +313,81 @@ mod tests {
             }
             panic!("Type check failed: {} errors", diags.len());
         }
+    }
+
+    #[test]
+    fn rejects_float_arguments_for_string_index_methods() {
+        let src = r#"
+        func main(): int {
+            string text = "Syntra";
+            string a = text.slice(0.5, 2);
+            string b = text.substring(0, 2.5);
+            string c = text.charAt(1.5);
+            int d = text.charCodeAt(1.5);
+            return d;
+        }
+        "#;
+        let program = syntra_syntax::parse(src).expect("program should parse");
+        let errors = check(&program).expect_err("string indices must be integers");
+        for member in ["slice", "substring", "charAt", "charCodeAt"] {
+            assert!(
+                errors.iter().any(|error| error
+                    .message
+                    .contains(&format!("String.{member} expects an int index"))),
+                "missing integer-index diagnostic for String.{member}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rejects_non_string_array_join_elements() {
+        let src = r#"
+        func main(): int {
+            int[] numbers = [1, 2, 3];
+            string joined = numbers.join(",");
+            return joined.length;
+        }
+        "#;
+        let prog = syntra_syntax::parse(src).expect("Parse error");
+        let errors = check(&prog).expect_err("integer arrays cannot reach native string join");
+        assert!(errors.iter().any(|error| error
+            .message
+            .contains("Array.join requires string elements")));
+    }
+
+    #[test]
+    fn test_rejects_non_string_native_map_keys() {
+        let src = r#"
+        func main(): int {
+            Map<int, string> values = new Map<int, string>();
+            values.set(1, "value");
+            string value = values.get(1);
+            bool present = values.has(1);
+            bool removed = values.remove(1);
+            string indexed = values[1];
+            return value.length;
+        }
+        "#;
+        let prog = syntra_syntax::parse(src).expect("Parse error");
+        let errors = check(&prog).expect_err("native map keys must be strings");
+        assert!(errors
+            .iter()
+            .any(|error| error.message.contains("Map keys must have type string")));
+        assert!(errors
+            .iter()
+            .any(|error| error.message.contains("Map.set requires a string key")));
+        assert!(errors
+            .iter()
+            .any(|error| error.message.contains("Map.get requires a string key")));
+        assert!(errors
+            .iter()
+            .any(|error| error.message.contains("Map.has requires a string key")));
+        assert!(errors
+            .iter()
+            .any(|error| error.message.contains("Map.remove requires a string key")));
+        assert!(errors
+            .iter()
+            .any(|error| error.message.contains("Map index key must be string")));
     }
 
     #[test]

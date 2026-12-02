@@ -1,3 +1,4 @@
+use crate::security_checks::validate_sandbox_identifier;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -61,7 +62,14 @@ pub struct SandboxConfig {
 impl SandboxConfig {
     /// Creates a default `Strict` configuration scoped to `/tmp/syntra_sandbox/<run_id>`.
     pub fn new(run_id: String) -> Self {
-        let sandbox_base = std::env::temp_dir().join("syntra_sandbox").join(&run_id);
+        let path_component = if validate_sandbox_identifier(&run_id).is_ok() {
+            run_id.as_str()
+        } else {
+            "__invalid_run_id__"
+        };
+        let sandbox_base = std::env::temp_dir()
+            .join("syntra_sandbox")
+            .join(path_component);
         Self {
             sandbox_base,
             run_id,

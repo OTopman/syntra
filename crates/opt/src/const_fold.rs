@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use syntra_air::ir::*;
+use syntra_sir::ir::*;
 use syntra_syntax::ast::BinaryOp;
 
 #[derive(Debug, Clone, Copy)]
@@ -23,7 +23,7 @@ impl ConstantFoldingPass {
         Self
     }
 
-    pub fn run_on_function(&self, func: &mut AirFunction) -> bool {
+    pub fn run_on_function(&self, func: &mut SirFunction) -> bool {
         let mut changed = false;
         let mut known: HashMap<ValueId, ConstVal> = HashMap::new();
 
@@ -48,7 +48,7 @@ impl ConstantFoldingPass {
                                     BinaryOp::Mul => Some(Op::ConstInt(li.wrapping_mul(*ri))),
                                     BinaryOp::Div => {
                                         if *ri != 0 {
-                                            Some(Op::ConstInt(li / ri))
+                                            Some(Op::ConstInt(li.wrapping_div(*ri)))
                                         } else {
                                             None
                                         }
@@ -62,7 +62,7 @@ impl ConstantFoldingPass {
                                     BinaryOp::And | BinaryOp::Or => None,
                                     BinaryOp::Mod => {
                                         if *ri != 0 {
-                                            Some(Op::ConstInt(li % ri))
+                                            Some(Op::ConstInt(li.wrapping_rem(*ri)))
                                         } else {
                                             None
                                         }
@@ -133,7 +133,7 @@ impl ConstantFoldingPass {
                             && args.len() == 1
                         {
                             if let Some(ConstVal::Int(a)) = known.get(&args[0]) {
-                                let m = a.abs();
+                                let m = a.wrapping_abs();
                                 known.insert(inst.result, ConstVal::Int(m));
                                 inst.op = Op::ConstInt(m);
                                 changed = true;
@@ -168,5 +168,101 @@ impl ConstantFoldingPass {
         }
 
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syntra_diagnostics::Span;
+    use syntra_frontend::Type;
+    use syntra_syntax::ast::BinaryOp;
+
+    #[test]
+    fn integer_edge_folds_match_wrapping_runtime_semantics_without_panicking() {
+        let span = Span::new(0, 1);
+        let mut function = SirFunction {
+            name: "constant_integer_edges".to_string(),
+            params: vec![],
+            return_type: Type::Int,
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                params: vec![],
+                instructions: vec![
+                    Instruction {
+                        result: ValueId(0),
+                        ty: Type::Int,
+                        op: Op::ConstInt(i64::MIN),
+                        span,
+                    },
+                    Instruction {
+                        result: ValueId(1),
+                        ty: Type::Int,
+                        op: Op::ConstInt(-1),
+                        span,
+                    },
+                    Instruction {
+                        result: ValueId(2),
+                        ty: Type::Int,
+                        op: Op::Binary {
+                            op: BinaryOp::Div,
+                            left: ValueId(0),
+                            right: ValueId(1),
+                        },
+                        span,
+                    },
+                    Instruction {
+                        result: ValueId(3),
+                        ty: Type::Int,
+                        op: Op::Binary {
+                            op: BinaryOp::Mod,
+                            left: ValueId(0),
+                            right: ValueId(1),
+                        },
+                        span,
+                    },
+                    Instruction {
+                        result: ValueId(4),
+                        ty: Type::Int,
+                        op: Op::Call {
+                            func_name: "syntra_math_abs".to_string(),
+                            args: vec![ValueId(0)],
+                        },
+                        span,
+                    },
+                    Instruction {
+                        result: ValueId(5),
+                        ty: Type::Int,
+                        op: Op::ConstInt(0),
+                        span,
+                    },
+                    Instruction {
+                        result: ValueId(6),
+                        ty: Type::Int,
+                        op: Op::Binary {
+                            op: BinaryOp::Div,
+                            left: ValueId(0),
+                            right: ValueId(5),
+                        },
+                        span,
+                    },
+                ],
+                terminator: Terminator::Return(Some(ValueId(6)), span),
+            }],
+            entry_block: BlockId(0),
+        };
+
+        assert!(ConstantFoldingPass::new().run_on_function(&mut function));
+        let instructions = &function.blocks[0].instructions;
+        assert!(matches!(instructions[2].op, Op::ConstInt(i64::MIN)));
+        assert!(matches!(instructions[3].op, Op::ConstInt(0)));
+        assert!(matches!(instructions[4].op, Op::ConstInt(i64::MIN)));
+        assert!(matches!(
+            instructions[6].op,
+            Op::Binary {
+                op: BinaryOp::Div,
+                ..
+            }
+        ));
     }
 }

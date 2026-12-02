@@ -4,9 +4,15 @@ use crate::capabilities::{
 };
 use crate::config::{EnforcementMode, SandboxConfig};
 use crate::error::SandboxError;
+use crate::security_checks::{
+    ensure_private_sandbox_dir, validate_sandbox_binary_path, validate_sandbox_identifier,
+};
 use crate::traits::{IsolatedChild, SandboxProvider};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -41,6 +47,16 @@ impl SandboxProvider for LinuxProvider {
         args: &[String],
         config: &SandboxConfig,
     ) -> Result<Box<dyn IsolatedChild>, SandboxError> {
+        validate_sandbox_identifier(&config.run_id).map_err(SandboxError::PlatformSetupFailure)?;
+        let expected_base = ensure_private_sandbox_dir(&config.run_id)
+            .map_err(SandboxError::PlatformSetupFailure)?;
+        if config.sandbox_base != expected_base {
+            return Err(SandboxError::PlatformSetupFailure(format!(
+                "Sandbox base '{}' does not match the private run directory '{}'",
+                config.sandbox_base.display(),
+                expected_base.display()
+            )));
+        }
         if config.enforcement_mode == EnforcementMode::Strict {
             self.capabilities.verify_strict_admissibility()?;
         } else {
@@ -50,30 +66,54 @@ impl SandboxProvider for LinuxProvider {
             );
         }
 
-        if !binary_path.is_file() {
-            return Err(SandboxError::PlatformSetupFailure(format!(
-                "Candidate binary does not exist: {}",
-                binary_path.display()
-            )));
-        }
+        validate_sandbox_binary_path(binary_path, &config.run_id)
+            .map_err(SandboxError::PlatformSetupFailure)?;
 
         let supervisor_bin = locate_tier1_supervisor()?;
         let spec_path = config.sandbox_base.join("tier1_spec.txt");
         let evidence_out_path = config.sandbox_base.join("tier1_evidence.txt");
-        fs::create_dir_all(&config.sandbox_base).map_err(|e| {
-            SandboxError::PlatformSetupFailure(format!(
-                "Failed to create sandbox base '{}': {e}",
-                config.sandbox_base.display()
-            ))
-        })?;
-
-        write_supervisor_spec(&spec_path, binary_path, args, config, &evidence_out_path)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&evidence_out_path)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| {
+                SandboxError::PlatformSetupFailure(format!(
+                    "Create private evidence file failed: {e}"
+                ))
+            })?;
+        if let Err(error) =
+            write_supervisor_spec(&spec_path, binary_path, args, config, &evidence_out_path)
+        {
+            let cleanup = fs::remove_file(&evidence_out_path);
+            let details = match cleanup {
+                Ok(()) => error.to_string(),
+                Err(cleanup_error) if cleanup_error.kind() == std::io::ErrorKind::NotFound => {
+                    error.to_string()
+                }
+                Err(cleanup_error) => {
+                    format!("{error}; evidence cleanup also failed: {cleanup_error}")
+                }
+            };
+            return Err(SandboxError::PlatformSetupFailure(details));
+        }
 
         // Spawn sterile Tier 1 supervisor process via execve (drops all Tier 0 CoW heap pages).
         let mut cmd = Command::new(&supervisor_bin);
         cmd.arg("--spec").arg(&spec_path);
         cmd.env_clear();
         cmd.env("LC_ALL", "C");
+        let temp_root = config
+            .sandbox_base
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| {
+                SandboxError::PlatformSetupFailure(
+                    "Sandbox base has no validated temporary root".to_string(),
+                )
+            })?;
+        cmd.env("TMPDIR", temp_root);
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -88,12 +128,26 @@ impl SandboxProvider for LinuxProvider {
             });
         }
 
-        let mut child = cmd.spawn().map_err(|e| {
-            SandboxError::PlatformSetupFailure(format!(
-                "Failed to spawn sterile Tier 1 supervisor '{}': {e}",
-                supervisor_bin.display()
-            ))
-        })?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let mut details = format!(
+                    "Failed to spawn sterile Tier 1 supervisor '{}': {error}",
+                    supervisor_bin.display()
+                );
+                for path in [&spec_path, &evidence_out_path] {
+                    if let Err(cleanup_error) = fs::remove_file(path) {
+                        if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                            details.push_str(&format!(
+                                "; cleanup of '{}' failed: {cleanup_error}",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+                return Err(SandboxError::PlatformSetupFailure(details));
+            }
+        };
 
         let ctrl_stdin = child.stdin.take();
         let stdout_fd = child
@@ -123,9 +177,10 @@ impl SandboxProvider for LinuxProvider {
     }
 
     fn cleanup_run(&self, run_id: &str) -> Result<(), SandboxError> {
+        validate_sandbox_identifier(run_id).map_err(SandboxError::PlatformSetupFailure)?;
         let cgroup_dir = resolve_cgroup_run_dir(run_id);
         if cgroup_dir.exists() {
-            let _ = kill_cgroup_tree(&cgroup_dir);
+            kill_cgroup_tree(&cgroup_dir)?;
             fs::remove_dir(&cgroup_dir).map_err(|e| {
                 SandboxError::TeardownFailure(format!(
                     "Failed to remove cgroup '{}': {e}",
@@ -133,7 +188,8 @@ impl SandboxProvider for LinuxProvider {
                 ))
             })?;
         }
-        let base = std::env::temp_dir().join("syntra_sandbox").join(run_id);
+        let base =
+            ensure_private_sandbox_dir(run_id).map_err(SandboxError::PlatformSetupFailure)?;
         if base.exists() {
             fs::remove_dir_all(&base).map_err(|e| {
                 SandboxError::TeardownFailure(format!(
@@ -184,13 +240,21 @@ impl IsolatedChild for LinuxTier1Handle {
     }
 
     fn kill_tree(&mut self) -> Result<(), SandboxError> {
-        let _ = kill_cgroup_tree(&self.cgroup_dir);
+        let mut kill_err = None;
+        if self.cgroup_dir.exists() {
+            if let Err(e) = kill_cgroup_tree(&self.cgroup_dir) {
+                kill_err = Some(e);
+            }
+        }
         if !self.reaped {
             let _ = self.tier1_child.kill();
             if let Ok(status) = self.tier1_child.wait() {
                 self.reaped = true;
                 self.exit_code = status.code();
             }
+        }
+        if let Some(err) = kill_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -204,6 +268,18 @@ impl IsolatedChild for LinuxTier1Handle {
     }
 
     fn post_run_telemetry(&mut self) -> Option<SandboxError> {
+        // AUD-04: Distinguish Tier 1/PID 1/Tier 2 infrastructure setup failures from candidate exit codes.
+        if let Ok(raw) = fs::read_to_string(&self.evidence_out_path) {
+            for line in raw.lines() {
+                if let Some(msg) = line.strip_prefix("setup_error=") {
+                    if msg.starts_with("netlink:") {
+                        return Some(SandboxError::NetworkBoundaryCompromised(msg.to_string()));
+                    }
+                    return Some(SandboxError::PlatformSetupFailure(msg.to_string()));
+                }
+            }
+        }
+
         let events_path = self.cgroup_dir.join("memory.events");
         if let Ok(content) = fs::read_to_string(&events_path) {
             let mut oom_count: u64 = 0;
@@ -231,45 +307,102 @@ impl IsolatedChild for LinuxTier1Handle {
 
     fn capability_evidence(&self) -> Vec<CapabilityEvidenceRecord> {
         let mut caps = self.base_caps.clone();
+        let mut setup_err: Option<String> = None;
+        let mut seccomp_verified = false;
         if let Ok(raw) = fs::read_to_string(&self.evidence_out_path) {
             for line in raw.lines() {
                 if let Some((k, v)) = line.split_once('=') {
                     match k {
-                        "mem_cgroup" if v == "verified" => {
+                        "setup_error" => {
+                            setup_err = Some(v.to_string());
+                        }
+                        "mem_cgroup_evidence" => {
                             caps.mem_cgroup_accounting.status =
                                 CapabilityVerificationStatus::EnforcedAndVerified;
+                            caps.mem_cgroup_accounting.configuration_result = v.to_string();
                             caps.mem_cgroup_accounting
+                                .kernel_observed_enforcement_evidence =
+                                format!("cgroup={}; {v}", self.cgroup_dir.display());
+                            caps.mem_cgroup_accounting
+                                .independent_adversarial_verification =
+                                "runtime read-back verified before clone3".to_string();
+                            caps.mem_swap_elimination.status =
+                                CapabilityVerificationStatus::EnforcedAndVerified;
+                            caps.mem_swap_elimination.configuration_result =
+                                "memory.swap.max=0".to_string();
+                            caps.mem_swap_elimination
                                 .kernel_observed_enforcement_evidence =
                                 format!("cgroup={}", self.cgroup_dir.display());
                         }
-                        "net_audit" if v == "verified" => {
+                        "net_audit_evidence" => {
                             caps.net_egress_isolation.status =
                                 CapabilityVerificationStatus::EnforcedAndVerified;
+                            caps.net_egress_isolation.configuration_result =
+                                "CLONE_NEWNET unshared".to_string();
                             caps.net_egress_isolation
-                                .kernel_observed_enforcement_evidence =
-                                "CLONE_NEWNET: lo DOWN, 0 routes".to_string();
+                                .kernel_observed_enforcement_evidence = v.to_string();
+                            caps.net_egress_isolation
+                                .independent_adversarial_verification =
+                                "RTM_GETLINK + RTM_GETROUTE verified".to_string();
                         }
-                        "fs_pivot" if v == "verified" => {
+                        "fs_pivot_evidence" => {
                             caps.fs_mount_isolation.status =
                                 CapabilityVerificationStatus::EnforcedAndVerified;
+                            caps.fs_mount_isolation.configuration_result =
+                                "allowlist pivot_root + RO / + RO /proc/sys + bounded /tmp"
+                                    .to_string();
                             caps.fs_mount_isolation.kernel_observed_enforcement_evidence =
-                                "pivot_root allowlist mount verified".to_string();
+                                v.to_string();
+                            caps.fs_mount_isolation.independent_adversarial_verification =
+                                "/proc/self/mountinfo verified".to_string();
                         }
                         "seccomp" if v == "verified" => {
+                            seccomp_verified = true;
                             caps.seccomp_syscall_filtering.status =
                                 CapabilityVerificationStatus::EnforcedAndVerified;
+                            caps.seccomp_syscall_filtering.configuration_result =
+                                "PR_SET_NO_NEW_PRIVS + Seccomp-BPF filter".to_string();
                             caps.seccomp_syscall_filtering
                                 .kernel_observed_enforcement_evidence =
-                                "PR_SET_NO_NEW_PRIVS + Seccomp-BPF installed before execve"
-                                    .to_string();
+                                "exec_err_pipe closed atomically at execve".to_string();
+                        }
+                        "seccomp" if v == "unavailable" => {
+                            caps.seccomp_syscall_filtering.status =
+                                CapabilityVerificationStatus::VerificationFailed;
+                            caps.seccomp_syscall_filtering.failure_reason = Some(
+                                "Seccomp-BPF filter installation failed; Guarded execution continued without syscall filtering".to_string(),
+                            );
                         }
                         "fd_sanitized" if v == "verified" => {
                             caps.fd_sanitization.status =
                                 CapabilityVerificationStatus::EnforcedAndVerified;
+                            caps.fd_sanitization.configuration_result =
+                                "setsid + /dev/null stdin + close_range/proc-fd sweep".to_string();
                         }
                         _ => {}
                     }
                 }
+            }
+        }
+        if let Some(err) = setup_err {
+            if err.starts_with("cgroup:") {
+                caps.mem_cgroup_accounting.status =
+                    CapabilityVerificationStatus::VerificationFailed;
+                caps.mem_cgroup_accounting.failure_reason = Some(err.clone());
+                caps.mem_swap_elimination.status = CapabilityVerificationStatus::VerificationFailed;
+                caps.mem_swap_elimination.failure_reason = Some(err.clone());
+            } else if err.starts_with("rootfs:") {
+                caps.fs_mount_isolation.status = CapabilityVerificationStatus::VerificationFailed;
+                caps.fs_mount_isolation.failure_reason = Some(err.clone());
+            } else if err.starts_with("netlink:") {
+                caps.net_egress_isolation.status = CapabilityVerificationStatus::VerificationFailed;
+                caps.net_egress_isolation.failure_reason = Some(err.clone());
+            } else if err.starts_with("tier2:") && !seccomp_verified {
+                caps.seccomp_syscall_filtering.status =
+                    CapabilityVerificationStatus::VerificationFailed;
+                caps.seccomp_syscall_filtering.failure_reason = Some(format!(
+                    "Tier 2 setup failed before verified seccomp evidence was received: {err}"
+                ));
             }
         }
         caps.all_records()
@@ -278,7 +411,7 @@ impl IsolatedChild for LinuxTier1Handle {
     fn verify_and_cleanup(&mut self) -> Result<CleanupVerification, SandboxError> {
         let mut surviving = Vec::new();
         if self.cgroup_dir.exists() {
-            let _ = kill_cgroup_tree(&self.cgroup_dir);
+            kill_cgroup_tree(&self.cgroup_dir)?;
             if let Ok(procs) = fs::read_to_string(self.cgroup_dir.join("cgroup.procs")) {
                 for line in procs.lines() {
                     if let Ok(pid) = line.trim().parse::<u32>() {
@@ -357,35 +490,78 @@ fn kill_cgroup_tree(cgroup_dir: &Path) -> Result<(), SandboxError> {
         fs::write(&kill_file, "1").map_err(|e| {
             SandboxError::TeardownFailure(format!("Failed writing cgroup.kill: {e}"))
         })?;
-        return Ok(());
+        return wait_cgroup_empty(cgroup_dir);
     }
     // Fallback freeze + iterative SIGKILL loop for pre-5.14 kernels.
     let freeze_file = cgroup_dir.join("cgroup.freeze");
     if freeze_file.exists() {
-        let _ = fs::write(&freeze_file, "1");
+        fs::write(&freeze_file, "1").map_err(|e| {
+            SandboxError::TeardownFailure(format!("Failed freezing cgroup before cleanup: {e}"))
+        })?;
     }
-    for _ in 0..8 {
-        let Ok(procs) = fs::read_to_string(cgroup_dir.join("cgroup.procs")) else {
-            break;
-        };
-        let pids: Vec<libc::pid_t> = procs
-            .lines()
-            .filter_map(|l| l.trim().parse::<libc::pid_t>().ok())
-            .collect();
-        if pids.is_empty() {
-            break;
-        }
-        for pid in pids {
-            unsafe {
-                let _ = libc::kill(pid, libc::SIGKILL);
+    let kill_result = (|| -> Result<(), SandboxError> {
+        for _ in 0..8 {
+            let procs = fs::read_to_string(cgroup_dir.join("cgroup.procs")).map_err(|e| {
+                SandboxError::TeardownFailure(format!("Failed reading cgroup.procs: {e}"))
+            })?;
+            let pids: Vec<libc::pid_t> = procs
+                .lines()
+                .map(|line| {
+                    line.trim().parse::<libc::pid_t>().map_err(|e| {
+                        SandboxError::TeardownFailure(format!(
+                            "Invalid PID in cgroup.procs during cleanup: {e}"
+                        ))
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            if pids.is_empty() {
+                return Ok(());
             }
+            for pid in pids {
+                if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(SandboxError::TeardownFailure(format!(
+                            "Failed to kill cgroup process {pid}: {error}"
+                        )));
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        wait_cgroup_empty(cgroup_dir)
+    })();
+    let unfreeze_result = if freeze_file.exists() {
+        fs::write(&freeze_file, "0").map_err(|e| {
+            SandboxError::TeardownFailure(format!("Failed unfreezing cgroup after cleanup: {e}"))
+        })
+    } else {
+        Ok(())
+    };
+    match (kill_result, unfreeze_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(kill), Err(unfreeze)) => {
+            Err(SandboxError::TeardownFailure(format!("{kill}; {unfreeze}")))
+        }
+    }
+}
+
+fn wait_cgroup_empty(cgroup_dir: &Path) -> Result<(), SandboxError> {
+    let procs_path = cgroup_dir.join("cgroup.procs");
+    for _ in 0..8 {
+        let procs = fs::read_to_string(&procs_path).map_err(|e| {
+            SandboxError::TeardownFailure(format!("Failed verifying cgroup.procs: {e}"))
+        })?;
+        if procs.lines().all(|line| line.trim().is_empty()) {
+            return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    if freeze_file.exists() {
-        let _ = fs::write(&freeze_file, "0");
-    }
-    Ok(())
+    Err(SandboxError::TeardownFailure(format!(
+        "Cgroup '{}' still contains processes after bounded cleanup",
+        cgroup_dir.display()
+    )))
 }
 
 fn write_supervisor_spec(
@@ -395,42 +571,138 @@ fn write_supervisor_spec(
     config: &SandboxConfig,
     evidence_out: &Path,
 ) -> Result<(), SandboxError> {
-    let mut file = fs::File::create(spec_path)
-        .map_err(|e| SandboxError::PlatformSetupFailure(format!("Create spec failed: {e}")))?;
-    writeln!(file, "run_id={}", config.run_id)
-        .and_then(|_| writeln!(file, "binary={}", binary_path.display()))
-        .and_then(|_| writeln!(file, "sandbox_base={}", config.sandbox_base.display()))
-        .and_then(|_| writeln!(file, "evidence_out={}", evidence_out.display()))
-        .and_then(|_| {
-            writeln!(
-                file,
-                "memory_max={}",
-                config.memory_allocation_ceiling_bytes
-            )
+    const MAX_SPEC_BYTES: usize = 1024 * 1024;
+    validate_sandbox_identifier(&config.run_id).map_err(SandboxError::PlatformSetupFailure)?;
+    if config.allow_read_only_lib_files.len() > 256
+        || config.env_vars.len() > 256
+        || args.len() > 256
+    {
+        return Err(SandboxError::PlatformSetupFailure(
+            "Supervisor spec exceeds a list field limit of 256 entries".to_string(),
+        ));
+    }
+    let mut estimated_size = 512usize;
+    let mut add_encoded_size = |byte_len: usize, overhead: usize| {
+        estimated_size = estimated_size
+            .saturating_add(byte_len.saturating_mul(2))
+            .saturating_add(overhead);
+    };
+    add_encoded_size(config.run_id.len(), 16);
+    add_encoded_size(binary_path.as_os_str().as_bytes().len(), 16);
+    add_encoded_size(config.sandbox_base.as_os_str().as_bytes().len(), 24);
+    add_encoded_size(evidence_out.as_os_str().as_bytes().len(), 24);
+    for lib_path in &config.allow_read_only_lib_files {
+        add_encoded_size(lib_path.as_os_str().as_bytes().len(), 16);
+    }
+    for (key, value) in &config.env_vars {
+        add_encoded_size(key.len().saturating_add(value.len()), 20);
+    }
+    for arg in args {
+        add_encoded_size(arg.len(), 12);
+    }
+    if estimated_size > MAX_SPEC_BYTES {
+        return Err(SandboxError::PlatformSetupFailure(format!(
+            "Supervisor spec would exceed the {MAX_SPEC_BYTES}-byte limit"
+        )));
+    }
+
+    let mut spec = String::with_capacity(estimated_size);
+    spec.push_str("protocol_version=1\n");
+    spec.push_str(&format!(
+        "run_id_hex={}\n",
+        hex_encode(config.run_id.as_bytes())
+    ));
+    spec.push_str(&format!(
+        "binary_hex={}\n",
+        hex_encode(binary_path.as_os_str().as_bytes())
+    ));
+    spec.push_str(&format!(
+        "sandbox_base_hex={}\n",
+        hex_encode(config.sandbox_base.as_os_str().as_bytes())
+    ));
+    spec.push_str(&format!(
+        "evidence_out_hex={}\n",
+        hex_encode(evidence_out.as_os_str().as_bytes())
+    ));
+    spec.push_str(&format!(
+        "memory_max={}\n",
+        config.memory_allocation_ceiling_bytes
+    ));
+    spec.push_str(&format!("pids_max={}\n", config.max_pids));
+    spec.push_str(&format!("cpu_quota={}\n", config.cpu_quota_percent));
+    spec.push_str(&format!("max_open_fds={}\n", config.max_open_fds));
+    spec.push_str(&format!("max_disk_bytes={}\n", config.max_disk_bytes));
+    spec.push_str(&format!("max_file_size={}\n", config.max_file_size_bytes));
+    spec.push_str(&format!(
+        "strict={}\n",
+        matches!(config.enforcement_mode, EnforcementMode::Strict)
+    ));
+    let mut unique_libs: HashSet<&[u8]> = HashSet::new();
+    for lib_path in &config.allow_read_only_lib_files {
+        if !unique_libs.insert(lib_path.as_os_str().as_bytes()) {
+            return Err(SandboxError::PlatformSetupFailure(format!(
+                "Duplicate read-only runtime library path '{}'",
+                lib_path.display()
+            )));
+        }
+        spec.push_str(&format!(
+            "ro_lib_hex={}\n",
+            hex_encode(lib_path.as_os_str().as_bytes())
+        ));
+    }
+    let mut unique_env_keys = HashSet::new();
+    for (key, value) in &config.env_vars {
+        if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
+            return Err(SandboxError::PlatformSetupFailure(
+                "Supervisor environment contains an invalid key or NUL byte".to_string(),
+            ));
+        }
+        if !unique_env_keys.insert(key.as_str()) {
+            return Err(SandboxError::PlatformSetupFailure(format!(
+                "Duplicate supervisor environment key '{key}'"
+            )));
+        }
+        spec.push_str(&format!(
+            "env_hex={}:{}\n",
+            hex_encode(key.as_bytes()),
+            hex_encode(value.as_bytes())
+        ));
+    }
+    for arg in args {
+        if arg.contains('\0') {
+            return Err(SandboxError::PlatformSetupFailure(
+                "Supervisor argument contains a NUL byte".to_string(),
+            ));
+        }
+        spec.push_str(&format!("arg_hex={}\n", hex_encode(arg.as_bytes())));
+    }
+    if spec.len() > MAX_SPEC_BYTES {
+        return Err(SandboxError::PlatformSetupFailure(format!(
+            "Supervisor spec exceeds the {MAX_SPEC_BYTES}-byte limit"
+        )));
+    }
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(spec_path)
+        .map_err(|e| {
+            SandboxError::PlatformSetupFailure(format!("Create private spec failed: {e}"))
+        })?;
+    file.write_all(spec.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| {
+            SandboxError::PlatformSetupFailure(format!("Write supervisor spec failed: {e}"))
         })
-        .and_then(|_| writeln!(file, "pids_max={}", config.max_pids))
-        .and_then(|_| writeln!(file, "cpu_quota={}", config.cpu_quota_percent))
-        .and_then(|_| writeln!(file, "max_open_fds={}", config.max_open_fds))
-        .and_then(|_| writeln!(file, "max_disk_bytes={}", config.max_disk_bytes))
-        .and_then(|_| writeln!(file, "max_file_size={}", config.max_file_size_bytes))
-        .and_then(|_| {
-            writeln!(
-                file,
-                "strict={}",
-                matches!(config.enforcement_mode, EnforcementMode::Strict)
-            )
-        })
-        .and_then(|_| {
-            for lib_path in &config.allow_read_only_lib_files {
-                writeln!(file, "ro_lib={}", lib_path.display())?;
-            }
-            for (k, v) in &config.env_vars {
-                writeln!(file, "env={k}={v}")?;
-            }
-            for a in args {
-                writeln!(file, "arg={a}")?;
-            }
-            Ok(())
-        })
-        .map_err(|e| SandboxError::PlatformSetupFailure(format!("Write spec failed: {e}")))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
 }

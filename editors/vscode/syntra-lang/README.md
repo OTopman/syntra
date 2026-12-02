@@ -27,16 +27,19 @@ Then in VS Code, press `Cmd+Shift+P` (or `Ctrl+Shift+P`) and run **`Developer: R
 
 ---
 
-### Method 2: Manual Copy (Works from any directory)
+### Method 2: Manual Copy
 
-Copy the extension folder directly into your VS Code extensions folder:
+Set `SYNTRA_ROOT` to your Syntra checkout, then copy the extension folder:
 
 ```bash
 # macOS / Linux
-mkdir -p ~/.vscode/extensions/syntra-lang && cp -R /Users/Topman/Documents/Projects/aether/editors/vscode/syntra-lang/* ~/.vscode/extensions/syntra-lang/
+SYNTRA_ROOT="/path/to/syntra"
+mkdir -p ~/.vscode/extensions/syntra-lang
+cp -R "$SYNTRA_ROOT/editors/vscode/syntra-lang/." ~/.vscode/extensions/syntra-lang/
 
 # Windows (Command Prompt)
-xcopy /E /I "editors\vscode\syntra-lang" "%USERPROFILE%\.vscode\extensions\syntra-lang"
+set SYNTRA_ROOT=C:\path\to\syntra
+xcopy /E /I "%SYNTRA_ROOT%\editors\vscode\syntra-lang" "%USERPROFILE%\.vscode\extensions\syntra-lang"
 ```
 
 Then restart or reload VS Code:
@@ -50,7 +53,8 @@ Then restart or reload VS Code:
 If you prefer symlinking for live development:
 
 ```bash
-ln -sfn /Users/Topman/Documents/Projects/aether/editors/vscode/syntra-lang ~/.vscode/extensions/syntra-lang
+SYNTRA_ROOT="$(git rev-parse --show-toplevel)"
+ln -sfn "$SYNTRA_ROOT/editors/vscode/syntra-lang" ~/.vscode/extensions/syntra-lang
 ```
 
 ---
@@ -67,7 +71,9 @@ If you have installed `syn` in a custom directory, you can specify its path in y
 
 ```json
 {
-  "syntra.lsp.path": "/Users/Topman/Documents/Projects/aether/target/debug/syn",
+  "syntra.lsp.path": "/path/to/syn",
   "syntra.lsp.enabled": true
 }
 ```
+
+Use `"syn"` to resolve the executable from `PATH`. When this repository is the active workspace, the extension automatically detects its local debug or release binary.

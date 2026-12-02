@@ -34,7 +34,6 @@
 <div class="sidebar-section">
 <h4 class="sidebar-title">Standard Library</h4>
 <ul class="sidebar-nav">
-<li><a href="air.html">air</a></li>
 <li><a href="checker.html">checker</a></li>
 <li><a href="codegen.html">codegen</a></li>
 <li><a href="concurrency.html">concurrency</a></li>
@@ -47,6 +46,7 @@
 <li><a href="loader.html">loader</a></li>
 <li><a href="map.html">map</a></li>
 <li><a href="net.html" class="active">net</a></li>
+<li><a href="sir.html">sir</a></li>
 <li><a href="syntax.html">syntax</a></li>
 <li><a href="system.html">system</a></li>
 <li><a href="web.html">web</a></li>
@@ -98,9 +98,9 @@
 <span class="code-lang">syntra</span>
 <button class="copy-button" onclick="copySnippet(this)" title="Copy code to clipboard">Copy</button>
 </div>
-<pre><code class="language-syntra">let listener = listen(8080);
+<pre><code class="language-syntra">TcpListener listener = listen(8080);
 System.println(&quot;Listening for connections on port 8080...&quot;);
-let stream = listener.accept();</code></pre>
+TcpStream stream = listener.accept();</code></pre>
 </div>
 </div>
 <div class="params-section">
@@ -136,9 +136,9 @@ let stream = listener.accept();</code></pre>
 <span class="code-lang">syntra</span>
 <button class="copy-button" onclick="copySnippet(this)" title="Copy code to clipboard">Copy</button>
 </div>
-<pre><code class="language-syntra">let stream = connect(&quot;127.0.0.1&quot;, 8080);
+<pre><code class="language-syntra">TcpStream stream = connect(&quot;127.0.0.1&quot;, 8080);
 stream.write(&quot;GET / HTTP/1.1\r\nHost: localhost\r\n\r\n&quot;);
-let response = stream.readText();</code></pre>
+string response = stream.read();</code></pre>
 </div>
 </div>
 <div class="params-section">
@@ -172,14 +172,13 @@ let response = stream.readText();</code></pre>
 <div class="method-signature">
 <span class="keyword">func</span> <span class="method-name">serveHttpReactor</span>(<span class="param-type">int</span> <span class="param-name">port</span>, <span class="param-type">int</span> <span class="param-name">workers</span>) -&gt; <span class="return-type">int</span>
 </div>
-<div class="doc-text"><p>Launches the native high-performance multi-core HTTP reactor.</p>
-<p>Uses kernel event notification (<code class="inline-code">kqueue</code> on macOS/BSD, <code class="inline-code">epoll</code> on Linux) to distribute incoming HTTP requests across worker threads with zero-copy I/O.</p>
+<div class="doc-text"><p>Runs the limited macOS native HTTP reactor demo. Other targets return an explicit unsupported-platform error; this is not a production HTTP server.</p>
 <div class="code-card">
 <div class="code-header">
 <span class="code-lang">syntra</span>
 <button class="copy-button" onclick="copySnippet(this)" title="Copy code to clipboard">Copy</button>
 </div>
-<pre><code class="language-syntra">// Launch HTTP reactor on port 8080 across 4 worker threads
+<pre><code class="language-syntra">// Run the macOS reactor demo on port 8080
 serveHttpReactor(8080, 4);</code></pre>
 </div>
 </div>
