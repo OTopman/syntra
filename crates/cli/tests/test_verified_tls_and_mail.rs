@@ -148,11 +148,16 @@ fn spawn_tls_http_pair_server(srv_pem: &Path, srv_key: &Path) -> (UnixStream, Ch
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(sys.argv[1], sys.argv[2])
 s = socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5.0)
 os.close(0)
 try:
     with ctx.wrap_socket(s, server_side=True) as tls:
-        tls.recv(4096)
-        tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+        if tls.recv(4096):
+            tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+            try:
+                tls.unwrap()
+            except OSError:
+                pass
 except OSError:
     pass
 "#;
@@ -245,7 +250,9 @@ fn test_verified_tls_https_parity_and_rejection() {
         .unwrap();
     let _ = tls_ok.flush();
     let mut resp = String::new();
-    let _ = tls_ok.read_to_string(&mut resp);
+    tls_ok
+        .read_to_string(&mut resp)
+        .expect("clean TLS EOF after close_notify");
     assert!(
         resp.contains("HTTP/1.1 200 OK") || resp.contains("200"),
         "expected HTTP 200 over verified TLS, got:\n{resp}"
@@ -356,7 +363,7 @@ func main(): int {{
         .is_ok();
 
     if can_connect_loopback {
-        let tcp_py = r#"import socket, ssl, sys, threading
+        let tcp_py = r#"import socket, ssl, sys
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(sys.argv[2], sys.argv[3])
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -364,15 +371,20 @@ srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", int(sys.argv[1])))
 srv.listen(8)
 print("READY", flush=True)
-for _ in range(3):
+while True:
     conn, _ = srv.accept()
-    try:
-        with ctx.wrap_socket(conn, server_side=True) as tls:
-            tls.recv(4096)
-            tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
-    except OSError:
-        pass
-srv.close()
+    with conn:
+        conn.settimeout(5.0)
+        try:
+            with ctx.wrap_socket(conn, server_side=True) as tls:
+                if tls.recv(4096):
+                    tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                    try:
+                        tls.unwrap()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 "#;
         let mut tcp_srv = Command::new("python3")
             .args(["-c", tcp_py])
