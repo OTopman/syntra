@@ -1,3 +1,6 @@
+// Self-hosted native codegen (`stdlib/codegen.syn`) targets x86-64 System V assembly.
+#![cfg(all(unix, target_arch = "x86_64"))]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
