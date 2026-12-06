@@ -972,8 +972,10 @@ fn probe_clone_into_cgroup_syscall(cgroup_dir: &std::path::Path) -> bool {
         if cg_fd < 0 {
             return false;
         }
+        // Linux <linux/sched.h>: CLONE_INTO_CGROUP is 0x200000000 (libc's c_int constant overflows/is deprecated).
+        const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
         let mut cargs = ProbeCloneArgs {
-            flags: libc::CLONE_INTO_CGROUP as u64,
+            flags: CLONE_INTO_CGROUP,
             exit_signal: libc::SIGCHLD as u64,
             cgroup: cg_fd as u64,
             ..Default::default()

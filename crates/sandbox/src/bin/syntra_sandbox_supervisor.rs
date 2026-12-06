@@ -158,9 +158,11 @@ mod linux_supervisor {
     }
 
     fn spawn_pid1_in_cgroup(cgroup_fd: &OwnedFd) -> Result<(libc::pid_t, OwnedFd), String> {
+        // Linux <linux/sched.h>: CLONE_INTO_CGROUP is 0x200000000 (libc's c_int constant overflows/is deprecated).
+        const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
         let mut pidfd_raw: libc::c_int = -1;
         let mut cargs = CloneArgs {
-            flags: (libc::CLONE_INTO_CGROUP as u64)
+            flags: CLONE_INTO_CGROUP
                 | (libc::CLONE_PIDFD as u64)
                 | (libc::CLONE_NEWUSER as u64)
                 | (libc::CLONE_NEWNS as u64)
