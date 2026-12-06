@@ -24,6 +24,16 @@ mod tests {
         dir
     }
 
+    fn native_rt_link_flags() -> &'static [&'static str] {
+        if cfg!(target_os = "linux") {
+            &["-lm", "-ldl", "-lpthread"]
+        } else if cfg!(target_os = "windows") {
+            &["-lbcrypt"]
+        } else {
+            &[]
+        }
+    }
+
     #[test]
     fn test_native_compile_and_link_return_code() {
         let code = r#"
@@ -1045,11 +1055,7 @@ int main(void) {
             .arg("-O0")
             .arg("-o")
             .arg(&bin)
-            .args(if cfg!(target_os = "windows") {
-                vec!["-lbcrypt"]
-            } else {
-                Vec::new()
-            })
+            .args(native_rt_link_flags())
             .status()
             .expect("Failed to compile C GC test");
         assert!(status.success());
@@ -1071,6 +1077,12 @@ int main(void) {
     #[test]
     fn test_native_memory_safety_edges_under_sanitizers() {
         let test_c_code = r#"
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
+#endif
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1433,7 +1445,7 @@ int main(void) {
 
     void* map = syntra_map_new();
     assert(map != NULL);
-    char key[16];
+    char key[32];
     for (int i = 0; i < 8; i++) {
         snprintf(key, sizeof(key), "static_%d", i);
         syntra_map_set_typed(map, key, i, 0);
@@ -1544,6 +1556,7 @@ int main(void) {
                 "-o",
             ])
             .arg(&bin)
+            .args(native_rt_link_flags())
             .status()
             .expect("Failed to compile sanitized native runtime test");
         assert!(status.success());
@@ -1642,6 +1655,7 @@ int main(void) {
                 "-o",
             ])
             .arg(&bin)
+            .args(native_rt_link_flags())
             .status()
             .expect("Failed to compile WebSocket mask regression");
         assert!(status.success());
@@ -1703,6 +1717,7 @@ int main(void) {
                 "-o",
             ])
             .arg(&bin)
+            .args(native_rt_link_flags())
             .status()
             .expect("Failed to compile unsupported HTTP reactor regression");
         assert!(status.success());
