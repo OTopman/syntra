@@ -1,6 +1,7 @@
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::Path;
 use syntra_cli::package::{
     generate_lock_content, hash_bytes_sha256, hash_directory_tree_sha256,
