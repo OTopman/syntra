@@ -1,10 +1,12 @@
 //! Verified TLS client transport backed by platform system trust stores and hostname checks.
 
-use std::ffi::{c_char, c_int, c_void, CString};
+#[cfg(unix)]
+use std::ffi::{c_char, c_int, CString};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 
+#[cfg(unix)]
 #[repr(C)]
 struct SyntraTlsConn {
     _private: [u8; 0],
@@ -36,6 +38,7 @@ extern "C" {
     fn syntra_tls_close(conn: *mut SyntraTlsConn);
 }
 
+#[cfg(unix)]
 fn c_err_to_string(buf: &[u8]) -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).trim().to_string()
@@ -115,7 +118,7 @@ impl TlsTcpStream {
         #[cfg(not(unix))]
         {
             let _ = (socket, host, ca_pem_path);
-            return Err("verified TLS is unsupported on this target OS".to_string());
+            Err("verified TLS is unsupported on this target OS".to_string())
         }
 
         #[cfg(unix)]
@@ -193,10 +196,10 @@ impl Read for TlsTcpStream {
         #[cfg(not(unix))]
         {
             let _ = buf;
-            return Err(io::Error::new(
+            Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "verified TLS is unsupported on this target OS",
-            ));
+            ))
         }
 
         #[cfg(unix)]
@@ -241,10 +244,10 @@ impl Write for TlsTcpStream {
         #[cfg(not(unix))]
         {
             let _ = buf;
-            return Err(io::Error::new(
+            Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "verified TLS is unsupported on this target OS",
-            ));
+            ))
         }
 
         #[cfg(unix)]
@@ -303,5 +306,3 @@ impl Drop for TlsTcpStream {
         self.shutdown();
     }
 }
-
-const _: *const c_void = std::ptr::null();

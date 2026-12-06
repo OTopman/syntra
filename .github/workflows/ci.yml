@@ -22,6 +22,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup MSVC Developer Command Prompt (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -55,7 +59,15 @@ jobs:
         run: cargo build --workspace --all-targets
 
       - name: Run workspace test suite
+        if: runner.os != 'Windows'
         run: cargo test --workspace --all-targets -- --test-threads=1
+
+      - name: Run Windows-supported test suite
+        if: runner.os == 'Windows'
+        run: |
+          cargo test -p syntra_diagnostics -p syntra_syntax -p syntra_frontend -p syntra_sir -p syntra_analysis -p syntra_opt -p syntra_provenance -p syntra_intelligence -p syntra_runtime --all-targets -- --test-threads=1
+          cargo test -p syntra_sandbox --lib -- --test-threads=1
+          cargo test -p syntra_cli --lib -- --test-threads=1
 
       - name: Run self-hosting SIR smoke example
         shell: bash

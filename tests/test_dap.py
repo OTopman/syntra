@@ -2,6 +2,7 @@
 """Bounded DAP smoke harness with guaranteed child-process cleanup."""
 
 import json
+import os
 import queue
 import subprocess
 import threading
@@ -112,8 +113,9 @@ def cleanup(proc):
 
 def main():
     print("Testing Syntra DAP Server...")
+    syn_bin = os.path.join("target", "debug", "syn.exe" if os.name == "nt" else "syn")
     proc = subprocess.Popen(
-        ["./target/debug/syn", "debug", "--dap"],
+        [syn_bin, "debug", "--dap"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,

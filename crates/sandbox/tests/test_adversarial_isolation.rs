@@ -1,6 +1,10 @@
 use std::fs;
+#[cfg(unix)]
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+#[cfg(unix)]
 use syntra_sandbox::capabilities::CapabilityVerificationStatus;
 #[cfg(target_os = "linux")]
 use syntra_sandbox::capabilities::PlatformCapabilities;
@@ -68,6 +72,7 @@ fn test_adversarial_adv09a_strict_mode_fails_closed_without_spawning() {
 
 /// ADV-09B: Verify Guarded mode accurately reports partial/unsupported host boundaries
 /// in its structured ExecutionEvidenceReport and executes deterministic cleanup.
+#[cfg(unix)]
 #[test]
 fn test_adversarial_adv09b_guarded_mode_evidence_and_teardown() {
     let run_id = format!("adv09b_{}", std::process::id());
@@ -366,6 +371,7 @@ fn test_adversarial_aud07_high_fd_above_4096_sanitized() {
 
 /// AUD-08: Verify cleanup_verified() truthfully reflects directory presence before vs after cleanup
 /// and updates ExecutionEvidenceReport only after removal is verified.
+#[cfg(unix)]
 #[test]
 fn test_adversarial_aud08_truthful_cleanup_reporting() {
     let run_id = format!("aud08_cleanup_{}", std::process::id());
