@@ -110,10 +110,8 @@ impl EscapeAnalyzer {
         for block in &func.blocks {
             for inst in &block.instructions {
                 match &inst.op {
-                    Op::Alloc { domain, ty } => {
-                        if *domain != MemoryDomain::Stack {
-                            allocations.insert(inst.result, (ty.clone(), *domain));
-                        }
+                    Op::Alloc { domain, ty } if *domain != MemoryDomain::Stack => {
+                        allocations.insert(inst.result, (ty.clone(), *domain));
                     }
                     Op::Call { func_name, .. } if func_name == "syntra_arena_alloc" => {
                         allocations.insert(inst.result, (inst.ty.clone(), MemoryDomain::Arena));
@@ -146,15 +144,15 @@ impl EscapeAnalyzer {
                 for block in &func.blocks {
                     for inst in &block.instructions {
                         match &inst.op {
-                            Op::Store { ptr, val } => {
-                                if aliases.contains(val) && aliases.insert(*ptr) {
-                                    changed = true;
-                                }
+                            Op::Store { ptr, val }
+                                if aliases.contains(val) && aliases.insert(*ptr) =>
+                            {
+                                changed = true;
                             }
-                            Op::Load { ptr } => {
-                                if aliases.contains(ptr) && aliases.insert(inst.result) {
-                                    changed = true;
-                                }
+                            Op::Load { ptr }
+                                if aliases.contains(ptr) && aliases.insert(inst.result) =>
+                            {
+                                changed = true;
                             }
                             _ => {}
                         }
@@ -174,18 +172,15 @@ impl EscapeAnalyzer {
                             val,
                             field_name,
                             ..
-                        } => {
-                            if aliases.contains(val) && !aliases.contains(object) {
-                                escape_reason =
-                                    Some(EscapeReason::StoredToHeap(field_name.clone()));
-                                break;
-                            }
+                        } if aliases.contains(val) && !aliases.contains(object) => {
+                            escape_reason = Some(EscapeReason::StoredToHeap(field_name.clone()));
+                            break;
                         }
-                        Op::SetIndex { array, val, .. } => {
-                            if aliases.contains(val) && !aliases.contains(array) {
-                                escape_reason = Some(EscapeReason::StoredToArray);
-                                break;
-                            }
+                        Op::SetIndex { array, val, .. }
+                            if aliases.contains(val) && !aliases.contains(array) =>
+                        {
+                            escape_reason = Some(EscapeReason::StoredToArray);
+                            break;
                         }
                         Op::Call { func_name, args } => {
                             let mut passed_to_call = false;

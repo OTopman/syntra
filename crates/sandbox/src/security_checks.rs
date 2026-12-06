@@ -1576,7 +1576,7 @@ mod tests {
                     }
                     if i < units.len() && units[i] == b'"' as u16 {
                         cur.extend(std::iter::repeat_n(b'\\' as u16, slashes / 2));
-                        if slashes % 2 == 0 {
+                        if slashes.is_multiple_of(2) {
                             in_quotes = !in_quotes;
                         } else {
                             cur.push(b'"' as u16);

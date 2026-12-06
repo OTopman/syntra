@@ -204,23 +204,17 @@ impl EffectAnalyzer {
         for block in &func.blocks {
             for inst in &block.instructions {
                 match &inst.op {
-                    Op::Alloc { domain, .. } => {
-                        if *domain != MemoryDomain::Stack {
-                            eff.allocates = true;
-                        }
+                    Op::Alloc { domain, .. } if *domain != MemoryDomain::Stack => {
+                        eff.allocates = true;
                     }
                     Op::AllocArray { .. } | Op::NewObject { .. } => {
                         eff.allocates = true;
                     }
-                    Op::Load { ptr } => {
-                        if !stack_slots.contains(ptr) {
-                            eff.reads_memory = true;
-                        }
+                    Op::Load { ptr } if !stack_slots.contains(ptr) => {
+                        eff.reads_memory = true;
                     }
-                    Op::Store { ptr, .. } => {
-                        if !stack_slots.contains(ptr) {
-                            eff.writes_memory = true;
-                        }
+                    Op::Store { ptr, .. } if !stack_slots.contains(ptr) => {
+                        eff.writes_memory = true;
                     }
                     Op::GetField { .. } | Op::GetIndex { .. } | Op::ArrayLength { .. } => {
                         eff.reads_memory = true;
@@ -231,10 +225,10 @@ impl EffectAnalyzer {
                     Op::Guard { .. } => {
                         eff.can_deopt = true;
                     }
-                    Op::Call { func_name, .. } => {
-                        if !module_functions.contains(func_name.as_str()) {
-                            eff = eff.union(&Self::intrinsic_effect(func_name));
-                        }
+                    Op::Call { func_name, .. }
+                        if !module_functions.contains(func_name.as_str()) =>
+                    {
+                        eff = eff.union(&Self::intrinsic_effect(func_name));
                     }
                     _ => {}
                 }

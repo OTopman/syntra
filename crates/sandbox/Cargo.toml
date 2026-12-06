@@ -4,15 +4,15 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-syntra_diagnostics = { path = "../diagnostics" }
-syntra_syntax = { path = "../syntax" }
-syntra_frontend = { path = "../frontend" }
-syntra_sir = { path = "../sir" }
-syntra_opt = { path = "../opt" }
-syntra_analysis = { path = "../analysis" }
-syntra_backend_cranelift = { path = "../backend_cranelift" }
-syntra_provenance = { path = "../provenance" }
-syntra_intelligence = { path = "../intelligence" }
+syntra_diagnostics.workspace = true
+syntra_syntax.workspace = true
+syntra_frontend.workspace = true
+syntra_sir.workspace = true
+syntra_opt.workspace = true
+syntra_analysis.workspace = true
+syntra_backend_cranelift.workspace = true
+syntra_provenance.workspace = true
+syntra_intelligence.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

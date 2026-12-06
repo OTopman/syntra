@@ -6,9 +6,9 @@ license.workspace = true
 
 [dependencies]
 sha2 = "0.11.1"
-syntra_sir = { path = "../sir" }
-syntra_opt = { path = "../opt" }
-syntra_diagnostics = { path = "../diagnostics" }
-syntra_runtime = { path = "../runtime" }
-syntra_analysis = { path = "../analysis" }
-syntra_syntax = { path = "../syntax" }
+syntra_sir.workspace = true
+syntra_opt.workspace = true
+syntra_diagnostics.workspace = true
+syntra_runtime.workspace = true
+syntra_analysis.workspace = true
+syntra_syntax.workspace = true

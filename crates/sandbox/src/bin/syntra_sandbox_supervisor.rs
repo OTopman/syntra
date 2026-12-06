@@ -1010,7 +1010,7 @@ mod linux_supervisor {
     }
 
     fn decode_hex(value: &str, name: &str) -> Result<Vec<u8>, String> {
-        if value.len() % 2 != 0 {
+        if !value.len().is_multiple_of(2) {
             return Err(format!(
                 "Malformed hex encoding for supervisor field '{name}'"
             ));

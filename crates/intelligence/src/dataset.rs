@@ -93,19 +93,15 @@ impl ProgramFeatures {
                     }
                 }
                 match &block.terminator {
-                    syntra_sir::Terminator::Branch(target, _, _) => {
-                        if target.0 <= idx {
-                            loop_count += 1;
-                        }
+                    syntra_sir::Terminator::Branch(target, _, _) if target.0 <= idx => {
+                        loop_count += 1;
                     }
                     syntra_sir::Terminator::CondBranch {
                         then_block,
                         else_block,
                         ..
-                    } => {
-                        if then_block.0 <= idx || else_block.0 <= idx {
-                            loop_count += 1;
-                        }
+                    } if then_block.0 <= idx || else_block.0 <= idx => {
+                        loop_count += 1;
                     }
                     _ => {}
                 }

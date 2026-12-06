@@ -470,10 +470,9 @@ fn fill_websocket_mask(mask: &mut [u8; 4]) -> std::io::Result<()> {
     if status >= 0 {
         Ok(())
     } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("system random generator failed with NTSTATUS {status:#x}"),
-        ))
+        Err(std::io::Error::other(format!(
+            "system random generator failed with NTSTATUS {status:#x}"
+        )))
     }
 }
 

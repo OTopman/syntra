@@ -9,4 +9,4 @@ syntra_diagnostics.workspace = true
 syntra_syntax.workspace = true
 syntra_frontend.workspace = true
 syntra_sir.workspace = true
-syntra_analysis = { path = "../analysis" }
+syntra_analysis.workspace = true

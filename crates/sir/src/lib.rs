@@ -146,17 +146,15 @@ fn validate_native_async_task_abi(program: &Program) -> Vec<Diagnostic> {
                                         params,
                                         span: lam_span,
                                         ..
-                                    } => {
-                                        if params.len() != expected_arity {
-                                            diagnostics.push(Diagnostic::error(
-                                                "SIR-008",
-                                                format!(
-                                                    "Task.spawn lambda callback expects {expected_arity} parameter(s), found {}",
-                                                    params.len()
-                                                ),
-                                                *lam_span,
-                                            ));
-                                        }
+                                    } if params.len() != expected_arity => {
+                                        diagnostics.push(Diagnostic::error(
+                                            "SIR-008",
+                                            format!(
+                                                "Task.spawn lambda callback expects {expected_arity} parameter(s), found {}",
+                                                params.len()
+                                            ),
+                                            *lam_span,
+                                        ));
                                     }
                                     _ => {}
                                 }

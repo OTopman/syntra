@@ -908,13 +908,13 @@ pub fn verify_locked_dependencies(
         // 3d. Verify Git commit (for Git dependencies)
         if dep.git.is_some() {
             match (&locked_entry.commit, &actual_entry.commit) {
-                (Some(expected_commit), Some(actual_commit)) => {
-                    if expected_commit != actual_commit {
-                        mismatches.push(format!(
-                            "Git revision mismatch for dependency '{}': lockfile recorded commit '{}', but repository is at '{}'",
-                            dep.name, expected_commit, actual_commit
-                        ));
-                    }
+                (Some(expected_commit), Some(actual_commit))
+                    if expected_commit != actual_commit =>
+                {
+                    mismatches.push(format!(
+                        "Git revision mismatch for dependency '{}': lockfile recorded commit '{}', but repository is at '{}'",
+                        dep.name, expected_commit, actual_commit
+                    ));
                 }
                 (None, Some(actual_commit)) => {
                     mismatches.push(format!(

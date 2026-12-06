@@ -973,29 +973,27 @@ impl LspServer {
         if let Ok(prog) = syntra_syntax::parse(text) {
             for item in &prog.items {
                 match item {
-                    syntra_syntax::ast::Item::Function(f) => {
-                        if f.name == word {
-                            let params_str = f
-                                .params
-                                .iter()
-                                .map(|p| format!("{} {}", p.ty.name, p.name))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            let ret_str = f
-                                .return_type
-                                .as_ref()
-                                .map(|r| r.name.clone())
-                                .unwrap_or_else(|| "void".to_string());
-                            let doc_str = f
-                                .doc
-                                .as_ref()
-                                .map(|d| format!("\n\n{d}"))
-                                .unwrap_or_default();
-                            return Some(format!(
-                                "```syntra\nfn {}({}): {}{}\n```",
-                                f.name, params_str, ret_str, doc_str
-                            ));
-                        }
+                    syntra_syntax::ast::Item::Function(f) if f.name == word => {
+                        let params_str = f
+                            .params
+                            .iter()
+                            .map(|p| format!("{} {}", p.ty.name, p.name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let ret_str = f
+                            .return_type
+                            .as_ref()
+                            .map(|r| r.name.clone())
+                            .unwrap_or_else(|| "void".to_string());
+                        let doc_str = f
+                            .doc
+                            .as_ref()
+                            .map(|d| format!("\n\n{d}"))
+                            .unwrap_or_default();
+                        return Some(format!(
+                            "```syntra\nfn {}({}): {}{}\n```",
+                            f.name, params_str, ret_str, doc_str
+                        ));
                     }
                     syntra_syntax::ast::Item::Class(cls) => {
                         if cls.name == word {
@@ -1295,10 +1293,8 @@ impl LspServer {
         if let Ok(prog) = syntra_syntax::parse(text) {
             for item in &prog.items {
                 match item {
-                    syntra_syntax::ast::Item::Function(f) => {
-                        if f.name == word {
-                            return Some(self.create_location(uri, text, f.span.start, f.span.end));
-                        }
+                    syntra_syntax::ast::Item::Function(f) if f.name == word => {
+                        return Some(self.create_location(uri, text, f.span.start, f.span.end));
                     }
                     syntra_syntax::ast::Item::Class(cls) => {
                         if cls.name == word {
