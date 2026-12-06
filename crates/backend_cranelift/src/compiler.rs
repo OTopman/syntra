@@ -2326,7 +2326,23 @@ pub fn link_executable_target(
         .arg(output_binary);
 
     if let Some(t) = target {
-        cmd.arg(format!("--target={t}"));
+        let host = target_lexicon::Triple::host();
+        let matches_host = t.parse::<target_lexicon::Triple>().is_ok_and(|parsed| {
+            let same_os = parsed.operating_system == host.operating_system
+                || matches!(
+                    (parsed.operating_system, host.operating_system),
+                    (
+                        target_lexicon::OperatingSystem::Darwin(_),
+                        target_lexicon::OperatingSystem::Darwin(_)
+                    )
+                );
+            parsed.architecture == host.architecture
+                && same_os
+                && parsed.environment == host.environment
+        });
+        if !matches_host {
+            cmd.arg(format!("--target={t}"));
+        }
     }
 
     let windows_target = target.is_some_and(|triple| triple.contains("windows"))

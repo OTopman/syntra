@@ -420,28 +420,32 @@ func main(): int {
     let (mut c3, s3) = connected_stream_pair();
     let (mut c4, s4) = connected_stream_pair();
 
-    let server_thread = thread::spawn(move || {
-        let mut interp = syntra_runtime::Interpreter::new();
-        interp.bind_global(
-            "injected_s1",
-            syntra_runtime::Value::TcpStream(syntra_runtime::value::TcpStreamHandle::new(s1)),
-        );
-        interp.bind_global(
-            "injected_s2",
-            syntra_runtime::Value::TcpStream(syntra_runtime::value::TcpStreamHandle::new(s2)),
-        );
-        interp.bind_global(
-            "injected_s3",
-            syntra_runtime::Value::TcpStream(syntra_runtime::value::TcpStreamHandle::new(s3)),
-        );
-        interp.bind_global(
-            "injected_s4",
-            syntra_runtime::Value::TcpStream(syntra_runtime::value::TcpStreamHandle::new(s4)),
-        );
-        interp
-            .run_program(&program)
-            .expect("run serve_injected_streams")
-    });
+    let server_thread = thread::Builder::new()
+        .name("http-parity-server".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let mut interp = syntra_runtime::Interpreter::new();
+            interp.bind_global(
+                "injected_s1",
+                syntra_runtime::Value::TcpStream(syntra_runtime::value::TcpStreamHandle::new(s1)),
+            );
+            interp.bind_global(
+                "injected_s2",
+                syntra_runtime::Value::TcpStream(syntra_runtime::value::TcpStreamHandle::new(s2)),
+            );
+            interp.bind_global(
+                "injected_s3",
+                syntra_runtime::Value::TcpStream(syntra_runtime::value::TcpStreamHandle::new(s3)),
+            );
+            interp.bind_global(
+                "injected_s4",
+                syntra_runtime::Value::TcpStream(syntra_runtime::value::TcpStreamHandle::new(s4)),
+            );
+            interp
+                .run_program(&program)
+                .expect("run serve_injected_streams")
+        })
+        .expect("spawn http parity server thread");
 
     // 1. 4-part fragmented HTTP POST splitting inside request line, headers, and body (TOOL-031 + TOOL-029).
     {
@@ -716,25 +720,29 @@ func main(): int {
     let (mut c_post, s_post) = connected_stream_pair();
     let (mut c_unknown, s_unknown) = connected_stream_pair();
 
-    let server_thread = thread::spawn(move || {
-        let mut interp = syntra_runtime::Interpreter::new();
-        for (name, stream) in [
-            ("injected_valid", s_valid),
-            ("injected_bad_version", s_bad_ver),
-            ("injected_missing_conn", s_no_conn),
-            ("injected_bad_key", s_bad_key),
-            ("injected_post", s_post),
-            ("injected_unknown", s_unknown),
-        ] {
-            interp.bind_global(
-                name,
-                syntra_runtime::Value::TcpStream(syntra_runtime::value::TcpStreamHandle::new(
-                    stream,
-                )),
-            );
-        }
-        interp.run_program(&program).expect("run ws_http_harness")
-    });
+    let server_thread = thread::Builder::new()
+        .name("ws-parity-server".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let mut interp = syntra_runtime::Interpreter::new();
+            for (name, stream) in [
+                ("injected_valid", s_valid),
+                ("injected_bad_version", s_bad_ver),
+                ("injected_missing_conn", s_no_conn),
+                ("injected_bad_key", s_bad_key),
+                ("injected_post", s_post),
+                ("injected_unknown", s_unknown),
+            ] {
+                interp.bind_global(
+                    name,
+                    syntra_runtime::Value::TcpStream(syntra_runtime::value::TcpStreamHandle::new(
+                        stream,
+                    )),
+                );
+            }
+            interp.run_program(&program).expect("run ws_http_harness")
+        })
+        .expect("spawn ws parity server thread");
 
     // Valid split handshake + masked client frame.
     c_valid

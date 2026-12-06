@@ -608,6 +608,7 @@ impl ThreadPoolHandle {
             let sender = Arc::clone(&tx);
             let h = std::thread::Builder::new()
                 .name(format!("syntra-worker-{worker_index}"))
+                .stack_size(16 * 1024 * 1024)
                 .spawn(move || {
                     let context = WorkerPoolContext {
                         receiver: Arc::clone(&rx),
