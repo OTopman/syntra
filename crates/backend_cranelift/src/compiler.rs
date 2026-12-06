@@ -880,6 +880,15 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_system_monotonic_ms".to_string(), fid);
 
+    // syntra_system_arch() -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_system_arch", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_system_arch".to_string(), fid);
+
     // syntra_string_from_char_code(i64) -> ptr
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());

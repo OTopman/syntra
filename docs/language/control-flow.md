@@ -9,7 +9,7 @@ Syntra provides structured control flow constructs for branching, iterative loop
 Parentheses around the condition are optional; curly braces `{}` are mandatory.
 
 ```syntra
-let score = 85;
+int score = 85;
 
 if score >= 90 {
     System.println("Grade: A");
@@ -28,7 +28,7 @@ if score >= 90 {
 Executes as long as the condition evaluates to `true`:
 
 ```syntra
-let counter = 0;
+int counter = 0;
 while counter < 5 {
     System.println("Count: " + counter);
     counter = counter + 1;
@@ -39,18 +39,18 @@ while counter < 5 {
 Iterates over each element in an array or collection:
 
 ```syntra
-let fruits = ["apple", "banana", "cherry"];
+string[] fruits = ["apple", "banana", "cherry"];
 for fruit in fruits {
     System.println("Fruit: " + fruit);
 }
 ```
 
-### For-In Range Loop
-Iterates through numerical integer ranges using `start..end`:
+### C-Style For Loop
+Iterates across explicit counter bounds:
 
 ```syntra
 // Iterates from 0 up to (exclusive) 10: 0, 1, ..., 9
-for i in 0..10 {
+for (int i = 0; i < 10; i = i + 1) {
     System.println("Index: " + i);
 }
 ```
@@ -71,7 +71,7 @@ func read_config_file(string path): string {
 
 func main(): void {
     try {
-        let content = read_config_file("settings.json");
+        string content = read_config_file("settings.json");
         System.println("Loaded config: " + content);
     } catch (err) {
         System.println("Caught error: " + err);

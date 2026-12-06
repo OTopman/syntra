@@ -101,6 +101,14 @@ namespace System {
         return System.getEnv(key);
     }
 
+    /// Returns the host CPU architecture identifier (e.g. `"x86_64"` or `"aarch64"`).
+    ///
+    /// @return Architecture identifier string.
+    /// @since v0.1.0
+    func arch(): string {
+        return System.arch();
+    }
+
     /// Returns the current Unix epoch time in milliseconds.
     ///
     /// Returns a wall-clock timestamp. The system clock can move, so this is not suitable for measuring elapsed time.

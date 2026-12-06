@@ -1,5 +1,5 @@
-// Self-hosted native codegen (`stdlib/codegen.syn`) targets x86-64 System V assembly.
-#![cfg(all(unix, target_arch = "x86_64"))]
+// Self-hosted native codegen (`stdlib/codegen.syn`) targets x86-64 System V and AArch64 assembly.
+#![cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -77,9 +77,16 @@ fn test_self_hosting_loop_variable_codegen_and_execution() {
     );
 
     let asm_content = fs::read_to_string(&cf_asm).expect("Read emitted assembly");
+    #[cfg(target_arch = "x86_64")]
     assert!(
         asm_content.contains("mov qword ptr [rbp - 8], rax"),
-        "Emitted assembly must write updated variable back to [rbp - 8]"
+        "Emitted x86-64 assembly must write updated variable back to [rbp - 8]"
+    );
+    #[cfg(target_arch = "aarch64")]
+    assert!(
+        asm_content.contains("stp x29, x30, [sp, #-16]!")
+            && asm_content.contains("stur x9, [x29, #-8]"),
+        "Emitted AArch64 assembly must establish frame and write updated variable back to [x29, #-8]"
     );
 
     let start = Instant::now();
@@ -218,7 +225,12 @@ func main(): int {
         .current_dir(&temp_dir)
         .output()
         .unwrap();
-    assert!(interp_run.status.success());
+    assert!(
+        interp_run.status.success(),
+        "syn run failed on self006_parity.syn:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&interp_run.stdout),
+        String::from_utf8_lossy(&interp_run.stderr)
+    );
     assert_eq!(self_run.status.code(), Some(42));
 
     let self_stdout = String::from_utf8_lossy(&self_run.stdout).into_owned();
@@ -501,6 +513,196 @@ fn test_self_hosting_diagnostics_imports_containment_and_checker_rejections() {
         );
         assert!(!sym_bin.exists());
     }
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_self_hosting_aliasing_scoping_short_circuit_and_arm64_asm() {
+    let temp_dir = unique_temp_dir("syntra_self_host_s1");
+    let syn_self_bin = build_syn_self(&temp_dir);
+
+    let parity_src = r#"
+func hideZero(int x): int {
+    return x - x;
+}
+
+func weightedSum10(int a, int b, int c, int d, int e, int f, int g, int h, int k, int m): int {
+    return a + b + c + d + e + f + (g * 2) + (h * 3) + (k * 4) + (m * 5);
+}
+
+func main(): int {
+    // 1. SELF-006 non-aliasing: copy binding must not alias original variable slot
+    int x = 10;
+    int y = x;
+    y = 99;
+    println(x);
+    println(y);
+    if (x != 10 || y != 99) {
+        return 11;
+    }
+
+    // 2. SELF-006 block lexical scoping & shadowing
+    int shadowed = 7;
+    if (true) {
+        int shadowed = 55;
+        println(shadowed);
+        if (shadowed != 55) {
+            return 12;
+        }
+    }
+    println(shadowed);
+    if (shadowed != 7) {
+        return 13;
+    }
+
+    // 3. SELF-006 short-circuit && and || must not evaluate RHS when determined by LHS
+    bool scAnd = false && ((10 / hideZero(5)) == 1);
+    bool scOr = true || ((10 / hideZero(5)) == 1);
+    bool scChainAnd = true && false && ((10 / hideZero(5)) == 1);
+    bool scChainOr = false || true || ((10 / hideZero(5)) == 1);
+    bool bothTrue = (x == 10) && (y == 99);
+    bool oneTrue = (x == 11) || (y == 99);
+    println(scAnd);
+    println(scOr);
+    println(scChainAnd);
+    println(scChainOr);
+    println(bothTrue);
+    println(oneTrue);
+    if (scAnd != false || scOr != true || scChainAnd != false || scChainOr != true) {
+        return 14;
+    }
+    if (bothTrue != true || oneTrue != true) {
+        return 15;
+    }
+
+    int sum10 = weightedSum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    int negDiv = (-29) / 6;
+    int negRem = (-29) % 6;
+    println(sum10);
+    println(negDiv);
+    println(negRem);
+    println("line1\n\t\"escaped\"\\end");
+    return 0;
+}
+"#;
+    let src_path = temp_dir.join("self006_parity.syn");
+    let native_bin = temp_dir.join("self006_bin");
+    fs::write(&src_path, parity_src).unwrap();
+
+    let build_out = Command::new(&syn_self_bin)
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&native_bin)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(
+        build_out.status.success(),
+        "syn_self failed on self006_parity.syn:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let self_run = Command::new(&native_bin)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert_eq!(self_run.status.code(), Some(0));
+
+    let interp_run = Command::new(syn_bin())
+        .arg("run")
+        .arg(&src_path)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(
+        interp_run.status.success(),
+        "syn run failed on self006_parity.syn:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&interp_run.stdout),
+        String::from_utf8_lossy(&interp_run.stderr)
+    );
+
+    let self_stdout = String::from_utf8_lossy(&self_run.stdout).into_owned();
+    let interp_stdout = String::from_utf8_lossy(&interp_run.stdout).into_owned();
+    let stripped_interp = interp_stdout
+        .strip_suffix("\n[Program exited with code: 0]\n")
+        .unwrap_or(&interp_stdout);
+    assert_eq!(self_stdout, stripped_interp);
+
+    // 4. Emit AArch64 assembly explicitly via --arch aarch64 -S and validate syntax
+    let arm64_asm = temp_dir.join("self006_arm64.s");
+    let arm64_out = Command::new(&syn_self_bin)
+        .arg(&src_path)
+        .arg("-S")
+        .arg("--arch")
+        .arg("aarch64")
+        .arg("-o")
+        .arg(&arm64_asm)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(
+        arm64_out.status.success(),
+        "syn_self --arch aarch64 -S failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&arm64_out.stdout),
+        String::from_utf8_lossy(&arm64_out.stderr)
+    );
+    let arm64_text = fs::read_to_string(&arm64_asm).unwrap();
+    assert!(arm64_text.contains("stp x29, x30, [sp, #-16]!"));
+    assert!(arm64_text.contains("sdiv x9, x10, x11"));
+    assert!(arm64_text.contains("msub x9, x9, x11, x10"));
+    assert!(arm64_text.contains("bl _printf") || arm64_text.contains("bl printf"));
+    assert!(!arm64_text.contains(".intel_syntax noprefix"));
+
+    #[cfg(target_os = "macos")]
+    {
+        let arm64_obj = temp_dir.join("self006_arm64.o");
+        let clang_arm64 = Command::new("clang")
+            .arg("-arch")
+            .arg("arm64")
+            .arg("-c")
+            .arg(&arm64_asm)
+            .arg("-o")
+            .arg(&arm64_obj)
+            .current_dir(&temp_dir)
+            .output()
+            .unwrap();
+        assert!(
+            clang_arm64.status.success(),
+            "clang -arch arm64 -c failed to assemble emitted AArch64 code:\n{}\n--- ASM ---\n{}",
+            String::from_utf8_lossy(&clang_arm64.stderr),
+            arm64_text
+        );
+        assert!(arm64_obj.exists());
+    }
+
+    // 5. SELF-007: control bytes in string literals are octal-escaped inside .asciz
+    let escape_test_src = format!(
+        r#"
+import "{}/stdlib/codegen.syn";
+
+func main(): int {{
+    NativeCodegen cg = new NativeCodegen(new SirModule("esc"));
+    string escaped = cg.escapeAsciz("A" + String.fromCharCode(7) + String.fromCharCode(27) + String.fromCharCode(127) + "Z");
+    if (escaped == "A\\007\\033\\177Z") {{
+        return 0;
+    }}
+    return 1;
+}}
+"#,
+        repo_root().display()
+    );
+    let esc_path = temp_dir.join("self007_esc.syn");
+    fs::write(&esc_path, escape_test_src).unwrap();
+    let esc_run = Command::new(syn_bin())
+        .arg("run")
+        .arg(&esc_path)
+        .current_dir(&temp_dir)
+        .output()
+        .unwrap();
+    assert!(esc_run.status.success());
+    assert!(String::from_utf8_lossy(&esc_run.stdout).contains("[Program exited with code: 0]"));
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

@@ -13,12 +13,12 @@ Syntra combines object-oriented and functional language features with systems AP
 ## 🌟 Key Highlights
 
 * **🧠 Optimization prototypes (SLS & SAR):** The repository includes learning and runtime adaptation commands. Their outputs and activation paths are still being validated.
-* **🔬 Experiment runner (SECE):** `syn experiment` provides candidate evaluation workflows. Sandbox isolation (`FIND-002` / `SYNTRA-CR-SEC-001`) remains open on macOS pending native Linux/Windows acceptance; do not use it to run hostile programs.
+* **🔬 Experiment runner (SECE):** `syn experiment` provides candidate evaluation workflows. `Guarded` sandbox mode is verified across Linux, macOS, and Windows CI; Linux `Strict` mode requires a bare-metal or delegated cgroup v2 + unprivileged user-namespace host.
 * **🛡️ Memory domains & ownership:** Setting `build.memory_domains = "strict"` in `Package.syn` or `syntra.toml` enables compile-time verification across `syn check`, `syn run`, `syn build`, `syn sir`, and `syn opt` (`MEM-014` use-after-reset/destroy/close and double-release, `MEM-023` arena/scoped-arena escape, and `MEM-002` cross-thread arena capture in `Task.spawn` / `ThreadPool.submit`). Unknown modes fail closed (`"strict"` or `"off"`).
 * **⚡ Live SAR JIT & Native compilation:** `syn build` uses Cranelift to produce native executables with `syn manifest` SHA-256 / Ed25519 signing, while `syn run --sar` activates guard-checked W^X Cranelift native JIT compilation for hot pure/scalar functions with automatic interpreter deopt fallback (scalar types & local control flow; non-scalar or guarded ops fall back cleanly).
 * **🧠 Intelligence verifier (`syn plan`):** `TrustedPreconditionVerifier` validates compiler/optimization strategy preconditions directly against AST/SIR facts (`Plan-Verified`), while unverified prose/SLS suggestions remain non-authoritative and fail closed.
-* **🧵 Concurrency & closures:** Typed `async func` and `Task.spawn` support `int`, `float`, `bool`, `string`, `Class` references, `void`, >6 parameters, capturing closures, and worker exception propagation across both interpreter and native compilation. Bounded channels and `ThreadPool` are also available; cross-platform Linux/Windows acceptance remains open.
-* **🌐 Networking, TLS & Email:** Synchronous TCP, verified TLS >=1.2 (`TcpStream.connectTls`/`connectTlsWithCa`/`startTls`/`startTlsWithCa` via `libssl`), `HttpClient` custom headers with CRLF rejection and automatic TLS on `443`, `SmtpTransport` (implicit TLS port `465` and mandatory `STARTTLS` + `AUTH PLAIN`), cloud email transports (`ResendTransport`, `SendGridTransport`, `PostmarkTransport`, `MailgunTransport`), and WebSocket framing are available. The native HTTP reactor uses `kqueue` on macOS and has an `epoll` Linux source implementation (untested on Linux); Windows backends remain unsupported.
+* **🧵 Concurrency & closures:** Typed `async func` and `Task.spawn` support `int`, `float`, `bool`, `string`, `Class` references, `void`, >6 parameters, capturing closures, and worker exception propagation across both interpreter and native compilation. Bounded channels and `ThreadPool` are also available and exercised across the 3-OS test matrix (Linux, macOS, Windows).
+* **🌐 Networking, TLS & Email:** Synchronous TCP, verified TLS >=1.2 (`TcpStream.connectTls`/`connectTlsWithCa`/`startTls`/`startTlsWithCa` via `libssl`), `HttpClient` custom headers with CRLF rejection and automatic TLS on `443`, `SmtpTransport` (implicit TLS port `465` and mandatory `STARTTLS` + `AUTH PLAIN`), cloud email transports (`ResendTransport`, `SendGridTransport`, `PostmarkTransport`, `MailgunTransport`), and WebSocket framing are verified on Linux and macOS (native HTTP reactor uses `kqueue` on macOS and `epoll` on Linux; Windows HTTP/TLS reactor backends remain unsupported).
 * **🧰 Developer tooling:** The repository includes a TypeScript VS Code/Cursor extension, formatter (`syn fmt`), language server (`syn lsp`), documentation generator (`syn doc`), and package tools (`syn lock`, `Package.syn`). Feature coverage is still being reconciled with the implementation.
 
 ---
@@ -102,7 +102,7 @@ class User implements Printable {
 }
 
 func main(): void {
-    let user = new User(101, "alex");
+    User user = new User(101, "alex");
     System.println(user.describe());
 }
 ```
@@ -110,38 +110,43 @@ func main(): void {
 ### Structured Concurrency (Tasks & Channels)
 
 ```syntra
-func worker(Channel<string> ch, int id): void {
-    ch.send("Worker " + id + " completed task.");
+func worker(Channel ch, int id): void {
+    ch.send(id * 10);
 }
 
 func main(): void {
-    let ch = Channel.new(5);
+    Channel ch = new Channel(5);
 
-    for i in 0..3 {
-        Task.spawn(fn() {
-            worker(ch, i);
-        });
-    }
+    Task.spawn(() => {
+        worker(ch, 1);
+    });
+    Task.spawn(() => {
+        worker(ch, 2);
+    });
+    Task.spawn(() => {
+        worker(ch, 3);
+    });
 
-    for i in 0..3 {
-        let msg = ch.recv();
-        System.println("Received: " + msg);
+    for (int i = 0; i < 3; i = i + 1) {
+        int value = ch.recv();
+        System.println("Received: " + value);
     }
 }
 ```
 
-### Real-Time WebSocket Server
+### Real-Time WebSocket Hub & Routes
 
 ```syntra
-import Web;
+import "web";
 
 func main(): void {
-    let server = new WebSocketServer(8080);
-    server.on_message(fn(client, msg) {
-        System.println("Client payload: " + msg);
-        client.send_text("Echo: " + msg);
+    App app = new App();
+    WebSocketHub hub = new WebSocketHub();
+
+    app.ws("/live", (WebSocket ws) => {
+        hub.register(ws);
     });
-    server.listen();
+    System.println("Registered '/live', active clients: " + hub.count());
 }
 ```
 

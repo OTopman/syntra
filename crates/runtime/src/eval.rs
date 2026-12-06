@@ -1345,6 +1345,46 @@ impl Interpreter {
                 right,
                 span,
             } => {
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let l_val = self.eval_expr(left)?;
+                    match (op, l_val) {
+                        (BinaryOp::And, Value::Bool(false)) => return Ok(Value::Bool(false)),
+                        (BinaryOp::And, Value::Bool(true)) => {
+                            let r_val = self.eval_expr(right)?;
+                            return match r_val {
+                                Value::Bool(r) => Ok(Value::Bool(r)),
+                                _ => Err(RuntimeError::General {
+                                    message: "'&&' requires booleans".to_string(),
+                                    span: *span,
+                                }),
+                            };
+                        }
+                        (BinaryOp::Or, Value::Bool(true)) => return Ok(Value::Bool(true)),
+                        (BinaryOp::Or, Value::Bool(false)) => {
+                            let r_val = self.eval_expr(right)?;
+                            return match r_val {
+                                Value::Bool(r) => Ok(Value::Bool(r)),
+                                _ => Err(RuntimeError::General {
+                                    message: "'||' requires booleans".to_string(),
+                                    span: *span,
+                                }),
+                            };
+                        }
+                        (BinaryOp::And, _) => {
+                            return Err(RuntimeError::General {
+                                message: "'&&' requires booleans".to_string(),
+                                span: *span,
+                            });
+                        }
+                        _ => {
+                            return Err(RuntimeError::General {
+                                message: "'||' requires booleans".to_string(),
+                                span: *span,
+                            });
+                        }
+                    }
+                }
+
                 let l_val = self.eval_expr(left)?;
                 let r_val = self.eval_expr(right)?;
 
@@ -1433,20 +1473,7 @@ impl Interpreter {
                             span: *span,
                         }),
                     },
-                    BinaryOp::And => match (l_val, r_val) {
-                        (Value::Bool(l), Value::Bool(r)) => Ok(Value::Bool(l && r)),
-                        _ => Err(RuntimeError::General {
-                            message: "'&&' requires booleans".to_string(),
-                            span: *span,
-                        }),
-                    },
-                    BinaryOp::Or => match (l_val, r_val) {
-                        (Value::Bool(l), Value::Bool(r)) => Ok(Value::Bool(l || r)),
-                        _ => Err(RuntimeError::General {
-                            message: "'||' requires booleans".to_string(),
-                            span: *span,
-                        }),
-                    },
+                    BinaryOp::And | BinaryOp::Or => unreachable!(),
                     BinaryOp::Mod => match (l_val, r_val) {
                         (Value::Int(l), Value::Int(r)) => {
                             if r == 0 {
@@ -2031,6 +2058,11 @@ impl Interpreter {
                                         let elapsed = START.get_or_init(Instant::now).elapsed();
                                         let ms = elapsed.as_millis().min(i64::MAX as u128) as i64;
                                         return Ok(Value::Int(ms));
+                                    }
+                                    "arch" => {
+                                        return Ok(Value::String(
+                                            std::env::consts::ARCH.to_string(),
+                                        ));
                                     }
                                     "println" => {
                                         let out: Vec<String> =

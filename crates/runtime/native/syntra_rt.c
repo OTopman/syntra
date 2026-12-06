@@ -3510,6 +3510,20 @@ char* syntra_system_getenv(const char* key) {
     return syntra_owned_string_register(val ? strdup(val) : strdup(""));
 }
 
+char* syntra_system_arch(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return syntra_owned_string_register(strdup("aarch64"));
+#elif defined(__x86_64__) || defined(_M_X64)
+    return syntra_owned_string_register(strdup("x86_64"));
+#elif defined(__arm__)
+    return syntra_owned_string_register(strdup("arm"));
+#elif defined(__i386__) || defined(_M_IX86)
+    return syntra_owned_string_register(strdup("x86"));
+#else
+    return syntra_owned_string_register(strdup("unknown"));
+#endif
+}
+
 #ifdef _WIN32
 #include <windows.h>
 int64_t syntra_system_time_ms(void) {

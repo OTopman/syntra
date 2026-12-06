@@ -2,7 +2,7 @@
 
 Welcome to the official documentation for the **Syntra Programming Language** (Edition 2026).
 
-Syntra is an experimental programming language with native compilation, structured concurrency, runtime arena APIs, and self-optimization prototypes. Compile-time ownership and memory-domain isolation checks are not implemented.
+Syntra is an experimental programming language with native compilation, structured concurrency, runtime and strict compile-time memory-domain checks (`build.memory_domains = "strict"`), and self-optimization prototypes.
 
 ---
 
@@ -15,12 +15,12 @@ Syntra is an experimental programming language with native compilation, structur
 
 ### [2. Language Reference Manual](language/index.md)
 * [**Lexical Structure**](language/lexical-structure.md): Tokens, keywords, comments, string interpolation, and operators.
-* [**Type System**](language/type-system.md): Primitives (`int`, `float`, `bool`, `string`, `void`), generics, inference with `let`, and `const`.
-* [**Control Flow**](language/control-flow.md): Conditionals, iteration loops, pattern matching, exception handling (`try`/`catch`/`finally`).
-* [**Functions & Closures**](language/functions-and-closures.md): Named functions (`func`), lambdas (`fn`), closures, parameter passing.
+* [**Type System**](language/type-system.md): Primitives (`int`, `float`, `bool`, `string`, `void`), generics (`Array<T>`, `Map<K, V>`), explicit local types, and `const`.
+* [**Control Flow**](language/control-flow.md): Conditionals, iteration loops (`while`, `for`, `for ... in`), and exception handling (`try`/`catch`/`finally`).
+* [**Functions & Closures**](language/functions-and-closures.md): Named functions (`func`/`fn`), arrow lambdas (`=>`), closures, and parameter passing.
 * [**Object-Oriented Programming**](language/object-oriented.md): Classes, constructors (`new`), visibility (`public`/`private`), interfaces, and polymorphism.
-* [**Structured Concurrency**](language/async-and-concurrency.md): Asynchronous tasks (`Task.spawn`), FIFO channels (`Channel.new`, `Channel.select`), and thread pools.
-* [**Memory Domains & Safety**](language/memory-domains.md): Runtime arena APIs and the limits of allocation-domain metadata; ownership and isolation checks are not implemented.
+* [**Structured Concurrency**](language/async-and-concurrency.md): Asynchronous tasks (`Task.spawn`), bounded FIFO channels (`new Channel(...)`, `Channel.select`), and thread pools.
+* [**Memory Domains & Safety**](language/memory-domains.md): Runtime `Arena` APIs and strict compile-time domain verification (`MEM-002`, `MEM-014`, `MEM-023`).
 
 ### [3. Standard Library Reference](stdlib/index.md)
 * [**System & I/O**](stdlib/system-and-io.md): Standard output, process lifecycle, command-line arguments, environment variables.

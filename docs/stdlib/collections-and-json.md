@@ -17,7 +17,7 @@ Arrays are dynamically resizable buffers with indexed access:
 Use indexed assignment (`arr[index] = value`) to replace an existing element. Array `pop`, `set`, and `contains` methods are not part of the supported API.
 
 ```syntra
-let list = [10, 20, 30];
+int[] list = [10, 20, 30];
 list.push(40);
 System.println("Length: " + list.length()); // 4
 System.println("Element 2: " + list.get(2)); // 30
@@ -36,11 +36,11 @@ Associative hash maps use string keys and map them to values:
 * `map.values(): Array<V>`: Returns array containing all values.
 
 ```syntra
-let cache = new Map<string, string>();
+Map<string, string> cache = new Map<string, string>();
 cache.set("session_1", "authenticated");
 
 if cache.has("session_1") {
-    let status = cache.get("session_1");
+    string status = cache.get("session_1");
     System.println("Status: " + status);
 }
 ```
@@ -51,17 +51,17 @@ if cache.has("session_1") {
 
 * `str.length(): int`: Returns the number of Unicode scalar values.
 * `str.substring(int start, int end): string`: Extracts Unicode scalar values from `start` up to, but not including, `end`.
-* `str.to_upper(): string`: Converts string to uppercase.
-* `str.to_lower(): string`: Converts string to lowercase.
+* `str.toUpper(): string`: Converts string to uppercase.
+* `str.toLower(): string`: Converts string to lowercase.
 * `str.trim(): string`: Trims leading and trailing whitespace.
-* `str.split(string delimiter): Array<string>`: Splits string by delimiter.
+* `str.split(string delimiter): string[]`: Splits string by delimiter.
 
 ```syntra
-let text = "  syntra programming language  ";
-let clean = text.trim().to_upper();
+string text = "  syntra programming language  ";
+string clean = text.trim().toUpper();
 System.println(clean); // "SYNTRA PROGRAMMING LANGUAGE"
 
-let tokens = clean.split(" ");
+string[] tokens = clean.split(" ");
 // tokens is ["SYNTRA", "PROGRAMMING", "LANGUAGE"]
 ```
 
@@ -73,22 +73,21 @@ let tokens = clean.split(" ");
 Serializes JSON-compatible primitives, arrays, maps, and object fields into compact JSON. It escapes control characters and rejects non-finite numbers, cyclic/deep structures, and output larger than 16 MiB.
 
 ```syntra
-let payload = new Map<string, any>();
+Map<string, string> payload = new Map<string, string>();
 payload.set("service", "auth");
-payload.set("port", 8080);
-payload.set("active", true);
+payload.set("env", "production");
 
-let json_str = Json.stringify(payload);
+string json_str = Json.stringify(payload);
 System.println("Serialized: " + json_str);
 ```
 
-### `Json.parse(string json_str): any`
+### `Json.parse(string json_str)`
 Parses one complete JSON value into Syntra maps, arrays, strings, numbers, booleans, or `Void` for `null`. It rejects malformed syntax, trailing content, duplicate object keys, unsupported 64-bit integer values, numeric tokens longer than 128 bytes, nesting deeper than 128 levels, inputs larger than 16 MiB, and documents with more than 262144 values.
 
 ```syntra
-let raw = "{\"id\": 42, \"name\": \"Syntra\"}";
-let parsed = Json.parse(raw);
-System.println("ID: " + parsed.get("id"));
+string raw = "{\"service\": \"auth\", \"name\": \"Syntra\"}";
+Map<string, string> parsed = Json.parse(raw);
+System.println("Name: " + parsed.get("name"));
 ```
 
 Native `Json.stringify` serializes primitives, finite floats, strings, dynamic arrays, nested `Map<string, V>` graphs, and schema-registered `Class` / generic class instances while rejecting cyclic object graphs and non-finite numbers cleanly. Native `Json.parse` parses bounded JSON objects (up to 16 MiB, nesting depth 64, 256 values, and 1 KiB per key) with GC-traced ownership over nested `Map` and array references. Top-level JSON arrays and top-level scalar values remain interpreter-only.

@@ -5161,6 +5161,98 @@ impl Lowerer {
                 right,
                 span,
             } => {
+                if *op == BinaryOp::And || *op == BinaryOp::Or {
+                    let l_val = self.lower_expression(left);
+                    let slot = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: slot,
+                        ty: Type::Bool,
+                        op: Op::Alloc {
+                            domain: MemoryDomain::Stack,
+                            ty: Type::Bool,
+                        },
+                        span: *span,
+                    });
+                    self.value_types.insert(slot, Type::Bool);
+
+                    let default_val = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: default_val,
+                        ty: Type::Bool,
+                        op: Op::ConstBool(*op == BinaryOp::Or),
+                        span: *span,
+                    });
+                    self.value_types.insert(default_val, Type::Bool);
+
+                    let st_default = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: st_default,
+                        ty: Type::Void,
+                        op: Op::Store {
+                            ptr: slot,
+                            val: default_val,
+                        },
+                        span: *span,
+                    });
+                    self.value_types.insert(st_default, Type::Void);
+
+                    let rhs_bb = self.alloc_block();
+                    let merge_bb = self.alloc_block();
+                    let (then_block, else_block) = if *op == BinaryOp::And {
+                        (rhs_bb, merge_bb)
+                    } else {
+                        (merge_bb, rhs_bb)
+                    };
+
+                    let insts = std::mem::take(&mut self.current_instructions);
+                    self.blocks.push(BasicBlock {
+                        id: self.current_block_id,
+                        params: Vec::new(),
+                        instructions: insts,
+                        terminator: Terminator::CondBranch {
+                            cond: l_val,
+                            then_block,
+                            then_args: Vec::new(),
+                            else_block,
+                            else_args: Vec::new(),
+                            span: *span,
+                        },
+                    });
+
+                    self.current_block_id = rhs_bb;
+                    let r_val = self.lower_expression(right);
+                    let st_rhs = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: st_rhs,
+                        ty: Type::Void,
+                        op: Op::Store {
+                            ptr: slot,
+                            val: r_val,
+                        },
+                        span: *span,
+                    });
+                    self.value_types.insert(st_rhs, Type::Void);
+
+                    let rhs_insts = std::mem::take(&mut self.current_instructions);
+                    self.blocks.push(BasicBlock {
+                        id: self.current_block_id,
+                        params: Vec::new(),
+                        instructions: rhs_insts,
+                        terminator: Terminator::Branch(merge_bb, Vec::new(), *span),
+                    });
+
+                    self.current_block_id = merge_bb;
+                    let res = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: res,
+                        ty: Type::Bool,
+                        op: Op::Load { ptr: slot },
+                        span: *span,
+                    });
+                    self.value_types.insert(res, Type::Bool);
+                    return res;
+                }
+
                 let l_val = self.lower_expression(left);
                 let r_val = self.lower_expression(right);
 
@@ -6754,6 +6846,20 @@ impl Lowerer {
                                             op: Op::Call {
                                                 func_name: "syntra_system_getenv".to_string(),
                                                 args: vec![arg_vals[0]],
+                                            },
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(res, Type::String);
+                                        return res;
+                                    }
+                                    "arch" => {
+                                        let res = self.alloc_val();
+                                        self.current_instructions.push(Instruction {
+                                            result: res,
+                                            ty: Type::String,
+                                            op: Op::Call {
+                                                func_name: "syntra_system_arch".to_string(),
+                                                args: vec![],
                                             },
                                             span: *span,
                                         });

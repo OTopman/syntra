@@ -23,44 +23,36 @@ Every parameter must have a declared type. Return types are declared following a
 
 ---
 
-## 🎯 Anonymous Lambda Closures (`fn`)
+## 🎯 Anonymous Lambda Closures (`=>`)
 
-Syntra closures are defined using `fn(params) { body }`. Closures automatically capture variables from their lexical enclosing scope:
+Syntra closures use arrow lambda syntax (`() => expr`, `x => expr`, or `(params) => { body }`). Closures automatically capture variables from their lexical enclosing scope:
 
 ```syntra
 func main(): void {
-    let multiplier = 3;
+    int multiplier = 3;
 
-    // Anonymous lambda capturing 'multiplier'
-    let scale = fn(int x) {
+    // Anonymous lambda capturing 'multiplier' via Task or array transforms
+    int[] values = [7];
+    int[] scaled = values.map((int x) => {
         return x * multiplier;
-    };
+    });
 
-    let result = scale(7);
-    System.println("Scaled: " + result); // Output: Scaled: 21
+    System.println("Scaled: " + scaled[0]); // Output: Scaled: 21
 }
 ```
 
 ---
 
-## 🔄 Higher-Order Functions
+## 🔄 Higher-Order Array Operations
 
-Functions can accept closures as arguments or return them:
+Built-in arrays accept closures for `map`, `filter`, `reduce`, and `forEach`:
 
 ```syntra
-func apply_transformation(int[] data, fn(int): int transform): int[] {
-    let output: int[] = [];
-    for item in data {
-        output.push(transform(item));
-    }
-    return output;
-}
-
 func main(): void {
-    let raw = [1, 2, 3, 4];
-    let squared = apply_transformation(raw, fn(int n) {
-        return n * n;
-    });
+    int[] raw = [1, 2, 3, 4];
+    int[] squared = raw.map((int n) => n * n);
     // squared is [1, 4, 9, 16]
+    int total = squared.reduce((acc, n) => acc + n, 0);
+    System.println("Sum of squares: " + total);
 }
 ```

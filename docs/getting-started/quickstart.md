@@ -62,8 +62,8 @@ namespace Main {
 
     func main(): void {
         System.println("=== Syntra Quickstart ===");
-        let n = 10;
-        let result = fibonacci(n);
+        int n = 10;
+        int result = fibonacci(n);
         System.println("Fibonacci(" + n + ") = " + result);
     }
 }

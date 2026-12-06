@@ -206,8 +206,10 @@ class SirLowering {
     public SirModule module;
     public int nextValueId;
     public int nextBlockId;
+    public SirFunction currentFunction;
     public SirBlock currentBlock;
     public SsaVar[] varBindings;
+    public int currentScopeStart;
     public string currentClassName;
     public bool inConstructor;
     public string[] errors;
@@ -218,6 +220,7 @@ class SirLowering {
         this.nextValueId = 0;
         this.nextBlockId = 0;
         this.varBindings = [];
+        this.currentScopeStart = 0;
         this.currentClassName = "";
         this.inConstructor = false;
         this.errors = [];
@@ -247,7 +250,7 @@ class SirLowering {
     func bindVar(string name, SirValue val) {
         int i = this.varBindings.length() - 1;
         bool found = false;
-        while (i >= 0 && found == false) {
+        while (i >= this.currentScopeStart && found == false) {
             if (this.varBindings[i].name == name) {
                 this.varBindings[i].value = val;
                 found = true;
@@ -257,6 +260,27 @@ class SirLowering {
         if (found == false) {
             this.varBindings.push(new SsaVar(name, val));
         }
+    }
+
+    func restoreVarBindings(int savedLen) {
+        SsaVar[] trimmed = [];
+        int i = 0;
+        while (i < savedLen && i < this.varBindings.length()) {
+            trimmed.push(this.varBindings[i]);
+            i = i + 1;
+        }
+        this.varBindings = trimmed;
+    }
+
+    func isBoundValue(SirValue val): bool {
+        int i = this.varBindings.length() - 1;
+        while (i >= 0) {
+            if (this.varBindings[i].value.id == val.id) {
+                return true;
+            }
+            i = i - 1;
+        }
+        return false;
     }
 
     func lookupVar(string name): SirValue {
@@ -324,7 +348,9 @@ class SirLowering {
         this.nextValueId = 0;
         this.nextBlockId = 0;
         this.varBindings = [];
+        this.currentScopeStart = 0;
         this.inConstructor = false;
+        this.currentFunction = sirFn;
 
         SirBlock entryBlock = this.newBlock();
         this.currentBlock = entryBlock;
@@ -365,7 +391,9 @@ class SirLowering {
         this.nextValueId = 0;
         this.nextBlockId = 0;
         this.varBindings = [];
+        this.currentScopeStart = 0;
         this.inConstructor = true;
+        this.currentFunction = ctorFn;
 
         SirBlock ctorEntry = this.newBlock();
         this.currentBlock = ctorEntry;
@@ -431,6 +459,8 @@ class SirLowering {
                 this.nextValueId = 0;
                 this.nextBlockId = 0;
                 this.varBindings = [];
+                this.currentScopeStart = 0;
+                this.currentFunction = sirFn;
 
                 SirBlock entryBlock = this.newBlock();
                 this.currentBlock = entryBlock;
@@ -470,18 +500,30 @@ class SirLowering {
     }
 
     func lowerBlock(AstNode blockNode, SirFunction sirFn) {
+        int savedLen = this.varBindings.length();
+        int prevScopeStart = this.currentScopeStart;
+        this.currentScopeStart = savedLen;
+
         int i = 0;
         while (i < blockNode.childCount()) {
             this.lowerStatement(blockNode.getChild(i), sirFn);
             i = i + 1;
         }
+
+        this.restoreVarBindings(savedLen);
+        this.currentScopeStart = prevScopeStart;
     }
 
     func lowerBranchBody(AstNode node, SirFunction sirFn) {
         if (node.kind == "Block") {
             this.lowerBlock(node, sirFn);
         } else {
+            int savedLen = this.varBindings.length();
+            int prevScopeStart = this.currentScopeStart;
+            this.currentScopeStart = savedLen;
             this.lowerStatement(node, sirFn);
+            this.restoreVarBindings(savedLen);
+            this.currentScopeStart = prevScopeStart;
         }
     }
 
@@ -493,8 +535,14 @@ class SirLowering {
             }
             if (stmt.childCount() > 1) {
                 SirValue initVal = this.lowerExpression(stmt.getChild(1));
-                initVal.ty = declaredTy;
-                this.bindVar(stmt.name, initVal);
+                if (this.isBoundValue(initVal)) {
+                    SirValue copySlot = this.newValue(declaredTy);
+                    this.currentBlock.addInstruction(new SirInstruction(copySlot, "mov", initVal.toString(), copySlot.toString(), "", stmt.span));
+                    this.bindVar(stmt.name, copySlot);
+                } else {
+                    initVal.ty = declaredTy;
+                    this.bindVar(stmt.name, initVal);
+                }
             } else {
                 SirValue defaultVal = this.emit("const.int", "0", "", "", declaredTy, stmt.span);
                 this.bindVar(stmt.name, defaultVal);
@@ -673,9 +721,38 @@ class SirLowering {
 
         if (expr.kind == "BinaryExpr") {
             if (expr.childCount() >= 2) {
+                string op = expr.name;
+                if (op == "&&" || op == "||") {
+                    SirValue left = this.lowerExpression(expr.getChild(0));
+                    string defaultBool = "false";
+                    if (op == "||") {
+                        defaultBool = "true";
+                    }
+                    SirValue res = this.emit("const.bool", defaultBool, "", "", Type.Bool(), expr.span);
+                    SirBlock rhsBlock = this.newBlock();
+                    SirBlock mergeBlock = this.newBlock();
+                    this.currentFunction.addBlock(rhsBlock);
+                    this.currentFunction.addBlock(mergeBlock);
+
+                    if (op == "&&") {
+                        this.currentBlock.setTerminator(new SirTerminator("br_if", left.toString(), rhsBlock.id, mergeBlock.id));
+                    } else {
+                        this.currentBlock.setTerminator(new SirTerminator("br_if", left.toString(), mergeBlock.id, rhsBlock.id));
+                    }
+
+                    this.currentBlock = rhsBlock;
+                    SirValue right = this.lowerExpression(expr.getChild(1));
+                    this.currentBlock.addInstruction(new SirInstruction(res, "mov", right.toString(), res.toString(), "", expr.span));
+                    if (this.currentBlock.terminator.kind == "nop") {
+                        this.currentBlock.setTerminator(new SirTerminator("br", "", mergeBlock.id, 0));
+                    }
+
+                    this.currentBlock = mergeBlock;
+                    return res;
+                }
+
                 SirValue left = this.lowerExpression(expr.getChild(0));
                 SirValue right = this.lowerExpression(expr.getChild(1));
-                string op = expr.name;
 
                 if (op == "+" && (left.ty.isString() || right.ty.isString())) {
                     this.addError("String concatenation '+' is not supported by the standalone x86-64 codegen subset");

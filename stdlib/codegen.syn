@@ -1,6 +1,6 @@
-// Syntra Standard Library: Self-Hosted x86-64 System V Assembly Code Generator
-// Emits x86-64 Intel-syntax assembly for the verified SIR subset and fails closed
-// on any unsupported SIR opcode or terminator.
+// Syntra Standard Library: Self-Hosted Native Assembly Code Generator
+// Emits x86-64 System V and AArch64 assembly for the verified SIR subset and fails closed
+// on any unsupported SIR opcode, terminator, or target architecture.
 
 import "../stdlib/syntax.syn";
 import "../stdlib/checker.syn";
@@ -67,13 +67,15 @@ class AsmBlock {
 class AsmFunction {
     public string name;
     public string symPrefix;
+    public string targetArch;
     public int stackSize;
     public AsmBlock[] blocks;
 
-    new(string name, string symPrefix, int stackSize) {
+    new(string name, string symPrefix, int stackSize, string targetArch) {
         this.name = name;
         this.symPrefix = symPrefix;
         this.stackSize = stackSize;
+        this.targetArch = targetArch;
         this.blocks = [];
     }
 
@@ -81,16 +83,48 @@ class AsmFunction {
         this.blocks.push(block);
     }
 
+    func formatImm64Mov(string reg, int val): string {
+        string out = "";
+        int q1 = val / 65536;
+        int c0 = val - (q1 * 65536);
+        int q2 = q1 / 65536;
+        int c1 = q1 - (q2 * 65536);
+        int q3 = q2 / 65536;
+        int c2 = q2 - (q3 * 65536);
+        int c3 = q3;
+        out = out + "    movz " + reg + ", #" + c0 + "\n";
+        if (c1 != 0) { out = out + "    movk " + reg + ", #" + c1 + ", lsl #16\n"; }
+        if (c2 != 0) { out = out + "    movk " + reg + ", #" + c2 + ", lsl #32\n"; }
+        if (c3 != 0) { out = out + "    movk " + reg + ", #" + c3 + ", lsl #48\n"; }
+        return out;
+    }
+
     func toString(): string {
         string res = "";
         string symName = this.symPrefix + this.name;
+        if (this.targetArch == "aarch64") {
+            res = res + ".p2align 2\n";
+        }
         res = res + ".globl " + symName + "\n";
         res = res + symName + ":\n";
 
-        res = res + "    push rbp\n";
-        res = res + "    mov rbp, rsp\n";
-        if (this.stackSize > 0) {
-            res = res + "    sub rsp, " + this.stackSize + "\n";
+        if (this.targetArch == "aarch64") {
+            res = res + "    stp x29, x30, [sp, #-16]!\n";
+            res = res + "    mov x29, sp\n";
+            if (this.stackSize > 0) {
+                if (this.stackSize <= 4095) {
+                    res = res + "    sub sp, sp, #" + this.stackSize + "\n";
+                } else {
+                    res = res + this.formatImm64Mov("x16", this.stackSize);
+                    res = res + "    sub sp, sp, x16\n";
+                }
+            }
+        } else {
+            res = res + "    push rbp\n";
+            res = res + "    mov rbp, rsp\n";
+            if (this.stackSize > 0) {
+                res = res + "    sub rsp, " + this.stackSize + "\n";
+            }
         }
 
         int b = 0;
@@ -103,21 +137,24 @@ class AsmFunction {
     }
 }
 
-/// Native x86-64 System V code generator over the self-hosted SIR SSA representation.
+/// Native x86-64 System V & AArch64 code generator over the self-hosted SIR SSA representation.
 class NativeCodegen {
     public SirModule sirModule;
     public AsmFunction[] functions;
     public string[] argRegs;
+    public string[] armArgRegs;
     public string[] stringPool;
     public string[] errors;
     public int nextLabelId;
     public bool isDarwin;
     public string symPrefix;
+    public string targetArch;
 
     new(SirModule sirModule) {
         this.sirModule = sirModule;
         this.functions = [];
         this.argRegs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
+        this.armArgRegs = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"];
         this.stringPool = [];
         this.errors = [];
         this.nextLabelId = 0;
@@ -127,6 +164,24 @@ class NativeCodegen {
         } else {
             this.symPrefix = "";
         }
+        this.targetArch = "x86_64";
+    }
+
+    func setTargetArch(string arch) {
+        if (arch == "arm64" || arch == "aarch64") {
+            this.targetArch = "aarch64";
+        } else if (arch == "x86_64" || arch == "amd64") {
+            this.targetArch = "x86_64";
+        } else {
+            this.addError("Unsupported target architecture '" + arch + "' (expected 'x86_64' or 'aarch64')");
+        }
+    }
+
+    func localLabel(string suffix): string {
+        if (this.isDarwin && this.targetArch == "aarch64") {
+            return "L_" + suffix;
+        }
+        return ".L_" + suffix;
     }
 
     func hasErrors(): bool {
@@ -172,6 +227,12 @@ class NativeCodegen {
                 out = out + "\\\"";
             } else if (code == 92) {
                 out = out + "\\\\";
+            } else if ((code >= 0 && code < 32) || code == 127) {
+                int d2 = code / 64;
+                int rem = code - (d2 * 64);
+                int d1 = rem / 8;
+                int d0 = rem - (d1 * 8);
+                out = out + "\\" + d2 + d1 + d0;
             } else {
                 out = out + raw.charAt(i);
             }
@@ -186,7 +247,12 @@ class NativeCodegen {
     }
 
     public func generateModule(): string {
-        string asmText = ".intel_syntax noprefix\n.text\n\n";
+        string asmText = "";
+        if (this.targetArch == "aarch64") {
+            asmText = ".text\n\n";
+        } else {
+            asmText = ".intel_syntax noprefix\n.text\n\n";
+        }
 
         int f = 0;
         while (f < this.sirModule.functions.length()) {
@@ -203,19 +269,19 @@ class NativeCodegen {
             asmText = asmText + ".section .rodata\n";
         }
 
-        asmText = asmText + ".L_fmt_int_nl:\n    .asciz \"%lld\\n\"\n";
-        asmText = asmText + ".L_fmt_int:\n    .asciz \"%lld\"\n";
-        asmText = asmText + ".L_fmt_str:\n    .asciz \"%s\"\n";
-        asmText = asmText + ".L_str_true:\n    .asciz \"true\"\n";
-        asmText = asmText + ".L_str_false:\n    .asciz \"false\"\n";
-        asmText = asmText + ".L_err_div_zero:\n    .asciz \"Division by zero\"\n";
-        asmText = asmText + ".L_err_rem_zero:\n    .asciz \"Modulo by zero\"\n";
-        asmText = asmText + ".L_err_null:\n    .asciz \"Null pointer dereference\"\n";
-        asmText = asmText + ".L_err_oom:\n    .asciz \"Out of memory\"\n";
+        asmText = asmText + this.localLabel("fmt_int_nl") + ":\n    .asciz \"%lld\\n\"\n";
+        asmText = asmText + this.localLabel("fmt_int") + ":\n    .asciz \"%lld\"\n";
+        asmText = asmText + this.localLabel("fmt_str") + ":\n    .asciz \"%s\"\n";
+        asmText = asmText + this.localLabel("str_true") + ":\n    .asciz \"true\"\n";
+        asmText = asmText + this.localLabel("str_false") + ":\n    .asciz \"false\"\n";
+        asmText = asmText + this.localLabel("err_div_zero") + ":\n    .asciz \"Division by zero\"\n";
+        asmText = asmText + this.localLabel("err_rem_zero") + ":\n    .asciz \"Modulo by zero\"\n";
+        asmText = asmText + this.localLabel("err_null") + ":\n    .asciz \"Null pointer dereference\"\n";
+        asmText = asmText + this.localLabel("err_oom") + ":\n    .asciz \"Out of memory\"\n";
 
         int s = 0;
         while (s < this.stringPool.length()) {
-            asmText = asmText + ".L_str_" + s + ":\n    .asciz \"" + this.escapeAsciz(this.stringPool[s]) + "\"\n";
+            asmText = asmText + this.localLabel("str_" + s) + ":\n    .asciz \"" + this.escapeAsciz(this.stringPool[s]) + "\"\n";
             s = s + 1;
         }
 
@@ -244,24 +310,40 @@ class NativeCodegen {
             frameSize = frameSize + 8;
         }
 
-        AsmFunction asmFn = new AsmFunction(sirFn.name, this.symPrefix, frameSize);
+        AsmFunction asmFn = new AsmFunction(sirFn.name, this.symPrefix, frameSize, this.targetArch);
 
         int b = 0;
         while (b < sirFn.blocks.length()) {
             SirBlock sirBlock = sirFn.blocks[b];
-            string blockLabel = ".L_" + sirFn.name + "_bb" + sirBlock.id;
+            string blockLabel = this.localLabel(sirFn.name + "_bb" + sirBlock.id);
             AsmBlock asmBlock = new AsmBlock(blockLabel);
 
             if (sirBlock.id == 0) {
                 int p = 0;
                 while (p < sirFn.paramNames.length()) {
-                    string slot = this.getSlot(p);
-                    if (p < this.argRegs.length()) {
-                        asmBlock.emit("mov", slot, this.argRegs[p]);
+                    if (this.targetArch == "aarch64") {
+                        if (p < this.armArgRegs.length()) {
+                            this.emitStoreSlotArm64(asmBlock, this.armArgRegs[p], p);
+                        } else {
+                            int callerOff = 16 + ((p - 8) * 8);
+                            if (callerOff <= 32760) {
+                                asmBlock.emit("ldr", "x9", "[x29, #" + callerOff + "]");
+                            } else {
+                                this.emitLoadImmArm64(asmBlock, "x16", callerOff);
+                                asmBlock.emit("add", "x16", "x29, x16");
+                                asmBlock.emit("ldr", "x9", "[x16]");
+                            }
+                            this.emitStoreSlotArm64(asmBlock, "x9", p);
+                        }
                     } else {
-                        int callerOff = 16 + ((p - 6) * 8);
-                        asmBlock.emit("mov", "rax", "qword ptr [rbp + " + callerOff + "]");
-                        asmBlock.emit("mov", slot, "rax");
+                        string slot = this.getSlot(p);
+                        if (p < this.argRegs.length()) {
+                            asmBlock.emit("mov", slot, this.argRegs[p]);
+                        } else {
+                            int callerOff = 16 + ((p - 6) * 8);
+                            asmBlock.emit("mov", "rax", "qword ptr [rbp + " + callerOff + "]");
+                            asmBlock.emit("mov", slot, "rax");
+                        }
                     }
                     p = p + 1;
                 }
@@ -270,11 +352,19 @@ class NativeCodegen {
             int i = 0;
             while (i < sirBlock.instructions.length()) {
                 SirInstruction inst = sirBlock.instructions[i];
-                this.lowerInstruction(inst, asmBlock);
+                if (this.targetArch == "aarch64") {
+                    this.lowerInstructionArm64(inst, asmBlock);
+                } else {
+                    this.lowerInstruction(inst, asmBlock);
+                }
                 i = i + 1;
             }
 
-            this.lowerTerminator(sirBlock.terminator, sirFn.name, asmBlock);
+            if (this.targetArch == "aarch64") {
+                this.lowerTerminatorArm64(sirBlock.terminator, sirFn.name, asmBlock);
+            } else {
+                this.lowerTerminator(sirBlock.terminator, sirFn.name, asmBlock);
+            }
 
             asmFn.addBlock(asmBlock);
             b = b + 1;
@@ -629,6 +719,384 @@ class NativeCodegen {
             block.emit("cmp", "rax", "0");
             block.emit("jne", thenLabel, "");
             block.emit("jmp", elseLabel, "");
+        } else {
+            this.addError("Unsupported SIR terminator '" + term.kind + "'");
+        }
+    }
+
+    // --- AArch64 Native Codegen ---
+
+    func emitLoadImmArm64(AsmBlock block, string reg, int val) {
+        if (val >= 0) {
+            int q1 = val / 65536;
+            int c0 = val - (q1 * 65536);
+            int q2 = q1 / 65536;
+            int c1 = q1 - (q2 * 65536);
+            int q3 = q2 / 65536;
+            int c2 = q2 - (q3 * 65536);
+            int c3 = q3;
+            block.emit("movz", reg, "#" + c0);
+            if (c1 != 0) { block.emit("movk", reg, "#" + c1 + ", lsl #16"); }
+            if (c2 != 0) { block.emit("movk", reg, "#" + c2 + ", lsl #32"); }
+            if (c3 != 0) { block.emit("movk", reg, "#" + c3 + ", lsl #48"); }
+        } else {
+            int u = (-1) - val;
+            int q1 = u / 65536;
+            int u0 = u - (q1 * 65536);
+            int q2 = q1 / 65536;
+            int u1 = q1 - (q2 * 65536);
+            int q3 = q2 / 65536;
+            int u2 = q2 - (q3 * 65536);
+            int u3 = q3;
+            block.emit("movn", reg, "#" + u0);
+            if (u1 != 0) { block.emit("movk", reg, "#" + (65535 - u1) + ", lsl #16"); }
+            if (u2 != 0) { block.emit("movk", reg, "#" + (65535 - u2) + ", lsl #32"); }
+            if (u3 != 0) { block.emit("movk", reg, "#" + (65535 - u3) + ", lsl #48"); }
+        }
+    }
+
+    func emitLoadSlotArm64(AsmBlock block, string reg, int valueId) {
+        int off = (valueId + 1) * 8;
+        if (off <= 256) {
+            block.emit("ldur", reg, "[x29, #-" + off + "]");
+        } else {
+            this.emitLoadImmArm64(block, "x16", off);
+            block.emit("sub", "x16", "x29, x16");
+            block.emit("ldr", reg, "[x16]");
+        }
+    }
+
+    func emitStoreSlotArm64(AsmBlock block, string reg, int valueId) {
+        int off = (valueId + 1) * 8;
+        if (off <= 256) {
+            block.emit("stur", reg, "[x29, #-" + off + "]");
+        } else {
+            this.emitLoadImmArm64(block, "x16", off);
+            block.emit("sub", "x16", "x29, x16");
+            block.emit("str", reg, "[x16]");
+        }
+    }
+
+    func emitLoadLabelAddrArm64(AsmBlock block, string reg, string label) {
+        if (this.isDarwin) {
+            block.emit("adrp", reg, label + "@PAGE");
+            block.emit("add", reg, reg + ", " + label + "@PAGEOFF");
+        } else {
+            block.emit("adrp", reg, label);
+            block.emit("add", reg, reg + ", :lo12:" + label);
+        }
+    }
+
+    func emitRuntimeAbortArm64(AsmBlock block, string errLabel) {
+        this.emitLoadLabelAddrArm64(block, "x0", errLabel);
+        block.emit("bl", this.symPrefix + "puts", "");
+        block.emit("mov", "x0", "#1");
+        block.emit("bl", this.symPrefix + "exit", "");
+    }
+
+    func emitPrintf1Arm64(AsmBlock block, string fmtLabel, string valReg) {
+        this.emitLoadLabelAddrArm64(block, "x0", fmtLabel);
+        if (this.isDarwin) {
+            block.emit("sub", "sp", "sp, #16");
+            block.emit("str", valReg, "[sp]");
+            block.emit("bl", "_printf", "");
+            block.emit("add", "sp", "sp, #16");
+        } else {
+            if (valReg != "x1") {
+                block.emit("mov", "x1", valReg);
+            }
+            block.emit("bl", "printf", "");
+        }
+    }
+
+    func lowerInstructionArm64(SirInstruction inst, AsmBlock block) {
+        int resId = inst.result.id;
+
+        if (inst.op == "const.int") {
+            int val = inst.operand1.toInt();
+            this.emitLoadImmArm64(block, "x9", val);
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "const.bool") {
+            if (inst.operand1 == "true") {
+                block.emit("mov", "x9", "#1");
+            } else {
+                block.emit("mov", "x9", "#0");
+            }
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "const.str") {
+            int strId = this.internString(inst.extra);
+            this.emitLoadLabelAddrArm64(block, "x9", this.localLabel("str_" + strId));
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "mov") {
+            int srcId = this.parseValueId(inst.operand1);
+            int dstId = this.parseValueId(inst.operand2);
+            this.emitLoadSlotArm64(block, "x9", srcId);
+            this.emitStoreSlotArm64(block, "x9", dstId);
+            if (resId >= 0 && resId != dstId) {
+                this.emitStoreSlotArm64(block, "x9", resId);
+            }
+        } else if (inst.op == "add") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            this.emitLoadSlotArm64(block, "x10", leftId);
+            this.emitLoadSlotArm64(block, "x11", rightId);
+            block.emit("add", "x9", "x10, x11");
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "sub") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            this.emitLoadSlotArm64(block, "x10", leftId);
+            this.emitLoadSlotArm64(block, "x11", rightId);
+            block.emit("sub", "x9", "x10, x11");
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "mul") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            this.emitLoadSlotArm64(block, "x10", leftId);
+            this.emitLoadSlotArm64(block, "x11", rightId);
+            block.emit("mul", "x9", "x10, x11");
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "div" || inst.op == "rem") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            int lbl = this.allocLabelId();
+            string nonZeroLbl = this.localLabel("div_nz_" + lbl);
+            string doDivLbl = this.localLabel("do_sdiv_" + lbl);
+            string doneLbl = this.localLabel("div_done_" + lbl);
+
+            this.emitLoadSlotArm64(block, "x10", leftId);
+            this.emitLoadSlotArm64(block, "x11", rightId);
+            block.emit("cbnz", "x11", nonZeroLbl);
+            if (inst.op == "div") {
+                this.emitRuntimeAbortArm64(block, this.localLabel("err_div_zero"));
+            } else {
+                this.emitRuntimeAbortArm64(block, this.localLabel("err_rem_zero"));
+            }
+
+            block.emitLabel(nonZeroLbl);
+            block.emit("movz", "x12", "#32768, lsl #48");
+            block.emit("cmp", "x10", "x12");
+            block.emit("b.ne", doDivLbl, "");
+            block.emit("cmn", "x11", "#1");
+            block.emit("b.ne", doDivLbl, "");
+            if (inst.op == "div") {
+                block.emit("mov", "x9", "x12");
+            } else {
+                block.emit("mov", "x9", "#0");
+            }
+            block.emit("b", doneLbl, "");
+
+            block.emitLabel(doDivLbl);
+            block.emit("sdiv", "x9", "x10, x11");
+            if (inst.op == "rem") {
+                block.emit("msub", "x9", "x9, x11, x10");
+            }
+
+            block.emitLabel(doneLbl);
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "cmp.gt" || inst.op == "cmp.lt" || inst.op == "cmp.eq" || inst.op == "cmp.ne" || inst.op == "cmp.le" || inst.op == "cmp.ge") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            string cond = "eq";
+            if (inst.op == "cmp.gt") { cond = "gt"; }
+            else if (inst.op == "cmp.lt") { cond = "lt"; }
+            else if (inst.op == "cmp.ne") { cond = "ne"; }
+            else if (inst.op == "cmp.le") { cond = "le"; }
+            else if (inst.op == "cmp.ge") { cond = "ge"; }
+            this.emitLoadSlotArm64(block, "x10", leftId);
+            this.emitLoadSlotArm64(block, "x11", rightId);
+            block.emit("cmp", "x10", "x11");
+            block.emit("cset", "x9", cond);
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "and" || inst.op == "or") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            this.emitLoadSlotArm64(block, "x10", leftId);
+            this.emitLoadSlotArm64(block, "x11", rightId);
+            block.emit("cmp", "x10", "#0");
+            block.emit("cset", "x10", "ne");
+            block.emit("cmp", "x11", "#0");
+            block.emit("cset", "x11", "ne");
+            if (inst.op == "and") {
+                block.emit("and", "x9", "x10, x11");
+            } else {
+                block.emit("orr", "x9", "x10, x11");
+            }
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "alloc.obj") {
+            int sz = inst.operand1.toInt();
+            int lbl = this.allocLabelId();
+            string okLbl = this.localLabel("alloc_ok_" + lbl);
+            block.emit("mov", "x0", "#1");
+            this.emitLoadImmArm64(block, "x1", sz);
+            block.emit("bl", this.symPrefix + "calloc", "");
+            block.emit("cbnz", "x0", okLbl);
+            this.emitRuntimeAbortArm64(block, this.localLabel("err_oom"));
+            block.emitLabel(okLbl);
+            this.emitStoreSlotArm64(block, "x0", resId);
+        } else if (inst.op == "getfield") {
+            int objId = this.parseValueId(inst.operand1);
+            int fieldOff = inst.operand2.toInt();
+            int lbl = this.allocLabelId();
+            string okLbl = this.localLabel("gf_ok_" + lbl);
+            this.emitLoadSlotArm64(block, "x10", objId);
+            block.emit("cbnz", "x10", okLbl);
+            this.emitRuntimeAbortArm64(block, this.localLabel("err_null"));
+            block.emitLabel(okLbl);
+            if (fieldOff >= 0 && fieldOff <= 32760) {
+                block.emit("ldr", "x9", "[x10, #" + fieldOff + "]");
+            } else {
+                this.emitLoadImmArm64(block, "x16", fieldOff);
+                block.emit("add", "x16", "x10, x16");
+                block.emit("ldr", "x9", "[x16]");
+            }
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "setfield") {
+            int objId = this.parseValueId(inst.operand1);
+            int valId = this.parseValueId(inst.operand2);
+            int fieldOff = inst.extra.toInt();
+            int lbl = this.allocLabelId();
+            string okLbl = this.localLabel("sf_ok_" + lbl);
+            this.emitLoadSlotArm64(block, "x10", objId);
+            block.emit("cbnz", "x10", okLbl);
+            this.emitRuntimeAbortArm64(block, this.localLabel("err_null"));
+            block.emitLabel(okLbl);
+            this.emitLoadSlotArm64(block, "x11", valId);
+            if (fieldOff >= 0 && fieldOff <= 32760) {
+                block.emit("str", "x11", "[x10, #" + fieldOff + "]");
+            } else {
+                this.emitLoadImmArm64(block, "x16", fieldOff);
+                block.emit("add", "x16", "x10, x16");
+                block.emit("str", "x11", "[x16]");
+            }
+            this.emitStoreSlotArm64(block, "x11", resId);
+        } else if (inst.op == "call") {
+            string callee = inst.extra;
+            int[] argIds = this.parseArgList(inst.operand1);
+
+            if (callee == "__builtin_println_str" || callee == "println") {
+                if (argIds.length() > 0) {
+                    this.emitLoadSlotArm64(block, "x0", argIds[0]);
+                    block.emit("bl", this.symPrefix + "puts", "");
+                }
+                block.emit("mov", "x9", "#0");
+                this.emitStoreSlotArm64(block, "x9", resId);
+            } else if (callee == "__builtin_print_str" || callee == "print") {
+                if (argIds.length() > 0) {
+                    this.emitLoadSlotArm64(block, "x9", argIds[0]);
+                    this.emitPrintf1Arm64(block, this.localLabel("fmt_str"), "x9");
+                }
+                block.emit("mov", "x9", "#0");
+                this.emitStoreSlotArm64(block, "x9", resId);
+            } else if (callee == "__builtin_println_int") {
+                if (argIds.length() > 0) {
+                    this.emitLoadSlotArm64(block, "x9", argIds[0]);
+                    this.emitPrintf1Arm64(block, this.localLabel("fmt_int_nl"), "x9");
+                }
+                block.emit("mov", "x9", "#0");
+                this.emitStoreSlotArm64(block, "x9", resId);
+            } else if (callee == "__builtin_print_int") {
+                if (argIds.length() > 0) {
+                    this.emitLoadSlotArm64(block, "x9", argIds[0]);
+                    this.emitPrintf1Arm64(block, this.localLabel("fmt_int"), "x9");
+                }
+                block.emit("mov", "x9", "#0");
+                this.emitStoreSlotArm64(block, "x9", resId);
+            } else if (callee == "__builtin_println_bool" || callee == "__builtin_print_bool") {
+                if (argIds.length() > 0) {
+                    int lbl = this.allocLabelId();
+                    string falseLbl = this.localLabel("bool_f_" + lbl);
+                    string printLbl = this.localLabel("bool_p_" + lbl);
+                    this.emitLoadSlotArm64(block, "x9", argIds[0]);
+                    block.emit("cbz", "x9", falseLbl);
+                    this.emitLoadLabelAddrArm64(block, "x9", this.localLabel("str_true"));
+                    block.emit("b", printLbl, "");
+                    block.emitLabel(falseLbl);
+                    this.emitLoadLabelAddrArm64(block, "x9", this.localLabel("str_false"));
+                    block.emitLabel(printLbl);
+                    if (callee == "__builtin_println_bool") {
+                        block.emit("mov", "x0", "x9");
+                        block.emit("bl", this.symPrefix + "puts", "");
+                    } else {
+                        this.emitPrintf1Arm64(block, this.localLabel("fmt_str"), "x9");
+                    }
+                }
+                block.emit("mov", "x9", "#0");
+                this.emitStoreSlotArm64(block, "x9", resId);
+            } else {
+                int stackCleanup = 0;
+                if (argIds.length() > 8) {
+                    int extraCount = argIds.length() - 8;
+                    stackCleanup = ((extraCount + 1) / 2) * 16;
+                    if (stackCleanup <= 4095) {
+                        block.emit("sub", "sp", "sp, #" + stackCleanup);
+                    } else {
+                        this.emitLoadImmArm64(block, "x17", stackCleanup);
+                        block.emit("sub", "sp", "sp, x17");
+                    }
+                    int k = 0;
+                    while (k < extraCount) {
+                        this.emitLoadSlotArm64(block, "x9", argIds[8 + k]);
+                        int spOff = k * 8;
+                        if (spOff <= 32760) {
+                            block.emit("str", "x9", "[sp, #" + spOff + "]");
+                        } else {
+                            this.emitLoadImmArm64(block, "x17", spOff);
+                            block.emit("add", "x17", "sp, x17");
+                            block.emit("str", "x9", "[x17]");
+                        }
+                        k = k + 1;
+                    }
+                }
+
+                int regCount = argIds.length();
+                if (regCount > 8) {
+                    regCount = 8;
+                }
+                int a = 0;
+                while (a < regCount) {
+                    this.emitLoadSlotArm64(block, this.armArgRegs[a], argIds[a]);
+                    a = a + 1;
+                }
+
+                block.emit("bl", this.symPrefix + callee, "");
+                if (stackCleanup > 0) {
+                    if (stackCleanup <= 4095) {
+                        block.emit("add", "sp", "sp, #" + stackCleanup);
+                    } else {
+                        this.emitLoadImmArm64(block, "x17", stackCleanup);
+                        block.emit("add", "sp", "sp, x17");
+                    }
+                }
+                this.emitStoreSlotArm64(block, "x0", resId);
+            }
+        } else {
+            this.addError("Unsupported SIR opcode '" + inst.op + "'");
+        }
+    }
+
+    func lowerTerminatorArm64(SirTerminator term, string fnName, AsmBlock block) {
+        if (term.kind == "ret") {
+            if (term.value.length() > 0) {
+                int retId = this.parseValueId(term.value);
+                this.emitLoadSlotArm64(block, "x0", retId);
+            } else {
+                block.emit("mov", "x0", "#0");
+            }
+            block.emit("mov", "sp", "x29");
+            block.emit("ldp", "x29", "x30, [sp], #16");
+            block.emit("ret", "", "");
+        } else if (term.kind == "br") {
+            string targetLabel = this.localLabel(fnName + "_bb" + term.targetBlock1);
+            block.emit("b", targetLabel, "");
+        } else if (term.kind == "br_if") {
+            int condId = this.parseValueId(term.value);
+            string thenLabel = this.localLabel(fnName + "_bb" + term.targetBlock1);
+            string elseLabel = this.localLabel(fnName + "_bb" + term.targetBlock2);
+
+            this.emitLoadSlotArm64(block, "x9", condId);
+            block.emit("cbz", "x9", elseLabel);
+            block.emit("b", thenLabel, "");
         } else {
             this.addError("Unsupported SIR terminator '" + term.kind + "'");
         }

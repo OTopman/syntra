@@ -405,6 +405,7 @@ impl EffectAnalyzer {
             | "syntra_json_stringify_object"
             | "syntra_json_stringify_unsupported"
             | "syntra_schema_describe"
+            | "syntra_system_arch"
             | "syntra_ws_compute_accept"
             | "syntra_crypto_sha256" => effect(true, false, true, false, false),
             "syntra_free" => effect(true, true, false, false, false),

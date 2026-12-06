@@ -34,8 +34,8 @@ The following tokens are reserved keywords in Syntra:
 
 | Category | Keywords |
 | :--- | :--- |
-| **Control Flow** | `if`, `else`, `while`, `for`, `in`, `return`, `try`, `catch`, `finally`, `throw`, `select`, `case`, `default` |
-| **Declarations** | `func`, `fn`, `let`, `const`, `mut`, `class`, `interface`, `namespace`, `package`, `import` |
+| **Control Flow** | `if`, `else`, `while`, `for`, `in`, `return`, `try`, `catch`, `finally`, `throw` |
+| **Declarations** | `func`, `fn`, `const`, `class`, `struct`, `custom`, `interface`, `namespace`, `package`, `import` |
 | **Visibility & Modifiers** | `public`, `private`, `static`, `override`, `implements`, `extends` |
 | **Concurrency** | `async`, `await` |
 | **Types** | `int`, `float`, `bool`, `string`, `void` |
@@ -46,22 +46,20 @@ The following tokens are reserved keywords in Syntra:
 ## 🔢 Literals
 
 ### Integers
-Integers represent 64-bit signed two's complement integers (`-9223372036854775808` to `9223372036854775807`).
+Integers represent 64-bit signed two's complement integers (`-9223372036854775808` to `9223372036854775807`):
 
 ```syntra
-let decimal = 42;
-let hex = 0x2A;
-let binary = 0b101010;
-let with_underscores = 1_000_000;
+int decimal = 42;
+int year = 2026;
+int negative = -100;
 ```
 
 ### Floating-Point Numbers
-Floats represent 64-bit IEEE-754 double-precision numbers.
+Floats represent 64-bit IEEE-754 double-precision numbers:
 
 ```syntra
-let pi = 3.141592653589793;
-let small = 0.005;
-let scientific = 1.5e-3;
+float pi = 3.141592653589793;
+float small = 0.005;
 ```
 
 ### Strings & String Interpolation
@@ -74,14 +72,13 @@ Escape sequences supported:
 * `\\`: Backslash
 * `\"`: Double quote
 * `\xHH`: Hexadecimal byte
-* `\u{...}`: Unicode code point
 
-String interpolation uses `\{expression}`:
+String interpolation prefixes a double-quoted literal with `$` and embeds expressions inside `{expression}`:
 
 ```syntra
-let name = "Alice";
-let count = 5;
-let greeting = "Hello, \{name}! You have \{count * 2} items.";
+string name = "Alice";
+int count = 5;
+string greeting = $"Hello, {name}! You have {count * 2} items.";
 ```
 
 ---
@@ -94,6 +91,5 @@ let greeting = "Hello, \{name}! You have \{count * 2} items.";
 | **Comparison** | `==`, `!=`, `<`, `<=`, `>`, `>=` |
 | **Logical** | `&&`, `\|\|`, `!` |
 | **Bitwise** | `&`, `\|`, `^`, `~`, `<<`, `>>` |
-| **Assignment** | `=`, `+=`, `-=`, `*=`, `/=` |
-| **Range** | `..` (e.g. `0..10`) |
-| **Arrow** | `=>`, `->` |
+| **Assignment** | `=` |
+| **Lambda** | `=>` |

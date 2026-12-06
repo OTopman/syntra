@@ -1346,7 +1346,7 @@ class TypeChecker {
                             if (memberName == "timeMs" || memberName == "monotonicMs" || memberName == "exec" || memberName == "execArgs") {
                                 return Type.Int();
                             }
-                            if (memberName == "getEnv") {
+                            if (memberName == "getEnv" || memberName == "arch") {
                                 return Type.String();
                             }
                             if (memberName == "exit" || memberName == "print" || memberName == "println") {

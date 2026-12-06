@@ -45,7 +45,7 @@ class BankAccount {
 Instantiate classes with the `new` operator:
 
 ```syntra
-let account = new BankAccount(1001, "Alice", 500.0);
+BankAccount account = new BankAccount(1001, "Alice", 500.0);
 account.deposit(250.0);
 System.println("Balance: " + account.get_balance());
 ```

@@ -2464,6 +2464,12 @@ impl TypeChecker {
                                         }
                                         return Type::Int;
                                     }
+                                    "arch" => {
+                                        if !args.is_empty() {
+                                            self.error("System.arch() expects 0 arguments", *span);
+                                        }
+                                        return Type::String;
+                                    }
                                     "println" => {
                                         for arg in args {
                                             self.check_expression(arg);

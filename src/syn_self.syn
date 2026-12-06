@@ -28,7 +28,8 @@ func printUsage() {
     println("");
     println("Options:");
     println("  -o <path>       Specify the output executable name");
-    println("  -S              Generate native x86-64 assembly only (.s)");
+    println("  -S              Generate native assembly only (.s)");
+    println("  --arch <arch>   Target architecture (x86_64, aarch64; default: host)");
     println("  --dump-ast      Print S-expression Abstract Syntax Tree");
     println("  --dump-sir      Print Syntra Intermediate Representation (SIR)");
     println("  --help, -h      Display this help menu");
@@ -63,6 +64,7 @@ func main(): int {
 
     string inputFile = "";
     string outputFile = "";
+    string targetArch = System.arch();
     bool assemblyOnly = false;
     bool dumpAst = false;
     bool dumpAir = false;
@@ -75,6 +77,15 @@ func main(): int {
             return 0;
         } else if (arg == "-S") {
             assemblyOnly = true;
+        } else if (arg == "--arch") {
+            if (i + 1 >= args.length()) {
+                println("❌ Error: --arch requires a value (x86_64 or aarch64).");
+                return 1;
+            }
+            i = i + 1;
+            targetArch = args[i];
+        } else if (arg.startsWith("--arch=")) {
+            targetArch = arg.substring(7, arg.length());
         } else if (arg == "--dump-ast") {
             dumpAst = true;
         } else if (arg == "--dump-sir") {
@@ -163,9 +174,15 @@ func main(): int {
     }
 
     // -------------------------------------------------------------
-    // Step 5: Native Machine Code Generation (x86-64 System V)
+    // Step 5: Native Machine Code Generation (x86-64 / AArch64)
     // -------------------------------------------------------------
     NativeCodegen codegen = new NativeCodegen(sirMod);
+    codegen.setTargetArch(targetArch);
+    if (codegen.hasErrors()) {
+        println("❌ Native code generation failed with " + codegen.errors.length() + " error(s).");
+        compArena.reset();
+        return 1;
+    }
     string asmSource = codegen.generateModule();
     if (codegen.hasErrors()) {
         println("❌ Native code generation failed with " + codegen.errors.length() + " error(s).");
@@ -174,10 +191,18 @@ func main(): int {
     }
 
     string asmPath = outputFile + ".s";
+    if (assemblyOnly && outputFile.endsWith(".s")) {
+        asmPath = outputFile;
+    }
     if (asmPath.startsWith("/") == false) {
         asmPath = "./" + asmPath;
     }
-    File.writeText(asmPath, asmSource);
+    bool wroteAsm = File.writeText(asmPath, asmSource);
+    if (wroteAsm == false) {
+        println("❌ Error: Failed to write assembly output to: " + asmPath);
+        compArena.reset();
+        return 1;
+    }
     println("📝 Emitted native assembly: " + asmPath + " (" + asmSource.length() + " bytes)");
 
     // -------------------------------------------------------------

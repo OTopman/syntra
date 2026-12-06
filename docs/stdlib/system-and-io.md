@@ -22,21 +22,29 @@ System.print("====");
 System.println("] 100%");
 ```
 
-### `System.args(): Array<string>`
+### `System.args(): string[]`
 Returns an array of command-line arguments passed to the executable.
 
 ```syntra
-let arguments = System.args();
+string[] arguments = System.args();
 for arg in arguments {
     System.println("Arg: " + arg);
 }
+```
+
+### `System.arch(): string`
+Returns the target CPU architecture identifier (such as `"x86_64"` or `"aarch64"`).
+
+```syntra
+string arch = System.arch();
+System.println("Architecture: " + arch);
 ```
 
 ### `System.timeMs(): int`
 Returns the current Unix epoch timestamp in milliseconds. The system clock can move, so use `System.monotonicMs()` for elapsed-time measurements.
 
 ```syntra
-let timestamp = System.timeMs();
+int timestamp = System.timeMs();
 System.println("Unix timestamp: " + timestamp + " ms");
 ```
 
@@ -44,9 +52,9 @@ System.println("Unix timestamp: " + timestamp + " ms");
 Returns milliseconds from an unspecified monotonic clock origin. Subtract readings to measure elapsed time; do not interpret the result as a wall-clock timestamp.
 
 ```syntra
-let start = System.monotonicMs();
+int start = System.monotonicMs();
 // ... run heavy computation ...
-let elapsed = System.monotonicMs() - start;
+int elapsed = System.monotonicMs() - start;
 System.println("Elapsed: " + elapsed + " ms");
 ```
 
@@ -54,8 +62,8 @@ System.println("Elapsed: " + elapsed + " ms");
 Retrieves the value of an environment variable. Returns empty string if not set.
 
 ```syntra
-let path = System.getEnv("PATH");
-let user = System.getEnv("USER");
+string path = System.getEnv("PATH");
+string user = System.getEnv("USER");
 ```
 
 ### `System.exit(int code): void`
@@ -71,7 +79,7 @@ if has_error {
 Starts a program directly with each array element passed as one argument. This API does not parse a shell command, so paths and untrusted argument text remain literal. It inherits the current process environment and accepts at most 4096 arguments. A process-start failure returns `-1`; otherwise it returns the child exit status.
 
 ```syntra
-let status = System.execArgs("clang", ["-o", outputPath, assemblyPath]);
+int status = System.execArgs("clang", ["-o", outputPath, assemblyPath]);
 ```
 
 Use this API when passing data or paths to a child process. `System.exec(string cmd)` is a separate shell-command interface and interprets shell syntax.
