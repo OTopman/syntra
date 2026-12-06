@@ -405,7 +405,7 @@ pub fn compute_sir_digest(module: &SirModule) -> String {
     enc.str(&module.name);
 
     let mut class_sizes: Vec<(&String, &usize)> = module.class_sizes.iter().collect();
-    class_sizes.sort_by(|a, b| a.0.cmp(b.0));
+    class_sizes.sort_by_key(|a| a.0);
     enc.u64(class_sizes.len() as u64);
     for (class_name, size) in class_sizes {
         enc.str(class_name);

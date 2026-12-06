@@ -672,7 +672,6 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",
- "syntra_diagnostics",
  "syntra_frontend",
  "syntra_runtime",
  "syntra_sir",
@@ -715,7 +714,6 @@ version = "0.1.0"
 dependencies = [
  "syntra_diagnostics",
  "syntra_syntax",
- "thiserror",
  "toml",
 ]
 
@@ -726,7 +724,6 @@ dependencies = [
  "sha2",
  "syntra_analysis",
  "syntra_diagnostics",
- "syntra_opt",
  "syntra_runtime",
  "syntra_sir",
  "syntra_syntax",
@@ -772,10 +769,7 @@ name = "syntra_sandbox"
 version = "0.1.0"
 dependencies = [
  "libc",
- "syntra_analysis",
  "syntra_backend_cranelift",
- "syntra_diagnostics",
- "syntra_frontend",
  "syntra_intelligence",
  "syntra_opt",
  "syntra_provenance",
@@ -791,7 +785,6 @@ dependencies = [
  "syntra_diagnostics",
  "syntra_frontend",
  "syntra_syntax",
- "thiserror",
 ]
 
 [[package]]

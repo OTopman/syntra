@@ -89,7 +89,7 @@ fn profile_lock_integrity_hash(
     add_text(&mut hasher, target_arch);
 
     let mut entries: Vec<_> = functions.iter().collect();
-    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    entries.sort_by_key(|(a, _)| *a);
     hasher.update((entries.len() as u64).to_le_bytes());
     for (key, profile) in entries {
         add_text(&mut hasher, key);
@@ -382,7 +382,7 @@ impl RuntimeProfileData {
         out.push_str("-----------------------------------------------------------------------------------------\n");
 
         let mut func_list: Vec<&FunctionProfile> = self.functions.values().collect();
-        func_list.sort_by(|a, b| b.total_duration.cmp(&a.total_duration));
+        func_list.sort_by_key(|a| std::cmp::Reverse(a.total_duration));
 
         let total_micros = self.total_runtime.as_micros().max(1) as f64;
 

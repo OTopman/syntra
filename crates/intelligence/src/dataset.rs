@@ -168,7 +168,7 @@ fn parse_privacy_key_hex(text: &str) -> Result<[u8; PRIVACY_KEY_BYTES], String> 
     }
 
     let mut key = [0u8; PRIVACY_KEY_BYTES];
-    for (idx, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hex_pair = std::str::from_utf8(chunk)
             .map_err(|_| "privacy key contains non-UTF-8 bytes".to_string())?;
         key[idx] = u8::from_str_radix(hex_pair, 16)

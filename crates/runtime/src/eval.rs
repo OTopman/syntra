@@ -976,7 +976,7 @@ impl Interpreter {
         {
             let mut run_scopes = captured_scopes.clone();
             let mut call_scope = HashMap::new();
-            for (param, arg) in params.iter().zip(args.into_iter()) {
+            for (param, arg) in params.iter().zip(args) {
                 call_scope.insert(param.clone(), arg);
             }
             run_scopes.push(call_scope);
