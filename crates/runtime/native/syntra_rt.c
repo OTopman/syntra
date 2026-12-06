@@ -719,16 +719,11 @@ char* syntra_crypto_sha256(const char* input) {
         _mm_storeu_si128((__m128i*)(hex + i * 32 + 16), out1);
     }
 #else
-    uint16_t* out16 = (uint16_t*)hex;
-    const uint16_t* in16 = (const uint16_t*)hex_pairs;
-    out16[0]  = in16[md[0]];  out16[1]  = in16[md[1]];  out16[2]  = in16[md[2]];  out16[3]  = in16[md[3]];
-    out16[4]  = in16[md[4]];  out16[5]  = in16[md[5]];  out16[6]  = in16[md[6]];  out16[7]  = in16[md[7]];
-    out16[8]  = in16[md[8]];  out16[9]  = in16[md[9]];  out16[10] = in16[md[10]]; out16[11] = in16[md[11]];
-    out16[12] = in16[md[12]]; out16[13] = in16[md[13]]; out16[14] = in16[md[14]]; out16[15] = in16[md[15]];
-    out16[16] = in16[md[16]]; out16[17] = in16[md[17]]; out16[18] = in16[md[18]]; out16[19] = in16[md[19]];
-    out16[20] = in16[md[20]]; out16[21] = in16[md[21]]; out16[22] = in16[md[22]]; out16[23] = in16[md[23]];
-    out16[24] = in16[md[24]]; out16[25] = in16[md[25]]; out16[26] = in16[md[26]]; out16[27] = in16[md[27]];
-    out16[28] = in16[md[28]]; out16[29] = in16[md[29]]; out16[30] = in16[md[30]]; out16[31] = in16[md[31]];
+    for (size_t i = 0; i < 32; i++) {
+        size_t pair_idx = (size_t)md[i] * 2;
+        hex[i * 2] = hex_pairs[pair_idx];
+        hex[i * 2 + 1] = hex_pairs[pair_idx + 1];
+    }
 #endif
     hex[64] = '\0';
     return hex;
