@@ -37,6 +37,19 @@ fn copy_stdlib_into(dst_root: &std::path::Path) {
     }
 }
 
+fn read_http_response_headers(stream: &mut impl Read) -> String {
+    let mut bytes = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while !bytes.ends_with(b"\r\n\r\n") {
+        stream
+            .read_exact(&mut byte)
+            .expect("HTTP response header EOF before terminator");
+        bytes.push(byte[0]);
+        assert!(bytes.len() <= 8192, "HTTP response headers exceeded 8 KiB");
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 #[test]
 fn test_arena_bounds_and_destroy_parity_interpreter_and_native() {
     let syn = syn_bin();
@@ -519,9 +532,7 @@ func main(): int {
         c4.write_all(req.as_bytes()).unwrap();
         c4.flush().unwrap();
 
-        let mut hdr = [0u8; 256];
-        let n = c4.read(&mut hdr).unwrap();
-        let text = String::from_utf8_lossy(&hdr[..n]);
+        let text = read_http_response_headers(&mut c4);
         assert!(
             text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
             "expected 101 upgrade, got: {text}"
@@ -758,9 +769,7 @@ func main(): int {
         )
         .unwrap();
     c_valid.flush().unwrap();
-    let mut hdr = [0u8; 256];
-    let n = c_valid.read(&mut hdr).unwrap();
-    let hdr_text = String::from_utf8_lossy(&hdr[..n]);
+    let hdr_text = read_http_response_headers(&mut c_valid);
     assert!(
         hdr_text.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
             && hdr_text.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"),
@@ -775,9 +784,11 @@ func main(): int {
     }
     c_valid.write_all(&frame).unwrap();
     c_valid.flush().unwrap();
-    let mut reply = [0u8; 64];
-    let rn = c_valid.read(&mut reply).unwrap();
-    assert!(rn >= 8 && reply[0] == 0x81 && &reply[2..8] == b"ok:raw");
+    let mut reply = [0u8; 8];
+    c_valid.read_exact(&mut reply).unwrap();
+    assert_eq!(reply[0], 0x81);
+    assert_eq!(reply[1], 6);
+    assert_eq!(&reply[2..8], b"ok:raw");
 
     // Rejected malformed upgrades on /ws must return 400 Bad Request, never 101 or silent drop.
     for (stream, req) in [
