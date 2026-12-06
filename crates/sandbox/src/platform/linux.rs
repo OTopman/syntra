@@ -17,6 +17,7 @@ use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Linux Tier 1 provider delegating candidate isolation to the sterile
 /// `syntra-sandbox-supervisor` process (Deliverables 08B & 08C).
@@ -64,6 +65,9 @@ impl SandboxProvider for LinuxProvider {
                 "[SECE Sandbox Running in Guarded Mode on Linux]\n\
                  Proceeding with best-effort isolation without failing on missing strict prerequisites."
             );
+            if self.capabilities.verify_strict_admissibility().is_err() {
+                return spawn_linux_guarded_child(binary_path, args, config, &self.capabilities);
+            }
         }
 
         validate_sandbox_binary_path(binary_path, &config.run_id)
@@ -453,18 +457,310 @@ impl IsolatedChild for LinuxTier1Handle {
     }
 }
 
-fn locate_tier1_supervisor() -> Result<PathBuf, SandboxError> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let direct = dir.join("syntra-sandbox-supervisor");
-            if direct.is_file() {
-                return Ok(direct);
+fn spawn_linux_guarded_child(
+    binary_path: &Path,
+    args: &[String],
+    config: &SandboxConfig,
+    base_caps: &PlatformCapabilities,
+) -> Result<Box<dyn IsolatedChild>, SandboxError> {
+    let parent_dir = binary_path.parent().unwrap_or(&config.sandbox_base);
+    let max_open_fds = config.max_open_fds;
+    let max_file_size = config.max_file_size_bytes;
+    let cpu_secs = config.wall_clock_timeout.as_secs().max(1);
+
+    let sweep_upper_bound: libc::c_int = unsafe {
+        let mut rl: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+            rl.rlim_cur.clamp(256, 65536) as libc::c_int
+        } else {
+            16384
+        }
+    };
+
+    let mut cmd = Command::new(binary_path);
+    cmd.args(args);
+    cmd.env_clear();
+
+    let system_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+    cmd.env("PATH", system_path);
+    cmd.env("TMPDIR", parent_dir);
+    cmd.env("HOME", parent_dir);
+    cmd.env("USER", "syntra_sandbox");
+    cmd.env("LC_ALL", "C");
+    for (k, v) in &config.env_vars {
+        cmd.env(k, v);
+    }
+
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) < 0 {
+                return Err(std::io::Error::last_os_error());
             }
-            if let Some(parent) = dir.parent() {
-                let up = parent.join("syntra-sandbox-supervisor");
-                if up.is_file() {
-                    return Ok(up);
+            if libc::setsid() < 0 && libc::setpgid(0, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            let _ = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            let _ = libc::signal(libc::SIGTTIN, libc::SIG_IGN);
+
+            let dev_null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+            if dev_null >= 0 {
+                if dev_null != 0 {
+                    let _ = libc::dup2(dev_null, 0);
+                    libc::close(dev_null);
                 }
+            } else {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            for fd in 3..sweep_upper_bound {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+            }
+
+            let fsize = libc::rlimit {
+                rlim_cur: max_file_size,
+                rlim_max: max_file_size,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_FSIZE, &fsize);
+
+            let cpu = libc::rlimit {
+                rlim_cur: cpu_secs + 1,
+                rlim_max: cpu_secs + 1,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_CPU, &cpu);
+
+            let nofile = libc::rlimit {
+                rlim_cur: max_open_fds,
+                rlim_max: max_open_fds,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &nofile);
+
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        SandboxError::PlatformSetupFailure(format!(
+            "Failed to spawn guarded binary '{}': {e}",
+            binary_path.display()
+        ))
+    })?;
+
+    let stdout_fd = child
+        .stdout
+        .take()
+        .map(|s| unsafe { OwnedFd::from_raw_fd(s.into_raw_fd()) });
+    let stderr_fd = child
+        .stderr
+        .take()
+        .map(|s| unsafe { OwnedFd::from_raw_fd(s.into_raw_fd()) });
+
+    let mut caps = base_caps.clone();
+    caps.fd_sanitization.status = CapabilityVerificationStatus::ConfiguredUnverified;
+    caps.fd_sanitization.configuration_result =
+        "stdin -> /dev/null; setsid(); FD_CLOEXEC sweep on descriptors >= 3".to_string();
+    caps.time_wall_clock_timeout.status = CapabilityVerificationStatus::ConfiguredUnverified;
+    caps.time_wall_clock_timeout.configuration_result =
+        format!("monotonic deadline {:?} active", config.wall_clock_timeout);
+
+    let pid = child.id();
+    Ok(Box::new(LinuxGuardedChild {
+        child,
+        pgid: pid,
+        stdout_fd,
+        stderr_fd,
+        sandbox_base: config.sandbox_base.clone(),
+        evidence: caps.all_records(),
+        reaped: false,
+        exit_status: None,
+    }))
+}
+
+struct LinuxGuardedChild {
+    child: Child,
+    pgid: u32,
+    stdout_fd: Option<OwnedFd>,
+    stderr_fd: Option<OwnedFd>,
+    sandbox_base: PathBuf,
+    evidence: Vec<CapabilityEvidenceRecord>,
+    reaped: bool,
+    exit_status: Option<ChildExitStatus>,
+}
+
+impl IsolatedChild for LinuxGuardedChild {
+    fn root_pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ChildExitStatus>, SandboxError> {
+        if self.reaped {
+            return Ok(self.exit_status);
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                self.reaped = true;
+                let parsed = ChildExitStatus {
+                    code: status.code(),
+                    signal: status.signal(),
+                };
+                self.exit_status = Some(parsed);
+                Ok(Some(parsed))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(SandboxError::IoFailure(format!("try_wait failed: {e}"))),
+        }
+    }
+
+    fn kill_tree(&mut self) -> Result<(), SandboxError> {
+        let mut failures = Vec::new();
+        let group_signal = unsafe { libc::kill(-(self.pgid as libc::pid_t), libc::SIGKILL) };
+        if group_signal < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                failures.push(format!("kill(-pgid, SIGKILL) failed: {error}"));
+            }
+        }
+
+        if !self.reaped {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.reaped = true;
+                    self.exit_status = Some(ChildExitStatus {
+                        code: status.code(),
+                        signal: status.signal(),
+                    });
+                }
+                Ok(None) => {
+                    if let Err(error) = self.child.kill() {
+                        match self.child.try_wait() {
+                            Ok(Some(status)) => {
+                                self.reaped = true;
+                                self.exit_status = Some(ChildExitStatus {
+                                    code: status.code(),
+                                    signal: status.signal(),
+                                });
+                            }
+                            Ok(None) => {
+                                failures.push(format!("direct child kill failed: {error}"));
+                            }
+                            Err(wait_error) => failures.push(format!(
+                                "direct child kill failed: {error}; wait probe failed: {wait_error}"
+                            )),
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+
+            if !self.reaped {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut last_wait_error = None;
+                loop {
+                    match self.child.try_wait() {
+                        Ok(Some(status)) => {
+                            self.reaped = true;
+                            self.exit_status = Some(ChildExitStatus {
+                                code: status.code(),
+                                signal: status.signal(),
+                            });
+                            break;
+                        }
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Ok(None) => {
+                            failures.push(
+                                "direct child did not exit within the 2-second cleanup bound"
+                                    .to_string(),
+                            );
+                            break;
+                        }
+                        Err(error) if Instant::now() < deadline => {
+                            last_wait_error = Some(error.to_string());
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => {
+                            failures.push(format!(
+                                "direct child could not be reaped: {error}; last wait error: {}",
+                                last_wait_error.unwrap_or_else(|| "none".to_string())
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(SandboxError::TeardownFailure(failures.join("; ")))
+        }
+    }
+
+    fn take_stdout_fd(&mut self) -> Option<OwnedFd> {
+        self.stdout_fd.take()
+    }
+
+    fn take_stderr_fd(&mut self) -> Option<OwnedFd> {
+        self.stderr_fd.take()
+    }
+
+    fn capability_evidence(&self) -> Vec<CapabilityEvidenceRecord> {
+        self.evidence.clone()
+    }
+
+    fn verify_and_cleanup(&mut self) -> Result<CleanupVerification, SandboxError> {
+        self.kill_tree()?;
+        let group_deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let result = unsafe { libc::kill(-(self.pgid as libc::pid_t), 0) };
+            if result < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) {
+                    break;
+                }
+                return Err(SandboxError::TeardownFailure(format!(
+                    "Cannot verify Linux process group {} teardown: {error}",
+                    self.pgid
+                )));
+            }
+            if Instant::now() >= group_deadline {
+                return Err(SandboxError::TeardownFailure(format!(
+                    "Linux process group {} still exists after bounded cleanup",
+                    self.pgid
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(CleanupVerification {
+            cgroup_procs_empty: None,
+            cgroup_removed: None,
+            temp_dir_removed: !self.sandbox_base.exists(),
+            surviving_pids: Vec::new(),
+        })
+    }
+}
+
+fn locate_tier1_supervisor() -> Result<PathBuf, SandboxError> {
+    if let Some(path) = option_env!("CARGO_BIN_EXE_syntra-sandbox-supervisor") {
+        let candidate = Path::new(path);
+        if candidate.is_file() {
+            return Ok(candidate.to_path_buf());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(8) {
+            let candidate = ancestor.join("syntra-sandbox-supervisor");
+            if candidate.is_file() {
+                return Ok(candidate);
             }
         }
     }

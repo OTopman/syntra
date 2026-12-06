@@ -63,16 +63,20 @@ pub fn run_cli_debugger(file_path: &str, args: Vec<String>) -> Result<(), String
     let prog_worker = program;
     let args_worker = args;
 
-    let worker = thread::spawn(move || {
-        let mut interp = Interpreter::new();
-        interp.set_args(args_worker);
-        interp.attach_debugger(debug_state);
-        for (f, s) in sources_worker {
-            interp.set_source(&f, &s);
-        }
-        interp.current_file = file_worker;
-        interp.run_program(&prog_worker)
-    });
+    let worker = thread::Builder::new()
+        .name("syn-debug-worker".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let mut interp = Interpreter::new();
+            interp.set_args(args_worker);
+            interp.attach_debugger(debug_state);
+            for (f, s) in sources_worker {
+                interp.set_source(&f, &s);
+            }
+            interp.current_file = file_worker;
+            interp.run_program(&prog_worker)
+        })
+        .expect("spawn debugger worker thread");
 
     let stdin = io::stdin();
     let mut stdin_lock = stdin.lock();
@@ -686,16 +690,22 @@ pub fn run_dap_server() {
                     let sources_w = sources_cache.clone();
                     let file_w = program_path.to_string();
 
-                    worker_thread = Some(thread::spawn(move || {
-                        let mut interp = Interpreter::new();
-                        interp.set_args(cmd_args);
-                        interp.attach_debugger(debug_state);
-                        for (f, s) in sources_w {
-                            interp.set_source(&f, &s);
-                        }
-                        interp.current_file = file_w;
-                        interp.run_program(&prog)
-                    }));
+                    worker_thread = Some(
+                        thread::Builder::new()
+                            .name("syn-debug-worker".to_string())
+                            .stack_size(16 * 1024 * 1024)
+                            .spawn(move || {
+                                let mut interp = Interpreter::new();
+                                interp.set_args(cmd_args);
+                                interp.attach_debugger(debug_state);
+                                for (f, s) in sources_w {
+                                    interp.set_source(&f, &s);
+                                }
+                                interp.current_file = file_w;
+                                interp.run_program(&prog)
+                            })
+                            .expect("spawn debugger worker thread"),
+                    );
 
                     let stop_on_entry = args
                         .get("stopOnEntry")

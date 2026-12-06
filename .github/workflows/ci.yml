@@ -40,6 +40,11 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
@@ -72,11 +77,6 @@ jobs:
       - name: Run self-hosting SIR smoke example
         shell: bash
         run: ./target/debug/syn run examples/self_hosting_sir_test.syn
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
 
       - name: Run DAP debugger protocol test
         run: python tests/test_dap.py
