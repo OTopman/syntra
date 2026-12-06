@@ -7687,7 +7687,7 @@ impl Lowerer {
                                     self.value_types.insert(res, Type::Bool);
                                     return res;
                                 }
-                                "remove" => {
+                                "remove" | "delete" => {
                                     let res = self.alloc_val();
                                     self.current_instructions.push(Instruction {
                                         result: res,
