@@ -16,12 +16,12 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{FromRawHandle, RawHandle};
+use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, BOOL, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -32,7 +32,7 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_ACTIVE_PROCESSES, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_JOB_MEMORY,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
@@ -166,7 +166,7 @@ unsafe fn spawn_windows_suspended_job(
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         | JOB_OBJECT_LIMIT_JOB_MEMORY
-        | JOB_OBJECT_LIMIT_ACTIVE_PROCESSES;
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
     // Explicitly prohibit breakaway.
     limits.BasicLimitInformation.LimitFlags &= !JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     limits.BasicLimitInformation.LimitFlags &= !JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
@@ -321,9 +321,9 @@ unsafe fn spawn_windows_suspended_job(
     drop(out_write_guard);
     drop(err_write_guard);
 
-    let out_file = std::fs::File::from_raw_handle(out_read_guard.raw() as RawHandle);
+    let out_file = std::fs::File::from_raw_handle(out_read_guard.raw());
     std::mem::forget(out_read_guard);
-    let err_file = std::fs::File::from_raw_handle(err_read_guard.raw() as RawHandle);
+    let err_file = std::fs::File::from_raw_handle(err_read_guard.raw());
     std::mem::forget(err_read_guard);
 
     let mut caps = base_caps.clone();

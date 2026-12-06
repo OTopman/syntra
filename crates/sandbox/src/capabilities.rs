@@ -610,7 +610,7 @@ impl PlatformCapabilities {
     fn probe_windows_host(execution_id: &str) -> Self {
         let job_ok = unsafe {
             let h = windows_sys::Win32::System::JobObjects::CreateJobObjectW(
-                std::ptr::null_mut(),
+                std::ptr::null(),
                 std::ptr::null(),
             );
             if h.is_null() {

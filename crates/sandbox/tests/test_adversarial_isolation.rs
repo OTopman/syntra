@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 use syntra_sandbox::capabilities::CapabilityVerificationStatus;
 #[cfg(target_os = "linux")]
 use syntra_sandbox::capabilities::PlatformCapabilities;

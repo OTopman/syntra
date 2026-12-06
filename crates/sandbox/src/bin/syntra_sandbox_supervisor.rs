@@ -3,7 +3,7 @@ mod linux_supervisor {
     use std::collections::HashSet;
     use std::ffi::CString;
     use std::fs;
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
