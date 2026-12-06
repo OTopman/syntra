@@ -108,8 +108,7 @@ impl ConstantFoldingPass {
                         }
                     }
                     Op::Call { func_name, args } => {
-                        if (func_name == "syntra_math_min" || func_name == "min") && args.len() == 2
-                        {
+                        if func_name == "syntra_math_min" && args.len() == 2 {
                             if let (Some(ConstVal::Int(a)), Some(ConstVal::Int(b))) =
                                 (known.get(&args[0]), known.get(&args[1]))
                             {
@@ -118,9 +117,7 @@ impl ConstantFoldingPass {
                                 inst.op = Op::ConstInt(m);
                                 changed = true;
                             }
-                        } else if (func_name == "syntra_math_max" || func_name == "max")
-                            && args.len() == 2
-                        {
+                        } else if func_name == "syntra_math_max" && args.len() == 2 {
                             if let (Some(ConstVal::Int(a)), Some(ConstVal::Int(b))) =
                                 (known.get(&args[0]), known.get(&args[1]))
                             {
@@ -129,9 +126,7 @@ impl ConstantFoldingPass {
                                 inst.op = Op::ConstInt(m);
                                 changed = true;
                             }
-                        } else if (func_name == "syntra_math_abs" || func_name == "abs")
-                            && args.len() == 1
-                        {
+                        } else if func_name == "syntra_math_abs" && args.len() == 1 {
                             if let Some(ConstVal::Int(a)) = known.get(&args[0]) {
                                 let m = a.wrapping_abs();
                                 known.insert(inst.result, ConstVal::Int(m));

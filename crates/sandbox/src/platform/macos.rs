@@ -7,10 +7,10 @@ use crate::error::SandboxError;
 use crate::security_checks::{
     ensure_private_sandbox_dir, validate_sandbox_binary_path, validate_sandbox_identifier,
 };
-use crate::traits::{IsolatedChild, SandboxProvider};
+use crate::traits::{ChildExitStatus, IsolatedChild, SandboxProvider};
 use std::fs;
 use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -192,7 +192,7 @@ impl SandboxProvider for MacOsProvider {
             sandbox_base: config.sandbox_base.clone(),
             evidence: caps.all_records(),
             reaped: false,
-            exit_code: None,
+            exit_status: None,
         }))
     }
 
@@ -220,7 +220,7 @@ struct MacOsChild {
     sandbox_base: PathBuf,
     evidence: Vec<CapabilityEvidenceRecord>,
     reaped: bool,
-    exit_code: Option<i32>,
+    exit_status: Option<ChildExitStatus>,
 }
 
 impl IsolatedChild for MacOsChild {
@@ -228,15 +228,19 @@ impl IsolatedChild for MacOsChild {
         self.child.id()
     }
 
-    fn try_wait(&mut self) -> Result<Option<i32>, SandboxError> {
+    fn try_wait(&mut self) -> Result<Option<ChildExitStatus>, SandboxError> {
         if self.reaped {
-            return Ok(self.exit_code);
+            return Ok(self.exit_status);
         }
         match self.child.try_wait() {
             Ok(Some(status)) => {
                 self.reaped = true;
-                self.exit_code = status.code();
-                Ok(Some(status.code().unwrap_or(-1)))
+                let parsed = ChildExitStatus {
+                    code: status.code(),
+                    signal: status.signal(),
+                };
+                self.exit_status = Some(parsed);
+                Ok(Some(parsed))
             }
             Ok(None) => Ok(None),
             Err(e) => Err(SandboxError::IoFailure(format!("try_wait failed: {e}"))),
@@ -257,14 +261,20 @@ impl IsolatedChild for MacOsChild {
             match self.child.try_wait() {
                 Ok(Some(status)) => {
                     self.reaped = true;
-                    self.exit_code = status.code();
+                    self.exit_status = Some(ChildExitStatus {
+                        code: status.code(),
+                        signal: status.signal(),
+                    });
                 }
                 Ok(None) => {
                     if let Err(error) = self.child.kill() {
                         match self.child.try_wait() {
                             Ok(Some(status)) => {
                                 self.reaped = true;
-                                self.exit_code = status.code();
+                                self.exit_status = Some(ChildExitStatus {
+                                    code: status.code(),
+                                    signal: status.signal(),
+                                });
                             }
                             Ok(None) => {
                                 failures.push(format!("direct child kill failed: {error}"));
@@ -285,7 +295,10 @@ impl IsolatedChild for MacOsChild {
                     match self.child.try_wait() {
                         Ok(Some(status)) => {
                             self.reaped = true;
-                            self.exit_code = status.code();
+                            self.exit_status = Some(ChildExitStatus {
+                                code: status.code(),
+                                signal: status.signal(),
+                            });
                             break;
                         }
                         Ok(None) if Instant::now() < deadline => {
@@ -431,7 +444,7 @@ mod teardown_tests {
             )),
             evidence: Vec::new(),
             reaped: false,
-            exit_code: None,
+            exit_status: None,
         };
 
         let cleanup = isolated
@@ -461,7 +474,7 @@ mod teardown_tests {
                 )),
                 evidence: Vec::new(),
                 reaped: false,
-                exit_code: None,
+                exit_status: None,
             };
 
             if iteration % 2 == 0 {

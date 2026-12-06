@@ -62,8 +62,8 @@ func main(): int {
 
     println("SIR Module generated successfully!");
     println("Functions lowered into SIR: " + sirMod.functions.length());
-    if (sirMod.functions.length() < 2) {
-        println("FAILED: Expected at least 2 lowered SIR functions, got " + sirMod.functions.length());
+    if (sirMod.functions.length() < 3) {
+        println("FAILED: Expected at least 3 lowered SIR functions, got " + sirMod.functions.length());
         return 1;
     }
 
@@ -76,13 +76,20 @@ func main(): int {
 
     SirFunction fn1 = sirMod.functions[1];
     println("Function 1: " + fn1.name + ", Basic Blocks: " + fn1.blocks.length());
-    if (fn1.name != "Calculator_calculate") {
-        println("FAILED: Expected second function to be 'Calculator_calculate'");
+    if (fn1.name != "Calculator_new") {
+        println("FAILED: Expected second function to be 'Calculator_new'");
+        return 1;
+    }
+
+    SirFunction fn2 = sirMod.functions[2];
+    println("Function 2: " + fn2.name + ", Basic Blocks: " + fn2.blocks.length());
+    if (fn2.name != "Calculator_calculate") {
+        println("FAILED: Expected third function to be 'Calculator_calculate'");
         return 1;
     }
     // Calculator_calculate has an if-statement, so it must contain multiple basic blocks (entry, then, else, merge)
-    if (fn1.blocks.length() < 4) {
-        println("FAILED: Expected at least 4 basic blocks for 'calculate' with if-statement, got " + fn1.blocks.length());
+    if (fn2.blocks.length() < 4) {
+        println("FAILED: Expected at least 4 basic blocks for 'calculate' with if-statement, got " + fn2.blocks.length());
         return 1;
     }
 

@@ -108,7 +108,7 @@ class EmailAddress {
         return dotIdx > 0 && dotIdx < domain.length() - 1;
     }
 
-    /// Strips carriage returns (`\r`) and newlines (`\n`) from header strings to prevent CRLF injection.
+    /// Strips carriage returns (`\r`), newlines (`\n`), and NUL bytes (`\0`) from header strings.
     ///
     /// @param s Untrusted header input string.
     /// @returns Sanitized single-line header string.
@@ -117,9 +117,9 @@ class EmailAddress {
         string res = "";
         int i = 0;
         while (i < s.length()) {
-            string c = s.charAt(i);
-            if (c != "\r" && c != "\n") {
-                res = res + c;
+            int code = s.charCodeAt(i);
+            if (code != 13 && code != 10 && code != 0) {
+                res = res + s.charAt(i);
             }
             i = i + 1;
         }
@@ -513,6 +513,23 @@ class EmailMessage {
 ///
 /// @since v0.1.0
 class MimeSerializer {
+    private static func cleanFilename(string name): string {
+        string cleaned = EmailAddress.cleanHeader(name);
+        string res = "";
+        int i = 0;
+        while (i < cleaned.length()) {
+            string c = cleaned.charAt(i);
+            if (c != "/" && c != "\\" && c != "\"" && c != ";") {
+                res = res + c;
+            }
+            i = i + 1;
+        }
+        if (res.length() == 0) {
+            return "attachment.bin";
+        }
+        return res;
+    }
+
     /// Compiles an `EmailMessage` into an RFC 5322 formatted MIME string.
     ///
     /// @param msg The message to compile.
@@ -564,8 +581,12 @@ class MimeSerializer {
         string[] customKeys = msg.headers.keys();
         int kIdx = 0;
         while (kIdx < customKeys.length()) {
-            string k = customKeys[kIdx];
-            mime = mime + k + ": " + msg.headers.get(k) + "\r\n";
+            string rawK = customKeys[kIdx];
+            string cleanK = EmailAddress.cleanHeader(rawK).replace(":", "").trim();
+            string cleanV = EmailAddress.cleanHeader(msg.headers.get(rawK));
+            if (cleanK.length() > 0) {
+                mime = mime + cleanK + ": " + cleanV + "\r\n";
+            }
             kIdx = kIdx + 1;
         }
 
@@ -608,15 +629,18 @@ class MimeSerializer {
             int a = 0;
             while (a < msg.attachments.length()) {
                 EmailAttachment att = msg.attachments[a];
+                string safeName = MimeSerializer.cleanFilename(att.filename);
+                string safeCt = EmailAddress.cleanHeader(att.contentType);
+                string safeCid = EmailAddress.cleanHeader(att.cid);
                 mime = mime + "--" + mixedBoundary + "\r\n";
-                mime = mime + "Content-Type: " + att.contentType + "; name=\"" + att.filename + "\"\r\n";
+                mime = mime + "Content-Type: " + safeCt + "; name=\"" + safeName + "\"\r\n";
                 mime = mime + "Content-Transfer-Encoding: base64\r\n";
 
-                if (att.isInline && att.cid.length() > 0) {
-                    mime = mime + "Content-ID: <" + att.cid + ">\r\n";
-                    mime = mime + "Content-Disposition: inline; filename=\"" + att.filename + "\"\r\n\r\n";
+                if (att.isInline && safeCid.length() > 0) {
+                    mime = mime + "Content-ID: <" + safeCid + ">\r\n";
+                    mime = mime + "Content-Disposition: inline; filename=\"" + safeName + "\"\r\n\r\n";
                 } else {
-                    mime = mime + "Content-Disposition: attachment; filename=\"" + att.filename + "\"\r\n\r\n";
+                    mime = mime + "Content-Disposition: attachment; filename=\"" + safeName + "\"\r\n\r\n";
                 }
 
                 mime = mime + att.content + "\r\n\r\n";
@@ -1179,8 +1203,6 @@ class TestInboxTransport {
     }
 }
 
-/// SMTP transport placeholder. SMTP delivery is disabled until this runtime
-/// provides verified TLS with STARTTLS/implicit-TLS support.
 /// Verified-TLS SMTP transport supporting implicit TLS (port 465) and mandatory STARTTLS.
 /// Fails closed before transmitting credentials or mail payloads if TLS or STARTTLS fails.
 ///
@@ -1282,16 +1304,19 @@ class SmtpTransport {
         return Base64.encode(raw);
     }
 
+    private func connectImplicitTls(): TcpStream {
+        if (this.caPemPath.length() > 0) {
+            return TcpStream.connectTlsWithCa(this.host, this.port, this.caPemPath);
+        }
+        return TcpStream.connectTls(this.host, this.port);
+    }
+
     private func openVerifiedTlsSession(): TcpStream {
         if (this.host.length() == 0) {
             throw "SMTP host cannot be empty";
         }
         if (this.port == 465) {
-            TcpStream tlsStream = TcpStream.connectTls(this.host, this.port);
-            if (this.caPemPath.length() > 0) {
-                tlsStream.close();
-                tlsStream = TcpStream.connectTlsWithCa(this.host, this.port, this.caPemPath);
-            }
+            TcpStream tlsStream = this.connectImplicitTls();
             string greet = SmtpTransport.readSmtpResponse(tlsStream);
             if (greet.startsWith("220") == false) {
                 tlsStream.close();
@@ -1323,7 +1348,9 @@ class SmtpTransport {
         }
         stream.write("EHLO localhost\r\n");
         string caps = SmtpTransport.readSmtpResponse(stream);
-        if (caps.startsWith("250") == false || caps.toUpperCase().contains("STARTTLS") == false) {
+        string upperCaps = caps.toUpper();
+        bool hasStartTls = upperCaps.contains("250-STARTTLS") || upperCaps.contains("250 STARTTLS");
+        if (caps.startsWith("250") == false || hasStartTls == false) {
             stream.close();
             throw "SMTP server does not advertise STARTTLS; aborted before sending credentials";
         }
@@ -1405,7 +1432,8 @@ class SmtpTransport {
     /// Performs one SMTP delivery transaction over implicit TLS (465) or verified STARTTLS.
     public func sendOnce(EmailMessage msg): EmailSendResult {
         try {
-            if (msg.from.address.length() == 0 || msg.to.length() == 0) {
+            int totalRecipients = msg.to.length() + msg.cc.length() + msg.bcc.length();
+            if (msg.from.address.length() == 0 || totalRecipients == 0) {
                 return EmailSendResult.fail("SMTP delivery requires sender and at least one recipient", 400);
             }
             TcpStream stream = this.openVerifiedTlsSession();
@@ -1417,16 +1445,32 @@ class SmtpTransport {
                 return EmailSendResult.fail("SMTP MAIL FROM rejected", 502);
             }
 
+            string[] allRcpts = [];
             int i = 0;
             while (i < msg.to.length()) {
-                string rcpt = EmailAddress.cleanHeader(msg.to[i].address);
+                allRcpts.push(EmailAddress.cleanHeader(msg.to[i].address));
+                i = i + 1;
+            }
+            int cIdx = 0;
+            while (cIdx < msg.cc.length()) {
+                allRcpts.push(EmailAddress.cleanHeader(msg.cc[cIdx].address));
+                cIdx = cIdx + 1;
+            }
+            int bIdx = 0;
+            while (bIdx < msg.bcc.length()) {
+                allRcpts.push(EmailAddress.cleanHeader(msg.bcc[bIdx].address));
+                bIdx = bIdx + 1;
+            }
+            int rIdx = 0;
+            while (rIdx < allRcpts.length()) {
+                string rcpt = allRcpts[rIdx];
                 stream.write("RCPT TO:<" + rcpt + ">\r\n");
                 string rcptResp = SmtpTransport.readSmtpResponse(stream);
                 if (rcptResp.startsWith("250") == false) {
                     stream.close();
                     return EmailSendResult.fail("SMTP RCPT TO rejected", 502);
                 }
-                i = i + 1;
+                rIdx = rIdx + 1;
             }
 
             stream.write("DATA\r\n");

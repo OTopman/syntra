@@ -6,13 +6,39 @@ use std::path::Path;
 #[cfg(unix)]
 use std::os::unix::io::OwnedFd;
 
+/// Process exit outcome distinguishing normal exit codes from signal termination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildExitStatus {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+impl ChildExitStatus {
+    pub fn from_code(code: i32) -> Self {
+        Self {
+            code: Some(code),
+            signal: None,
+        }
+    }
+
+    pub fn exit_code_or_signal(self) -> i32 {
+        if let Some(code) = self.code {
+            code
+        } else if let Some(sig) = self.signal {
+            128 + sig
+        } else {
+            -1
+        }
+    }
+}
+
 /// Active isolated candidate process tree managed by a platform provider.
 pub trait IsolatedChild {
     /// Returns the OS PID of the supervised root child (or Tier 1 supervisor on Linux).
     fn root_pid(&self) -> u32;
 
     /// Non-blocking check for process completion.
-    fn try_wait(&mut self) -> Result<Option<i32>, SandboxError>;
+    fn try_wait(&mut self) -> Result<Option<ChildExitStatus>, SandboxError>;
 
     /// Unconditionally terminates the entire candidate process tree and reaps direct zombies.
     fn kill_tree(&mut self) -> Result<(), SandboxError>;

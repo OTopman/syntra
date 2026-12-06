@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <time.h>
 #include <errno.h>
+#include <setjmp.h>
 
 void syntra_set_error(const char* msg);
 
@@ -864,6 +865,13 @@ static void syntra_gc_collect_internal(void) {
     }
 
     // 2. Conservative stack scanning
+    jmp_buf regs;
+    (void)setjmp(regs);
+    const volatile uintptr_t* reg_words = (const volatile uintptr_t*)(const void*)&regs;
+    size_t reg_word_count = sizeof(regs) / (sizeof(uintptr_t));
+    for (size_t i = 0; i < reg_word_count; i++) {
+        syntra_gc_mark_address(reg_words[i]);
+    }
     void* cur_sp = __builtin_frame_address(0);
     uintptr_t low = (uintptr_t)cur_sp;
     uintptr_t high = (uintptr_t)g_stack_base;
@@ -933,6 +941,10 @@ static void syntra_gc_collect_internal(void) {
 
 void* syntra_alloc(int64_t size) {
     if (size <= 0) size = 8;
+    if (size > INT64_MAX - 15 - (int64_t)sizeof(syntra_gc_header_t)) {
+        fprintf(stderr, "Syntra fatal: allocation size overflow (%lld)\n", (long long)size);
+        abort();
+    }
     size_t alloc_sz = (size_t)size;
     alloc_sz = (alloc_sz + 15) & ~15; // 16-byte alignment
 
@@ -947,8 +959,10 @@ void* syntra_alloc(int64_t size) {
     size_t total_size = sizeof(syntra_gc_header_t) + alloc_sz;
     syntra_gc_header_t* hdr = (syntra_gc_header_t*)calloc(1, total_size);
     if (!hdr) {
-        syntra_gc_collect_internal();
-        hdr = (syntra_gc_header_t*)calloc(1, total_size);
+        if (g_main_thread_init && pthread_equal(pthread_self(), g_main_thread)) {
+            syntra_gc_collect_internal();
+            hdr = (syntra_gc_header_t*)calloc(1, total_size);
+        }
         if (!hdr) {
             pthread_mutex_unlock(&g_gc_lock);
             return NULL;
@@ -5602,7 +5616,17 @@ int64_t syntra_task_is_done(void* task_ptr) {
 
 void syntra_task_sleep(int64_t ms) {
     if (ms <= 0) return;
-    usleep((useconds_t)(ms * 1000));
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000);
+    req.tv_nsec = (long)((ms % 1000) * 1000000L);
+    struct timespec rem;
+    while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
+        req = rem;
+    }
+#endif
 }
 
 // Thread Pool Subsystem
@@ -6101,6 +6125,10 @@ char* syntra_tcp_read(void* stream_ptr, int64_t max_len) {
             tls_err,
             sizeof(tls_err)
         );
+        if (tn == -2) {
+            free(buf);
+            return syntra_owned_string_register(strdup(""));
+        }
         if (tn < 0) {
             free(buf);
             syntra_set_error(tls_err[0] ? tls_err : "TLS read failed");
@@ -6149,6 +6177,10 @@ int64_t syntra_tcp_write(void* stream_ptr, const char* data) {
             tls_err,
             sizeof(tls_err)
         );
+        if (written == -2) {
+            syntra_set_error(tls_err[0] ? tls_err : "TLS write timed out");
+            return 0;
+        }
         if (written < 0) {
             syntra_set_error(tls_err[0] ? tls_err : "TLS write failed");
             return 0;
@@ -6201,6 +6233,21 @@ void syntra_tcp_close(void* ptr) {
 #else
     (void)ptr;
     syntra_set_error("native TCP close is unsupported on this target");
+#endif
+}
+
+void syntra_tcp_listener_close(void* ptr) {
+#ifndef _WIN32
+    if (!ptr) return;
+    syntra_tcp_listener_t* listener = (syntra_tcp_listener_t*)ptr;
+    if (listener->fd >= 0) {
+        close(listener->fd);
+        listener->fd = -1;
+    }
+    free(ptr);
+#else
+    (void)ptr;
+    syntra_set_error("native TCP listener close is unsupported on this target");
 #endif
 }
 
@@ -6375,20 +6422,74 @@ void syntra_tcp_start_tls(void* stream_ptr, const char* host) {
 
 // ─── RFC 6455 WebSocket Native Protocols & Cryptography ───────────────────────
 
-static int syntra_recv_exact(int fd, uint8_t* buf, size_t len) {
+static int syntra_stream_recv_exact(syntra_tcp_stream_t* stream, uint8_t* buf, size_t len) {
+    if (!stream || stream->fd < 0) return 0;
     size_t total = 0;
+#ifdef SYNTRA_ENABLE_TLS
+    if (stream->tls) {
+        char tls_err[256];
+        while (total < len) {
+            tls_err[0] = '\0';
+            int n = syntra_tls_read(
+                (syntra_tls_conn_t*)stream->tls,
+                (char*)(buf + total),
+                len - total,
+                tls_err,
+                sizeof(tls_err)
+            );
+            if (n <= 0) {
+                if (n == -2) {
+                    syntra_set_error("TLS WebSocket read timed out");
+                } else if (n < 0) {
+                    syntra_set_error(tls_err[0] ? tls_err : "TLS WebSocket read failed");
+                }
+                return 0;
+            }
+            total += (size_t)n;
+        }
+        return 1;
+    }
+#endif
     while (total < len) {
-        ssize_t n = recv(fd, buf + total, len - total, 0);
+        ssize_t n = recv(stream->fd, buf + total, len - total, 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return 0;
         total += (size_t)n;
     }
     return 1;
 }
 
-static int syntra_send_exact(int fd, const uint8_t* buf, size_t len) {
+static int syntra_stream_send_exact(syntra_tcp_stream_t* stream, const uint8_t* buf, size_t len) {
+    if (!stream || stream->fd < 0) return 0;
     size_t total = 0;
+#ifdef SYNTRA_ENABLE_TLS
+    if (stream->tls) {
+        char tls_err[256];
+        while (total < len) {
+            tls_err[0] = '\0';
+            int n = syntra_tls_write(
+                (syntra_tls_conn_t*)stream->tls,
+                (const char*)(buf + total),
+                len - total,
+                tls_err,
+                sizeof(tls_err)
+            );
+            if (n <= 0) {
+                syntra_set_error(tls_err[0] ? tls_err : "TLS WebSocket write failed");
+                return 0;
+            }
+            total += (size_t)n;
+        }
+        return 1;
+    }
+#endif
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
     while (total < len) {
-        ssize_t n = send(fd, buf + total, len - total, 0);
+        ssize_t n = send(stream->fd, buf + total, len - total, flags);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return 0;
         total += (size_t)n;
     }
@@ -6658,12 +6759,11 @@ char* syntra_tcp_read_ws_frame(void* stream_ptr) {
 #ifndef _WIN32
     if (!stream_ptr) return syntra_owned_string_register(strdup(""));
     syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)stream_ptr;
-    int fd = stream->fd;
-    if (fd < 0) return syntra_owned_string_register(strdup(""));
+    if (stream->fd < 0) return syntra_owned_string_register(strdup(""));
 
     while (1) {
         uint8_t header[2];
-        if (!syntra_recv_exact(fd, header, 2)) {
+        if (!syntra_stream_recv_exact(stream, header, 2)) {
             return syntra_owned_string_register(strdup(""));
         }
 
@@ -6676,12 +6776,12 @@ char* syntra_tcp_read_ws_frame(void* stream_ptr) {
 
         if (payload_len == 126) {
             uint8_t ext[2];
-            if (!syntra_recv_exact(fd, ext, 2)) return syntra_owned_string_register(strdup(""));
+            if (!syntra_stream_recv_exact(stream, ext, 2)) return syntra_owned_string_register(strdup(""));
             payload_len = ((uint64_t)ext[0] << 8) | ext[1];
             if (payload_len < 126) return syntra_owned_string_register(strdup(""));
         } else if (payload_len == 127) {
             uint8_t ext[8];
-            if (!syntra_recv_exact(fd, ext, 8)) return syntra_owned_string_register(strdup(""));
+            if (!syntra_stream_recv_exact(stream, ext, 8)) return syntra_owned_string_register(strdup(""));
             payload_len = 0;
             for (int i = 0; i < 8; i++) {
                 payload_len = (payload_len << 8) | ext[i];
@@ -6707,12 +6807,12 @@ char* syntra_tcp_read_ws_frame(void* stream_ptr) {
         if (opcode == 0x08 && payload_len == 1) return syntra_owned_string_register(strdup(""));
 
         uint8_t mask[4] = {0, 0, 0, 0};
-        if (!syntra_recv_exact(fd, mask, 4)) return syntra_owned_string_register(strdup(""));
+        if (!syntra_stream_recv_exact(stream, mask, 4)) return syntra_owned_string_register(strdup(""));
 
         uint8_t* payload = (uint8_t*)malloc(payload_len + 1);
         if (!payload) return syntra_owned_string_register(strdup(""));
         if (payload_len > 0) {
-            if (!syntra_recv_exact(fd, payload, payload_len)) {
+            if (!syntra_stream_recv_exact(stream, payload, payload_len)) {
                 free(payload);
                 return syntra_owned_string_register(strdup(""));
             }
@@ -6726,8 +6826,8 @@ char* syntra_tcp_read_ws_frame(void* stream_ptr) {
 
         if (opcode == 0x09) { // Ping -> Reply with Pong
             uint8_t pong_hdr[2] = {0x8A, (uint8_t)payload_len};
-            if (!syntra_send_exact(fd, pong_hdr, 2) ||
-                (payload_len > 0 && !syntra_send_exact(fd, payload, (size_t)payload_len))) {
+            if (!syntra_stream_send_exact(stream, pong_hdr, 2) ||
+                (payload_len > 0 && !syntra_stream_send_exact(stream, payload, (size_t)payload_len))) {
                 free(payload);
                 return syntra_owned_string_register(strdup(""));
             }
@@ -6747,8 +6847,8 @@ char* syntra_tcp_read_ws_frame(void* stream_ptr) {
                 }
             }
             uint8_t close_ack[2] = {0x88, (uint8_t)payload_len};
-            if (!syntra_send_exact(fd, close_ack, 2) ||
-                (payload_len > 0 && !syntra_send_exact(fd, payload, (size_t)payload_len))) {
+            if (!syntra_stream_send_exact(stream, close_ack, 2) ||
+                (payload_len > 0 && !syntra_stream_send_exact(stream, payload, (size_t)payload_len))) {
                 free(payload);
                 return syntra_owned_string_register(strdup(""));
             }
@@ -6773,8 +6873,7 @@ int64_t syntra_tcp_write_ws_frame(void* stream_ptr, const char* data) {
 #ifndef _WIN32
     if (!stream_ptr || !data) return 0;
     syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)stream_ptr;
-    int fd = stream->fd;
-    if (fd < 0) return 0;
+    if (stream->fd < 0) return 0;
 
     size_t len = strlen(data);
     if (len > SYNTRA_WS_MAX_MESSAGE_SIZE) return 0;
@@ -6798,12 +6897,12 @@ int64_t syntra_tcp_write_ws_frame(void* stream_ptr, const char* data) {
         hdr_len = 10;
     }
 
-    if (!syntra_send_exact(fd, hdr, hdr_len)) return 0;
+    if (!syntra_stream_send_exact(stream, hdr, hdr_len)) return 0;
     size_t offset = 0;
     while (offset < len) {
         size_t chunk_len = len - offset;
         if (chunk_len > 8192) chunk_len = 8192;
-        if (!syntra_send_exact(fd, (const uint8_t*)data + offset, chunk_len)) return 0;
+        if (!syntra_stream_send_exact(stream, (const uint8_t*)data + offset, chunk_len)) return 0;
         offset += chunk_len;
     }
     return (int64_t)(hdr_len + len);
@@ -6816,8 +6915,7 @@ int64_t syntra_tcp_write_ws_client_frame(void* stream_ptr, const char* data) {
 #ifndef _WIN32
     if (!stream_ptr || !data) return 0;
     syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)stream_ptr;
-    int fd = stream->fd;
-    if (fd < 0) return 0;
+    if (stream->fd < 0) return 0;
 
     size_t len = strlen(data);
     if (len > SYNTRA_WS_MAX_MESSAGE_SIZE) return 0;
@@ -6849,7 +6947,7 @@ int64_t syntra_tcp_write_ws_client_frame(void* stream_ptr, const char* data) {
     hdr[hdr_len + 3] = mask[3];
     hdr_len += 4;
 
-    if (!syntra_send_exact(fd, hdr, hdr_len)) return 0;
+    if (!syntra_stream_send_exact(stream, hdr, hdr_len)) return 0;
 
     uint8_t masked_chunk[8192];
     size_t offset = 0;
@@ -6859,7 +6957,7 @@ int64_t syntra_tcp_write_ws_client_frame(void* stream_ptr, const char* data) {
         for (size_t i = 0; i < chunk_len; i++) {
             masked_chunk[i] = ((uint8_t)data[offset + i]) ^ mask[(offset + i) % 4];
         }
-        if (!syntra_send_exact(fd, masked_chunk, chunk_len)) return 0;
+        if (!syntra_stream_send_exact(stream, masked_chunk, chunk_len)) return 0;
         offset += chunk_len;
     }
     return (int64_t)(hdr_len + len);
@@ -6885,10 +6983,9 @@ static const size_t SYN_HTTP_RESP_LEN = sizeof(SYN_HTTP_RESP) - 1;
 
 static char syn_batch_resp[SYN_REACTOR_MAX_BATCH + 1][SYN_REACTOR_BUFFER_SIZE];
 static size_t syn_batch_lens[SYN_REACTOR_MAX_BATCH + 1];
-static int syn_batch_inited = 0;
+static pthread_once_t syn_batch_once = PTHREAD_ONCE_INIT;
 
-static void syn_init_batch_resp(void) {
-    if (syn_batch_inited) return;
+static void syn_init_batch_resp_impl(void) {
     for (int i = 1; i <= SYN_REACTOR_MAX_BATCH; i++) {
         size_t offset = 0;
         for (int j = 0; j < i; j++) {
@@ -6899,7 +6996,10 @@ static void syn_init_batch_resp(void) {
         }
         syn_batch_lens[i] = offset;
     }
-    syn_batch_inited = 1;
+}
+
+static void syn_init_batch_resp(void) {
+    pthread_once(&syn_batch_once, syn_init_batch_resp_impl);
 }
 
 typedef struct {
@@ -6909,11 +7009,14 @@ typedef struct {
 
 static void syn_set_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
 }
 
 static void syn_configure_client_socket(int client_fd, int buf_size) {
     syn_set_nonblocking(client_fd);
+    syntra_tcp_configure_no_sigpipe(client_fd);
     int nodelay = 1;
     setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
     setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
@@ -6923,6 +7026,7 @@ static void syn_configure_client_socket(int client_fd, int buf_size) {
 static int syn_reactor_handle_read(int fd, char* read_buf, size_t read_buf_cap) {
     ssize_t n = recv(fd, read_buf, read_buf_cap - 1, 0);
     if (n <= 0) {
+        if (n < 0 && errno == EINTR) return 1;
         if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
             return 0;
         }
@@ -6932,9 +7036,9 @@ static int syn_reactor_handle_read(int fd, char* read_buf, size_t read_buf_cap) 
 
     int req_count = 0;
     const char* p = read_buf;
-    while ((p = strstr(p, "HTTP/")) != NULL) {
+    while ((p = strstr(p, "\r\n\r\n")) != NULL) {
         req_count++;
-        p += 5;
+        p += 4;
     }
     if (req_count == 0) req_count = 1;
     if (req_count > SYN_REACTOR_MAX_BATCH) req_count = SYN_REACTOR_MAX_BATCH;
@@ -6942,11 +7046,20 @@ static int syn_reactor_handle_read(int fd, char* read_buf, size_t read_buf_cap) 
     const char* send_data = syn_batch_resp[req_count];
     size_t send_len = syn_batch_lens[req_count];
 
-    ssize_t sent = send(fd, send_data, send_len, 0);
-    if (sent <= 0) {
-        if (sent == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+    int send_flags = 0;
+#ifdef MSG_NOSIGNAL
+    send_flags |= MSG_NOSIGNAL;
+#endif
+    size_t total_sent = 0;
+    while (total_sent < send_len) {
+        ssize_t sent = send(fd, send_data + total_sent, send_len - total_sent, send_flags);
+        if (sent < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             return 0;
         }
+        if (sent == 0) return 0;
+        total_sent += (size_t)sent;
     }
     return 1;
 }
@@ -6999,7 +7112,11 @@ static void* syn_reactor_worker_fn(void* arg) {
 
     struct kevent change;
     EV_SET(&change, listen_fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, NULL);
-    kevent(kq, &change, 1, NULL, 0, NULL);
+    if (kevent(kq, &change, 1, NULL, 0, NULL) < 0) {
+        close(kq);
+        close(listen_fd);
+        return NULL;
+    }
 
     struct kevent events[SYN_REACTOR_MAX_EVENTS];
     char read_buf[SYN_REACTOR_BUFFER_SIZE];
@@ -7025,12 +7142,18 @@ static void* syn_reactor_worker_fn(void* arg) {
 
                     struct kevent client_change;
                     EV_SET(&client_change, client_fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, NULL);
-                    kevent(kq, &client_change, 1, NULL, 0, NULL);
+                    if (kevent(kq, &client_change, 1, NULL, 0, NULL) < 0) {
+                        close(client_fd);
+                    }
                 }
-            } else if (events[i].flags & (EV_EOF | EV_ERROR)) {
-                close(fd);
-            } else if (events[i].filter == EVFILT_READ) {
-                if (!syn_reactor_handle_read(fd, read_buf, sizeof(read_buf))) {
+            } else {
+                if (events[i].filter == EVFILT_READ) {
+                    if (!syn_reactor_handle_read(fd, read_buf, sizeof(read_buf))) {
+                        close(fd);
+                        continue;
+                    }
+                }
+                if (events[i].flags & (EV_EOF | EV_ERROR)) {
                     close(fd);
                 }
             }
@@ -7085,11 +7208,15 @@ static void* syn_reactor_worker_fn(void* arg) {
                         close(client_fd);
                     }
                 }
-            } else if (events[i].events & (EPOLLERR | EPOLLHUP)) {
-                epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
-                close(fd);
-            } else if (events[i].events & EPOLLIN) {
-                if (!syn_reactor_handle_read(fd, read_buf, sizeof(read_buf))) {
+            } else {
+                if (events[i].events & EPOLLIN) {
+                    if (!syn_reactor_handle_read(fd, read_buf, sizeof(read_buf))) {
+                        epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+                        close(fd);
+                        continue;
+                    }
+                }
+                if (events[i].events & (EPOLLERR | EPOLLHUP)) {
                     epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
                     close(fd);
                 }
@@ -7128,18 +7255,26 @@ int64_t syntra_http_serve_reactor(int64_t port, int64_t workers) {
         return -1;
     }
 
+    int created = 0;
     for (int i = 0; i < num_workers; i++) {
         args[i].port = (int)port;
         args[i].worker_id = i;
-        pthread_create(&threads[i], NULL, syn_reactor_worker_fn, &args[i]);
+        if (pthread_create(&threads[i], NULL, syn_reactor_worker_fn, &args[i]) != 0) {
+            break;
+        }
+        created++;
     }
 
-    for (int i = 0; i < num_workers; i++) {
+    for (int i = 0; i < created; i++) {
         pthread_join(threads[i], NULL);
     }
 
     free(threads);
     free(args);
+    if (created == 0) {
+        syntra_set_error("HTTP reactor worker creation failed");
+        return -1;
+    }
     return 0;
 #endif
 }

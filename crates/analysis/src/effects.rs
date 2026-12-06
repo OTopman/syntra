@@ -317,6 +317,7 @@ impl EffectAnalyzer {
             "syntra_http_serve_reactor"
             | "syntra_tcp_accept"
             | "syntra_tcp_close"
+            | "syntra_tcp_listener_close"
             | "syntra_tcp_connect"
             | "syntra_tcp_connect_tls"
             | "syntra_tcp_connect_tls_ca"

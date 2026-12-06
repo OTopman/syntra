@@ -77,6 +77,9 @@ impl PolicyManager {
         if !contract.preconditions_satisfied() {
             return Err("All strategy preconditions must be satisfied before approval".into());
         }
+        if !contract.has_valid_verification_digest() {
+            return Err("Strategy contract failed verification integrity check".into());
+        }
         self.authorized_bindings
             .insert(contract.binding(), self.policy_version);
         Ok(())
@@ -121,6 +124,14 @@ impl PolicyManager {
                         "Strategy '{}' must be verified before policy authorization (status: {:?})",
                         strategy.id,
                         strategy.status()
+                    ),
+                };
+            }
+            if !strategy.has_valid_verification_digest() {
+                return PolicyDecision::Rejected {
+                    reason: format!(
+                        "Strategy '{}' failed post-verification integrity check.",
+                        strategy.id
                     ),
                 };
             }
@@ -266,18 +277,29 @@ mod tests {
             PolicyDecision::Authorized
         );
 
-        let mut changed_version = strategy.clone();
+        let mut changed_version = proposal();
         changed_version.schema_version += 1;
+        let changed_version = verified(changed_version);
         assert!(matches!(
             manager.evaluate_plan(&plan(changed_version)),
             PolicyDecision::RequiresApproval { .. }
         ));
 
-        let mut changed_scope = strategy;
+        let mut changed_scope = proposal();
         changed_scope.scope = StrategyScope::Function("other".to_string());
+        let changed_scope = verified(changed_scope);
         assert!(matches!(
             manager.evaluate_plan(&plan(changed_scope)),
             PolicyDecision::RequiresApproval { .. }
+        ));
+
+        // Mutating a verified contract in place fails the integrity digest and rejects fail-closed.
+        let mut tampered = verified(proposal());
+        tampered.scope = StrategyScope::Function("other".to_string());
+        assert!(manager.authorize_contract(&tampered).is_err());
+        assert!(matches!(
+            manager.evaluate_plan(&plan(tampered)),
+            PolicyDecision::Rejected { .. }
         ));
     }
 

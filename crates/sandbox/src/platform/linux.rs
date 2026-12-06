@@ -7,14 +7,14 @@ use crate::error::SandboxError;
 use crate::security_checks::{
     ensure_private_sandbox_dir, validate_sandbox_binary_path, validate_sandbox_identifier,
 };
-use crate::traits::{IsolatedChild, SandboxProvider};
+use crate::traits::{ChildExitStatus, IsolatedChild, SandboxProvider};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{FromRawFd, IntoRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -104,15 +104,13 @@ impl SandboxProvider for LinuxProvider {
         cmd.arg("--spec").arg(&spec_path);
         cmd.env_clear();
         cmd.env("LC_ALL", "C");
-        let temp_root = config
-            .sandbox_base
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(|| {
-                SandboxError::PlatformSetupFailure(
-                    "Sandbox base has no validated temporary root".to_string(),
-                )
-            })?;
+        let Some(temp_root) = config.sandbox_base.parent().and_then(Path::parent) else {
+            let _ = fs::remove_file(&spec_path);
+            let _ = fs::remove_file(&evidence_out_path);
+            return Err(SandboxError::PlatformSetupFailure(
+                "Sandbox base has no validated temporary root".to_string(),
+            ));
+        };
         cmd.env("TMPDIR", temp_root);
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
@@ -172,7 +170,7 @@ impl SandboxProvider for LinuxProvider {
             config: config.clone(),
             base_caps: self.capabilities.clone(),
             reaped: false,
-            exit_code: None,
+            exit_status: None,
         }))
     }
 
@@ -214,7 +212,7 @@ struct LinuxTier1Handle {
     config: SandboxConfig,
     base_caps: PlatformCapabilities,
     reaped: bool,
-    exit_code: Option<i32>,
+    exit_status: Option<ChildExitStatus>,
 }
 
 impl IsolatedChild for LinuxTier1Handle {
@@ -222,15 +220,19 @@ impl IsolatedChild for LinuxTier1Handle {
         self.tier1_child.id()
     }
 
-    fn try_wait(&mut self) -> Result<Option<i32>, SandboxError> {
+    fn try_wait(&mut self) -> Result<Option<ChildExitStatus>, SandboxError> {
         if self.reaped {
-            return Ok(self.exit_code);
+            return Ok(self.exit_status);
         }
         match self.tier1_child.try_wait() {
             Ok(Some(status)) => {
                 self.reaped = true;
-                self.exit_code = status.code();
-                Ok(Some(status.code().unwrap_or(-1)))
+                let parsed = ChildExitStatus {
+                    code: status.code(),
+                    signal: status.signal(),
+                };
+                self.exit_status = Some(parsed);
+                Ok(Some(parsed))
             }
             Ok(None) => Ok(None),
             Err(e) => Err(SandboxError::IoFailure(format!(
@@ -250,7 +252,10 @@ impl IsolatedChild for LinuxTier1Handle {
             let _ = self.tier1_child.kill();
             if let Ok(status) = self.tier1_child.wait() {
                 self.reaped = true;
-                self.exit_code = status.code();
+                self.exit_status = Some(ChildExitStatus {
+                    code: status.code(),
+                    signal: status.signal(),
+                });
             }
         }
         if let Some(err) = kill_err {

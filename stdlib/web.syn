@@ -839,6 +839,14 @@ class Router {
         return this.notFoundRoute;
     }
 
+    private func rollbackAddedParams(Map<string, string> paramsOut, string[] addedKeys) {
+        int i = 0;
+        while (i < addedKeys.length()) {
+            paramsOut.remove(addedKeys[i]);
+            i = i + 1;
+        }
+    }
+
     /// Zero-allocation segment matching: compares pre-tokenized route segments
     /// against slices of reqPath without allocating array splits.
     public func matchDirect(Route r, string reqPath, Map<string, string> paramsOut): bool {
@@ -846,6 +854,7 @@ class Router {
         int numParts = r.segments.length();
         int q = 0;
         int s = 0;
+        string[] addedKeys = [];
 
         while (s < numParts) {
             while (q < reqLen && reqPath.charCodeAt(q) == 47) {
@@ -856,6 +865,7 @@ class Router {
                 return true;
             }
             if (q >= reqLen) {
+                this.rollbackAddedParams(paramsOut, addedKeys);
                 return false;
             }
 
@@ -868,14 +878,19 @@ class Router {
             string pName = r.paramNames[s];
             if (pName.length() > 0) {
                 string qSeg = reqPath.slice(q, qNext);
+                if (paramsOut.has(pName) == false) {
+                    addedKeys.push(pName);
+                }
                 paramsOut.set(pName, qSeg);
             } else {
                 if (qNext - q != pLen) {
+                    this.rollbackAddedParams(paramsOut, addedKeys);
                     return false;
                 }
                 int m = 0;
                 while (m < pLen) {
                     if (reqPath.charCodeAt(q + m) != pSeg.charCodeAt(m)) {
+                        this.rollbackAddedParams(paramsOut, addedKeys);
                         return false;
                     }
                     m = m + 1;
@@ -889,30 +904,40 @@ class Router {
         while (q < reqLen && reqPath.charCodeAt(q) == 47) {
             q = q + 1;
         }
-        return s == numParts && q == reqLen;
+        bool matched = s == numParts && q == reqLen;
+        if (matched == false) {
+            this.rollbackAddedParams(paramsOut, addedKeys);
+        }
+        return matched;
     }
 
     /// Optimized segment matching using pre-tokenized route segments.
     public func matchPreparsed(string[] patParts, string[] reqParts, Map<string, string> paramsOut): bool {
-        if (patParts.length() != reqParts.length()) {
-            if (patParts.length() > 0 && patParts[patParts.length() - 1] == "*") {
-                if (reqParts.length() >= patParts.length() - 1) {
-                    return true;
-                }
+        bool hasWildcard = patParts.length() > 0 && patParts[patParts.length() - 1] == "*";
+        if (hasWildcard) {
+            if (reqParts.length() < patParts.length() - 1) {
+                return false;
             }
+        } else if (patParts.length() != reqParts.length()) {
             return false;
         }
 
+        string[] addedKeys = [];
         int m = 0;
         while (m < patParts.length()) {
             string p = patParts[m];
+            if (p == "*") {
+                return true;
+            }
             string r = reqParts[m];
             if (p.startsWith(":")) {
                 string paramName = p.slice(1, p.length());
+                if (paramsOut.has(paramName) == false) {
+                    addedKeys.push(paramName);
+                }
                 paramsOut.set(paramName, r);
-            } else if (p == "*") {
-                return true;
             } else if (p != r) {
+                this.rollbackAddedParams(paramsOut, addedKeys);
                 return false;
             }
             m = m + 1;
@@ -950,32 +975,7 @@ class Router {
             k = k + 1;
         }
 
-        if (patParts.length() != reqParts.length()) {
-            // Check wildcard at the end
-            if (patParts.length() > 0 && patParts[patParts.length() - 1] == "*") {
-                if (reqParts.length() >= patParts.length() - 1) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        int m = 0;
-        while (m < patParts.length()) {
-            string p = patParts[m];
-            string r = reqParts[m];
-            if (p.startsWith(":")) {
-                string paramName = p.slice(1, p.length());
-                paramsOut.set(paramName, r);
-            } else if (p == "*") {
-                return true;
-            } else if (p != r) {
-                return false;
-            }
-            m = m + 1;
-        }
-
-        return true;
+        return this.matchPreparsed(patParts, reqParts, paramsOut);
     }
 }
 

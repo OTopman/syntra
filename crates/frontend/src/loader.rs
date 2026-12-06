@@ -524,6 +524,66 @@ fn validate_manifest_dependency(dependency: &PackageDependency) -> Result<(), Ve
             )]);
         }
     }
+    if let Some(git_url) = &dependency.git {
+        validate_git_url(git_url).map_err(|e| vec![e])?;
+    }
+    if let Some(branch) = &dependency.branch {
+        validate_git_ref("branch", branch).map_err(|e| vec![e])?;
+    }
+    if let Some(tag) = &dependency.tag {
+        validate_git_ref("tag", tag).map_err(|e| vec![e])?;
+    }
+    if let Some(rev) = &dependency.rev {
+        validate_git_ref("rev", rev).map_err(|e| vec![e])?;
+    }
+    Ok(())
+}
+
+fn validate_git_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    let stripped = trimmed.strip_prefix("git+").unwrap_or(trimmed);
+    if trimmed.is_empty()
+        || stripped.is_empty()
+        || trimmed.starts_with('-')
+        || stripped.starts_with('-')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(format!("Unsafe git source URL rejected: '{url}'"));
+    }
+    if stripped.starts_with("https://") || stripped.starts_with("ssh://") {
+        if trimmed.chars().any(char::is_whitespace) {
+            return Err(format!("Whitespace not allowed in remote git URL: '{url}'"));
+        }
+        return Ok(());
+    }
+    if let Some(rest) = stripped.strip_prefix("git@") {
+        if trimmed.chars().any(char::is_whitespace) {
+            return Err(format!("Whitespace not allowed in remote git URL: '{url}'"));
+        }
+        let Some((host, path)) = rest.split_once(':') else {
+            return Err(format!("Malformed scp-style git source URL: '{url}'"));
+        };
+        if host.is_empty() || host.starts_with('-') || path.is_empty() {
+            return Err(format!("Malformed scp-style git source URL: '{url}'"));
+        }
+        return Ok(());
+    }
+    if !stripped.contains("://") && !stripped.contains("::") && Path::new(stripped).is_dir() {
+        return Ok(());
+    }
+    Err(format!(
+        "Unsupported git transport scheme in '{url}'; allowed: https://, ssh://, git@, or local directory"
+    ))
+}
+
+fn validate_git_ref(kind: &str, value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("Invalid git {kind} reference rejected: '{value}'"));
+    }
     Ok(())
 }
 
@@ -790,6 +850,16 @@ pub fn resolve_git_dependency(
         .git
         .as_ref()
         .ok_or_else(|| "Not a git dependency".to_string())?;
+    validate_git_url(git_url)?;
+    if let Some(branch) = &dep.branch {
+        validate_git_ref("branch", branch)?;
+    }
+    if let Some(tag) = &dep.tag {
+        validate_git_ref("tag", tag)?;
+    }
+    if let Some(rev) = &dep.rev {
+        validate_git_ref("rev", rev)?;
+    }
     let packages_git_dir = manifest_dir.join(".syntra").join("packages").join("git");
 
     use std::collections::hash_map::DefaultHasher;
@@ -807,12 +877,39 @@ pub fn resolve_git_dependency(
     }
     let short_hash = format!("{:08x}", hasher.finish());
 
-    let safe_name = dep.name.replace(['/', ':'], "_");
+    let safe_name: String = dep
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_name = if safe_name.is_empty() {
+        "dep".to_string()
+    } else {
+        safe_name
+    };
     let dest_dir = packages_git_dir.join(format!("{safe_name}-{short_hash}"));
 
     if !dest_dir.exists() {
         fs::create_dir_all(&packages_git_dir)
             .map_err(|e| format!("Failed to create git packages dir: {e}"))?;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staging_dir = packages_git_dir.join(format!(
+            ".{safe_name}-{short_hash}.tmp.{}.{nanos}",
+            std::process::id()
+        ));
+        if staging_dir.exists() {
+            let _ = fs::remove_dir_all(&staging_dir);
+        }
 
         let mut cmd = std::process::Command::new("git");
         cmd.arg("clone").arg("--quiet");
@@ -823,12 +920,14 @@ pub fn resolve_git_dependency(
             cmd.arg("--branch").arg(tag);
         }
 
-        cmd.arg(git_url).arg(&dest_dir);
+        cmd.arg("--").arg(git_url).arg(&staging_dir);
 
-        let status = cmd
-            .status()
-            .map_err(|e| format!("Failed to execute 'git clone': {e}"))?;
+        let status = cmd.status().map_err(|e| {
+            let _ = fs::remove_dir_all(&staging_dir);
+            format!("Failed to execute 'git clone': {e}")
+        })?;
         if !status.success() {
+            let _ = fs::remove_dir_all(&staging_dir);
             return Err(format!(
                 "'git clone' exited with status {status} for {git_url}"
             ));
@@ -836,13 +935,31 @@ pub fn resolve_git_dependency(
 
         if let Some(rev) = &dep.rev {
             let checkout = std::process::Command::new("git")
-                .current_dir(&dest_dir)
-                .args(["checkout", "--quiet", rev])
+                .current_dir(&staging_dir)
+                .args(["checkout", "--quiet", "--", rev])
                 .status()
-                .map_err(|e| format!("Failed to execute 'git checkout': {e}"))?;
+                .map_err(|e| {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    format!("Failed to execute 'git checkout': {e}")
+                })?;
             if !checkout.success() {
+                let _ = fs::remove_dir_all(&staging_dir);
                 return Err(format!("'git checkout' failed for rev '{rev}'"));
             }
+        }
+
+        if !dest_dir.exists() {
+            if let Err(err) = fs::rename(&staging_dir, &dest_dir) {
+                let _ = fs::remove_dir_all(&staging_dir);
+                if !dest_dir.exists() {
+                    return Err(format!(
+                        "Failed to finalize cloned git dependency '{}': {err}",
+                        dest_dir.display()
+                    ));
+                }
+            }
+        } else {
+            let _ = fs::remove_dir_all(&staging_dir);
         }
     }
 
@@ -853,6 +970,7 @@ pub fn resolve_git_dependency(
 pub struct ModuleLoader {
     loaded_files: HashSet<PathBuf>,
     search_paths: Vec<PathBuf>,
+    allowed_roots: Vec<PathBuf>,
     pub sources: HashMap<PathBuf, String>,
     package_manifest: Option<(PathBuf, PackageManifest)>,
 }
@@ -865,9 +983,28 @@ impl Default for ModuleLoader {
 
 impl ModuleLoader {
     pub fn new() -> Self {
+        let mut search_paths = vec![PathBuf::from("."), PathBuf::from("stdlib")];
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cur = exe.parent();
+            for _ in 0..4 {
+                if let Some(dir) = cur {
+                    let candidate = dir.join("stdlib");
+                    if candidate.join("syntax.syn").is_file()
+                        && !search_paths.iter().any(|p| p == &candidate)
+                    {
+                        search_paths.push(candidate);
+                        break;
+                    }
+                    cur = dir.parent();
+                } else {
+                    break;
+                }
+            }
+        }
         Self {
             loaded_files: HashSet::new(),
-            search_paths: vec![PathBuf::from("."), PathBuf::from("stdlib")],
+            search_paths,
+            allowed_roots: Vec::new(),
             sources: HashMap::new(),
             package_manifest: None,
         }
@@ -889,6 +1026,51 @@ impl ModuleLoader {
         self
     }
 
+    fn refresh_allowed_roots(&mut self, root_path: &Path, manifest_dir: Option<&Path>) {
+        self.allowed_roots.clear();
+        if let Some(parent) = root_path.parent() {
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(canon) = dir.canonicalize() {
+                self.allowed_roots.push(canon);
+            }
+        }
+        if let Some(mdir) = manifest_dir {
+            let dir = if mdir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                mdir
+            };
+            if let Ok(canon) = dir.canonicalize() {
+                if !self.allowed_roots.contains(&canon) {
+                    self.allowed_roots.push(canon);
+                }
+            }
+        }
+        for sp in &self.search_paths {
+            if let Ok(canon) = sp.canonicalize() {
+                if !self.allowed_roots.contains(&canon) {
+                    self.allowed_roots.push(canon);
+                }
+            }
+        }
+    }
+
+    fn is_within_allowed_roots(&self, candidate: &Path) -> bool {
+        let Ok(canon) = candidate.canonicalize() else {
+            return false;
+        };
+        if self.allowed_roots.is_empty() {
+            return false;
+        }
+        self.allowed_roots
+            .iter()
+            .any(|root| canon.starts_with(root))
+    }
+
     /// Loads an entry-point Syntra source file and recursively resolves all `import` statements.
     pub fn load_program(&mut self, root_path: &Path) -> Result<Program, Vec<Diagnostic>> {
         let canonical_root = root_path
@@ -907,8 +1089,10 @@ impl ModuleLoader {
                     .collect::<Vec<_>>()
             })?,
         };
+        let mut manifest_dir_opt = None;
         if let Some((manifest_path, manifest)) = loaded_manifest {
             let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+            manifest_dir_opt = Some(manifest_dir.to_path_buf());
             for dep in &manifest.dependencies {
                 if let Some(path) = &dep.path {
                     let direct = manifest_dir.join(path);
@@ -941,6 +1125,7 @@ impl ModuleLoader {
                 self.search_paths.push(local_package_dir.join("src"));
             }
         }
+        self.refresh_allowed_roots(&canonical_root, manifest_dir_opt.as_deref());
 
         let source = fs::read_to_string(root_path).map_err(|err| {
             vec![Diagnostic::error(
@@ -1098,12 +1283,12 @@ impl ModuleLoader {
             || import_path.contains('\\')
         {
             let direct = parent_dir.join(import_path);
-            if direct.is_file() {
+            if direct.is_file() && self.is_within_allowed_roots(&direct) {
                 return Some(direct);
             }
             for sp in &self.search_paths {
                 let direct_sp = sp.join(import_path);
-                if direct_sp.is_file() {
+                if direct_sp.is_file() && self.is_within_allowed_roots(&direct_sp) {
                     return Some(direct_sp);
                 }
             }
@@ -1138,7 +1323,7 @@ impl ModuleLoader {
         ];
 
         for c in &candidates {
-            if c.is_file() {
+            if c.is_file() && self.is_within_allowed_roots(c) {
                 return Some(c.clone());
             }
         }
@@ -1154,7 +1339,7 @@ impl ModuleLoader {
                 sp.join(&ae_mod),
             ];
             for c in &sp_candidates {
-                if c.is_file() {
+                if c.is_file() && self.is_within_allowed_roots(c) {
                     return Some(c.clone());
                 }
             }
@@ -1443,5 +1628,54 @@ dep = []
 
         assert!(PackageManifest::parse_checked(syn_manifest).is_err());
         assert!(PackageManifest::parse_checked(toml_manifest).is_err());
+    }
+
+    #[test]
+    fn rejects_git_flag_injection_unsafe_schemes_and_import_traversal() {
+        let mut inj_dep = PackageDependency {
+            name: "evil".to_string(),
+            version: None,
+            path: None,
+            git: Some("--upload-pack=touch /tmp/pwned".to_string()),
+            branch: None,
+            tag: None,
+            rev: None,
+        };
+        assert!(validate_manifest_dependency(&inj_dep).is_err());
+        assert!(resolve_git_dependency(Path::new("."), &inj_dep).is_err());
+
+        inj_dep.git = Some("ext::sh -c id".to_string());
+        assert!(validate_manifest_dependency(&inj_dep).is_err());
+
+        inj_dep.git = Some("file:///tmp/local_repo".to_string());
+        assert!(validate_manifest_dependency(&inj_dep).is_err());
+
+        inj_dep.git = Some("https://github.com/syntra-lang/safe.git".to_string());
+        inj_dep.rev = Some("--orphan".to_string());
+        assert!(validate_manifest_dependency(&inj_dep).is_err());
+
+        let base =
+            std::env::temp_dir().join(format!("syntra_loader_containment_{}", std::process::id()));
+        let outside_dir = base.join("outside");
+        let project_dir = base.join("project");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let secret_syn = outside_dir.join("secret.syn");
+        let main_syn = project_dir.join("main.syn");
+        std::fs::write(&secret_syn, "func secret(): int { return 99; }").unwrap();
+        std::fs::write(
+            &main_syn,
+            "import \"../outside/secret.syn\";\nfunc main(): int { return 0; }\n",
+        )
+        .unwrap();
+
+        let mut loader = ModuleLoader::new();
+        let res = loader.load_program(&main_syn);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            res.is_err(),
+            "import escaping project root must be rejected"
+        );
     }
 }

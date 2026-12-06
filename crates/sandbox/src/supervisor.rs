@@ -13,6 +13,7 @@ pub struct SupervisedExecution {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: Option<i32>,
+    pub exit_signal: Option<i32>,
     pub duration: Duration,
     pub timed_out: bool,
     pub stream_overflow: Option<(&'static str, usize)>,
@@ -96,6 +97,7 @@ impl ProcessSupervisor {
         let mut stream_overflow: Option<(&'static str, usize)> = None;
         let mut timed_out = false;
         let mut exit_code: Option<i32> = None;
+        let mut exit_signal: Option<i32> = None;
 
         loop {
             let now = Instant::now();
@@ -134,8 +136,9 @@ impl ProcessSupervisor {
             }
 
             match child.try_wait()? {
-                Some(code) => {
-                    exit_code = Some(code);
+                Some(status) => {
+                    exit_code = Some(status.exit_code_or_signal());
+                    exit_signal = status.signal;
                     break;
                 }
                 None => {
@@ -187,16 +190,18 @@ impl ProcessSupervisor {
 
         // If the process timed out or overflowed and wasn't reaped yet, ensure termination + cleanup.
         if exit_code.is_none() {
-            if let Ok(Some(code)) = child.try_wait() {
-                exit_code = Some(code);
+            if let Ok(Some(status)) = child.try_wait() {
+                exit_code = Some(status.exit_code_or_signal());
+                exit_signal = status.signal;
             } else {
                 if let Err(e) = child.kill_tree() {
                     if kill_error.is_none() {
                         kill_error = Some(e);
                     }
                 }
-                if let Ok(Some(code)) = child.try_wait() {
-                    exit_code = Some(code);
+                if let Ok(Some(status)) = child.try_wait() {
+                    exit_code = Some(status.exit_code_or_signal());
+                    exit_signal = status.signal;
                 }
             }
         }
@@ -213,6 +218,7 @@ impl ProcessSupervisor {
             stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
             stderr: String::from_utf8_lossy(&stderr_buf).into_owned(),
             exit_code,
+            exit_signal,
             duration,
             timed_out,
             stream_overflow,
@@ -295,6 +301,7 @@ impl ProcessSupervisor {
         let mut stream_overflow: Option<(&'static str, usize)> = None;
         let mut timed_out = false;
         let mut exit_code = None;
+        let mut exit_signal: Option<i32> = None;
 
         let drain_channel = |rx: &mpsc::Receiver<StreamChunk>,
                              buf: &mut Vec<u8>,
@@ -347,8 +354,9 @@ impl ProcessSupervisor {
                 child.kill_tree()?;
                 break;
             }
-            if let Some(code) = child.try_wait()? {
-                exit_code = Some(code);
+            if let Some(status) = child.try_wait()? {
+                exit_code = Some(status.exit_code_or_signal());
+                exit_signal = status.signal;
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -398,6 +406,7 @@ impl ProcessSupervisor {
             stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),
             stderr: String::from_utf8_lossy(&stderr_buf).into_owned(),
             exit_code,
+            exit_signal,
             duration,
             timed_out,
             stream_overflow,
@@ -577,6 +586,7 @@ mod emergency_teardown_tests {
     use super::*;
     use crate::capabilities::CapabilityEvidenceRecord;
     use crate::config::StreamBudgetConfig;
+    use crate::traits::ChildExitStatus;
     use std::os::unix::io::OwnedFd;
 
     struct FailingWaitChild {
@@ -591,7 +601,7 @@ mod emergency_teardown_tests {
             42
         }
 
-        fn try_wait(&mut self) -> Result<Option<i32>, SandboxError> {
+        fn try_wait(&mut self) -> Result<Option<ChildExitStatus>, SandboxError> {
             Err(SandboxError::IoFailure("injected wait failure".to_string()))
         }
 
@@ -717,7 +727,7 @@ mod emergency_teardown_tests {
             43
         }
 
-        fn try_wait(&mut self) -> Result<Option<i32>, SandboxError> {
+        fn try_wait(&mut self) -> Result<Option<ChildExitStatus>, SandboxError> {
             Ok(None)
         }
 

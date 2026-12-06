@@ -145,8 +145,28 @@ impl CodeCache {
         }
     }
 
-    /// Inserts a new code specialization, evicting unpinned LRU entries if capacity is reached
-    pub fn insert(&mut self, entry: CodeCacheEntry) -> Result<(), CodeCacheError> {
+    pub fn retire_function_digest_strategy(
+        &mut self,
+        function: &str,
+        sir_digest: &str,
+        strategy: &str,
+    ) {
+        for entry in self.entries.values_mut() {
+            if entry.identity.function_name == function
+                && entry.identity.sir_digest == sir_digest
+                && entry.identity.strategy_id == strategy
+            {
+                entry.is_retired = true;
+            }
+        }
+    }
+
+    /// Inserts a new code specialization, evicting unpinned LRU entries if capacity is reached.
+    /// Returns the identities of any evicted entries so callers can purge auxiliary maps.
+    pub fn insert(
+        &mut self,
+        entry: CodeCacheEntry,
+    ) -> Result<Vec<SpecialisationIdentity>, CodeCacheError> {
         let size = entry.bytecode_or_native_size;
         if self.max_entries == 0 || size > self.max_memory_bytes {
             return Err(CodeCacheError::CapacityExceeded);
@@ -196,15 +216,15 @@ impl CodeCache {
             evictions.push(id);
         }
 
-        for id in evictions {
-            self.entries.remove(&id);
+        for id in &evictions {
+            self.entries.remove(id);
         }
         if let Some(old) = self.entries.remove(&entry.identity) {
             debug_assert_eq!(old.active_pins, 0);
         }
         self.current_memory_bytes = future_bytes;
         self.entries.insert(entry.identity.clone(), entry);
-        Ok(())
+        Ok(evictions)
     }
 }
 

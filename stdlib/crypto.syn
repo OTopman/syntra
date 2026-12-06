@@ -521,13 +521,34 @@ class Sha256 {
     /// string hash = Sha256.hash("admin");
     /// ```
     /// @since v0.1.0
-    public static func hash(string input): string {
+    /// Encodes a Syntra string as RFC 3629 UTF-8 bytes.
+    public static func utf8Bytes(string input): int[] {
         int[] bytes = [];
         int i = 0;
         while (i < input.length()) {
-            bytes.push(input.charCodeAt(i) & 255);
+            int cp = input.charCodeAt(i);
+            if (cp >= 0 && cp < 128) {
+                bytes.push(cp);
+            } else if (cp < 2048) {
+                bytes.push(192 + (cp / 64));
+                bytes.push(128 + (cp % 64));
+            } else if (cp < 65536) {
+                bytes.push(224 + (cp / 4096));
+                bytes.push(128 + ((cp / 64) % 64));
+                bytes.push(128 + (cp % 64));
+            } else {
+                bytes.push(240 + (cp / 262144));
+                bytes.push(128 + ((cp / 4096) % 64));
+                bytes.push(128 + ((cp / 64) % 64));
+                bytes.push(128 + (cp % 64));
+            }
             i = i + 1;
         }
+        return bytes;
+    }
+
+    public static func hash(string input): string {
+        int[] bytes = Sha256.utf8Bytes(input);
         int[] digestBytes = Sha256.digest(bytes);
         return Hex.encode(digestBytes);
     }
@@ -618,19 +639,8 @@ class HmacSha256 {
     /// @returns 64-character hex signature string.
     /// @since v0.1.0
     public static func compute(string key, string message): string {
-        int[] keyBytes = [];
-        int i = 0;
-        while (i < key.length()) {
-            keyBytes.push(key.charCodeAt(i) & 255);
-            i = i + 1;
-        }
-
-        int[] msgBytes = [];
-        int j = 0;
-        while (j < message.length()) {
-            msgBytes.push(message.charCodeAt(j) & 255);
-            j = j + 1;
-        }
+        int[] keyBytes = Sha256.utf8Bytes(key);
+        int[] msgBytes = Sha256.utf8Bytes(message);
 
         int[] hmacBytes = HmacSha256.computeBytes(keyBytes, msgBytes);
         return Hex.encode(hmacBytes);

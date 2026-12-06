@@ -295,6 +295,10 @@ impl PlatformCapabilities {
                 &self.time_wall_clock_timeout,
                 "Strict mode requires monotonic wall-clock timeout enforcement.",
             ),
+            (
+                &self.seccomp_syscall_filtering,
+                "Strict mode requires Seccomp-BPF syscall filtering.",
+            ),
         ]
     }
 
@@ -835,7 +839,21 @@ fn probe_linux_cgroup_v2_controllers() -> LinuxCgroupProbe {
     let has_pids_ctrl = parent_ctrls.split_whitespace().any(|c| c == "pids");
     let has_cpu_ctrl = parent_ctrls.split_whitespace().any(|c| c == "cpu");
 
-    let probe_dir = test_parent.join(format!("syntra_probe_{}", std::process::id()));
+    let probe_seq = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+        PROBE_SEQ.fetch_add(1, Ordering::Relaxed)
+    };
+    let probe_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe_dir = test_parent.join(format!(
+        "syntra_probe_{}_{}_{}",
+        std::process::id(),
+        probe_nanos,
+        probe_seq
+    ));
     // Use create_dir so a stale or attacker-planted probe path is never reused.
     let can_mkdir = std::fs::create_dir(&probe_dir).is_ok();
     let mut mem_writable = false;

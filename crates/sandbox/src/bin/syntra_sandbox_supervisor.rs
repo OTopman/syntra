@@ -535,12 +535,30 @@ mod linux_supervisor {
                     src_c.as_ptr(),
                     dst_c.as_ptr(),
                     std::ptr::null(),
-                    libc::MS_BIND | libc::MS_RDONLY | libc::MS_NODEV | libc::MS_NOSUID,
+                    libc::MS_BIND,
                     std::ptr::null(),
                 ) < 0
                 {
                     return Err(format!(
                         "ro_lib bind mount '{}' failed: {}",
+                        canon.display(),
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                if libc::mount(
+                    std::ptr::null(),
+                    dst_c.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND
+                        | libc::MS_REMOUNT
+                        | libc::MS_RDONLY
+                        | libc::MS_NODEV
+                        | libc::MS_NOSUID,
+                    std::ptr::null(),
+                ) < 0
+                {
+                    return Err(format!(
+                        "ro_lib read-only remount '{}' failed: {}",
                         canon.display(),
                         std::io::Error::last_os_error()
                     ));
@@ -768,11 +786,16 @@ mod linux_supervisor {
     }
 
     unsafe fn install_seccomp_filter() -> Result<(), String> {
-        let arch = if cfg!(target_arch = "x86_64") {
-            TargetArch::X86_64
-        } else {
-            TargetArch::Aarch64
-        };
+        #[cfg(target_arch = "x86_64")]
+        let arch = TargetArch::X86_64;
+        #[cfg(target_arch = "aarch64")]
+        let arch = TargetArch::Aarch64;
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        return Err(format!(
+            "Unsupported Linux seccomp architecture '{}'",
+            std::env::consts::ARCH
+        ));
+
         let prog = build_seccomp_bpf_filter(arch, libc::EPERM as u32);
         validate_bpf_program(&prog)?;
         let fprog = SockFprog {
@@ -831,8 +854,62 @@ mod linux_supervisor {
         Ok(())
     }
 
+    unsafe fn drop_all_capabilities() -> Result<(), String> {
+        const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+        #[repr(C)]
+        struct CapUserHeader {
+            version: u32,
+            pid: libc::c_int,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CapUserData {
+            effective: u32,
+            permitted: u32,
+            inheritable: u32,
+        }
+
+        for cap in 0..=63u64 {
+            let _ = libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
+        }
+        let _ = libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+            0,
+            0,
+            0,
+        );
+
+        let mut hdr = CapUserHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let data = [
+            CapUserData {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+            },
+            CapUserData {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+            },
+        ];
+        if libc::syscall(
+            libc::SYS_capset,
+            &mut hdr as *mut CapUserHeader,
+            data.as_ptr(),
+        ) < 0
+        {
+            return Err(format!("capset_failed:{}", std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
     fn apply_tier2_policies_and_exec(spec: &Spec, exec_err_w: libc::c_int) {
         unsafe {
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             let _ = libc::setsid();
 
             let dev_null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
@@ -864,6 +941,13 @@ mod linux_supervisor {
             if libc::setrlimit(libc::RLIMIT_FSIZE, &fsize) < 0 && spec.strict {
                 let _ = write_all_fd(exec_err_w, b"rlimit_fsize_failed");
                 return;
+            }
+
+            if let Err(err) = drop_all_capabilities() {
+                if spec.strict {
+                    let _ = write_all_fd(exec_err_w, err.as_bytes());
+                    return;
+                }
             }
 
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {

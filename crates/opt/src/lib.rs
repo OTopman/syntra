@@ -143,13 +143,23 @@ impl OptimizationPipeline {
         for pass in &self.passes {
             let pass_name = pass.name().to_string();
             executed_passes.push(pass_name.clone());
-            let changed = pass.run(module)?;
+            let backup = module.clone();
+            let changed = match pass.run(module) {
+                Ok(changed) => changed,
+                Err(err) => {
+                    *module = backup;
+                    return Err(err);
+                }
+            };
             if changed {
-                mutated_passes.push(pass_name);
                 // Specification 03: Deterministic verifier invariant check after every pass
                 for func in &module.functions {
-                    SirVerifier::new(func).verify()?;
+                    if let Err(err) = SirVerifier::new(func).verify() {
+                        *module = backup;
+                        return Err(err);
+                    }
                 }
+                mutated_passes.push(pass_name);
             }
         }
 
@@ -222,5 +232,149 @@ mod tests {
         let pipeline = OptimizationPipeline::default_pipeline();
         let res = pipeline.optimize(&mut module);
         assert!(res.is_ok(), "Optimizing valid module must succeed");
+    }
+
+    #[test]
+    fn dce_preserves_guards_and_trapping_div_and_const_fold_skips_user_min() {
+        let span = Span::new(0, 10);
+        let mut module = SirModule {
+            name: "opt_safety_test".to_string(),
+            functions: vec![SirFunction {
+                name: "main".to_string(),
+                params: vec![],
+                return_type: Type::Int,
+                blocks: vec![
+                    BasicBlock {
+                        id: BlockId(0),
+                        params: vec![],
+                        instructions: vec![
+                            Instruction {
+                                result: ValueId(0),
+                                ty: Type::Int,
+                                op: Op::ConstInt(1),
+                                span,
+                            },
+                            Instruction {
+                                result: ValueId(1),
+                                ty: Type::Int,
+                                op: Op::ConstInt(0),
+                                span,
+                            },
+                            Instruction {
+                                result: ValueId(2),
+                                ty: Type::Bool,
+                                op: Op::ConstBool(true),
+                                span,
+                            },
+                            Instruction {
+                                result: ValueId(3),
+                                ty: Type::Void,
+                                op: Op::Guard {
+                                    cond: ValueId(2),
+                                    deopt_target: BlockId(1),
+                                    deopt_args: vec![],
+                                    reason: "guard check".to_string(),
+                                },
+                                span,
+                            },
+                            Instruction {
+                                result: ValueId(4),
+                                ty: Type::Int,
+                                op: Op::Binary {
+                                    op: syntra_syntax::ast::BinaryOp::Div,
+                                    left: ValueId(0),
+                                    right: ValueId(1),
+                                },
+                                span,
+                            },
+                            Instruction {
+                                result: ValueId(5),
+                                ty: Type::Int,
+                                op: Op::Call {
+                                    func_name: "min".to_string(),
+                                    args: vec![ValueId(0), ValueId(1)],
+                                },
+                                span,
+                            },
+                        ],
+                        terminator: Terminator::Return(Some(ValueId(5)), span),
+                    },
+                    BasicBlock {
+                        id: BlockId(1),
+                        params: vec![],
+                        instructions: vec![Instruction {
+                            result: ValueId(6),
+                            ty: Type::Int,
+                            op: Op::ConstInt(99),
+                            span,
+                        }],
+                        terminator: Terminator::Return(Some(ValueId(6)), span),
+                    },
+                ],
+                entry_block: BlockId(0),
+            }],
+            class_sizes: std::collections::HashMap::new(),
+        };
+
+        let pipeline = OptimizationPipeline::constant_folding_dce();
+        pipeline.optimize(&mut module).expect("opt must pass");
+        let f = &module.functions[0];
+        assert_eq!(f.blocks.len(), 2, "Guard deopt block must stay reachable");
+        assert!(f.blocks[0]
+            .instructions
+            .iter()
+            .any(|i| matches!(i.op, Op::Guard { .. })));
+        assert!(f.blocks[0]
+            .instructions
+            .iter()
+            .any(|i| matches!(i.op, Op::Binary { .. })));
+        assert!(f.blocks[0]
+            .instructions
+            .iter()
+            .any(|i| matches!(&i.op, Op::Call { func_name, .. } if func_name == "min")));
+    }
+
+    struct CorruptingPass;
+    impl OptimizationPass for CorruptingPass {
+        fn name(&self) -> &'static str {
+            "CorruptingPass"
+        }
+        fn run(&self, module: &mut SirModule) -> Result<bool, Vec<Diagnostic>> {
+            module.functions[0].blocks[0].terminator =
+                Terminator::Branch(BlockId(999), vec![], Span::new(0, 1));
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn optimize_rolls_back_module_when_pass_breaks_verifier() {
+        let span = Span::new(0, 5);
+        let mut module = SirModule {
+            name: "rollback_test".to_string(),
+            functions: vec![SirFunction {
+                name: "main".to_string(),
+                params: vec![],
+                return_type: Type::Int,
+                blocks: vec![BasicBlock {
+                    id: BlockId(0),
+                    params: vec![],
+                    instructions: vec![Instruction {
+                        result: ValueId(0),
+                        ty: Type::Int,
+                        op: Op::ConstInt(7),
+                        span,
+                    }],
+                    terminator: Terminator::Return(Some(ValueId(0)), span),
+                }],
+                entry_block: BlockId(0),
+            }],
+            class_sizes: std::collections::HashMap::new(),
+        };
+        let original = module.clone();
+        let pipeline = OptimizationPipeline {
+            passes: vec![Box::new(CorruptingPass)],
+        };
+        assert!(pipeline.optimize_with_report(&mut module).is_err());
+        assert_eq!(format!("{module:?}"), format!("{original:?}"));
     }
 }

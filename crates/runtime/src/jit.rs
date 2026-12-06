@@ -363,6 +363,10 @@ impl<'a> AstJitLowerer<'a> {
                 self.scopes.push(HashMap::new());
                 if let Some(i) = init {
                     self.lower_stmt(i)?;
+                    if self.terminated {
+                        self.scopes.pop();
+                        return Ok(());
+                    }
                 }
                 let head_bb = self.builder.create_block();
                 let body_bb = self.builder.create_block();
@@ -394,7 +398,7 @@ impl<'a> AstJitLowerer<'a> {
 
                 self.builder.switch_to_block(exit_bb);
                 self.builder.seal_block(exit_bb);
-                self.terminated = false;
+                self.terminated = condition.is_none();
                 self.scopes.pop();
                 Ok(())
             }
@@ -445,16 +449,9 @@ impl<'a> AstJitLowerer<'a> {
         to: JitScalarType,
     ) -> Result<ClValue, ()> {
         if from == to {
-            return Ok(val);
-        }
-        match (from, to) {
-            (JitScalarType::Int, JitScalarType::Float) => {
-                Ok(self.builder.ins().fcvt_from_sint(types::F64, val))
-            }
-            (JitScalarType::Bool, JitScalarType::Int) => {
-                Ok(self.builder.ins().uextend(types::I64, val))
-            }
-            _ => Err(()),
+            Ok(val)
+        } else {
+            Err(())
         }
     }
 
@@ -637,7 +634,7 @@ impl<'a> AstJitLowerer<'a> {
             BinaryOp::BitwiseOr => (self.builder.ins().bor(lhs, rhs), JitScalarType::Int),
             BinaryOp::BitwiseXor => (self.builder.ins().bxor(lhs, rhs), JitScalarType::Int),
             BinaryOp::Shl => (self.builder.ins().ishl(lhs, rhs), JitScalarType::Int),
-            BinaryOp::Shr => (self.builder.ins().sshr(lhs, rhs), JitScalarType::Int),
+            BinaryOp::Shr => (self.builder.ins().ushr(lhs, rhs), JitScalarType::Int),
             BinaryOp::EqualEqual => (
                 self.builder.ins().icmp(IntCC::Equal, lhs, rhs),
                 JitScalarType::Bool,
@@ -686,11 +683,15 @@ impl<'a> AstJitLowerer<'a> {
     }
 }
 
-fn ast_function_digest(func: &FunctionDecl) -> String {
+pub(crate) fn ast_function_digest(func: &FunctionDecl) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("{func:?}").as_bytes());
     let digest = hasher.finalize();
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn ast_function_key(func: &FunctionDecl) -> String {
+    format!("{}::{}", func.name, ast_function_digest(func))
 }
 
 /// Attempts to Cranelift-JIT compile `func` into immutable W^X machine code with entry guards.
@@ -759,10 +760,11 @@ pub fn try_compile_function(func: &FunctionDecl) -> Option<CompiledJitFunction> 
     }
 
     let guard_fp = GuardManager::with_guards(guards.clone()).fingerprint();
+    let func_digest = ast_function_digest(func);
     let identity = SpecialisationIdentity::new(
         &func.name,
         "CraneliftSarJit",
-        &ast_function_digest(func),
+        &func_digest,
         std::env::consts::ARCH,
         &guard_fp,
     );

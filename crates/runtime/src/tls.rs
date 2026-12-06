@@ -217,6 +217,12 @@ impl Read for TlsTcpStream {
                     err_buf.len(),
                 )
             };
+            if n == -2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TLS stream read timed out",
+                ));
+            }
             if n < 0 {
                 let msg = c_err_to_string(&err_buf);
                 return Err(io::Error::other(if msg.is_empty() {
@@ -259,6 +265,12 @@ impl Write for TlsTcpStream {
                     err_buf.len(),
                 )
             };
+            if n == -2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TLS stream write timed out",
+                ));
+            }
             if n < 0 {
                 let msg = c_err_to_string(&err_buf);
                 return Err(io::Error::other(if msg.is_empty() {

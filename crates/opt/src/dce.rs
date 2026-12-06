@@ -17,6 +17,15 @@ impl DeadCodeEliminationPass {
     pub fn run_on_function(&self, func: &mut SirFunction) -> bool {
         let mut overall_changed = false;
 
+        let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                if let Op::ConstInt(v) = inst.op {
+                    const_ints.insert(inst.result, v);
+                }
+            }
+        }
+
         loop {
             let mut used: HashSet<ValueId> = HashSet::new();
 
@@ -119,13 +128,29 @@ impl DeadCodeEliminationPass {
                 let initial_len = block.instructions.len();
                 block.instructions.retain(|inst| {
                     match &inst.op {
-                        // Instructions with side effects are ALWAYS kept
+                        // Instructions with side effects or potential traps are ALWAYS kept
                         Op::Store { .. }
                         | Op::SetField { .. }
                         | Op::SetIndex { .. }
                         | Op::Call { .. }
                         | Op::NewObject { .. }
-                        | Op::Guard { .. } => true,
+                        | Op::Guard { .. }
+                        | Op::Load { .. }
+                        | Op::GetField { .. }
+                        | Op::GetIndex { .. }
+                        | Op::ArrayLength { .. } => true,
+                        Op::Binary {
+                            op: syntra_syntax::ast::BinaryOp::Div | syntra_syntax::ast::BinaryOp::Mod,
+                            right,
+                            ..
+                        } => {
+                            let safe_nonzero = const_ints.get(right).is_some_and(|v| *v != 0);
+                            if !safe_nonzero {
+                                true
+                            } else {
+                                used.contains(&inst.result)
+                            }
+                        }
                         // Pure instructions without side effects can be removed if unused
                         Op::ConstInt(_)
                         | Op::ConstFloat(_)
@@ -133,10 +158,6 @@ impl DeadCodeEliminationPass {
                         | Op::ConstString(_)
                         | Op::ConstNull
                         | Op::Binary { .. }
-                        | Op::Load { .. }
-                        | Op::GetField { .. }
-                        | Op::GetIndex { .. }
-                        | Op::ArrayLength { .. }
                         | Op::FuncAddr { .. } => used.contains(&inst.result),
                         // Keep allocs for now (stack/heap slots)
                         Op::Alloc { .. } | Op::AllocArray { .. } => true,
@@ -156,7 +177,7 @@ impl DeadCodeEliminationPass {
                 .blocks
                 .iter()
                 .map(|b| {
-                    let targets = match &b.terminator {
+                    let mut targets = match &b.terminator {
                         Terminator::Branch(target, ..) => vec![*target],
                         Terminator::CondBranch {
                             then_block,
@@ -165,6 +186,11 @@ impl DeadCodeEliminationPass {
                         } => vec![*then_block, *else_block],
                         Terminator::Return(..) => vec![],
                     };
+                    for inst in &b.instructions {
+                        if let Op::Guard { deopt_target, .. } = &inst.op {
+                            targets.push(*deopt_target);
+                        }
+                    }
                     (b.id, targets)
                 })
                 .collect();

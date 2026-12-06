@@ -240,7 +240,7 @@ impl IntelligenceAgent for PerformanceAgent {
                         )
                         .with_precondition("Function is marked hot in profile lockfile")
                         .with_safety_obligation("Recursion depth bounded to avoid code explosion")
-                        .with_conflict("SIE-RES-TAIL-CALL")
+                        .with_conflict(&format!("SIE-RES-TAIL-CALL-{func_name}"))
                     );
                 }
             }

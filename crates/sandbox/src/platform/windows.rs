@@ -11,7 +11,7 @@ use crate::security_checks::{
 use crate::security_checks::{
     ensure_private_sandbox_dir, validate_sandbox_binary_path, validate_sandbox_identifier,
 };
-use crate::traits::{IsolatedChild, SandboxProvider};
+use crate::traits::{ChildExitStatus, IsolatedChild, SandboxProvider};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
@@ -20,8 +20,8 @@ use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, BOOL, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, TRUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, BOOL, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -147,6 +147,11 @@ unsafe fn spawn_windows_suspended_job(
     config: &SandboxConfig,
     base_caps: &PlatformCapabilities,
 ) -> Result<Box<dyn IsolatedChild>, SandboxError> {
+    let app_name_wide: Vec<u16> = binary_path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
     let mut cmd_line = build_windows_command_line(binary_path, args)?;
     let mut environment = build_windows_environment(config)?;
     let h_job_raw = CreateJobObjectW(ptr::null(), ptr::null());
@@ -269,7 +274,7 @@ unsafe fn spawn_windows_suspended_job(
 
     let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
     let created = CreateProcessW(
-        ptr::null(),
+        app_name_wide.as_ptr(),
         cmd_line.as_mut_ptr(),
         ptr::null(),
         ptr::null(),
@@ -337,7 +342,7 @@ unsafe fn spawn_windows_suspended_job(
         sandbox_base: config.sandbox_base.clone(),
         evidence: caps.all_records(),
         reaped: false,
-        exit_code: None,
+        exit_status: None,
     }))
 }
 
@@ -350,7 +355,7 @@ struct WindowsChild {
     sandbox_base: PathBuf,
     evidence: Vec<CapabilityEvidenceRecord>,
     reaped: bool,
-    exit_code: Option<i32>,
+    exit_status: Option<ChildExitStatus>,
 }
 
 impl WindowsChild {
@@ -404,19 +409,25 @@ impl IsolatedChild for WindowsChild {
         self.pid
     }
 
-    fn try_wait(&mut self) -> Result<Option<i32>, SandboxError> {
+    fn try_wait(&mut self) -> Result<Option<ChildExitStatus>, SandboxError> {
         if self.reaped {
-            return Ok(self.exit_code);
+            return Ok(self.exit_status);
         }
         unsafe {
             let wait = WaitForSingleObject(self.h_proc.raw(), 0);
             if wait == WAIT_OBJECT_0 {
                 let mut code: u32 = 0;
-                if GetExitCodeProcess(self.h_proc.raw(), &mut code) != 0 && code != STILL_ACTIVE {
-                    self.reaped = true;
-                    self.exit_code = Some(code as i32);
-                    return Ok(self.exit_code);
-                }
+                let parsed = if GetExitCodeProcess(self.h_proc.raw(), &mut code) != 0 {
+                    ChildExitStatus::from_code(code as i32)
+                } else {
+                    ChildExitStatus {
+                        code: None,
+                        signal: None,
+                    }
+                };
+                self.reaped = true;
+                self.exit_status = Some(parsed);
+                return Ok(self.exit_status);
             }
         }
         Ok(None)
@@ -444,10 +455,16 @@ impl IsolatedChild for WindowsChild {
                 )));
             }
             let mut code: u32 = 0;
-            if GetExitCodeProcess(self.h_proc.raw(), &mut code) != 0 && code != STILL_ACTIVE {
-                self.reaped = true;
-                self.exit_code = Some(code as i32);
-            }
+            let parsed = if GetExitCodeProcess(self.h_proc.raw(), &mut code) != 0 {
+                ChildExitStatus::from_code(code as i32)
+            } else {
+                ChildExitStatus {
+                    code: None,
+                    signal: None,
+                }
+            };
+            self.reaped = true;
+            self.exit_status = Some(parsed);
         }
         Ok(())
     }

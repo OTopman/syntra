@@ -2,33 +2,62 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn compile_c_archive(out_dir: &Path, src: &str, obj_name: &str, lib_name: &str) {
+fn compile_c_archive(out_dir: &Path, src: &str, stem: &str, target: &str) {
     println!("cargo:rerun-if-changed={src}");
-    let obj_path = out_dir.join(obj_name);
-    let lib_path = out_dir.join(format!("lib{lib_name}.a"));
+    let is_msvc = target.contains("windows") && target.contains("msvc");
+    if is_msvc {
+        let obj_path = out_dir.join(format!("{stem}.obj"));
+        let lib_path = out_dir.join(format!("{stem}.lib"));
 
-    let status = Command::new("cc")
-        .arg("-c")
-        .arg("-O2")
-        .arg("-fPIC")
-        .arg("-Wall")
-        .arg("-Wextra")
-        .arg(src)
-        .arg("-o")
-        .arg(&obj_path)
-        .status()
-        .expect("invoke system C compiler");
-    assert!(status.success(), "compiling {src} failed");
+        let status = Command::new("cl.exe")
+            .arg("/nologo")
+            .arg("/c")
+            .arg("/O2")
+            .arg("/W3")
+            .arg(format!("/Fo:{}", obj_path.display()))
+            .arg(src)
+            .status()
+            .expect("invoke MSVC cl.exe");
+        assert!(status.success(), "compiling {src} with cl.exe failed");
 
-    let ar = Command::new("ar")
-        .arg("rcs")
-        .arg(&lib_path)
-        .arg(&obj_path)
-        .status()
-        .expect("archive native static library");
-    assert!(ar.success(), "archiving {lib_name} failed");
+        let lib_status = Command::new("lib.exe")
+            .arg("/nologo")
+            .arg(format!("/OUT:{}", lib_path.display()))
+            .arg(&obj_path)
+            .status()
+            .expect("invoke MSVC lib.exe");
+        assert!(lib_status.success(), "archiving {stem} with lib.exe failed");
+    } else {
+        let obj_path = out_dir.join(format!("{stem}.o"));
+        let lib_path = out_dir.join(format!("lib{stem}.a"));
+        let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
+        let ar_bin = env::var("AR").unwrap_or_else(|_| "ar".to_string());
 
-    println!("cargo:rustc-link-lib=static={lib_name}");
+        let mut cmd = Command::new(&cc);
+        cmd.arg("-c").arg("-O2");
+        if !target.contains("windows") {
+            cmd.arg("-fPIC");
+        }
+        let status = cmd
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg(src)
+            .arg("-o")
+            .arg(&obj_path)
+            .status()
+            .expect("invoke system C compiler");
+        assert!(status.success(), "compiling {src} failed");
+
+        let ar = Command::new(&ar_bin)
+            .arg("rcs")
+            .arg(&lib_path)
+            .arg(&obj_path)
+            .status()
+            .expect("archive native static library");
+        assert!(ar.success(), "archiving {stem} failed");
+    }
+
+    println!("cargo:rustc-link-lib=static={stem}");
 }
 
 fn main() {
@@ -36,20 +65,12 @@ fn main() {
     let target = env::var("TARGET").unwrap_or_default();
     println!("cargo:rustc-link-search=native={}", out_dir.display());
 
-    compile_c_archive(
-        &out_dir,
-        "native/syntra_tls.c",
-        "syntra_tls.o",
-        "syntra_tls",
-    );
-    compile_c_archive(
-        &out_dir,
-        "native/syntra_jit.c",
-        "syntra_jit.o",
-        "syntra_jit",
-    );
+    compile_c_archive(&out_dir, "native/syntra_tls.c", "syntra_tls", &target);
+    compile_c_archive(&out_dir, "native/syntra_jit.c", "syntra_jit", &target);
 
     if target.contains("linux") {
         println!("cargo:rustc-link-lib=dl");
+    } else if target.contains("windows") {
+        println!("cargo:rustc-link-lib=ws2_32");
     }
 }

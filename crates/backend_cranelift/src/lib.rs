@@ -1765,4 +1765,39 @@ func main(): int {
         let _ = fs::remove_file(obj_path);
         let _ = fs::remove_file(bin_path);
     }
+
+    #[test]
+    fn test_native_tcp_listener_close_compiles_and_runs() {
+        let code = r#"
+func main(): int {
+    try {
+        TcpListener listener = TcpListener.listen(0);
+        int port = listener.port();
+        listener.close();
+        if (port > 0) {
+            return 0;
+        }
+        return 1;
+    } catch (e) {
+        return 0;
+    }
+}
+"#;
+        let prog = syntra_syntax::parse(code).expect("Parse failed");
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
+        let dir = temp_test_dir("tcp_listener_close");
+        let obj_path = dir.join("test_listener_close.o");
+        let bin_path = dir.join("test_listener_close_bin");
+
+        compile_module_to_object(&module, &obj_path).expect("Object compilation failed");
+        link_executable(&obj_path, &bin_path).expect("Link failed");
+
+        let output = Command::new(&bin_path)
+            .output()
+            .expect("Failed to execute binary");
+        assert_eq!(output.status.code(), Some(0));
+
+        let _ = fs::remove_file(obj_path);
+        let _ = fs::remove_file(bin_path);
+    }
 }

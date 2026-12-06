@@ -936,10 +936,7 @@ impl Interpreter {
         let _profile_call = self.profiler.scoped_call(&func.name);
         if self.debug_state.is_none() {
             let jit_val = self.sar.as_ref().and_then(|sar_arc| {
-                sar_arc
-                    .lock()
-                    .ok()
-                    .and_then(|mut s| s.execute_or_specialise(func, &args))
+                crate::sar::SarEngine::execute_or_specialise_shared(sar_arc, func, &args)
             });
             if let Some(val) = jit_val {
                 return Ok(val);

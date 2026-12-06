@@ -86,6 +86,7 @@ pub struct SarEngine {
     specialisation_guards: HashMap<SpecialisationIdentity, GuardManager>,
     compiled_jits: HashMap<SpecialisationIdentity, CompiledJitFunction>,
     jit_by_function: HashMap<String, SpecialisationIdentity>,
+    jit_by_digest_key: HashMap<String, SpecialisationIdentity>,
     hot_call_counts: HashMap<String, u64>,
     failed_jit_functions: HashSet<String>,
     pub deopt_manager: DeoptManager,
@@ -123,6 +124,7 @@ impl Default for SarEngine {
             specialisation_guards: HashMap::new(),
             compiled_jits: HashMap::new(),
             jit_by_function: HashMap::new(),
+            jit_by_digest_key: HashMap::new(),
             hot_call_counts: HashMap::new(),
             failed_jit_functions: HashSet::new(),
             deopt_manager: DeoptManager::new(3),
@@ -311,16 +313,44 @@ impl SarEngine {
         self.history.push(deopt_action);
 
         if should_retire {
-            self.code_cache.retire_function_strategy(function, strategy);
-            self.specialisation_guards.retain(|identity, _| {
-                identity.function_name != function || identity.strategy_id != strategy
-            });
-            self.compiled_jits.retain(|identity, _| {
-                identity.function_name != function || identity.strategy_id != strategy
-            });
-            self.jit_by_function.retain(|_, identity| {
-                identity.function_name != function || identity.strategy_id != strategy
-            });
+            if let Some((base_name, sir_digest)) = function.split_once("::") {
+                self.code_cache
+                    .retire_function_digest_strategy(base_name, sir_digest, strategy);
+                self.specialisation_guards.retain(|identity, _| {
+                    identity.function_name != base_name
+                        || identity.sir_digest != sir_digest
+                        || identity.strategy_id != strategy
+                });
+                self.compiled_jits.retain(|identity, _| {
+                    identity.function_name != base_name
+                        || identity.sir_digest != sir_digest
+                        || identity.strategy_id != strategy
+                });
+                self.jit_by_function.retain(|_, identity| {
+                    identity.function_name != base_name
+                        || identity.sir_digest != sir_digest
+                        || identity.strategy_id != strategy
+                });
+                self.jit_by_digest_key.retain(|_, identity| {
+                    identity.function_name != base_name
+                        || identity.sir_digest != sir_digest
+                        || identity.strategy_id != strategy
+                });
+            } else {
+                self.code_cache.retire_function_strategy(function, strategy);
+                self.specialisation_guards.retain(|identity, _| {
+                    identity.function_name != function || identity.strategy_id != strategy
+                });
+                self.compiled_jits.retain(|identity, _| {
+                    identity.function_name != function || identity.strategy_id != strategy
+                });
+                self.jit_by_function.retain(|_, identity| {
+                    identity.function_name != function || identity.strategy_id != strategy
+                });
+                self.jit_by_digest_key.retain(|_, identity| {
+                    identity.function_name != function || identity.strategy_id != strategy
+                });
+            }
             let retire_action = AdaptationAction::RetireSpecialisation {
                 function: function.to_string(),
                 reason: "Repeated deopts triggered anti-thrashing retirement".to_string(),
@@ -339,7 +369,10 @@ impl SarEngine {
             return Err("SAR engine is disabled".to_string());
         }
         let identity = compiled.identity.clone();
-        if self.deopt_manager.is_blacklisted(&identity.function_name) {
+        let digest_key = format!("{}::{}", identity.function_name, identity.sir_digest);
+        if self.deopt_manager.is_blacklisted(&identity.function_name)
+            || self.deopt_manager.is_blacklisted(&digest_key)
+        {
             return Err(format!(
                 "Function '{}' is blacklisted due to prior deoptimizations",
                 identity.function_name
@@ -347,13 +380,23 @@ impl SarEngine {
         }
         let code_bytes = compiled.code_size_bytes;
         let guards = compiled.guards.clone();
-        self.code_cache
+        let evicted = self
+            .code_cache
             .insert(CodeCacheEntry::new(identity.clone(), code_bytes))
             .map_err(|e| format!("CodeCache insert failed: {e:?}"))?;
+        for evicted_id in evicted {
+            self.compiled_jits.remove(&evicted_id);
+            self.specialisation_guards.remove(&evicted_id);
+            self.jit_by_function
+                .retain(|_, active| active != &evicted_id);
+            self.jit_by_digest_key
+                .retain(|_, active| active != &evicted_id);
+        }
         self.specialisation_guards
             .insert(identity.clone(), GuardManager::with_guards(guards));
         self.jit_by_function
             .insert(identity.function_name.clone(), identity.clone());
+        self.jit_by_digest_key.insert(digest_key, identity.clone());
         self.compiled_jits.insert(identity.clone(), compiled);
         self.history
             .push(AdaptationAction::SpecialisationActivated {
@@ -367,32 +410,38 @@ impl SarEngine {
     /// Compiles hot pure/scalar functions on demand via Cranelift JIT and executes
     /// guard-checked native machine code with automatic deopt fallback.
     pub fn execute_or_specialise(&mut self, func: &FunctionDecl, args: &[Value]) -> Option<Value> {
-        if !self.enabled || func.name == "main" || self.deopt_manager.is_blacklisted(&func.name) {
+        if !self.enabled || func.name == "main" || args.len() != func.params.len() {
+            return None;
+        }
+        let fn_key = crate::jit::ast_function_key(func);
+        if self.deopt_manager.is_blacklisted(&fn_key)
+            || self.deopt_manager.is_blacklisted(&func.name)
+        {
             return None;
         }
         self.telemetry.total_ops = self.telemetry.total_ops.saturating_add(1);
-        let calls = self.hot_call_counts.entry(func.name.clone()).or_insert(0);
+        let calls = self.hot_call_counts.entry(fn_key.clone()).or_insert(0);
         *calls = calls.saturating_add(1);
         let call_count = *calls;
 
         let active_id = self
-            .jit_by_function
-            .get(&func.name)
+            .jit_by_digest_key
+            .get(&fn_key)
             .filter(|id| self.code_cache.contains_active(id))
             .cloned();
 
         let id = if let Some(id) = active_id {
             id
-        } else if call_count >= 4 && !self.failed_jit_functions.contains(&func.name) {
+        } else if call_count >= 4 && !self.failed_jit_functions.contains(&fn_key) {
             if let Some(compiled) = crate::jit::try_compile_function(func) {
                 let id = compiled.identity.clone();
                 if self.install_compiled_jit(compiled).is_err() {
-                    self.failed_jit_functions.insert(func.name.clone());
+                    self.failed_jit_functions.insert(fn_key);
                     return None;
                 }
                 id
             } else {
-                self.failed_jit_functions.insert(func.name.clone());
+                self.failed_jit_functions.insert(fn_key);
                 return None;
             }
         } else {
@@ -411,11 +460,121 @@ impl SarEngine {
 
         if result.is_none() {
             self.trigger_deopt(
-                &func.name,
+                &fn_key,
                 &id.strategy_id,
                 DeoptReason::GuardViolation("runtime arithmetic guard deopt".to_string()),
                 0,
             );
+        }
+        result
+    }
+
+    /// Thread-safe shared helper that releases the SAR lock around Cranelift JIT compilation
+    /// and native execution so concurrent/recursive calls never deadlock on the SAR mutex.
+    pub fn execute_or_specialise_shared(
+        sar: &Arc<Mutex<Self>>,
+        func: &FunctionDecl,
+        args: &[Value],
+    ) -> Option<Value> {
+        if func.name == "main" || args.len() != func.params.len() {
+            return None;
+        }
+        let fn_key = crate::jit::ast_function_key(func);
+
+        enum DispatchPlan {
+            Execute(SpecialisationIdentity, Box<CompiledJitFunction>),
+            Compile,
+        }
+
+        let plan = {
+            let mut guard = sar.lock().ok()?;
+            if !guard.enabled
+                || guard.deopt_manager.is_blacklisted(&fn_key)
+                || guard.deopt_manager.is_blacklisted(&func.name)
+            {
+                return None;
+            }
+            guard.telemetry.total_ops = guard.telemetry.total_ops.saturating_add(1);
+            let calls = guard.hot_call_counts.entry(fn_key.clone()).or_insert(0);
+            *calls = calls.saturating_add(1);
+            let call_count = *calls;
+
+            let active_id = guard
+                .jit_by_digest_key
+                .get(&fn_key)
+                .filter(|id| guard.code_cache.contains_active(id))
+                .cloned();
+
+            if let Some(id) = active_id {
+                if guard.verify_call_guards(&id, None, args, 0).is_err() {
+                    return None;
+                }
+                let _ = guard.code_cache.lookup(&id);
+                let jit = guard.compiled_jits.get(&id).cloned()?;
+                if guard.code_cache.pin(&id).is_err() {
+                    return None;
+                }
+                DispatchPlan::Execute(id, Box::new(jit))
+            } else if call_count >= 4 && !guard.failed_jit_functions.contains(&fn_key) {
+                DispatchPlan::Compile
+            } else {
+                return None;
+            }
+        };
+
+        let (id, jit) = match plan {
+            DispatchPlan::Execute(id, jit) => (id, *jit),
+            DispatchPlan::Compile => {
+                let compiled = crate::jit::try_compile_function(func);
+                let mut guard = sar.lock().ok()?;
+                if !guard.enabled
+                    || guard.deopt_manager.is_blacklisted(&fn_key)
+                    || guard.deopt_manager.is_blacklisted(&func.name)
+                {
+                    return None;
+                }
+                let id = if let Some(existing_id) = guard
+                    .jit_by_digest_key
+                    .get(&fn_key)
+                    .filter(|id| guard.code_cache.contains_active(id))
+                    .cloned()
+                {
+                    existing_id
+                } else if let Some(compiled) = compiled {
+                    let new_id = compiled.identity.clone();
+                    if guard.install_compiled_jit(compiled).is_err() {
+                        guard.failed_jit_functions.insert(fn_key);
+                        return None;
+                    }
+                    new_id
+                } else {
+                    guard.failed_jit_functions.insert(fn_key);
+                    return None;
+                };
+
+                if guard.verify_call_guards(&id, None, args, 0).is_err() {
+                    return None;
+                }
+                let _ = guard.code_cache.lookup(&id);
+                let jit = guard.compiled_jits.get(&id).cloned()?;
+                if guard.code_cache.pin(&id).is_err() {
+                    return None;
+                }
+                (id, jit)
+            }
+        };
+
+        let result = jit.execute(args);
+        if let Ok(mut guard) = sar.lock() {
+            guard.code_cache.unpin(&id);
+            if result.is_none() {
+                guard.trigger_deopt(
+                    &fn_key,
+                    &id.strategy_id,
+                    DeoptReason::GuardViolation("runtime arithmetic guard deopt".to_string()),
+                    0,
+                );
+            }
         }
         result
     }
@@ -1103,5 +1262,92 @@ mod tests {
             !sar.code_cache.contains_active(&spec_id),
             "3 guard faults must retire the JIT specialization from CodeCache"
         );
+    }
+
+    #[test]
+    fn test_sar_jit_same_method_names_across_classes_and_shr_parity() {
+        let src = r#"
+            class Alpha {
+                func compute(int x): int {
+                    return x + 10;
+                }
+            }
+
+            class Beta {
+                func compute(int x): int {
+                    return x * 100;
+                }
+            }
+
+            func logical_shr(int x): int {
+                return x >> 1;
+            }
+
+            func main(): int {
+                var a = new Alpha();
+                var b = new Beta();
+                var sum = 0;
+                var i = 0;
+                while i < 8 {
+                    sum = sum + a.compute(1) + b.compute(2);
+                    sum = sum + (logical_shr(-1) & 1);
+                    i = i + 1;
+                }
+                return sum;
+            }
+        "#;
+        let program = syntra_syntax::parse(src).expect("valid class method parity program");
+        let baseline = crate::run(&program).expect("interpreter baseline");
+        let (_unused, shared_sar) = create_sar_engine();
+        let jit_run = crate::run_with_sar(&program, vec![], shared_sar.clone())
+            .expect("SAR JIT execution should succeed");
+        assert_eq!(jit_run, baseline);
+
+        // Verify -1 >> 1 executes identically via direct JIT specialization
+        let shr_fn = program
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syntra_syntax::ast::Item::Function(f) if f.name == "logical_shr" => Some(f),
+                _ => None,
+            })
+            .expect("logical_shr AST function");
+        let compiled_shr = crate::jit::try_compile_function(shr_fn).expect("compile logical_shr");
+        assert_eq!(
+            compiled_shr.execute(&[Value::Int(-1)]),
+            Some(Value::Int(i64::MAX))
+        );
+    }
+
+    #[test]
+    fn test_sar_code_cache_eviction_purges_compiled_jits() {
+        let src = r#"
+            func f1(int x): int { return x + 1; }
+            func f2(int x): int { return x + 2; }
+        "#;
+        let program = syntra_syntax::parse(src).expect("valid eviction program");
+        let fns: Vec<&FunctionDecl> = program
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                syntra_syntax::ast::Item::Function(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        let c1 = crate::jit::try_compile_function(fns[0]).expect("compile f1");
+        let c2 = crate::jit::try_compile_function(fns[1]).expect("compile f2");
+        let id1 = c1.identity.clone();
+        let id2 = c2.identity.clone();
+
+        let mut sar = SarEngine::new_active();
+        sar.code_cache = CodeCache::new(1, 1024 * 1024);
+        sar.install_compiled_jit(c1).expect("install f1");
+        assert!(sar.compiled_jits.contains_key(&id1));
+        assert!(sar.specialisation_guards.contains_key(&id1));
+
+        sar.install_compiled_jit(c2).expect("install f2");
+        assert!(!sar.compiled_jits.contains_key(&id1));
+        assert!(!sar.specialisation_guards.contains_key(&id1));
+        assert!(sar.compiled_jits.contains_key(&id2));
     }
 }

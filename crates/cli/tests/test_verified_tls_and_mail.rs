@@ -1,13 +1,26 @@
 use std::fs;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+#[cfg(unix)]
+use std::process::{Child, Stdio};
+#[cfg(unix)]
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
 use syntra_cli::mail::verify_smtp_relay_with_transport;
+#[cfg(unix)]
 use syntra_runtime::tls::TlsTcpStream;
 
 fn syn_bin() -> PathBuf {
@@ -24,6 +37,7 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+#[cfg(unix)]
 fn copy_stdlib_into(dst_root: &Path) {
     let src_stdlib = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -40,8 +54,10 @@ fn copy_stdlib_into(dst_root: &Path) {
     }
 }
 
+#[cfg(unix)]
 struct ChildGuard(Child);
 
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -49,6 +65,7 @@ impl Drop for ChildGuard {
     }
 }
 
+#[cfg(unix)]
 fn generate_ca_and_server_certs(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let ca_key = dir.join("ca.key");
     let ca_pem = dir.join("ca.pem");
@@ -121,6 +138,7 @@ fn generate_ca_and_server_certs(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathB
     (ca_pem, rogue_pem, srv_pem, srv_key)
 }
 
+#[cfg(unix)]
 fn spawn_tls_http_pair_server(srv_pem: &Path, srv_key: &Path) -> (UnixStream, ChildGuard) {
     let (client_sock, srv_sock) = UnixStream::pair().expect("unix socketpair");
     let _ = client_sock.set_read_timeout(Some(Duration::from_secs(10)));
@@ -150,6 +168,7 @@ except OSError:
     (client_sock, ChildGuard(child))
 }
 
+#[cfg(unix)]
 fn spawn_smtp_starttls_pair_server(srv_pem: &Path, srv_key: &Path) -> (UnixStream, ChildGuard) {
     let (client_sock, srv_sock) = UnixStream::pair().expect("unix socketpair");
     let _ = client_sock.set_read_timeout(Some(Duration::from_secs(10)));
@@ -209,6 +228,7 @@ except OSError:
     (client_sock, ChildGuard(child))
 }
 
+#[cfg(unix)]
 #[test]
 fn test_verified_tls_https_parity_and_rejection() {
     let tmp = unique_temp_dir("syntra_verified_tls_http");
@@ -396,6 +416,7 @@ srv.close()
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[cfg(unix)]
 #[test]
 fn test_cli_mail_verify_starttls_and_fail_closed() {
     let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
@@ -534,6 +555,7 @@ fn test_cli_mail_verify_starttls_and_fail_closed() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[cfg(unix)]
 #[test]
 fn test_stdlib_email_tls_guards_and_provider_headers_parity() {
     let syn = syn_bin();

@@ -868,6 +868,9 @@ impl<'a> ManifestJsonParser<'a> {
 
     fn parse_hex4(&mut self) -> Option<u16> {
         let slice = self.input.get(self.cursor..self.cursor + 4)?;
+        if !slice.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let value = u16::from_str_radix(slice, 16).ok()?;
         self.cursor += 4;
         Some(value)
@@ -1419,5 +1422,10 @@ mod tests {
         let bad_sig = String::from_utf8(bad_chars).unwrap();
         let tampered_sig_json = signed_json.replace(sig_hex, &bad_sig);
         assert!(BuildIdentity::from_manifest_json(&tampered_sig_json).is_err());
+
+        // Signed +/- hex escape in JSON `\u+041` must be rejected by strict parser
+        let bad_escape_json = json.replace("\"lock_hash_1\"", "\"\\u+041\"");
+        assert_ne!(bad_escape_json, json);
+        assert!(BuildIdentity::from_manifest_json(&bad_escape_json).is_err());
     }
 }

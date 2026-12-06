@@ -610,8 +610,8 @@ class HttpResponse {
     public static func parse(string raw): HttpResponse {
         HttpResponse res = new HttpResponse();
         res.headers = new Map<string, string>();
-        res.statusCode = 200;
-        res.statusText = "OK";
+        res.statusCode = 0;
+        res.statusText = "";
         res.body = "";
 
         if (raw.length() == 0) {
@@ -625,9 +625,27 @@ class HttpResponse {
 
         // Parse Status Line: HTTP/1.1 200 OK
         string statusLine = lines[0].trim();
+        if (statusLine.startsWith("HTTP/") == false) {
+            return res;
+        }
         string[] parts = statusLine.split(" ");
-        if (parts.length() >= 2) {
-            res.statusCode = parts[1].toInt();
+        if (parts.length() >= 2 && parts[1].length() > 0) {
+            string codeStr = parts[1];
+            bool allDigits = true;
+            int dIdx = 0;
+            while (dIdx < codeStr.length()) {
+                int ch = codeStr.charCodeAt(dIdx);
+                if (ch < 48 || ch > 57) {
+                    allDigits = false;
+                }
+                dIdx = dIdx + 1;
+            }
+            if (allDigits) {
+                int parsedCode = codeStr.toInt();
+                if (parsedCode >= 100 && parsedCode <= 599) {
+                    res.statusCode = parsedCode;
+                }
+            }
         }
         int firstSpace = statusLine.indexOf(" ");
         if (firstSpace > 0) {
@@ -638,8 +656,6 @@ class HttpResponse {
             } else {
                 res.statusText = rest;
             }
-        } else {
-            res.statusText = "OK";
         }
 
         bool inBody = false;

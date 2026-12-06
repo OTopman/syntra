@@ -1,3 +1,5 @@
+use sha2::{Digest, Sha256};
+
 /// Scope of application for an optimization strategy (Specification 04, Section 3)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StrategyScope {
@@ -66,6 +68,7 @@ pub struct StrategyContract {
     pub uncertainty_margin_pct: f64,
     pub conflicts_with: Vec<String>,
     status: StrategyStatus,
+    verified_digest: Option<String>,
     pub explanation: String,
 }
 
@@ -95,6 +98,7 @@ impl StrategyContract {
             uncertainty_margin_pct: 5.0,
             conflicts_with: Vec::new(),
             status: StrategyStatus::Proposed,
+            verified_digest: None,
             explanation: explanation.to_string(),
         }
     }
@@ -129,6 +133,48 @@ impl StrategyContract {
         Ok(())
     }
 
+    pub(crate) fn compute_verification_digest(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.id.len().to_le_bytes());
+        hasher.update(self.id.as_bytes());
+        hasher.update(self.schema_version.to_le_bytes());
+        let scope_tag = match &self.scope {
+            StrategyScope::Expression(s) => format!("E:{s}"),
+            StrategyScope::Function(s) => format!("F:{s}"),
+            StrategyScope::Module => "M".to_string(),
+            StrategyScope::RuntimeRegion(s) => format!("R:{s}"),
+        };
+        hasher.update(scope_tag.len().to_le_bytes());
+        hasher.update(scope_tag.as_bytes());
+        hasher.update(self.preconditions.len().to_le_bytes());
+        for p in &self.preconditions {
+            hasher.update(p.description.len().to_le_bytes());
+            hasher.update(p.description.as_bytes());
+            let r_byte = match p.result {
+                PreconditionResult::Satisfied => 1u8,
+                PreconditionResult::Unsatisfied => 2u8,
+                PreconditionResult::Unknown => 0u8,
+            };
+            hasher.update([r_byte]);
+        }
+        hasher.update(self.safety_obligations.len().to_le_bytes());
+        for ob in &self.safety_obligations {
+            hasher.update(ob.len().to_le_bytes());
+            hasher.update(ob.as_bytes());
+        }
+        hasher.update(self.conflicts_with.len().to_le_bytes());
+        for c in &self.conflicts_with {
+            hasher.update(c.len().to_le_bytes());
+            hasher.update(c.as_bytes());
+        }
+        let digest = hasher.finalize();
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn has_valid_verification_digest(&self) -> bool {
+        self.verified_digest.as_deref() == Some(self.compute_verification_digest().as_str())
+    }
+
     pub(crate) fn mark_verified_internal(&mut self) -> Result<(), String> {
         if self.status != StrategyStatus::Proposed {
             return Err(format!(
@@ -144,6 +190,7 @@ impl StrategyContract {
             return Err("All strategy preconditions must be satisfied before verification".into());
         }
         self.status = StrategyStatus::Verified;
+        self.verified_digest = Some(self.compute_verification_digest());
         Ok(())
     }
 

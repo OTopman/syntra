@@ -202,6 +202,15 @@ impl Fe {
     fn is_zero(self) -> bool {
         self.canonical().0 == [0, 0, 0, 0, 0]
     }
+
+    fn cswap(a: &mut Self, b: &mut Self, swap: u8) {
+        let mask = (u64::from(swap & 1)).wrapping_neg();
+        for i in 0..5 {
+            let diff = mask & (a.0[i] ^ b.0[i]);
+            a.0[i] ^= diff;
+            b.0[i] ^= diff;
+        }
+    }
 }
 
 /// Extended twisted Edwards point (X:Y:Z:T) where x = X/Z, y = Y/Z, x*y = T/Z.
@@ -272,20 +281,32 @@ impl Point {
         }
     }
 
+    fn cswap(a: &mut Self, b: &mut Self, swap: u8) {
+        Fe::cswap(&mut a.x, &mut b.x, swap);
+        Fe::cswap(&mut a.y, &mut b.y, swap);
+        Fe::cswap(&mut a.z, &mut b.z, swap);
+        Fe::cswap(&mut a.t, &mut b.t, swap);
+    }
+
+    fn is_identity(self) -> bool {
+        self.x.is_zero() && self.y.sub(self.z).is_zero()
+    }
+
+    fn is_small_order(self) -> bool {
+        self.double().double().double().is_identity()
+    }
+
     fn scalar_mul(self, scalar: &[u8; 32]) -> Self {
-        // Constant-time fixed-step Montgomery-style double-and-add over all 256 bits
+        // Branchless constant-time Montgomery ladder over all 256 bits
         let mut r0 = Self::IDENTITY;
         let mut r1 = self;
         for byte_idx in (0..32).rev() {
             for bit_idx in (0..8).rev() {
                 let bit = (scalar[byte_idx] >> bit_idx) & 1;
-                if bit == 0 {
-                    r1 = r0.add(r1);
-                    r0 = r0.double();
-                } else {
-                    r0 = r0.add(r1);
-                    r1 = r1.double();
-                }
+                Self::cswap(&mut r0, &mut r1, bit);
+                r1 = r0.add(r1);
+                r0 = r0.double();
+                Self::cswap(&mut r0, &mut r1, bit);
             }
         }
         r0
@@ -440,12 +461,22 @@ fn scalar_mul_add_mod_l(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
     scalar_reduce_512(&wide)
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 fn expand_seed(seed: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
-    let digest = Sha512::digest(seed);
+    let mut digest: [u8; 64] = Sha512::digest(seed).into();
     let mut s = [0u8; 32];
     let mut prefix = [0u8; 32];
     s.copy_from_slice(&digest[0..32]);
     prefix.copy_from_slice(&digest[32..64]);
+    zeroize_bytes(&mut digest);
     s[0] &= 248;
     s[31] &= 63;
     s[31] |= 64;
@@ -459,10 +490,18 @@ pub struct Ed25519KeyPair {
     public_key: [u8; 32],
 }
 
+impl Drop for Ed25519KeyPair {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.seed);
+    }
+}
+
 impl Ed25519KeyPair {
     pub fn from_seed(seed: [u8; 32]) -> Self {
-        let (s, _) = expand_seed(&seed);
+        let (mut s, mut prefix) = expand_seed(&seed);
         let pub_pt = Point::basepoint().scalar_mul(&s);
+        zeroize_bytes(&mut s);
+        zeroize_bytes(&mut prefix);
         Self {
             seed,
             public_key: pub_pt.encode(),
@@ -470,8 +509,10 @@ impl Ed25519KeyPair {
     }
 
     pub fn from_seed_hex(hex_str: &str) -> Result<Self, String> {
-        let bytes = parse_fixed_hex::<32>(hex_str, "Ed25519 signing seed")?;
-        Ok(Self::from_seed(bytes))
+        let mut bytes = parse_fixed_hex::<32>(hex_str, "Ed25519 signing seed")?;
+        let kp = Self::from_seed(bytes);
+        zeroize_bytes(&mut bytes);
+        Ok(kp)
     }
 
     pub fn public_key(&self) -> &[u8; 32] {
@@ -483,12 +524,12 @@ impl Ed25519KeyPair {
     }
 
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
-        let (s, prefix) = expand_seed(&self.seed);
+        let (mut s, mut prefix) = expand_seed(&self.seed);
         let mut r_hasher = Sha512::new();
         r_hasher.update(prefix);
         r_hasher.update(message);
-        let r_digest: [u8; 64] = r_hasher.finalize().into();
-        let r = scalar_reduce_512(&r_digest);
+        let mut r_digest: [u8; 64] = r_hasher.finalize().into();
+        let mut r = scalar_reduce_512(&r_digest);
         let r_point = Point::basepoint().scalar_mul(&r);
         let r_encoded = r_point.encode();
 
@@ -500,6 +541,10 @@ impl Ed25519KeyPair {
         let k = scalar_reduce_512(&k_digest);
 
         let sig_s = scalar_mul_add_mod_l(&k, &s, &r);
+        zeroize_bytes(&mut s);
+        zeroize_bytes(&mut prefix);
+        zeroize_bytes(&mut r_digest);
+        zeroize_bytes(&mut r);
         let mut sig = [0u8; 64];
         sig[..32].copy_from_slice(&r_encoded);
         sig[32..].copy_from_slice(&sig_s);
@@ -513,6 +558,9 @@ pub fn verify_ed25519_signature(
     signature: &[u8; 64],
 ) -> Result<(), String> {
     let a_pt = Point::decode(public_key)?;
+    if a_pt.is_small_order() {
+        return Err("small-order Ed25519 public key rejected".to_string());
+    }
     let mut r_bytes = [0u8; 32];
     let mut s_bytes = [0u8; 32];
     r_bytes.copy_from_slice(&signature[..32]);
@@ -522,6 +570,9 @@ pub fn verify_ed25519_signature(
         return Err("non-canonical Ed25519 signature scalar S >= L".to_string());
     }
     let r_pt = Point::decode(&r_bytes)?;
+    if r_pt.is_small_order() {
+        return Err("small-order Ed25519 signature R point rejected".to_string());
+    }
 
     let mut k_hasher = Sha512::new();
     k_hasher.update(r_bytes);
@@ -544,7 +595,7 @@ pub fn verify_ed25519_signature(
 
 pub fn parse_fixed_hex<const N: usize>(hex: &str, label: &str) -> Result<[u8; N], String> {
     let trimmed = hex.trim();
-    if trimmed.len() != N * 2 {
+    if trimmed.len() != N * 2 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
             "invalid {label}: expected {} hex characters, found {}",
             N * 2,
@@ -623,5 +674,18 @@ mod tests {
         let mut malleable_sig = got1;
         malleable_sig[63] |= 0x80; // S >= L
         assert!(verify_ed25519_signature(kp1.public_key(), b"", &malleable_sig).is_err());
+
+        // Small-order public key (identity point encoding [1, 0, ..., 0]) and small-order R must be rejected
+        let mut id_point = [0u8; 32];
+        id_point[0] = 1;
+        let zero_sig = [0u8; 64];
+        assert!(verify_ed25519_signature(&id_point, b"msg", &zero_sig).is_err());
+        let mut small_r_sig = got1;
+        small_r_sig[..32].copy_from_slice(&id_point);
+        assert!(verify_ed25519_signature(kp1.public_key(), b"", &small_r_sig).is_err());
+
+        // Signed +/- prefixes must not parse as valid hex bytes
+        assert!(parse_fixed_hex::<2>("+10a", "signed hex").is_err());
+        assert!(parse_fixed_hex::<2>("-10a", "signed hex").is_err());
     }
 }

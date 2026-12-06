@@ -922,12 +922,15 @@ impl TargetArch {
     pub fn denied_syscalls(self) -> &'static [u32] {
         match self {
             // io_uring_setup/enter/register, ptrace, process_vm_readv/writev,
-            // bpf, unshare, setns, mount, umount2, pivot_root, kexec_load, userfaultfd
+            // bpf, unshare, setns, mount, umount2, pivot_root, kexec_load, userfaultfd,
+            // open_tree, move_mount, fsopen, fsconfig, fsmount, fspick, clone3, mount_setattr
             Self::X86_64 => &[
-                425, 426, 427, 101, 310, 311, 321, 272, 308, 165, 166, 155, 246, 323,
+                425, 426, 427, 101, 310, 311, 321, 272, 308, 165, 166, 155, 246, 323, 428, 429,
+                430, 431, 432, 433, 435, 442,
             ],
             Self::Aarch64 => &[
-                425, 426, 427, 117, 270, 271, 280, 97, 268, 40, 39, 41, 104, 282,
+                425, 426, 427, 117, 270, 271, 280, 97, 268, 40, 39, 41, 104, 282, 428, 429, 430,
+                431, 432, 433, 435, 442,
             ],
         }
     }
@@ -957,11 +960,11 @@ enum SymbolicInsn {
 }
 
 /// Builds a Seccomp-BPF filter verifying `AUDIT_ARCH`, denying dangerous syscalls
-/// with `EPERM`, and blocking `AF_INET`/`AF_INET6`/`AF_NETLINK`/`AF_PACKET` sockets.
+/// with `EPERM`, and restricting `socket()` strictly to `AF_UNIX` (domain 1).
 pub fn build_seccomp_bpf_filter(arch: TargetArch, eperm_errno: u32) -> Vec<SockFilter> {
     let deny_ret = 0x0005_0000 | (eperm_errno & 0xFFFF);
     let deny_list = arch.denied_syscalls();
-    let blocked_domains: [u32; 4] = [2, 10, 16, 17]; // AF_INET, AF_INET6, AF_NETLINK, AF_PACKET
+    const AF_UNIX_DOMAIN: u32 = 1;
 
     // Compute exact label indices.
     let arch_load_idx = 0usize;
@@ -970,8 +973,8 @@ pub fn build_seccomp_bpf_filter(arch: TargetArch, eperm_errno: u32) -> Vec<SockF
     let deny_start_idx = 3usize;
     let socket_cmp_idx = deny_start_idx + deny_list.len();
     let arg0_load_idx = socket_cmp_idx + 1;
-    let domain_start_idx = arg0_load_idx + 1;
-    let allow_idx = domain_start_idx + blocked_domains.len();
+    let domain_allow_check_idx = arg0_load_idx + 1;
+    let allow_idx = domain_allow_check_idx + 1;
     let deny_idx = allow_idx + 1;
 
     let mut sym = Vec::with_capacity(deny_idx + 1);
@@ -1003,15 +1006,12 @@ pub fn build_seccomp_bpf_filter(arch: TargetArch, eperm_errno: u32) -> Vec<SockF
     });
     debug_assert_eq!(sym.len(), arg0_load_idx);
     sym.push(SymbolicInsn::LdAbs(16)); // seccomp_data.args[0] (low 32-bit c_int domain on LE)
-
-    for (i, &dom) in blocked_domains.iter().enumerate() {
-        let next = domain_start_idx + i + 1; // last one falls cleanly to allow_idx
-        sym.push(SymbolicInsn::Jeq {
-            k: dom,
-            jt: deny_idx,
-            jf: next,
-        });
-    }
+    debug_assert_eq!(sym.len(), domain_allow_check_idx);
+    sym.push(SymbolicInsn::Jeq {
+        k: AF_UNIX_DOMAIN,
+        jt: allow_idx,
+        jf: deny_idx,
+    });
 
     debug_assert_eq!(sym.len(), allow_idx);
     sym.push(SymbolicInsn::Ret(SECCOMP_RET_ALLOW));
@@ -1490,8 +1490,8 @@ mod tests {
                 );
             }
 
-            // Blocked socket domains (AF_INET=2, AF_INET6=10, AF_NETLINK=16, AF_PACKET=17) -> EPERM
-            for dom in [2u32, 10, 16, 17] {
+            // Non-AF_UNIX socket domains (AF_UNSPEC=0, AF_INET=2, AF_INET6=10, AF_NETLINK=16, AF_PACKET=17, AF_VSOCK=40) -> EPERM
+            for dom in [0u32, 2, 10, 16, 17, 40] {
                 assert_eq!(
                     eval_seccomp_bpf(&prog, audit, arch.sys_socket(), dom).unwrap(),
                     SECCOMP_RET_ERRNO_EPERM

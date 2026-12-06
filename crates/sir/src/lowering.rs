@@ -8014,7 +8014,7 @@ impl Lowerer {
                                         result: res,
                                         ty: Type::Void,
                                         op: Op::Call {
-                                            func_name: "syntra_tcp_close".to_string(),
+                                            func_name: "syntra_tcp_listener_close".to_string(),
                                             args: vec![obj_val],
                                         },
                                         span: *span,
@@ -8079,7 +8079,7 @@ impl Lowerer {
                                         result: res,
                                         ty: Type::Void,
                                         op: Op::Call {
-                                            func_name: "syntra_tcp_close".to_string(),
+                                            func_name: "syntra_tcp_listener_close".to_string(),
                                             args: vec![obj_val],
                                         },
                                         span: *span,

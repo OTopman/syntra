@@ -1614,6 +1614,15 @@ pub fn compile_module_to_object_target(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_tcp_close".to_string(), fid);
 
+    // syntra_tcp_listener_close(ptr) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_tcp_listener_close", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_tcp_listener_close".to_string(), fid);
+
     // syntra_ws_compute_accept(ptr) -> ptr
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -1872,9 +1881,15 @@ pub fn compile_module_to_object_target(
                         let is_float = l_ty == types::F64 || r_ty == types::F64;
                         if is_float {
                             if l_ty != types::F64 {
+                                if l_ty == types::I8 {
+                                    l = builder.ins().uextend(types::I64, l);
+                                }
                                 l = builder.ins().fcvt_from_sint(types::F64, l);
                             }
                             if r_ty != types::F64 {
+                                if r_ty == types::I8 {
+                                    r = builder.ins().uextend(types::I64, r);
+                                }
                                 r = builder.ins().fcvt_from_sint(types::F64, r);
                             }
                             match op {
@@ -2293,8 +2308,11 @@ pub fn link_executable_target(
 ) -> Result<(), BackendError> {
     const RT_SOURCE: &str = include_str!("../../runtime/native/syntra_rt.c");
     const TLS_SOURCE: &str = include_str!("../../runtime/native/syntra_tls.c");
-    let rt_c_path = obj_path.with_file_name("syntra_rt_tmp.c");
-    let tls_c_path = obj_path.with_file_name("syntra_tls_tmp.c");
+    static LINK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = LINK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let rt_c_path = obj_path.with_file_name(format!("syntra_rt_{pid}_{seq}.c"));
+    let tls_c_path = obj_path.with_file_name(format!("syntra_tls_{pid}_{seq}.c"));
     fs::write(&rt_c_path, RT_SOURCE)?;
     fs::write(&tls_c_path, TLS_SOURCE)?;
 
@@ -2321,19 +2339,17 @@ pub fn link_executable_target(
         }
     }
 
+    let macos_target = target
+        .is_some_and(|triple| triple.contains("apple-darwin") || triple.contains("macos"))
+        || (target.is_none() && cfg!(target_os = "macos"));
+
     let linux_target = target.is_some_and(|triple| triple.contains("linux"))
         || (target.is_none() && cfg!(target_os = "linux"));
     if linux_target {
-        cmd.arg("-lm").arg("-ldl");
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        cmd.arg("-dead_strip");
-    }
-    #[cfg(target_os = "linux")]
-    {
+        cmd.arg("-lm").arg("-ldl").arg("-lpthread");
         cmd.arg("-Wl,--gc-sections");
+    } else if macos_target {
+        cmd.arg("-dead_strip");
     }
 
     let output = cmd

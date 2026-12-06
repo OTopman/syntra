@@ -64,6 +64,9 @@ void* syntra_jit_alloc_exec(const uint8_t* code, size_t len) {
         munmap(mem, alloc_len);
         return NULL;
     }
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin___clear_cache((char*)mem, (char*)mem + alloc_len);
+#endif
     return mem;
 #endif
 }
@@ -76,17 +79,33 @@ void syntra_jit_free_exec(void* ptr, size_t len) {
     }
 }
 #else
+#include <windows.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 void* syntra_jit_alloc_exec(const uint8_t* code, size_t len) {
-    (void)code;
-    (void)len;
-    return NULL;
+    if (!code || len == 0 || len > (16u * 1024u * 1024u)) {
+        return NULL;
+    }
+    void* mem = VirtualAlloc(NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) {
+        return NULL;
+    }
+    memcpy(mem, code, len);
+    DWORD old_protect = 0;
+    if (!VirtualProtect(mem, len, PAGE_EXECUTE_READ, &old_protect)) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        return NULL;
+    }
+    FlushInstructionCache(GetCurrentProcess(), mem, len);
+    return mem;
 }
 
 void syntra_jit_free_exec(void* ptr, size_t len) {
-    (void)ptr;
     (void)len;
+    if (ptr) {
+        VirtualFree(ptr, 0, MEM_RELEASE);
+    }
 }
 #endif
