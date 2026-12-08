@@ -78,11 +78,14 @@ class Type {
     /// @returns `true` if assignable; `false` otherwise.
     /// @since v0.1.0
     func isAssignableTo(Type target): bool {
-        if (this.kind == "unknown" || target.kind == "unknown") {
+        if ((this.isArray == false && this.kind == "unknown") || (target.isArray == false && target.kind == "unknown")) {
             return true;
         }
         if (this.isArray != target.isArray) {
             return false;
+        }
+        if (this.kind == "unknown" || target.kind == "unknown") {
+            return true;
         }
         if (this.kind == target.kind) {
             if (this.kind == "class") {
@@ -251,6 +254,9 @@ class FnSymbol {
     /// Definition source span.
     public Span span;
 
+    /// True if declared as a `static` class method.
+    public bool isStatic;
+
     /// Constructs a function symbol entry.
     ///
     /// @param name Function symbol name.
@@ -263,6 +269,7 @@ class FnSymbol {
         this.paramTypes = [];
         this.returnType = returnType;
         this.span = span;
+        this.isStatic = false;
     }
 
     /// Registers a formal parameter on this function.
@@ -846,6 +853,7 @@ class TypeChecker {
                             mRet = this.parseType(member.getChild(1).name);
                         }
                         FnSymbol mSym = new FnSymbol(mName, mRet, member.span);
+                        mSym.isStatic = member.intVal == 1;
                         if (member.childCount() > 0 && member.getChild(0).kind == "Params") {
                             AstNode pNodeList = member.getChild(0);
                             int pi = 0;
@@ -1284,12 +1292,6 @@ class TypeChecker {
 
                     if (objNode.kind == "Identifier" && this.hasVar(objNode.name) == false) {
                         string prefix = objNode.name;
-                        string nsFn = prefix + "_" + memberName;
-                        if (this.hasFunction(nsFn)) {
-                            FnSymbol m = this.getFunction(nsFn);
-                            this.validateCallArgsFrom(m, prefix + "." + memberName, expr, 1);
-                            return m.returnType;
-                        }
                         if (prefix == "Arena") {
                             int ka = 1;
                             while (ka < expr.childCount()) {
@@ -1349,11 +1351,17 @@ class TypeChecker {
                             if (memberName == "getEnv" || memberName == "arch") {
                                 return Type.String();
                             }
-                            if (memberName == "exit" || memberName == "print" || memberName == "println") {
+                            if (memberName == "free" || memberName == "exit" || memberName == "print" || memberName == "println") {
                                 return Type.Void();
                             }
                             this.error("Unknown static method 'System." + memberName + "'", expr.span);
                             return Type.Unknown();
+                        }
+                        string nsFn = prefix + "_" + memberName;
+                        if (this.hasFunction(nsFn)) {
+                            FnSymbol m = this.getFunction(nsFn);
+                            this.validateCallArgsFrom(m, prefix + "." + memberName, expr, 1);
+                            return m.returnType;
                         }
                         if (this.hasClass(prefix)) {
                             ClassSymbol stCls = this.getClass(prefix);
@@ -1379,41 +1387,7 @@ class TypeChecker {
 
                     Type objTy = this.checkExpression(objNode);
 
-                    if (objTy.kind == "class") {
-                        ClassSymbol cls = this.getClass(objTy.name);
-                        if (cls.hasMethod(memberName)) {
-                            FnSymbol m = cls.getMethod(memberName);
-                            Type firstArgTy = this.validateCallArgsFrom(m, objTy.name + "." + memberName, expr, 1);
-                            if (objTy.name == "Arena" && memberName == "alloc") {
-                                return firstArgTy;
-                            }
-                            return m.returnType;
-                        }
-                        int ca = 1;
-                        while (ca < expr.childCount()) {
-                            this.checkExpression(expr.getChild(ca));
-                            ca = ca + 1;
-                        }
-                        this.error("Unknown method '" + memberName + "' on class '" + objTy.name + "'", expr.span);
-                        return Type.Unknown();
-                    } else if (objTy.isString()) {
-                        int sa2 = 1;
-                        while (sa2 < expr.childCount()) {
-                            this.checkExpression(expr.getChild(sa2));
-                            sa2 = sa2 + 1;
-                        }
-                        if (memberName == "length" || memberName == "len" || memberName == "indexOf" || memberName == "charCodeAt" || memberName == "toInt") {
-                            return Type.Int();
-                        }
-                        if (memberName == "substring" || memberName == "slice" || memberName == "trim" || memberName == "charAt" || memberName == "toUpper" || memberName == "toLower") {
-                            return Type.String();
-                        }
-                        if (memberName == "contains" || memberName == "startsWith" || memberName == "endsWith" || memberName == "isEmpty") {
-                            return Type.Bool();
-                        }
-                        this.error("Unknown method '" + memberName + "' on string", expr.span);
-                        return Type.Unknown();
-                    } else if (objTy.isArray) {
+                    if (objTy.isArray) {
                         int aa = 1;
                         while (aa < expr.childCount()) {
                             this.checkExpression(expr.getChild(aa));
@@ -1432,6 +1406,59 @@ class TypeChecker {
                             return new Type(objTy.kind, objTy.name, false);
                         }
                         this.error("Unknown method '" + memberName + "' on array '" + objTy.toString() + "'", expr.span);
+                        return Type.Unknown();
+                    } else if (objTy.isString()) {
+                        int sa2 = 1;
+                        while (sa2 < expr.childCount()) {
+                            this.checkExpression(expr.getChild(sa2));
+                            sa2 = sa2 + 1;
+                        }
+                        if (memberName == "length" || memberName == "len" || memberName == "indexOf" || memberName == "charCodeAt" || memberName == "toInt") {
+                            return Type.Int();
+                        }
+                        if (memberName == "substring" || memberName == "slice" || memberName == "trim" || memberName == "charAt" || memberName == "toUpper" || memberName == "toLower") {
+                            return Type.String();
+                        }
+                        if (memberName == "contains" || memberName == "startsWith" || memberName == "endsWith" || memberName == "isEmpty") {
+                            return Type.Bool();
+                        }
+                        this.error("Unknown method '" + memberName + "' on string", expr.span);
+                        return Type.Unknown();
+                    } else if (objTy.kind == "class") {
+                        if (objTy.name == "Arena") {
+                            Type firstArgTy = Type.Unknown();
+                            int aria = 1;
+                            while (aria < expr.childCount()) {
+                                Type argT = this.checkExpression(expr.getChild(aria));
+                                if (aria == 1) {
+                                    firstArgTy = argT;
+                                }
+                                aria = aria + 1;
+                            }
+                            if (memberName == "alloc") {
+                                return firstArgTy;
+                            }
+                            if (memberName == "allocatedBytes") {
+                                return Type.Int();
+                            }
+                            if (memberName == "reset" || memberName == "destroy") {
+                                return Type.Void();
+                            }
+                            this.error("Unknown method '" + memberName + "' on class 'Arena'", expr.span);
+                            return Type.Unknown();
+                        }
+                        ClassSymbol cls = this.getClass(objTy.name);
+                        if (cls.hasMethod(memberName)) {
+                            FnSymbol m = cls.getMethod(memberName);
+                            Type firstArgTy = this.validateCallArgsFrom(m, objTy.name + "." + memberName, expr, 1);
+                            return m.returnType;
+                        }
+                        int ca = 1;
+                        while (ca < expr.childCount()) {
+                            this.checkExpression(expr.getChild(ca));
+                            ca = ca + 1;
+                        }
+                        this.error("Unknown method '" + memberName + "' on class '" + objTy.name + "'", expr.span);
                         return Type.Unknown();
                     } else if (objTy.kind != "unknown") {
                         this.error("Cannot invoke method '" + memberName + "' on type '" + objTy.toString() + "'", expr.span);

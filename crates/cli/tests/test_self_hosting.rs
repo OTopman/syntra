@@ -706,3 +706,124 @@ func main(): int {{
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_self_hosting_stage2_and_stage3_bootstrap_convergence() {
+    let temp_dir = unique_temp_dir("syntra_bootstrap_conv");
+    let stage1_bin = build_syn_self(&temp_dir);
+    let root = repo_root();
+
+    let stage2_bin = temp_dir.join("syn_self_stage2");
+    let stage2_asm_path = PathBuf::from(format!("{}.s", stage2_bin.display()));
+    let stage2_out = Command::new(&stage1_bin)
+        .arg("src/syn_self.syn")
+        .arg("--rt")
+        .arg("crates/runtime/native/syntra_rt.c")
+        .arg("-o")
+        .arg(&stage2_bin)
+        .current_dir(&root)
+        .output()
+        .expect("Failed to invoke Stage-1 syn_self on src/syn_self.syn");
+    assert!(
+        stage2_out.status.success(),
+        "Stage-1 syn_self failed building Stage-2:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&stage2_out.stdout),
+        String::from_utf8_lossy(&stage2_out.stderr)
+    );
+    assert!(stage2_bin.exists(), "Stage-2 compiler binary must exist");
+    assert!(stage2_asm_path.exists(), "Stage-2 assembly must exist");
+
+    let stage3_bin = temp_dir.join("syn_self_stage3");
+    let stage3_asm_path = PathBuf::from(format!("{}.s", stage3_bin.display()));
+    let stage3_out = Command::new(&stage2_bin)
+        .arg("src/syn_self.syn")
+        .arg("--rt")
+        .arg("crates/runtime/native/syntra_rt.c")
+        .arg("-o")
+        .arg(&stage3_bin)
+        .current_dir(&root)
+        .output()
+        .expect("Failed to invoke Stage-2 syn_self on src/syn_self.syn");
+    assert!(
+        stage3_out.status.success(),
+        "Stage-2 syn_self failed building Stage-3:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&stage3_out.stdout),
+        String::from_utf8_lossy(&stage3_out.stderr)
+    );
+    assert!(stage3_bin.exists(), "Stage-3 compiler binary must exist");
+    assert!(stage3_asm_path.exists(), "Stage-3 assembly must exist");
+
+    // Fixed-point check: Stage-2 and Stage-3 must emit identical assembly for src/syn_self.syn.
+    let stage2_asm = fs::read_to_string(&stage2_asm_path).unwrap();
+    let stage3_asm = fs::read_to_string(&stage3_asm_path).unwrap();
+    assert_eq!(
+        stage2_asm.len(),
+        stage3_asm.len(),
+        "Stage-2 and Stage-3 assembly lengths must match"
+    );
+    assert_eq!(
+        stage2_asm, stage3_asm,
+        "Stage-2 and Stage-3 must converge byte-for-byte on src/syn_self.syn"
+    );
+
+    // Stage-3 compiled compiler must produce working native executables.
+    let cf_stage3_bin = temp_dir.join("cf_via_stage3");
+    let cf_out = Command::new(&stage3_bin)
+        .arg("examples/control_flow_test.syn")
+        .arg("-o")
+        .arg(&cf_stage3_bin)
+        .current_dir(&root)
+        .output()
+        .expect("Failed to invoke Stage-3 compiler");
+    assert!(
+        cf_out.status.success(),
+        "Stage-3 failed on examples/control_flow_test.syn:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&cf_out.stdout),
+        String::from_utf8_lossy(&cf_out.stderr)
+    );
+    let cf_run = Command::new(&cf_stage3_bin).output().unwrap();
+    assert_eq!(
+        cf_run.status.code(),
+        Some(5),
+        "Stage-3 compiled control_flow_test.syn must exit with 5"
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let stage2_arm64_s = temp_dir.join("stage2_full_arm64.s");
+        let arm64_gen = Command::new(&stage2_bin)
+            .arg("src/syn_self.syn")
+            .arg("-S")
+            .arg("--arch")
+            .arg("aarch64")
+            .arg("-o")
+            .arg(&stage2_arm64_s)
+            .current_dir(&root)
+            .output()
+            .expect("Failed to invoke Stage-2 --arch aarch64 -S");
+        assert!(
+            arm64_gen.status.success(),
+            "Stage-2 --arch aarch64 -S failed on src/syn_self.syn:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&arm64_gen.stdout),
+            String::from_utf8_lossy(&arm64_gen.stderr)
+        );
+        let stage2_arm64_o = temp_dir.join("stage2_full_arm64.o");
+        let clang_arm64 = Command::new("clang")
+            .arg("-arch")
+            .arg("arm64")
+            .arg("-c")
+            .arg(&stage2_arm64_s)
+            .arg("-o")
+            .arg(&stage2_arm64_o)
+            .output()
+            .unwrap();
+        assert!(
+            clang_arm64.status.success(),
+            "clang -arch arm64 -c failed to assemble full Stage-2 syn_self ARM64 output:\n{}",
+            String::from_utf8_lossy(&clang_arm64.stderr)
+        );
+        assert!(stage2_arm64_o.exists());
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

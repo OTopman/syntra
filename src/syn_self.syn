@@ -30,6 +30,7 @@ func printUsage() {
     println("  -o <path>       Specify the output executable name");
     println("  -S              Generate native assembly only (.s)");
     println("  --arch <arch>   Target architecture (x86_64, aarch64; default: host)");
+    println("  --rt <path>     Path to syntra_rt.c when linking runtime calls");
     println("  --dump-ast      Print S-expression Abstract Syntax Tree");
     println("  --dump-sir      Print Syntra Intermediate Representation (SIR)");
     println("  --help, -h      Display this help menu");
@@ -55,6 +56,25 @@ func printUsage() {
 /// ./hello_bin
 /// ```
 /// @since v0.1.0
+func resolveRuntimeCPath(string explicitPath): string {
+    if (explicitPath.length() > 0) {
+        if (File.exists(explicitPath)) {
+            return explicitPath;
+        }
+        return "";
+    }
+    if (File.exists("crates/runtime/native/syntra_rt.c")) {
+        return "crates/runtime/native/syntra_rt.c";
+    }
+    if (File.exists("../crates/runtime/native/syntra_rt.c")) {
+        return "../crates/runtime/native/syntra_rt.c";
+    }
+    if (File.exists("../../crates/runtime/native/syntra_rt.c")) {
+        return "../../crates/runtime/native/syntra_rt.c";
+    }
+    return "";
+}
+
 func main(): int {
     string[] args = System.args();
     if (args.length() < 1) {
@@ -65,6 +85,7 @@ func main(): int {
     string inputFile = "";
     string outputFile = "";
     string targetArch = System.arch();
+    string runtimeCPath = "";
     bool assemblyOnly = false;
     bool dumpAst = false;
     bool dumpAir = false;
@@ -86,6 +107,15 @@ func main(): int {
             targetArch = args[i];
         } else if (arg.startsWith("--arch=")) {
             targetArch = arg.substring(7, arg.length());
+        } else if (arg == "--rt") {
+            if (i + 1 >= args.length()) {
+                println("❌ Error: --rt requires a path to syntra_rt.c.");
+                return 1;
+            }
+            i = i + 1;
+            runtimeCPath = args[i];
+        } else if (arg.startsWith("--rt=")) {
+            runtimeCPath = arg.substring(5, arg.length());
         } else if (arg == "--dump-ast") {
             dumpAst = true;
         } else if (arg == "--dump-sir") {
@@ -123,7 +153,7 @@ func main(): int {
     println("⚡ Syntra Self-Hosting Compiler (syn-self)");
     println("   Target Source: " + inputFile);
 
-    Arena compArena = Arena.create(524288); // 512 KB Arena Domain
+    Arena compArena = Arena.create(16777216); // 16 MB Arena Domain for full bootstrap
 
     // -------------------------------------------------------------
     // Step 1 & 2: Multi-Module Dependency Resolution & Parsing
@@ -210,9 +240,21 @@ func main(): int {
     // -------------------------------------------------------------
     if (assemblyOnly == false) {
         println("🔨 Linking native executable: " + outputFile);
-        int linkStatus = System.execArgs("clang", ["-o", outputFile, asmPath]);
+        int linkStatus = 0;
+        if (codegen.usesRuntime) {
+            string rtPath = resolveRuntimeCPath(runtimeCPath);
+            if (rtPath.length() == 0) {
+                println("❌ Error: Cannot locate crates/runtime/native/syntra_rt.c (pass --rt <path>).");
+                compArena.reset();
+                return 1;
+            }
+            linkStatus = System.execArgs("clang", ["-o", outputFile, asmPath, rtPath, "-lm", "-ldl", "-lpthread"]);
+        } else {
+            linkStatus = System.execArgs("clang", ["-o", outputFile, asmPath]);
+        }
         if (linkStatus != 0) {
             println("❌ Linker failed with exit code: " + linkStatus);
+            compArena.reset();
             return 1;
         }
         println("✅ Successfully built standalone native executable: " + outputFile);

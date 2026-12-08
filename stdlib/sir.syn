@@ -466,9 +466,11 @@ class SirLowering {
                 this.currentBlock = entryBlock;
                 sirFn.addBlock(entryBlock);
 
-                SirValue thisVal = this.newValue(Type.Class(clsName));
-                this.bindVar("this", thisVal);
-                sirFn.addParam("this", Type.Class(clsName));
+                if (member.intVal == 0) {
+                    SirValue thisVal = this.newValue(Type.Class(clsName));
+                    this.bindVar("this", thisVal);
+                    sirFn.addParam("this", Type.Class(clsName));
+                }
 
                 int pi = 0;
                 while (pi < mSym.paramCount()) {
@@ -626,6 +628,40 @@ class SirLowering {
         this.currentBlock = exitBlock;
     }
 
+    func coerceToString(SirValue val, Span span): SirValue {
+        if (val.ty.isString()) {
+            return val;
+        }
+        if (val.ty.isBool()) {
+            return this.emit("call", val.toString(), "", "syntra_bool_to_str", Type.String(), span);
+        }
+        return this.emit("call", val.toString(), "", "syntra_int_to_str", Type.String(), span);
+    }
+
+    func emitBuiltinPrint(string calleeName, SirValue[] argVals, string argsStr, Span span): SirValue {
+        bool isLn = calleeName == "println";
+        string printTarget = "__builtin_println_int";
+        if (argVals.length() > 0) {
+            Type argTy = argVals[0].ty;
+            if (argTy.isString()) {
+                if (isLn) {
+                    printTarget = "__builtin_println_str";
+                } else {
+                    printTarget = "__builtin_print_str";
+                }
+            } else if (argTy.kind == "bool" && argTy.isArray == false) {
+                if (isLn) {
+                    printTarget = "__builtin_println_bool";
+                } else {
+                    printTarget = "__builtin_print_bool";
+                }
+            } else if (isLn == false) {
+                printTarget = "__builtin_print_int";
+            }
+        }
+        return this.emit("call", argsStr, "", printTarget, Type.Void(), span);
+    }
+
     func lowerExpression(AstNode expr): SirValue {
         if (expr.kind == "IntLit") {
             return this.emit("const.int", "" + expr.intVal, "", "", Type.Int(), expr.span);
@@ -713,6 +749,13 @@ class SirLowering {
                     }
                     this.addError("Cannot resolve field offset for assignment to '" + target.name + "'");
                     return this.emit("error.op", "", "", target.name, Type.Unknown(), expr.span);
+                } else if (target.kind == "IndexExpr") {
+                    if (target.childCount() >= 2) {
+                        SirValue arrVal = this.lowerExpression(target.getChild(0));
+                        SirValue idxVal = this.lowerExpression(target.getChild(1));
+                        this.emit("call", arrVal.toString() + ", " + idxVal.toString() + ", " + val.toString(), "", "syntra_array_set", Type.Void(), expr.span);
+                        return val;
+                    }
                 }
             }
             this.addError("Invalid assignment target in SIR lowering");
@@ -755,8 +798,18 @@ class SirLowering {
                 SirValue right = this.lowerExpression(expr.getChild(1));
 
                 if (op == "+" && (left.ty.isString() || right.ty.isString())) {
-                    this.addError("String concatenation '+' is not supported by the standalone x86-64 codegen subset");
-                    return this.emit("str.concat", left.toString(), right.toString(), "", Type.String(), expr.span);
+                    SirValue ls = this.coerceToString(left, expr.span);
+                    SirValue rs = this.coerceToString(right, expr.span);
+                    return this.emit("call", ls.toString() + ", " + rs.toString(), "", "syntra_concat_str_new", Type.String(), expr.span);
+                }
+
+                if ((op == "==" || op == "!=") && (left.ty.isString() || right.ty.isString())) {
+                    SirValue eqVal = this.emit("call", left.toString() + ", " + right.toString(), "", "syntra_str_eq", Type.Bool(), expr.span);
+                    if (op == "==") {
+                        return eqVal;
+                    }
+                    SirValue fls = this.emit("const.bool", "false", "", "", Type.Bool(), expr.span);
+                    return this.emit("cmp.eq", eqVal.toString(), fls.toString(), "", Type.Bool(), expr.span);
                 }
 
                 if (op == "+") { return this.emit("add", left.toString(), right.toString(), "", Type.Int(), expr.span); }
@@ -812,27 +865,7 @@ class SirLowering {
 
                 if (callee.kind == "Identifier") {
                     if (callee.name == "println" || callee.name == "print") {
-                        bool isLn = callee.name == "println";
-                        string printTarget = "__builtin_println_int";
-                        if (argVals.length() > 0) {
-                            Type argTy = argVals[0].ty;
-                            if (argTy.isString()) {
-                                if (isLn) {
-                                    printTarget = "__builtin_println_str";
-                                } else {
-                                    printTarget = "__builtin_print_str";
-                                }
-                            } else if (argTy.kind == "bool" && argTy.isArray == false) {
-                                if (isLn) {
-                                    printTarget = "__builtin_println_bool";
-                                } else {
-                                    printTarget = "__builtin_print_bool";
-                                }
-                            } else if (isLn == false) {
-                                printTarget = "__builtin_print_int";
-                            }
-                        }
-                        return this.emit("call", argsStr, "", printTarget, Type.Void(), expr.span);
+                        return this.emitBuiltinPrint(callee.name, argVals, argsStr, expr.span);
                     }
                     FnSymbol fnSym = this.checker.getFunction(callee.name);
                     return this.emit("call", argsStr, "", callee.name, fnSym.returnType, expr.span);
@@ -841,7 +874,79 @@ class SirLowering {
                     string memberName = callee.name;
                     if (objNode.kind == "Identifier" && this.lookupVar(objNode.name).id < 0) {
                         string prefix = objNode.name;
+                        if (prefix == "System") {
+                            if (memberName == "println" || memberName == "print") {
+                                return this.emitBuiltinPrint(memberName, argVals, argsStr, expr.span);
+                            }
+                            if (memberName == "args") {
+                                return this.emit("call", argsStr, "", "syntra_system_args", Type.Array(Type.String()), expr.span);
+                            }
+                            if (memberName == "arch") {
+                                return this.emit("call", argsStr, "", "syntra_system_arch", Type.String(), expr.span);
+                            }
+                            if (memberName == "execArgs") {
+                                return this.emit("call", argsStr, "", "syntra_system_exec_args", Type.Int(), expr.span);
+                            }
+                            if (memberName == "exec") {
+                                return this.emit("call", argsStr, "", "syntra_system_exec", Type.Int(), expr.span);
+                            }
+                            if (memberName == "exit") {
+                                return this.emit("call", argsStr, "", "syntra_system_exit", Type.Void(), expr.span);
+                            }
+                            if (memberName == "getEnv") {
+                                return this.emit("call", argsStr, "", "syntra_system_getenv", Type.String(), expr.span);
+                            }
+                            if (memberName == "timeMs") {
+                                return this.emit("call", argsStr, "", "syntra_system_time_ms", Type.Int(), expr.span);
+                            }
+                            if (memberName == "monotonicMs") {
+                                return this.emit("call", argsStr, "", "syntra_system_monotonic_ms", Type.Int(), expr.span);
+                            }
+                            if (memberName == "free") {
+                                return this.emit("call", argsStr, "", "syntra_free", Type.Void(), expr.span);
+                            }
+                        }
+                        if (prefix == "File") {
+                            if (memberName == "exists") {
+                                return this.emit("call", argsStr, "", "syntra_file_exists", Type.Bool(), expr.span);
+                            }
+                            if (memberName == "readText") {
+                                return this.emit("call", argsStr, "", "syntra_file_read_text", Type.String(), expr.span);
+                            }
+                            if (memberName == "writeText") {
+                                return this.emit("call", argsStr, "", "syntra_file_write_text", Type.Bool(), expr.span);
+                            }
+                            if (memberName == "appendText") {
+                                return this.emit("call", argsStr, "", "syntra_file_append_text", Type.Bool(), expr.span);
+                            }
+                            if (memberName == "delete") {
+                                return this.emit("call", argsStr, "", "syntra_file_delete", Type.Bool(), expr.span);
+                            }
+                            if (memberName == "size") {
+                                return this.emit("call", argsStr, "", "syntra_file_size", Type.Int(), expr.span);
+                            }
+                            if (memberName == "canonicalPath") {
+                                return this.emit("call", argsStr, "", "syntra_file_canonical_path", Type.String(), expr.span);
+                            }
+                        }
+                        if (prefix == "Arena") {
+                            if (memberName == "create") {
+                                return this.emit("call", argsStr, "", "syntra_arena_create", Type.Class("Arena"), expr.span);
+                            }
+                        }
+                        if (prefix == "Math") {
+                            if (memberName == "abs") {
+                                return this.emit("call", argsStr, "", "syntra_math_abs_i64", Type.Int(), expr.span);
+                            }
+                        }
                         string qualifiedUnderscore = prefix + "_" + memberName;
+                        if (this.checker.hasClass(prefix)) {
+                            ClassSymbol stCls = this.checker.getClass(prefix);
+                            if (stCls.hasMethod(memberName)) {
+                                FnSymbol stSym = stCls.getMethod(memberName);
+                                return this.emit("call", argsStr, "", qualifiedUnderscore, stSym.returnType, expr.span);
+                            }
+                        }
                         if (this.checker.hasFunction(qualifiedUnderscore)) {
                             FnSymbol qSym = this.checker.getFunction(qualifiedUnderscore);
                             return this.emit("call", argsStr, "", qualifiedUnderscore, qSym.returnType, expr.span);
@@ -851,16 +956,82 @@ class SirLowering {
                         }
                     }
                     SirValue objVal = this.lowerExpression(objNode);
-                    if (objVal.ty.kind == "class") {
+                    string objAndArgs = objVal.toString();
+                    if (argsStr.length() > 0) {
+                        objAndArgs = objAndArgs + ", " + argsStr;
+                    }
+                    if (objVal.ty.isArray) {
+                        if (memberName == "length" || memberName == "len") {
+                            return this.emit("call", objVal.toString(), "", "syntra_array_len", Type.Int(), expr.span);
+                        }
+                        if (memberName == "push") {
+                            return this.emit("call", objAndArgs, "", "syntra_array_push", Type.Int(), expr.span);
+                        }
+                        if (memberName == "join") {
+                            return this.emit("call", objAndArgs, "", "syntra_array_join", Type.String(), expr.span);
+                        }
+                    } else if (objVal.ty.isString()) {
+                        if (memberName == "length" || memberName == "len") {
+                            return this.emit("call", objVal.toString(), "", "syntra_str_len", Type.Int(), expr.span);
+                        }
+                        if (memberName == "charCodeAt") {
+                            return this.emit("call", objAndArgs, "", "syntra_str_char_code_at", Type.Int(), expr.span);
+                        }
+                        if (memberName == "charAt") {
+                            return this.emit("call", objAndArgs, "", "syntra_str_char_at", Type.String(), expr.span);
+                        }
+                        if (memberName == "substring" || memberName == "slice") {
+                            return this.emit("call", objAndArgs, "", "syntra_str_slice", Type.String(), expr.span);
+                        }
+                        if (memberName == "startsWith") {
+                            return this.emit("call", objAndArgs, "", "syntra_str_starts_with", Type.Bool(), expr.span);
+                        }
+                        if (memberName == "endsWith") {
+                            return this.emit("call", objAndArgs, "", "syntra_str_ends_with", Type.Bool(), expr.span);
+                        }
+                        if (memberName == "contains") {
+                            return this.emit("call", objAndArgs, "", "syntra_str_contains", Type.Bool(), expr.span);
+                        }
+                        if (memberName == "indexOf") {
+                            return this.emit("call", objAndArgs, "", "syntra_str_index_of", Type.Int(), expr.span);
+                        }
+                        if (memberName == "trim") {
+                            return this.emit("call", objVal.toString(), "", "syntra_str_trim", Type.String(), expr.span);
+                        }
+                        if (memberName == "toInt") {
+                            return this.emit("call", objVal.toString(), "", "syntra_str_to_int", Type.Int(), expr.span);
+                        }
+                        if (memberName == "toUpper") {
+                            return this.emit("call", objVal.toString(), "", "syntra_str_to_upper", Type.String(), expr.span);
+                        }
+                        if (memberName == "toLower") {
+                            return this.emit("call", objVal.toString(), "", "syntra_str_to_lower", Type.String(), expr.span);
+                        }
+                        if (memberName == "isEmpty") {
+                            return this.emit("call", objVal.toString(), "", "syntra_str_is_empty", Type.Bool(), expr.span);
+                        }
+                    } else if (objVal.ty.kind == "class") {
+                        if (objVal.ty.name == "Arena") {
+                            if (memberName == "alloc" && argVals.length() > 0) {
+                                SirValue szVal = this.emit("const.int", "64", "", "", Type.Int(), expr.span);
+                                this.emit("call", objVal.toString() + ", " + szVal.toString(), "", "syntra_arena_alloc", Type.Class("Arena"), expr.span);
+                                return argVals[0];
+                            }
+                            if (memberName == "allocatedBytes") {
+                                return this.emit("call", objVal.toString(), "", "syntra_arena_bytes_allocated", Type.Int(), expr.span);
+                            }
+                            if (memberName == "reset") {
+                                return this.emit("call", objVal.toString(), "", "syntra_arena_reset", Type.Void(), expr.span);
+                            }
+                            if (memberName == "destroy") {
+                                return this.emit("call", objVal.toString(), "", "syntra_arena_destroy", Type.Void(), expr.span);
+                            }
+                        }
                         ClassSymbol cs = this.checker.getClass(objVal.ty.name);
                         if (cs.hasMethod(memberName)) {
                             FnSymbol mSym = cs.getMethod(memberName);
-                            string allArgs = objVal.toString();
-                            if (argsStr.length() > 0) {
-                                allArgs = allArgs + ", " + argsStr;
-                            }
                             string targetMethod = objVal.ty.name + "_" + memberName;
-                            return this.emit("call", allArgs, "", targetMethod, mSym.returnType, expr.span);
+                            return this.emit("call", objAndArgs, "", targetMethod, mSym.returnType, expr.span);
                         }
                     }
                     this.addError("Unsupported member call '" + memberName + "' on type '" + objVal.ty.toString() + "'");
@@ -869,6 +1040,36 @@ class SirLowering {
             }
             this.addError("Invalid call expression in SIR lowering");
             return this.emit("error.op", "", "", "call", Type.Unknown(), expr.span);
+        }
+
+        if (expr.kind == "IndexExpr") {
+            if (expr.childCount() >= 2) {
+                SirValue arrVal = this.lowerExpression(expr.getChild(0));
+                SirValue idxVal = this.lowerExpression(expr.getChild(1));
+                if (arrVal.ty.isString()) {
+                    return this.emit("call", arrVal.toString() + ", " + idxVal.toString(), "", "syntra_str_index", Type.String(), expr.span);
+                }
+                Type elemTy = new Type(arrVal.ty.kind, arrVal.ty.name, false);
+                return this.emit("call", arrVal.toString() + ", " + idxVal.toString(), "", "syntra_array_get_checked", elemTy, expr.span);
+            }
+            this.addError("Invalid index expression in SIR lowering");
+            return this.emit("error.op", "", "", "index", Type.Unknown(), expr.span);
+        }
+
+        if (expr.kind == "ArrayLit") {
+            Type elemTy = Type.Unknown();
+            SirValue zeroVal = this.emit("const.int", "0", "", "", Type.Int(), expr.span);
+            SirValue arrVal = this.emit("call", zeroVal.toString(), "", "syntra_alloc_array", Type.Array(elemTy), expr.span);
+            int ei = 0;
+            while (ei < expr.childCount()) {
+                SirValue elVal = this.lowerExpression(expr.getChild(ei));
+                if (ei == 0) {
+                    arrVal.ty = Type.Array(elVal.ty);
+                }
+                this.emit("call", arrVal.toString() + ", " + elVal.toString(), "", "syntra_array_push", Type.Int(), expr.span);
+                ei = ei + 1;
+            }
+            return arrVal;
         }
 
         if (expr.kind == "NewExpr") {

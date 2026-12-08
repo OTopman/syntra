@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -247,6 +250,7 @@ static syntra_owned_string_node_t* syntra_owned_string_take(const void* value) {
 static int syntra_owned_string_release(void* value) {
     syntra_owned_string_node_t* node = syntra_owned_string_take(value);
     if (!node) return 0;
+    syntra_string_registry_changed((const char*)value);
     free(node);
     free(value);
     return 1;
@@ -749,7 +753,7 @@ typedef struct syntra_gc_header {
 
 static void syntra_gc_mark_map_roots(void);
 
-#define SYNTRA_GC_REGISTRY_BUCKETS 4096
+#define SYNTRA_GC_REGISTRY_BUCKETS 65536
 static pthread_mutex_t g_gc_lock = PTHREAD_MUTEX_INITIALIZER;
 static syntra_gc_header_t* g_gc_head = NULL;
 static syntra_gc_header_t* g_gc_registry[SYNTRA_GC_REGISTRY_BUCKETS];
@@ -795,9 +799,31 @@ static void syntra_gc_registry_remove_locked(syntra_gc_header_t* hdr) {
     }
 }
 
+static void* syntra_current_thread_stack_top(void) {
+#if defined(__APPLE__)
+    return pthread_get_stackaddr_np(pthread_self());
+#elif defined(__linux__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        void* stack_addr = NULL;
+        size_t stack_size = 0;
+        if (pthread_attr_getstack(&attr, &stack_addr, &stack_size) == 0 && stack_addr && stack_size > 0) {
+            pthread_attr_destroy(&attr);
+            return (void*)((char*)stack_addr + stack_size);
+        }
+        pthread_attr_destroy(&attr);
+    }
+    return __builtin_frame_address(0);
+#elif defined(_WIN32)
+    return ((NT_TIB*)NtCurrentTeb())->StackBase;
+#else
+    return __builtin_frame_address(0);
+#endif
+}
+
 static void syntra_gc_init_stack_base(void) {
     if (!g_stack_base) {
-        g_stack_base = __builtin_frame_address(0);
+        g_stack_base = syntra_current_thread_stack_top();
     }
     if (!g_main_thread_init) {
         g_main_thread = pthread_self();
@@ -807,45 +833,36 @@ static void syntra_gc_init_stack_base(void) {
 
 __attribute__((constructor))
 static void syntra_rt_constructor(void) {
-    g_stack_base = __builtin_frame_address(0);
+    g_stack_base = syntra_current_thread_stack_top();
     g_main_thread = pthread_self();
     g_main_thread_init = 1;
 }
 
 static void syntra_gc_mark_address(uintptr_t ptr) {
-    if (ptr < 4096) return;
-    syntra_gc_header_t* curr = g_gc_head;
-    while (curr) {
-        if (curr->magic == SYNTRA_GC_MAGIC) {
-            uintptr_t obj_start = (uintptr_t)(curr + 1);
-            uintptr_t obj_end = obj_start + curr->size;
-            if (ptr >= obj_start && ptr < obj_end) {
-                if (!(curr->flags & SYNTRA_GC_FLAG_MARKED)) {
-                    curr->flags |= SYNTRA_GC_FLAG_MARKED;
-                    // Scan words inside this object for references
-                    uintptr_t* fields = (uintptr_t*)obj_start;
-                    size_t words = curr->size / sizeof(uintptr_t);
-                    for (size_t i = 0; i < words; i++) {
-                        syntra_gc_mark_address(fields[i]);
-                    }
-                    if (curr->flags & SYNTRA_GC_FLAG_ARRAY) {
-                        typedef struct {
-                            int64_t length;
-                            int64_t capacity;
-                            int64_t* elements;
-                        } temp_array_t;
-                        temp_array_t* arr = (temp_array_t*)obj_start;
-                        if (arr->elements) {
-                            for (int64_t i = 0; i < arr->length; i++) {
-                                syntra_gc_mark_address((uintptr_t)arr->elements[i]);
-                            }
-                        }
-                    }
-                }
-                return;
+    if (ptr < 4096 || (ptr & 7u) != 0) return;
+    syntra_gc_header_t* curr = *syntra_gc_registry_link_locked((const void*)ptr);
+    if (!curr || curr->magic != SYNTRA_GC_MAGIC || (curr->flags & SYNTRA_GC_FLAG_MARKED)) {
+        return;
+    }
+    curr->flags |= SYNTRA_GC_FLAG_MARKED;
+    uintptr_t obj_start = (uintptr_t)(curr + 1);
+    uintptr_t* fields = (uintptr_t*)obj_start;
+    size_t words = curr->size / sizeof(uintptr_t);
+    for (size_t i = 0; i < words; i++) {
+        syntra_gc_mark_address(fields[i]);
+    }
+    if (curr->flags & SYNTRA_GC_FLAG_ARRAY) {
+        typedef struct {
+            int64_t length;
+            int64_t capacity;
+            int64_t* elements;
+        } temp_array_t;
+        temp_array_t* arr = (temp_array_t*)obj_start;
+        if (arr->elements) {
+            for (int64_t i = 0; i < arr->length; i++) {
+                syntra_gc_mark_address((uintptr_t)arr->elements[i]);
             }
         }
-        curr = curr->next;
     }
 }
 
@@ -877,8 +894,8 @@ static void syntra_gc_collect_internal(void) {
     }
     low = (low + 7) & ~7;
     high = high & ~7;
-    if (high - low > 1024 * 1024) {
-        high = low + 1024 * 1024;
+    if (high - low > 16u * 1024u * 1024u) {
+        high = low + (16u * 1024u * 1024u);
     }
 
     uintptr_t* p = (uintptr_t*)low;
@@ -928,8 +945,10 @@ static void syntra_gc_collect_internal(void) {
 
     g_gc_collection_count++;
 
-    // Adjust threshold: float dynamic headroom above surviving bytes
-    size_t new_thresh = g_gc_allocated_bytes + (256 * 1024);
+    // Adjust threshold: grow proportionally to surviving heap to avoid thrashing
+    size_t new_thresh = (g_gc_allocated_bytes <= SIZE_MAX / 2)
+        ? (g_gc_allocated_bytes * 2)
+        : SIZE_MAX;
     if (new_thresh < 256 * 1024) new_thresh = 256 * 1024;
     g_gc_threshold = new_thresh;
 }
@@ -1002,6 +1021,7 @@ void syntra_free(void* ptr) {
 
     syntra_str_hdr_t* str_hdr = syntra_string_registry_take((const char*)ptr);
     if (str_hdr) {
+        syntra_string_registry_changed((const char*)ptr);
         if (syntra_str_pool_push(str_hdr)) return;
         str_hdr->magic = 0;
         free(str_hdr);
@@ -1577,15 +1597,61 @@ static size_t syntra_utf8_scalar_count(const char* text, size_t* byte_length) {
     return count;
 }
 
+typedef struct {
+    const char* text;
+    size_t bytes;
+    uint64_t bucket_gen;
+    int64_t scalar_index;
+    size_t offset;
+} syntra_utf8_cursor_cache_t;
+
+static __thread syntra_utf8_cursor_cache_t tl_utf8_cursors[4];
+static __thread int tl_utf8_cursor_next = 0;
+
 static int syntra_utf8_scalar_bounds(const char* text, int64_t index, size_t* start, size_t* width) {
     if (!text || index < 0) return 0;
     size_t bytes = syntra_fast_str_len(text);
+    size_t bucket = syntra_string_registry_bucket(text);
+    uint64_t bucket_gen = __atomic_load_n(
+        &g_syntra_string_length_cache[bucket].generation,
+        __ATOMIC_ACQUIRE
+    );
     size_t offset = 0;
     int64_t scalar_index = 0;
+    int best_slot = -1;
+    if (text != tl_int_buf) {
+        for (int i = 0; i < 4; i++) {
+            syntra_utf8_cursor_cache_t* c = &tl_utf8_cursors[i];
+            if (c->text == text
+                && c->bytes == bytes
+                && c->bucket_gen == bucket_gen
+                && c->scalar_index <= index
+                && c->offset <= bytes
+                && (best_slot < 0 || c->scalar_index > tl_utf8_cursors[best_slot].scalar_index)) {
+                best_slot = i;
+            }
+        }
+        if (best_slot >= 0) {
+            offset = tl_utf8_cursors[best_slot].offset;
+            scalar_index = tl_utf8_cursors[best_slot].scalar_index;
+        }
+    }
     while (offset < bytes) {
         size_t scalar_width = syntra_utf8_scalar_width((const unsigned char*)text + offset, bytes - offset);
         if (scalar_width == 0) return 0;
         if (scalar_index == index) {
+            if (text != tl_int_buf) {
+                int target_slot = best_slot;
+                if (target_slot < 0) {
+                    target_slot = tl_utf8_cursor_next;
+                    tl_utf8_cursor_next = (tl_utf8_cursor_next + 1) & 3;
+                }
+                tl_utf8_cursors[target_slot].text = text;
+                tl_utf8_cursors[target_slot].bytes = bytes;
+                tl_utf8_cursors[target_slot].bucket_gen = bucket_gen;
+                tl_utf8_cursors[target_slot].scalar_index = scalar_index;
+                tl_utf8_cursors[target_slot].offset = offset;
+            }
             *start = offset;
             *width = scalar_width;
             return 1;
@@ -2863,27 +2929,25 @@ char* syntra_str_trim(const char* s) {
 
 char* syntra_str_slice(const char* s, int64_t start, int64_t end) {
     if (!s) return (char*)"";
-    size_t byte_len = 0;
-    size_t scalar_len = syntra_utf8_scalar_count(s, &byte_len);
-    if (scalar_len > INT64_MAX) {
-        syntra_set_error("String slice index is out of range");
-        return (char*)"";
-    }
     if (start < 0) start = 0;
     if (end < 0) end = 0;
-    if ((uint64_t)start > scalar_len) start = (int64_t)scalar_len;
-    if ((uint64_t)end > scalar_len) end = (int64_t)scalar_len;
     if (start >= end) return (char*)"";
 
+    size_t byte_len = syntra_fast_str_len(s);
     size_t start_byte = 0;
-    size_t end_byte = 0;
-    for (size_t scalar = 0, offset = 0; scalar < (size_t)end; scalar++) {
+    size_t first_width = 0;
+    if (!syntra_utf8_scalar_bounds(s, start, &start_byte, &first_width)) {
+        return (char*)"";
+    }
+    size_t offset = start_byte + first_width;
+    int64_t scalar = start + 1;
+    while (offset < byte_len && scalar < end) {
         size_t width = syntra_utf8_scalar_width((const unsigned char*)s + offset, byte_len - offset);
         if (width == 0) return (char*)"";
-        if (scalar == (size_t)start) start_byte = offset;
         offset += width;
-        if (scalar + 1 == (size_t)end) end_byte = offset;
+        scalar++;
     }
+    size_t end_byte = offset;
     if (end_byte < start_byte) return (char*)"";
     size_t slice_len = end_byte - start_byte;
     if (slice_len > UINT32_MAX || slice_len > SIZE_MAX - sizeof(syntra_str_hdr_t) - 1) {

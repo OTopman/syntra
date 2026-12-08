@@ -1,0 +1,35 @@
+name: Linux Strict Sandbox Acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_label:
+        description: 'Self-hosted Linux runner label with delegated cgroup v2 and unprivileged userns'
+        required: false
+        default: 'self-hosted'
+
+jobs:
+  linux-strict-sandbox:
+    name: Verify Linux Strict Sandbox (FIND-002)
+    runs-on: ${{ inputs.runner_label == 'self-hosted' && fromJSON('["self-hosted", "linux"]') || fromJSON(format('["self-hosted", "linux", "{0}"]', inputs.runner_label)) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Linux Strict Sandbox Acceptance Script
+        run: |
+          chmod +x scripts/verify_linux_strict_sandbox.sh
+          ./scripts/verify_linux_strict_sandbox.sh
+
+      - name: Upload Strict Sandbox Acceptance Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-strict-sandbox-evidence
+          path: remediation_output/evidence/linux_strict_sandbox_acceptance.txt
+          retention-days: 30
+

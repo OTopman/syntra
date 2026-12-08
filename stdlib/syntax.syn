@@ -255,7 +255,7 @@ class Lexer {
     /// @returns `true` if at EOF; `false` otherwise.
     /// @since v0.1.0
     func isEof(): bool {
-        return this.pos >= this.len;
+        return this.pos >= this.len || this.src.charCodeAt(this.pos) < 0;
     }
 
     /// Peeks at the current character code without consuming it.
@@ -1283,13 +1283,21 @@ class Parser {
         this.consume("LBrace", "Expected '{' for class body");
 
         while (this.check("RBrace") == false && this.isEof() == false) {
+            bool isStatic = false;
             // Skip modifiers: public, private, static
             while (this.check("KwPublic") || this.check("KwPrivate") || this.check("KwStatic")) {
+                if (this.check("KwStatic")) {
+                    isStatic = true;
+                }
                 this.advance();
             }
 
             if (this.check("KwFunc") || this.check("Identifier") && this.peek().text == "fn") {
-                classNode.addChild(this.parseFunctionDecl());
+                AstNode mNode = this.parseFunctionDecl();
+                if (isStatic) {
+                    mNode.intVal = 1;
+                }
+                classNode.addChild(mNode);
             } else if (this.check("KwNew") && this.pos + 1 < this.count && this.tokens[this.pos + 1].kind == "LParen") {
                 // Constructor: new(params...) { ... }
                 Token ctorTok = this.advance();

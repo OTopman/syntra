@@ -149,6 +149,7 @@ class NativeCodegen {
     public bool isDarwin;
     public string symPrefix;
     public string targetArch;
+    public bool usesRuntime;
 
     new(SirModule sirModule) {
         this.sirModule = sirModule;
@@ -165,6 +166,29 @@ class NativeCodegen {
             this.symPrefix = "";
         }
         this.targetArch = "x86_64";
+        this.usesRuntime = false;
+    }
+
+    func scanRuntimeUsage() {
+        this.usesRuntime = false;
+        int f = 0;
+        while (f < this.sirModule.functions.length() && this.usesRuntime == false) {
+            SirFunction sirFn = this.sirModule.functions[f];
+            int b = 0;
+            while (b < sirFn.blocks.length() && this.usesRuntime == false) {
+                SirBlock blk = sirFn.blocks[b];
+                int i = 0;
+                while (i < blk.instructions.length() && this.usesRuntime == false) {
+                    SirInstruction inst = blk.instructions[i];
+                    if (inst.op == "call" && inst.extra.startsWith("syntra_")) {
+                        this.usesRuntime = true;
+                    }
+                    i = i + 1;
+                }
+                b = b + 1;
+            }
+            f = f + 1;
+        }
     }
 
     func setTargetArch(string arch) {
@@ -247,6 +271,7 @@ class NativeCodegen {
     }
 
     public func generateModule(): string {
+        this.scanRuntimeUsage();
         string asmText = "";
         if (this.targetArch == "aarch64") {
             asmText = ".text\n\n";
@@ -561,9 +586,14 @@ class NativeCodegen {
         } else if (inst.op == "alloc.obj") {
             int lbl = this.allocLabelId();
             string okLbl = ".L_alloc_ok_" + lbl;
-            block.emit("mov", "rdi", "1");
-            block.emit("mov", "rsi", inst.operand1);
-            block.emit("call", this.symPrefix + "calloc", "");
+            if (this.usesRuntime) {
+                block.emit("mov", "rdi", inst.operand1);
+                block.emit("call", this.symPrefix + "syntra_alloc", "");
+            } else {
+                block.emit("mov", "rdi", "1");
+                block.emit("mov", "rsi", inst.operand1);
+                block.emit("call", this.symPrefix + "calloc", "");
+            }
             block.emit("test", "rax", "rax");
             block.emit("jne", okLbl, "");
             this.emitRuntimeAbort(block, ".L_err_oom");
@@ -927,9 +957,14 @@ class NativeCodegen {
             int sz = inst.operand1.toInt();
             int lbl = this.allocLabelId();
             string okLbl = this.localLabel("alloc_ok_" + lbl);
-            block.emit("mov", "x0", "#1");
-            this.emitLoadImmArm64(block, "x1", sz);
-            block.emit("bl", this.symPrefix + "calloc", "");
+            if (this.usesRuntime) {
+                this.emitLoadImmArm64(block, "x0", sz);
+                block.emit("bl", this.symPrefix + "syntra_alloc", "");
+            } else {
+                block.emit("mov", "x0", "#1");
+                this.emitLoadImmArm64(block, "x1", sz);
+                block.emit("bl", this.symPrefix + "calloc", "");
+            }
             block.emit("cbnz", "x0", okLbl);
             this.emitRuntimeAbortArm64(block, this.localLabel("err_oom"));
             block.emitLabel(okLbl);

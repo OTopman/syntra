@@ -506,7 +506,16 @@ fn test_adversarial_aud08_overflow_state_recorded_and_reset() {
 fn test_linux_strict_capability_probe_and_isolation_smoke() {
     let run_id = format!("linux_adv_smoke_{}", std::process::id());
     let caps = PlatformCapabilities::probe_host(&run_id);
-    if caps.verify_strict_admissibility().is_err() {
+    let require_strict = std::env::var("SYNTRA_REQUIRE_STRICT_SANDBOX")
+        .ok()
+        .as_deref()
+        == Some("1");
+
+    if let Err(err) = caps.verify_strict_admissibility() {
+        assert!(
+            !require_strict,
+            "SYNTRA_REQUIRE_STRICT_SANDBOX=1 set, but host failed strict admissibility: {err}"
+        );
         // Host lacks cgroup delegation or userns: Strict mode must refuse fail-closed.
         let runner = SandboxRunner::new(run_id);
         let dir = runner.candidate_dir("cand");
@@ -514,7 +523,69 @@ fn test_linux_strict_capability_probe_and_isolation_smoke() {
         let script = dir.join("noop.sh");
         write_executable(&script, "#!/bin/sh\nexit 0\n");
         assert!(runner.execute_binary(&script, &[]).is_err());
+        return;
     }
+
+    // Capable Linux host with delegated cgroup v2 + unprivileged userns:
+    // Verify full Strict mode execution, timeout killing, env stripping, truncation, and teardown.
+    let runner = SandboxRunner::new(format!("{run_id}_ok"))
+        .with_enforcement_mode(EnforcementMode::Strict)
+        .with_timeout(Duration::from_secs(5));
+    let dir = runner.candidate_dir("cand_ok");
+    fs::create_dir_all(&dir).unwrap();
+    let ok_script = dir.join("strict_ok.sh");
+    let secret_var = "SYNTRA_STRICT_HOST_SECRET";
+    std::env::set_var(secret_var, "strict_secret_sentinel_value");
+    write_executable(
+        &ok_script,
+        &format!("#!/bin/sh\necho STRICT_OK\necho LEAK=${{{secret_var}}}\n"),
+    );
+    let out = runner
+        .execute_binary(&ok_script, &[])
+        .expect("Strict mode executes cleanly on capable Linux host");
+    std::env::remove_var(secret_var);
+    assert_eq!(out.exit_code, Some(0));
+    assert!(out.stdout.contains("STRICT_OK"));
+    assert!(
+        !out.stdout.contains("strict_secret_sentinel_value"),
+        "Strict mode leaked ambient host secret: {}",
+        out.stdout
+    );
+    let report = runner
+        .last_evidence_report()
+        .expect("Strict evidence report must be recorded");
+    assert_eq!(report.enforcement_mode, EnforcementMode::Strict);
+    let cleanup = runner
+        .cleanup_verified()
+        .expect("Strict cleanup verification must succeed");
+    assert_eq!(cleanup.cgroup_procs_empty, Some(true));
+    assert_eq!(cleanup.cgroup_removed, Some(true));
+    assert!(cleanup.temp_dir_removed);
+    assert!(cleanup.surviving_pids.is_empty());
+
+    // Strict timeout & runaway output bounding verification.
+    let timeout_runner = SandboxRunner::new(format!("{run_id}_timeout"))
+        .with_enforcement_mode(EnforcementMode::Strict)
+        .with_timeout(Duration::from_secs(1))
+        .with_max_output_bytes(256);
+    let t_dir = timeout_runner.candidate_dir("cand_timeout");
+    fs::create_dir_all(&t_dir).unwrap();
+    let spin_script = t_dir.join("spin.sh");
+    write_executable(
+        &spin_script,
+        "#!/bin/sh\nwhile true; do printf '0123456789abcdef'; done\n",
+    );
+    let t_out = timeout_runner
+        .execute_binary(&spin_script, &[])
+        .expect("Strict timeout run returns bounded ExecutionOutput");
+    assert!(t_out.timed_out, "Infinite loop must time out under Strict");
+    assert!(t_out.stdout.len() <= 256);
+    let t_cleanup = timeout_runner
+        .cleanup_verified()
+        .expect("Strict timeout cleanup verification must succeed");
+    assert_eq!(t_cleanup.cgroup_procs_empty, Some(true));
+    assert_eq!(t_cleanup.cgroup_removed, Some(true));
+    assert!(t_cleanup.surviving_pids.is_empty());
 }
 
 // =============================================================================
