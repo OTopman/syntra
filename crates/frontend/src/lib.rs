@@ -580,4 +580,72 @@ mod tests {
             "http_server_test with setHeader should typecheck cleanly"
         );
     }
+
+    #[test]
+    fn test_type_assignability_soundness_rejects_unsound_coercions() {
+        // 1. Class -> string implicit coercion rejected
+        let src_class_to_str = r#"
+        class User { public string name; }
+        fn main(): void {
+            User u = new User();
+            string s = u;
+        }
+        "#;
+        let prog1 = syntra_syntax::parse(src_class_to_str).expect("Parse error");
+        assert!(
+            check(&prog1).is_err(),
+            "Implicit Class -> string coercion must fail type check"
+        );
+
+        // 2. Distinct GenericParam or GenericParam -> concrete int rejected
+        let src_generic_mismatch = r#"
+        class Pair<A, B> {
+            public A first;
+            constructor(A first) { this.first = first; }
+            func getSecond(B alt): A {
+                return alt;
+            }
+        }
+        fn main(): void {
+            Pair<int, string> p = new Pair<int, string>(1);
+            Pair<string, int> q = p;
+        }
+        "#;
+        let prog2 = syntra_syntax::parse(src_generic_mismatch).expect("Parse error");
+        assert!(
+            check(&prog2).is_err(),
+            "Unbound GenericParam A = B must fail type check"
+        );
+
+        // 3. Raw generic erasure Box<int> -> Box -> Box<string> rejected
+        let src_raw_erasure = r#"
+        class Box<T> {
+            public T val;
+            constructor(T val) { this.val = val; }
+        }
+        fn main(): void {
+            Box<int> bi = new Box<int>(42);
+            Box raw = bi;
+            Box<string> bs = raw;
+        }
+        "#;
+        let prog3 = syntra_syntax::parse(src_raw_erasure).expect("Parse error");
+        assert!(
+            check(&prog3).is_err(),
+            "Raw generic erasure on user class Box<T> must fail type check"
+        );
+
+        // 4. Empty array literal `[]` still assigns cleanly to `int[]` while mismatched arrays fail
+        let src_array_ok = r#"
+        fn main(): void {
+            int[] empty = [];
+            int[] nums = [1, 2, 3];
+        }
+        "#;
+        let prog4 = syntra_syntax::parse(src_array_ok).expect("Parse error");
+        assert!(
+            check(&prog4).is_ok(),
+            "Empty array literal should assign cleanly to typed array"
+        );
+    }
 }

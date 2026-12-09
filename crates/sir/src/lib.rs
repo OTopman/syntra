@@ -171,7 +171,7 @@ fn validate_native_async_task_abi(program: &Program) -> Vec<Diagnostic> {
                 check_expr_spawns(left, fn_table, diagnostics);
                 check_expr_spawns(right, fn_table, diagnostics);
             }
-            Expr::Await { expr, .. } => {
+            Expr::Await { expr, .. } | Expr::Unary { expr, .. } => {
                 check_expr_spawns(expr, fn_table, diagnostics);
             }
             Expr::MemberAccess { object, .. } => check_expr_spawns(object, fn_table, diagnostics),

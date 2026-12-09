@@ -199,6 +199,11 @@ pub enum Expr {
         right: Box<Expr>,
         span: Span,
     },
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+        span: Span,
+    },
     Call {
         callee: Box<Expr>,
         args: Vec<Expr>,
@@ -263,6 +268,7 @@ impl Expr {
             Expr::Variable(_, s) => *s,
             Expr::This(s) => *s,
             Expr::Binary { span, .. } => *span,
+            Expr::Unary { span, .. } => *span,
             Expr::Call { span, .. } => *span,
             Expr::MemberAccess { span, .. } => *span,
             Expr::New { span, .. } => *span,
@@ -272,6 +278,12 @@ impl Expr {
             Expr::Await { span, .. } => *span,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnaryOp {
+    Neg,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

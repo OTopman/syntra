@@ -25,6 +25,9 @@ class Type {
     /// True if this represents an array collection type: `T[]`.
     public bool isArray;
 
+    /// Optional generic type arguments string (e.g. `"string,int"`).
+    public string extra;
+
     /// Constructs a Type instance.
     ///
     /// @param kind Type discriminator kind.
@@ -35,6 +38,7 @@ class Type {
         this.kind = kind;
         this.name = name;
         this.isArray = isArray;
+        this.extra = "";
     }
 
     /// Checks if this type represents a scalar numeric type (`int` or `float`).
@@ -89,7 +93,13 @@ class Type {
         }
         if (this.kind == target.kind) {
             if (this.kind == "class") {
-                return this.name == target.name;
+                if (this.name != target.name) {
+                    return false;
+                }
+                if (this.extra.length() > 0 && target.extra.length() > 0) {
+                    return this.extra == target.extra;
+                }
+                return true;
             }
             return true;
         }
@@ -161,7 +171,11 @@ class Type {
     /// @param elem Element type.
     /// @returns `Type` instance representing an array of `elem`.
     /// @since v0.1.0
-    public static func Array(Type elem): Type { return new Type(elem.kind, elem.name, true); }
+    public static func Array(Type elem): Type {
+        Type arr = new Type(elem.kind, elem.name, true);
+        arr.extra = elem.extra;
+        return arr;
+    }
 }
 
 /// Structured semantic diagnostic emitted during type checking.
@@ -573,6 +587,10 @@ class TypeChecker {
         FnSymbol bytesMethod = new FnSymbol("allocatedBytes", Type.Int(), new Span(0, 0, 0, 0));
         arenaCls.addMethod(bytesMethod);
         this.classes.push(arenaCls);
+
+        // Built-in Map Class
+        ClassSymbol mapCls = new ClassSymbol("Map", new Span(0, 0, 0, 0));
+        this.classes.push(mapCls);
     }
 
     /// Pushes a new lexical scope frame onto the scope stack.
@@ -749,6 +767,14 @@ class TypeChecker {
         if (t == "bool") { return new Type("bool", "", isArr); }
         if (t == "string") { return new Type("string", "", isArr); }
         if (t == "void") { return new Type("void", "", isArr); }
+        int ltIdx = t.indexOf("<");
+        if (ltIdx > 0 && t.endsWith(">")) {
+            string baseCls = t.substring(0, ltIdx);
+            string genExtra = t.substring(ltIdx + 1, t.length() - 1);
+            Type gTy = new Type("class", baseCls, isArr);
+            gTy.extra = genExtra;
+            return gTy;
+        }
         return new Type("class", t, isArr);
     }
 
@@ -1025,6 +1051,14 @@ class TypeChecker {
             this.checkIfStmt(stmt);
         } else if (stmt.kind == "WhileStmt") {
             this.checkWhileStmt(stmt);
+        } else if (stmt.kind == "ForStmt") {
+            this.checkForStmt(stmt);
+        } else if (stmt.kind == "TryStmt") {
+            this.checkTryStmt(stmt);
+        } else if (stmt.kind == "ThrowStmt") {
+            if (stmt.childCount() > 0) {
+                this.checkExpression(stmt.getChild(0));
+            }
         } else if (stmt.kind == "ReturnStmt") {
             this.checkReturnStmt(stmt);
         } else if (stmt.kind == "Block") {
@@ -1123,6 +1157,40 @@ class TypeChecker {
         }
     }
 
+    func checkForStmt(AstNode forNode) {
+        this.enterScope();
+        if (forNode.childCount() > 0 && forNode.getChild(0).kind != "EmptyNode") {
+            this.checkStatement(forNode.getChild(0));
+        }
+        if (forNode.childCount() > 1 && forNode.getChild(1).kind != "EmptyNode") {
+            Type condTy = this.checkExpression(forNode.getChild(1));
+            if (condTy.isBool() == false && condTy.kind != "unknown") {
+                this.error("Condition in 'for' statement must evaluate to bool, got '" + condTy.toString() + "'", forNode.span);
+            }
+        }
+        if (forNode.childCount() > 3) {
+            this.checkStatement(forNode.getChild(3));
+        }
+        if (forNode.childCount() > 2 && forNode.getChild(2).kind != "EmptyNode") {
+            this.checkExpression(forNode.getChild(2));
+        }
+        this.exitScope();
+    }
+
+    func checkTryStmt(AstNode tryNode) {
+        if (tryNode.childCount() > 0) {
+            this.checkBlock(tryNode.getChild(0));
+        }
+        if (tryNode.childCount() > 1) {
+            this.enterScope();
+            if (tryNode.name.length() > 0) {
+                this.defineVar(new VarSymbol(tryNode.name, Type.String(), false, tryNode.span));
+            }
+            this.checkBlock(tryNode.getChild(1));
+            this.exitScope();
+        }
+    }
+
     /// Checks a `return` statement, validating returned expression against enclosing function return type.
     ///
     /// @param retNode The `ReturnStmt` AST node.
@@ -1150,6 +1218,9 @@ class TypeChecker {
     func checkExpression(AstNode expr): Type {
         if (expr.kind == "IntLit") {
             return Type.Int();
+        }
+        if (expr.kind == "FloatLit") {
+            return Type.Float();
         }
         if (expr.kind == "StringLit") {
             return Type.String();
@@ -1222,6 +1293,11 @@ class TypeChecker {
                         if (lTy.kind != "unknown" && rTy.kind != "unknown") {
                             this.error("Operator '" + op + "' requires numeric operands, got '" + lTy.toString() + "' and '" + rTy.toString() + "'", expr.span);
                         }
+                    } else if (lTy.kind != rTy.kind && lTy.kind != "unknown" && rTy.kind != "unknown") {
+                        this.error("Operator '" + op + "' requires matching numeric types, got '" + lTy.toString() + "' and '" + rTy.toString() + "'", expr.span);
+                    }
+                    if (lTy.kind == "float" || rTy.kind == "float") {
+                        return Type.Float();
                     }
                     return Type.Int();
                 }
@@ -1447,6 +1523,45 @@ class TypeChecker {
                             this.error("Unknown method '" + memberName + "' on class 'Arena'", expr.span);
                             return Type.Unknown();
                         }
+                        if (objTy.name == "Map") {
+                            int ma2 = 1;
+                            while (ma2 < expr.childCount()) {
+                                this.checkExpression(expr.getChild(ma2));
+                                ma2 = ma2 + 1;
+                            }
+                            if (memberName == "set") {
+                                if (expr.childCount() != 3) {
+                                    this.error("Map.set(key, val) expects 2 arguments", expr.span);
+                                }
+                                return Type.Void();
+                            }
+                            if (memberName == "get") {
+                                if (expr.childCount() != 2) {
+                                    this.error("Map.get(key) expects 1 argument", expr.span);
+                                }
+                                if (objTy.extra.endsWith(",string")) {
+                                    return Type.String();
+                                }
+                                return Type.Unknown();
+                            }
+                            if (memberName == "has" || memberName == "remove" || memberName == "delete") {
+                                if (expr.childCount() != 2) {
+                                    this.error("Map." + memberName + "(key) expects 1 argument", expr.span);
+                                }
+                                return Type.Bool();
+                            }
+                            if (memberName == "len" || memberName == "size") {
+                                return Type.Int();
+                            }
+                            if (memberName == "keys") {
+                                return Type.Array(Type.String());
+                            }
+                            if (memberName == "clear") {
+                                return Type.Void();
+                            }
+                            this.error("Unknown method '" + memberName + "' on class 'Map'", expr.span);
+                            return Type.Unknown();
+                        }
                         ClassSymbol cls = this.getClass(objTy.name);
                         if (cls.hasMethod(memberName)) {
                             FnSymbol m = cls.getMethod(memberName);
@@ -1528,6 +1643,16 @@ class TypeChecker {
                     ai = ai + 1;
                 }
                 return Type.Class("Arena");
+            }
+            if (clsName == "Map") {
+                int mi = 0;
+                while (mi < expr.childCount()) {
+                    this.checkExpression(expr.getChild(mi));
+                    mi = mi + 1;
+                }
+                Type mapTy = Type.Class("Map");
+                mapTy.extra = expr.extra;
+                return mapTy;
             }
             if (this.hasClass(clsName) == false) {
                 int ui = 0;

@@ -212,6 +212,7 @@ class SirLowering {
     public int currentScopeStart;
     public string currentClassName;
     public bool inConstructor;
+    public int[] catchTargetIds;
     public string[] errors;
 
     new(TypeChecker checker, string moduleName) {
@@ -223,6 +224,7 @@ class SirLowering {
         this.currentScopeStart = 0;
         this.currentClassName = "";
         this.inConstructor = false;
+        this.catchTargetIds = [];
         this.errors = [];
     }
 
@@ -563,6 +565,12 @@ class SirLowering {
             this.lowerIfStmt(stmt, sirFn);
         } else if (stmt.kind == "WhileStmt") {
             this.lowerWhileStmt(stmt, sirFn);
+        } else if (stmt.kind == "ForStmt") {
+            this.lowerForStmt(stmt, sirFn);
+        } else if (stmt.kind == "TryStmt") {
+            this.lowerTryStmt(stmt, sirFn);
+        } else if (stmt.kind == "ThrowStmt") {
+            this.lowerThrowStmt(stmt, sirFn);
         } else if (stmt.kind == "Block") {
             this.lowerBlock(stmt, sirFn);
         } else if (stmt.kind == "ExprStmt") {
@@ -628,12 +636,145 @@ class SirLowering {
         this.currentBlock = exitBlock;
     }
 
+    func pushCatchTarget(int blockId) {
+        this.catchTargetIds.push(blockId);
+    }
+
+    func popCatchTarget() {
+        int[] next = [];
+        int i = 0;
+        while (i < this.catchTargetIds.length() - 1) {
+            next.push(this.catchTargetIds[i]);
+            i = i + 1;
+        }
+        this.catchTargetIds = next;
+    }
+
+    func checkActiveTryPropagation(Span span) {
+        if (this.catchTargetIds.length() > 0) {
+            int catchId = this.catchTargetIds[this.catchTargetIds.length() - 1];
+            SirValue hasErr = this.emit("call", "", "", "syntra_has_error", Type.Bool(), span);
+            SirBlock okBlock = this.newBlock();
+            this.currentBlock.setTerminator(new SirTerminator("br_if", hasErr.toString(), catchId, okBlock.id));
+            this.currentFunction.addBlock(okBlock);
+            this.currentBlock = okBlock;
+        }
+    }
+
+    func lowerForStmt(AstNode forNode, SirFunction sirFn) {
+        int savedLen = this.varBindings.length();
+        int prevScopeStart = this.currentScopeStart;
+        this.currentScopeStart = savedLen;
+
+        if (forNode.childCount() > 0 && forNode.getChild(0).kind != "EmptyNode") {
+            this.lowerStatement(forNode.getChild(0), sirFn);
+        }
+
+        SirBlock condBlock = this.newBlock();
+        SirBlock bodyBlock = this.newBlock();
+        SirBlock updateBlock = this.newBlock();
+        SirBlock exitBlock = this.newBlock();
+
+        this.currentBlock.setTerminator(new SirTerminator("br", "", condBlock.id, 0));
+
+        sirFn.addBlock(condBlock);
+        this.currentBlock = condBlock;
+        if (forNode.childCount() > 1 && forNode.getChild(1).kind != "EmptyNode") {
+            SirValue condVal = this.lowerExpression(forNode.getChild(1));
+            this.currentBlock.setTerminator(new SirTerminator("br_if", condVal.toString(), bodyBlock.id, exitBlock.id));
+        } else {
+            this.currentBlock.setTerminator(new SirTerminator("br", "", bodyBlock.id, 0));
+        }
+
+        sirFn.addBlock(bodyBlock);
+        this.currentBlock = bodyBlock;
+        if (forNode.childCount() > 3) {
+            this.lowerBranchBody(forNode.getChild(3), sirFn);
+        }
+        if (this.currentBlock.terminator.kind == "nop") {
+            this.currentBlock.setTerminator(new SirTerminator("br", "", updateBlock.id, 0));
+        }
+
+        sirFn.addBlock(updateBlock);
+        this.currentBlock = updateBlock;
+        if (forNode.childCount() > 2 && forNode.getChild(2).kind != "EmptyNode") {
+            this.lowerExpression(forNode.getChild(2));
+        }
+        this.currentBlock.setTerminator(new SirTerminator("br", "", condBlock.id, 0));
+
+        sirFn.addBlock(exitBlock);
+        this.currentBlock = exitBlock;
+        this.restoreVarBindings(savedLen);
+        this.currentScopeStart = prevScopeStart;
+    }
+
+    func lowerTryStmt(AstNode tryNode, SirFunction sirFn) {
+        SirBlock catchBlock = this.newBlock();
+        SirBlock mergeBlock = this.newBlock();
+
+        this.emit("call", "", "", "syntra_clear_error", Type.Void(), tryNode.span);
+        this.pushCatchTarget(catchBlock.id);
+        if (tryNode.childCount() > 0) {
+            this.lowerBlock(tryNode.getChild(0), sirFn);
+        }
+        this.popCatchTarget();
+
+        if (this.currentBlock.terminator.kind == "nop") {
+            SirValue hasErr = this.emit("call", "", "", "syntra_has_error", Type.Bool(), tryNode.span);
+            this.currentBlock.setTerminator(new SirTerminator("br_if", hasErr.toString(), catchBlock.id, mergeBlock.id));
+        }
+
+        sirFn.addBlock(catchBlock);
+        this.currentBlock = catchBlock;
+        SirValue errMsg = this.emit("call", "", "", "syntra_get_error", Type.String(), tryNode.span);
+        this.emit("call", "", "", "syntra_clear_error", Type.Void(), tryNode.span);
+
+        int savedLen = this.varBindings.length();
+        int prevScopeStart = this.currentScopeStart;
+        this.currentScopeStart = savedLen;
+        if (tryNode.name.length() > 0) {
+            this.bindVar(tryNode.name, errMsg);
+        }
+        if (tryNode.childCount() > 1) {
+            this.lowerBlock(tryNode.getChild(1), sirFn);
+        }
+        this.restoreVarBindings(savedLen);
+        this.currentScopeStart = prevScopeStart;
+        if (this.currentBlock.terminator.kind == "nop") {
+            this.currentBlock.setTerminator(new SirTerminator("br", "", mergeBlock.id, 0));
+        }
+
+        sirFn.addBlock(mergeBlock);
+        this.currentBlock = mergeBlock;
+    }
+
+    func lowerThrowStmt(AstNode throwNode, SirFunction sirFn) {
+        SirValue msgVal = this.emit("const.str", "", "", "Runtime error", Type.String(), throwNode.span);
+        if (throwNode.childCount() > 0) {
+            SirValue rawVal = this.lowerExpression(throwNode.getChild(0));
+            msgVal = this.coerceToString(rawVal, throwNode.span);
+        }
+        this.emit("call", msgVal.toString(), "", "syntra_set_error", Type.Void(), throwNode.span);
+        if (this.catchTargetIds.length() > 0) {
+            int catchId = this.catchTargetIds[this.catchTargetIds.length() - 1];
+            this.currentBlock.setTerminator(new SirTerminator("br", "", catchId, 0));
+        } else if (sirFn.returnType.isVoid()) {
+            this.currentBlock.setTerminator(new SirTerminator("ret", "", 0, 0));
+        } else {
+            SirValue fallbackRet = this.emit("const.int", "0", "", "", sirFn.returnType, throwNode.span);
+            this.currentBlock.setTerminator(new SirTerminator("ret", fallbackRet.toString(), 0, 0));
+        }
+    }
+
     func coerceToString(SirValue val, Span span): SirValue {
         if (val.ty.isString()) {
             return val;
         }
         if (val.ty.isBool()) {
             return this.emit("call", val.toString(), "", "syntra_bool_to_str", Type.String(), span);
+        }
+        if (val.ty.kind == "float" && val.ty.isArray == false) {
+            return this.emit("call.f1", val.toString(), "", "syntra_float_to_str", Type.String(), span);
         }
         return this.emit("call", val.toString(), "", "syntra_int_to_str", Type.String(), span);
     }
@@ -643,6 +784,14 @@ class SirLowering {
         string printTarget = "__builtin_println_int";
         if (argVals.length() > 0) {
             Type argTy = argVals[0].ty;
+            if (argTy.kind == "float" && argTy.isArray == false) {
+                SirValue strVal = this.emit("call.f1", argVals[0].toString(), "", "syntra_float_to_str", Type.String(), span);
+                string fnPrint = "__builtin_print_str";
+                if (isLn) {
+                    fnPrint = "__builtin_println_str";
+                }
+                return this.emit("call", strVal.toString(), "", fnPrint, Type.Void(), span);
+            }
             if (argTy.isString()) {
                 if (isLn) {
                     printTarget = "__builtin_println_str";
@@ -665,6 +814,9 @@ class SirLowering {
     func lowerExpression(AstNode expr): SirValue {
         if (expr.kind == "IntLit") {
             return this.emit("const.int", "" + expr.intVal, "", "", Type.Int(), expr.span);
+        }
+        if (expr.kind == "FloatLit") {
+            return this.emit("const.float", expr.name, "", "", Type.Float(), expr.span);
         }
         if (expr.kind == "StringLit") {
             return this.emit("const.str", "", "", expr.name, Type.String(), expr.span);
@@ -703,6 +855,9 @@ class SirLowering {
             if (expr.childCount() >= 1) {
                 SirValue inner = this.lowerExpression(expr.getChild(0));
                 if (expr.name == "-") {
+                    if (inner.ty.kind == "float" && inner.ty.isArray == false) {
+                        return this.emit("fneg", inner.toString(), "", "", Type.Float(), expr.span);
+                    }
                     SirValue zero = this.emit("const.int", "0", "", "", Type.Int(), expr.span);
                     return this.emit("sub", zero.toString(), inner.toString(), "", Type.Int(), expr.span);
                 }
@@ -812,6 +967,27 @@ class SirLowering {
                     return this.emit("cmp.eq", eqVal.toString(), fls.toString(), "", Type.Bool(), expr.span);
                 }
 
+                if (left.ty.kind == "float" || right.ty.kind == "float") {
+                    SirValue lFloat = left;
+                    if (left.ty.kind != "float") {
+                        lFloat = this.emit("itof", left.toString(), "", "", Type.Float(), expr.span);
+                    }
+                    SirValue rFloat = right;
+                    if (right.ty.kind != "float") {
+                        rFloat = this.emit("itof", right.toString(), "", "", Type.Float(), expr.span);
+                    }
+                    if (op == "+") { return this.emit("fadd", lFloat.toString(), rFloat.toString(), "", Type.Float(), expr.span); }
+                    if (op == "-") { return this.emit("fsub", lFloat.toString(), rFloat.toString(), "", Type.Float(), expr.span); }
+                    if (op == "*") { return this.emit("fmul", lFloat.toString(), rFloat.toString(), "", Type.Float(), expr.span); }
+                    if (op == "/") { return this.emit("fdiv", lFloat.toString(), rFloat.toString(), "", Type.Float(), expr.span); }
+                    if (op == "<")  { return this.emit("fcmp.lt", lFloat.toString(), rFloat.toString(), "", Type.Bool(), expr.span); }
+                    if (op == "<=") { return this.emit("fcmp.le", lFloat.toString(), rFloat.toString(), "", Type.Bool(), expr.span); }
+                    if (op == ">")  { return this.emit("fcmp.gt", lFloat.toString(), rFloat.toString(), "", Type.Bool(), expr.span); }
+                    if (op == ">=") { return this.emit("fcmp.ge", lFloat.toString(), rFloat.toString(), "", Type.Bool(), expr.span); }
+                    if (op == "==") { return this.emit("fcmp.eq", lFloat.toString(), rFloat.toString(), "", Type.Bool(), expr.span); }
+                    if (op == "!=") { return this.emit("fcmp.ne", lFloat.toString(), rFloat.toString(), "", Type.Bool(), expr.span); }
+                }
+
                 if (op == "+") { return this.emit("add", left.toString(), right.toString(), "", Type.Int(), expr.span); }
                 if (op == "-") { return this.emit("sub", left.toString(), right.toString(), "", Type.Int(), expr.span); }
                 if (op == "*") { return this.emit("mul", left.toString(), right.toString(), "", Type.Int(), expr.span); }
@@ -868,7 +1044,9 @@ class SirLowering {
                         return this.emitBuiltinPrint(callee.name, argVals, argsStr, expr.span);
                     }
                     FnSymbol fnSym = this.checker.getFunction(callee.name);
-                    return this.emit("call", argsStr, "", callee.name, fnSym.returnType, expr.span);
+                    SirValue fnRes = this.emit("call", argsStr, "", callee.name, fnSym.returnType, expr.span);
+                    this.checkActiveTryPropagation(expr.span);
+                    return fnRes;
                 } else if (callee.kind == "MemberAccess") {
                     AstNode objNode = callee.getChild(0);
                     string memberName = callee.name;
@@ -1027,11 +1205,47 @@ class SirLowering {
                                 return this.emit("call", objVal.toString(), "", "syntra_arena_destroy", Type.Void(), expr.span);
                             }
                         }
+                        if (objVal.ty.name == "Map") {
+                            if (memberName == "set" && argVals.length() >= 2) {
+                                SirValue keyArg = argVals[0];
+                                SirValue valArg = argVals[1];
+                                string setTarget = "syntra_map_set";
+                                if (valArg.ty.isString()) {
+                                    setTarget = "syntra_map_set_string";
+                                } else if (valArg.ty.isBool()) {
+                                    setTarget = "syntra_map_set_bool";
+                                }
+                                return this.emit("call", objVal.toString() + ", " + keyArg.toString() + ", " + valArg.toString(), "", setTarget, Type.Void(), expr.span);
+                            }
+                            if (memberName == "get" && argVals.length() >= 1) {
+                                if (objVal.ty.extra.endsWith(",string")) {
+                                    return this.emit("call", objAndArgs, "", "syntra_map_get_string", Type.String(), expr.span);
+                                }
+                                return this.emit("call", objAndArgs, "", "syntra_map_get", Type.Int(), expr.span);
+                            }
+                            if (memberName == "has") {
+                                return this.emit("call", objAndArgs, "", "syntra_map_has", Type.Bool(), expr.span);
+                            }
+                            if (memberName == "remove" || memberName == "delete") {
+                                return this.emit("call", objAndArgs, "", "syntra_map_remove", Type.Bool(), expr.span);
+                            }
+                            if (memberName == "len" || memberName == "size") {
+                                return this.emit("call", objVal.toString(), "", "syntra_map_len", Type.Int(), expr.span);
+                            }
+                            if (memberName == "keys") {
+                                return this.emit("call", objVal.toString(), "", "syntra_map_keys", Type.Array(Type.String()), expr.span);
+                            }
+                            if (memberName == "clear") {
+                                return this.emit("call", objVal.toString(), "", "syntra_map_clear", Type.Void(), expr.span);
+                            }
+                        }
                         ClassSymbol cs = this.checker.getClass(objVal.ty.name);
                         if (cs.hasMethod(memberName)) {
                             FnSymbol mSym = cs.getMethod(memberName);
                             string targetMethod = objVal.ty.name + "_" + memberName;
-                            return this.emit("call", objAndArgs, "", targetMethod, mSym.returnType, expr.span);
+                            SirValue mRes = this.emit("call", objAndArgs, "", targetMethod, mSym.returnType, expr.span);
+                            this.checkActiveTryPropagation(expr.span);
+                            return mRes;
                         }
                     }
                     this.addError("Unsupported member call '" + memberName + "' on type '" + objVal.ty.toString() + "'");
@@ -1073,6 +1287,11 @@ class SirLowering {
         }
 
         if (expr.kind == "NewExpr") {
+            if (expr.name == "Map") {
+                Type mapTy = Type.Class("Map");
+                mapTy.extra = expr.extra;
+                return this.emit("call", "", "", "syntra_map_new", mapTy, expr.span);
+            }
             if (this.checker.hasClass(expr.name) == false) {
                 this.addError("Cannot lower 'new " + expr.name + "' in standalone codegen");
                 return this.emit("error.op", "", "", expr.name, Type.Unknown(), expr.span);

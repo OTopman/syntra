@@ -672,6 +672,8 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",
+ "gimli",
+ "object",
  "syntra_frontend",
  "syntra_runtime",
  "syntra_sir",

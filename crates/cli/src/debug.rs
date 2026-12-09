@@ -41,6 +41,31 @@ pub fn run_cli_debugger(file_path: &str, args: Vec<String>) -> Result<(), String
     let program = loader
         .load_program(path)
         .map_err(|diags| format!("Failed to load program: {diags:?}"))?;
+    let strict_domains = loaded_manifest
+        .as_ref()
+        .is_some_and(|(_, m)| m.strict_memory_domains());
+    if strict_domains {
+        syntra_frontend::check_with_domains(&program, true).map_err(|diags| {
+            let msgs: Vec<String> = diags
+                .into_iter()
+                .map(|d| format!("[{}] {}", d.code, d.message))
+                .collect();
+            format!("Strict memory-domain check failed:\n{}", msgs.join("\n"))
+        })?;
+        let sir_module = syntra_sir::lower_and_verify(&program).map_err(|diags| {
+            let msgs: Vec<String> = diags
+                .into_iter()
+                .map(|d| format!("[{}] {}", d.code, d.message))
+                .collect();
+            format!("SIR verification failed:\n{}", msgs.join("\n"))
+        })?;
+        syntra_analysis::EscapeAnalyzer::verify_strict_domains(&sir_module).map_err(|errs| {
+            format!(
+                "Strict SIR memory-domain check failed:\n{}",
+                errs.join("\n")
+            )
+        })?;
+    }
 
     let mut sources: HashMap<String, String> = HashMap::new();
     for (p, src) in &loader.sources {
@@ -433,9 +458,9 @@ fn collect_expr_lines(expr: &Expr, src: &str, out: &mut HashSet<usize>) {
             collect_expr_lines(left, src, out);
             collect_expr_lines(right, src, out);
         }
-        Expr::Await { expr, .. } | Expr::MemberAccess { object: expr, .. } => {
-            collect_expr_lines(expr, src, out)
-        }
+        Expr::Await { expr, .. }
+        | Expr::Unary { expr, .. }
+        | Expr::MemberAccess { object: expr, .. } => collect_expr_lines(expr, src, out),
         Expr::Call { callee, args, .. } => {
             collect_expr_lines(callee, src, out);
             for a in args {
@@ -675,6 +700,20 @@ pub fn run_dap_server() {
                     None => syntra_frontend::loader::ModuleLoader::new(),
                 };
                 if let Ok(prog) = loader.load_program(path) {
+                    let strict_domains = loaded_manifest
+                        .as_ref()
+                        .is_some_and(|(_, m)| m.strict_memory_domains());
+                    if strict_domains {
+                        let domain_ok = syntra_frontend::check_with_domains(&prog, true).is_ok()
+                            && syntra_sir::lower_and_verify(&prog).is_ok_and(|sir_module| {
+                                syntra_analysis::EscapeAnalyzer::verify_strict_domains(&sir_module)
+                                    .is_ok()
+                            });
+                        if !domain_ok {
+                            send_dap_response(&mut writer, &mut seq, req_seq, command, false, None);
+                            continue;
+                        }
+                    }
                     for (p, src) in &loader.sources {
                         let key = p.display().to_string();
                         executable_lines_cache.insert(key.clone(), collect_executable_lines(src));

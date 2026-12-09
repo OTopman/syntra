@@ -149,6 +149,7 @@ class NativeCodegen {
     public bool isDarwin;
     public string symPrefix;
     public string targetArch;
+    public string[] floatPool;
     public bool usesRuntime;
 
     new(SirModule sirModule) {
@@ -157,6 +158,7 @@ class NativeCodegen {
         this.argRegs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
         this.armArgRegs = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"];
         this.stringPool = [];
+        this.floatPool = [];
         this.errors = [];
         this.nextLabelId = 0;
         this.isDarwin = File.exists("/usr/lib/libSystem.B.dylib") || File.exists("/System/Library");
@@ -180,7 +182,7 @@ class NativeCodegen {
                 int i = 0;
                 while (i < blk.instructions.length() && this.usesRuntime == false) {
                     SirInstruction inst = blk.instructions[i];
-                    if (inst.op == "call" && inst.extra.startsWith("syntra_")) {
+                    if ((inst.op == "call" || inst.op == "call.f1") && inst.extra.startsWith("syntra_")) {
                         this.usesRuntime = true;
                     }
                     i = i + 1;
@@ -221,6 +223,19 @@ class NativeCodegen {
         int id = this.nextLabelId;
         this.nextLabelId = this.nextLabelId + 1;
         return id;
+    }
+
+    func internFloat(string lit): int {
+        int i = 0;
+        while (i < this.floatPool.length()) {
+            if (this.floatPool[i] == lit) {
+                return i;
+            }
+            i = i + 1;
+        }
+        int idx = this.floatPool.length();
+        this.floatPool.push(lit);
+        return idx;
     }
 
     func internString(string text): int {
@@ -308,6 +323,18 @@ class NativeCodegen {
         while (s < this.stringPool.length()) {
             asmText = asmText + this.localLabel("str_" + s) + ":\n    .asciz \"" + this.escapeAsciz(this.stringPool[s]) + "\"\n";
             s = s + 1;
+        }
+
+        if (this.floatPool.length() > 0) {
+            if (this.isDarwin) {
+                asmText = asmText + ".section __TEXT,__const\n";
+            }
+            asmText = asmText + ".p2align 3\n";
+            int fl = 0;
+            while (fl < this.floatPool.length()) {
+                asmText = asmText + this.localLabel("flt_" + fl) + ":\n    .double " + this.floatPool[fl] + "\n";
+                fl = fl + 1;
+            }
         }
 
         return asmText;
@@ -456,6 +483,88 @@ class NativeCodegen {
         } else if (inst.op == "const.str") {
             int strId = this.internString(inst.extra);
             block.emit("lea", "rax", "[rip + .L_str_" + strId + "]");
+            block.emit("mov", resSlot, "rax");
+        } else if (inst.op == "const.float") {
+            int flId = this.internFloat(inst.operand1);
+            block.emit("mov", "rax", "qword ptr [rip + " + this.localLabel("flt_" + flId) + "]");
+            block.emit("mov", resSlot, "rax");
+        } else if (inst.op == "itof") {
+            int srcId = this.parseValueId(inst.operand1);
+            block.emit("mov", "rax", this.getSlot(srcId));
+            block.emit("cvtsi2sd", "xmm0", "rax");
+            block.emit("movsd", resSlot, "xmm0");
+        } else if (inst.op == "fneg") {
+            int srcId = this.parseValueId(inst.operand1);
+            block.emit("mov", "rax", this.getSlot(srcId));
+            block.emit("mov", "rcx", "1");
+            block.emit("shl", "rcx", "63");
+            block.emit("xor", "rax", "rcx");
+            block.emit("mov", resSlot, "rax");
+        } else if (inst.op == "fadd" || inst.op == "fsub" || inst.op == "fmul" || inst.op == "fdiv") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            block.emit("movsd", "xmm0", this.getSlot(leftId));
+            if (inst.op == "fadd") {
+                block.emit("addsd", "xmm0", this.getSlot(rightId));
+            } else if (inst.op == "fsub") {
+                block.emit("subsd", "xmm0", this.getSlot(rightId));
+            } else if (inst.op == "fmul") {
+                block.emit("mulsd", "xmm0", this.getSlot(rightId));
+            } else {
+                block.emit("divsd", "xmm0", this.getSlot(rightId));
+            }
+            block.emit("movsd", resSlot, "xmm0");
+        } else if (inst.op == "fcmp.eq") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            block.emit("movsd", "xmm0", this.getSlot(leftId));
+            block.emit("ucomisd", "xmm0", this.getSlot(rightId));
+            block.emit("sete", "al", "");
+            block.emit("setnp", "dl", "");
+            block.emit("and", "al", "dl");
+            block.emit("movzx", "rax", "al");
+            block.emit("mov", resSlot, "rax");
+        } else if (inst.op == "fcmp.ne") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            block.emit("movsd", "xmm0", this.getSlot(leftId));
+            block.emit("ucomisd", "xmm0", this.getSlot(rightId));
+            block.emit("setne", "al", "");
+            block.emit("setp", "dl", "");
+            block.emit("or", "al", "dl");
+            block.emit("movzx", "rax", "al");
+            block.emit("mov", resSlot, "rax");
+        } else if (inst.op == "fcmp.gt" || inst.op == "fcmp.ge") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            block.emit("movsd", "xmm0", this.getSlot(leftId));
+            block.emit("ucomisd", "xmm0", this.getSlot(rightId));
+            if (inst.op == "fcmp.gt") {
+                block.emit("seta", "al", "");
+            } else {
+                block.emit("setae", "al", "");
+            }
+            block.emit("movzx", "rax", "al");
+            block.emit("mov", resSlot, "rax");
+        } else if (inst.op == "fcmp.lt" || inst.op == "fcmp.le") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            block.emit("movsd", "xmm0", this.getSlot(rightId));
+            block.emit("ucomisd", "xmm0", this.getSlot(leftId));
+            if (inst.op == "fcmp.lt") {
+                block.emit("seta", "al", "");
+            } else {
+                block.emit("setae", "al", "");
+            }
+            block.emit("movzx", "rax", "al");
+            block.emit("mov", resSlot, "rax");
+        } else if (inst.op == "call.f1") {
+            string callee = inst.extra;
+            int[] argIds = this.parseArgList(inst.operand1);
+            if (argIds.length() > 0) {
+                block.emit("movsd", "xmm0", this.getSlot(argIds[0]));
+            }
+            block.emit("call", this.symPrefix + callee, "");
             block.emit("mov", resSlot, "rax");
         } else if (inst.op == "mov") {
             int srcId = this.parseValueId(inst.operand1);
@@ -857,6 +966,60 @@ class NativeCodegen {
             int strId = this.internString(inst.extra);
             this.emitLoadLabelAddrArm64(block, "x9", this.localLabel("str_" + strId));
             this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "const.float") {
+            int flId = this.internFloat(inst.operand1);
+            this.emitLoadLabelAddrArm64(block, "x16", this.localLabel("flt_" + flId));
+            block.emit("ldr", "d0", "[x16]");
+            block.emit("fmov", "x9", "d0");
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "itof") {
+            int srcId = this.parseValueId(inst.operand1);
+            this.emitLoadSlotArm64(block, "x9", srcId);
+            block.emit("scvtf", "d0", "x9");
+            block.emit("fmov", "x9", "d0");
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "fneg") {
+            int srcId = this.parseValueId(inst.operand1);
+            this.emitLoadSlotArm64(block, "x9", srcId);
+            block.emit("fmov", "d0", "x9");
+            block.emit("fneg", "d0", "d0");
+            block.emit("fmov", "x9", "d0");
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "fadd" || inst.op == "fsub" || inst.op == "fmul" || inst.op == "fdiv") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            this.emitLoadSlotArm64(block, "x10", leftId);
+            block.emit("fmov", "d0", "x10");
+            this.emitLoadSlotArm64(block, "x11", rightId);
+            block.emit("fmov", "d1", "x11");
+            block.emit(inst.op, "d0", "d0, d1");
+            block.emit("fmov", "x9", "d0");
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "fcmp.gt" || inst.op == "fcmp.lt" || inst.op == "fcmp.eq" || inst.op == "fcmp.ne" || inst.op == "fcmp.le" || inst.op == "fcmp.ge") {
+            int leftId = this.parseValueId(inst.operand1);
+            int rightId = this.parseValueId(inst.operand2);
+            string cond = "eq";
+            if (inst.op == "fcmp.gt") { cond = "gt"; }
+            else if (inst.op == "fcmp.lt") { cond = "mi"; }
+            else if (inst.op == "fcmp.ne") { cond = "ne"; }
+            else if (inst.op == "fcmp.le") { cond = "ls"; }
+            else if (inst.op == "fcmp.ge") { cond = "ge"; }
+            this.emitLoadSlotArm64(block, "x10", leftId);
+            block.emit("fmov", "d0", "x10");
+            this.emitLoadSlotArm64(block, "x11", rightId);
+            block.emit("fmov", "d1", "x11");
+            block.emit("fcmp", "d0", "d1");
+            block.emit("cset", "x9", cond);
+            this.emitStoreSlotArm64(block, "x9", resId);
+        } else if (inst.op == "call.f1") {
+            string callee = inst.extra;
+            int[] argIds = this.parseArgList(inst.operand1);
+            if (argIds.length() > 0) {
+                this.emitLoadSlotArm64(block, "x9", argIds[0]);
+                block.emit("fmov", "d0", "x9");
+            }
+            block.emit("bl", this.symPrefix + callee, "");
+            this.emitStoreSlotArm64(block, "x0", resId);
         } else if (inst.op == "mov") {
             int srcId = this.parseValueId(inst.operand1);
             int dstId = this.parseValueId(inst.operand2);

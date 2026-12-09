@@ -12,6 +12,8 @@ cranelift-native.workspace = true
 cranelift-object.workspace = true
 target-lexicon.workspace = true
 thiserror.workspace = true
+gimli = { version = "0.32.3", default-features = false, features = ["read", "write"] }
+object = { version = "0.37.3", default-features = false, features = ["read_core", "write", "elf", "macho", "pe"] }
 syntra_syntax.workspace = true
 syntra_frontend.workspace = true
 syntra_sir.workspace = true

@@ -2171,6 +2171,9 @@ impl Lowerer {
                 Self::collect_expr_throw_info(left, direct_throw, callees, method_names);
                 Self::collect_expr_throw_info(right, direct_throw, callees, method_names);
             }
+            Expr::Unary { expr, .. } => {
+                Self::collect_expr_throw_info(expr, direct_throw, callees, method_names);
+            }
             Expr::Await { expr: inner, .. } => {
                 *direct_throw = true;
                 Self::collect_expr_throw_info(inner, direct_throw, callees, method_names);
@@ -9341,6 +9344,65 @@ impl Lowerer {
             Expr::Await { expr, span } => {
                 let inner_val = self.lower_expression(expr);
                 self.emit_task_join(Some(expr), inner_val, *span)
+            }
+            Expr::Unary { op, expr, span } => {
+                let val = self.lower_expression(expr);
+                let val_ty = self.value_types.get(&val).cloned().unwrap_or(Type::Int);
+                match op {
+                    UnaryOp::Neg => {
+                        let zero = self.alloc_val();
+                        let (zero_op, res_ty) = if val_ty == Type::Float {
+                            (Op::ConstFloat(0.0), Type::Float)
+                        } else {
+                            (Op::ConstInt(0), Type::Int)
+                        };
+                        self.current_instructions.push(Instruction {
+                            result: zero,
+                            ty: res_ty.clone(),
+                            op: zero_op,
+                            span: *span,
+                        });
+                        self.value_types.insert(zero, res_ty.clone());
+
+                        let res = self.alloc_val();
+                        self.current_instructions.push(Instruction {
+                            result: res,
+                            ty: res_ty.clone(),
+                            op: Op::Binary {
+                                op: BinaryOp::Sub,
+                                left: zero,
+                                right: val,
+                            },
+                            span: *span,
+                        });
+                        self.value_types.insert(res, res_ty);
+                        res
+                    }
+                    UnaryOp::BitNot => {
+                        let mask = self.alloc_val();
+                        self.current_instructions.push(Instruction {
+                            result: mask,
+                            ty: Type::Int,
+                            op: Op::ConstInt(-1),
+                            span: *span,
+                        });
+                        self.value_types.insert(mask, Type::Int);
+
+                        let res = self.alloc_val();
+                        self.current_instructions.push(Instruction {
+                            result: res,
+                            ty: Type::Int,
+                            op: Op::Binary {
+                                op: BinaryOp::BitwiseXor,
+                                left: val,
+                                right: mask,
+                            },
+                            span: *span,
+                        });
+                        self.value_types.insert(res, Type::Int);
+                        res
+                    }
+                }
             }
         }
     }

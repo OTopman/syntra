@@ -3909,6 +3909,26 @@ impl Interpreter {
                     other => Ok(other),
                 }
             }
+            Expr::Unary { op, expr, span } => {
+                let val = self.eval_expr(expr)?;
+                match op {
+                    UnaryOp::Neg => match val {
+                        Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
+                        Value::Float(f) => Ok(Value::Float(-f)),
+                        other => Err(RuntimeError::General {
+                            message: format!("Unary '-' requires numeric value, got {other:?}"),
+                            span: *span,
+                        }),
+                    },
+                    UnaryOp::BitNot => match val {
+                        Value::Int(i) => Ok(Value::Int(!i)),
+                        other => Err(RuntimeError::General {
+                            message: format!("Bitwise '~' requires integer value, got {other:?}"),
+                            span: *span,
+                        }),
+                    },
+                }
+            }
         }
     }
 

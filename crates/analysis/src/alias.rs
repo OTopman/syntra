@@ -62,29 +62,10 @@ impl AliasAnalyzer {
                 // A newly allocated local object cannot alias a parameter upon creation
                 AliasResult::NoAlias
             }
-            (
-                PointerOrigin::Field {
-                    base: b1,
-                    field_name: f1,
-                    offset: o1,
-                },
-                PointerOrigin::Field {
-                    base: b2,
-                    field_name: f2,
-                    offset: o2,
-                },
-            ) => {
-                if b1 == b2 {
-                    if f1 != f2 || o1 != o2 {
-                        AliasResult::NoAlias
-                    } else {
-                        AliasResult::MustAlias
-                    }
-                } else if Self::query_alias(func, *b1, *b2) == AliasResult::NoAlias {
-                    AliasResult::NoAlias
-                } else {
-                    AliasResult::MayAlias
-                }
+            (PointerOrigin::Field { .. }, PointerOrigin::Field { .. }) => {
+                // Distinct field loads can yield pointers to the same heap allocation, and reading
+                // the same field across intervening writes may alias other values.
+                AliasResult::MayAlias
             }
             _ => AliasResult::MayAlias,
         }
@@ -222,6 +203,50 @@ mod tests {
         assert_eq!(
             AliasAnalyzer::query_alias(&function, ValueId(1), ValueId(1)),
             AliasResult::MustAlias
+        );
+    }
+
+    #[test]
+    fn field_loads_conservatively_may_alias() {
+        let span = Span::default();
+        let function = SirFunction {
+            name: "field_loads".to_string(),
+            params: vec![],
+            return_type: Type::Void,
+            blocks: vec![BasicBlock {
+                id: syntra_sir::ir::BlockId(0),
+                params: vec![],
+                instructions: vec![
+                    allocation(1),
+                    Instruction {
+                        result: ValueId(2),
+                        ty: Type::Class("Box".to_string()),
+                        op: Op::GetField {
+                            object: ValueId(1),
+                            field_name: "left".to_string(),
+                            offset: 0,
+                        },
+                        span,
+                    },
+                    Instruction {
+                        result: ValueId(3),
+                        ty: Type::Class("Box".to_string()),
+                        op: Op::GetField {
+                            object: ValueId(1),
+                            field_name: "right".to_string(),
+                            offset: 8,
+                        },
+                        span,
+                    },
+                ],
+                terminator: Terminator::Return(None, span),
+            }],
+            entry_block: syntra_sir::ir::BlockId(0),
+        };
+
+        assert_eq!(
+            AliasAnalyzer::query_alias(&function, ValueId(2), ValueId(3)),
+            AliasResult::MayAlias
         );
     }
 }

@@ -1,5 +1,9 @@
+use crate::dwarf::{
+    compute_line_starts, emit_dwarf_sections, offset_to_line_1based, CompiledFuncDebug,
+    DebugSourceInfo,
+};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags, Value as ClValue};
+use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags, SourceLoc, Value as ClValue};
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -54,6 +58,15 @@ pub fn compile_module_to_object_target(
     output_obj: &Path,
     target: Option<&str>,
 ) -> Result<(), BackendError> {
+    compile_module_to_object_with_debug(sir_module, output_obj, target, None)
+}
+
+pub fn compile_module_to_object_with_debug(
+    sir_module: &SirModule,
+    output_obj: &Path,
+    target: Option<&str>,
+    debug_info: Option<&DebugSourceInfo>,
+) -> Result<(), BackendError> {
     reject_unsupported_block_arguments(sir_module)?;
 
     let mut flag_builder = settings::builder();
@@ -82,6 +95,8 @@ pub fn compile_module_to_object_target(
     };
 
     let ptr_type = isa.pointer_type();
+    let ptr_bytes = ptr_type.bytes() as u8;
+    let is_little_endian = matches!(isa.endianness(), cranelift_codegen::ir::Endianness::Little);
     let obj_builder = ObjectBuilder::new(
         isa,
         "syntra_native",
@@ -1824,6 +1839,8 @@ pub fn compile_module_to_object_target(
 
     let mut ctx = cl_module.make_context();
     let mut func_ctx = FunctionBuilderContext::new();
+    let line_starts = debug_info.map(|d| compute_line_starts(&d.source));
+    let mut compiled_funcs_debug: Vec<CompiledFuncDebug> = Vec::new();
 
     // 4. Compile each function
     for func in &sir_module.functions {
@@ -1871,6 +1888,12 @@ pub fn compile_module_to_object_target(
 
             // Instructions
             for inst in &block.instructions {
+                if let (Some(dbg), Some(ref starts)) = (debug_info, &line_starts) {
+                    if inst.span.end > inst.span.start && inst.span.start < dbg.source.len() {
+                        let line = offset_to_line_1based(starts, inst.span.start);
+                        builder.set_srcloc(SourceLoc::new(line));
+                    }
+                }
                 let cl_val = match &inst.op {
                     Op::ConstInt(i) => builder.ins().iconst(types::I64, *i),
                     Op::ConstFloat(f) => builder.ins().f64const(*f),
@@ -2248,10 +2271,37 @@ pub fn compile_module_to_object_target(
                 ctx.func.display()
             ))
         })?;
+        if debug_info.is_some() {
+            if let Some(compiled) = ctx.compiled_code() {
+                let code_len = compiled.code_buffer().len() as u64;
+                let srclocs: Vec<(u32, SourceLoc)> = compiled
+                    .buffer
+                    .get_srclocs_sorted()
+                    .iter()
+                    .map(|sl| (sl.start, sl.loc))
+                    .collect();
+                compiled_funcs_debug.push(CompiledFuncDebug {
+                    name: func.name.clone(),
+                    fid,
+                    code_len,
+                    srclocs,
+                });
+            }
+        }
         cl_module.clear_context(&mut ctx);
     }
 
-    let product = cl_module.finish();
+    let mut product = cl_module.finish();
+    if let Some(dbg) = debug_info {
+        emit_dwarf_sections(
+            &mut product,
+            ptr_bytes,
+            is_little_endian,
+            dbg,
+            &compiled_funcs_debug,
+        )
+        .map_err(BackendError::Module)?;
+    }
     let obj_bytes = product
         .emit()
         .map_err(|e| BackendError::Module(e.to_string()))?;

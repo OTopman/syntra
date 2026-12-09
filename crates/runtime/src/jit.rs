@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
-use syntra_syntax::ast::{BinaryOp, Block, Expr, FunctionDecl, Stmt, TypeRef};
+use syntra_syntax::ast::{BinaryOp, Block, Expr, FunctionDecl, Stmt, TypeRef, UnaryOp};
 
 extern "C" {
     fn syntra_jit_alloc_exec(code: *const u8, len: usize) -> *mut c_void;
@@ -480,6 +480,26 @@ impl<'a> AstJitLowerer<'a> {
             Expr::Binary {
                 op, left, right, ..
             } => self.lower_binary(*op, left, right),
+            Expr::Unary { op, expr, .. } => {
+                let (val, ty) = self.lower_expr(expr)?;
+                match op {
+                    UnaryOp::Neg => match ty {
+                        JitScalarType::Int => {
+                            Ok((self.builder.ins().ineg(val), JitScalarType::Int))
+                        }
+                        JitScalarType::Float => {
+                            Ok((self.builder.ins().fneg(val), JitScalarType::Float))
+                        }
+                        _ => Err(()),
+                    },
+                    UnaryOp::BitNot => match ty {
+                        JitScalarType::Int => {
+                            Ok((self.builder.ins().bnot(val), JitScalarType::Int))
+                        }
+                        _ => Err(()),
+                    },
+                }
+            }
             _ => Err(()),
         }
     }

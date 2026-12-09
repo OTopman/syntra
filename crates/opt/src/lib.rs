@@ -377,4 +377,91 @@ mod tests {
         assert!(pipeline.optimize_with_report(&mut module).is_err());
         assert_eq!(format!("{module:?}"), format!("{original:?}"));
     }
+
+    #[test]
+    fn escape_promoter_skips_loop_allocations_and_promotes_acyclic_allocations() {
+        let span = Span::new(0, 5);
+        let loop_alloc_module = SirModule {
+            name: "loop_alloc".to_string(),
+            functions: vec![SirFunction {
+                name: "main".to_string(),
+                params: vec![],
+                return_type: Type::Void,
+                blocks: vec![
+                    BasicBlock {
+                        id: BlockId(0),
+                        params: vec![],
+                        instructions: vec![Instruction {
+                            result: ValueId(0),
+                            ty: Type::Class("Node".to_string()),
+                            op: Op::Alloc {
+                                domain: MemoryDomain::TracingManaged,
+                                ty: Type::Class("Node".to_string()),
+                            },
+                            span,
+                        }],
+                        terminator: Terminator::Branch(BlockId(1), vec![], span),
+                    },
+                    BasicBlock {
+                        id: BlockId(1),
+                        params: vec![],
+                        instructions: vec![
+                            Instruction {
+                                result: ValueId(1),
+                                ty: Type::Class("Node".to_string()),
+                                op: Op::Alloc {
+                                    domain: MemoryDomain::TracingManaged,
+                                    ty: Type::Class("Node".to_string()),
+                                },
+                                span,
+                            },
+                            Instruction {
+                                result: ValueId(2),
+                                ty: Type::Bool,
+                                op: Op::ConstBool(true),
+                                span,
+                            },
+                        ],
+                        terminator: Terminator::CondBranch {
+                            cond: ValueId(2),
+                            then_block: BlockId(1),
+                            then_args: vec![],
+                            else_block: BlockId(2),
+                            else_args: vec![],
+                            span,
+                        },
+                    },
+                    BasicBlock {
+                        id: BlockId(2),
+                        params: vec![],
+                        instructions: vec![],
+                        terminator: Terminator::Return(None, span),
+                    },
+                ],
+                entry_block: BlockId(0),
+            }],
+            class_sizes: std::collections::HashMap::new(),
+        };
+
+        let mut mod_clone = loop_alloc_module;
+        let promoted = EscapePromotionPass::new().run_on_module(&mut mod_clone);
+        assert_eq!(
+            promoted, 1,
+            "Only acyclic entry allocation should be promoted"
+        );
+        assert!(matches!(
+            mod_clone.functions[0].blocks[0].instructions[0].op,
+            Op::Alloc {
+                domain: MemoryDomain::Stack,
+                ..
+            }
+        ));
+        assert!(matches!(
+            mod_clone.functions[0].blocks[1].instructions[0].op,
+            Op::Alloc {
+                domain: MemoryDomain::TracingManaged,
+                ..
+            }
+        ));
+    }
 }

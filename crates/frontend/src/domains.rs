@@ -432,6 +432,10 @@ impl DomainVerifier {
                 let _ = self.verify_expr(right, env);
                 ValueOrigin::General
             }
+            Expr::Unary { expr: inner, .. } => {
+                let _ = self.verify_expr(inner, env);
+                ValueOrigin::General
+            }
             Expr::MemberAccess { object, .. } => {
                 let _ = self.verify_expr(object, env);
                 ValueOrigin::General
@@ -791,7 +795,9 @@ impl DomainVerifier {
                 Self::collect_free_vars_expr(array, bound, out);
                 Self::collect_free_vars_expr(index, bound, out);
             }
-            Expr::Await { expr: inner, .. } => Self::collect_free_vars_expr(inner, bound, out),
+            Expr::Await { expr: inner, .. } | Expr::Unary { expr: inner, .. } => {
+                Self::collect_free_vars_expr(inner, bound, out)
+            }
             Expr::Lambda {
                 params,
                 body_expr,

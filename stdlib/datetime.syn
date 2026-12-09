@@ -1,0 +1,340 @@
+// Syntra Standard Library: UTC DateTime & ISO-8601
+// Proleptic Gregorian calendar arithmetic and strict ISO-8601 parsing/formatting.
+
+/// Immutable UTC calendar date and time with millisecond precision.
+///
+/// Uses Howard Hinnant's exact integer civil-calendar algorithms so conversions
+/// between Unix epoch milliseconds and `(year, month, day, hour, minute, second, millisecond)`
+/// avoid floating-point drift across pre-1970, epoch, and post-2038 dates.
+///
+/// @since v0.1.0
+class DateTime {
+    /// Four-digit proleptic Gregorian year (e.g. `2026`).
+    public int year;
+    /// Month of year (`1`..`12`).
+    public int month;
+    /// Day of month (`1`..`31`).
+    public int day;
+    /// Hour of day (`0`..`23`).
+    public int hour;
+    /// Minute of hour (`0`..`59`).
+    public int minute;
+    /// Second of minute (`0`..`59`).
+    public int second;
+    /// Millisecond within second (`0`..`999`).
+    public int millisecond;
+
+    /// Constructs a `DateTime` value without external mutation; prefer `fromYmdHms` or `fromUnixMs`.
+    new(int year, int month, int day, int hour, int minute, int second, int millisecond) {
+        this.year = year;
+        this.month = month;
+        this.day = day;
+        this.hour = hour;
+        this.minute = minute;
+        this.second = second;
+        this.millisecond = millisecond;
+    }
+
+    private static func floorDiv(int a, int b): int {
+        int q = a / b;
+        int r = a % b;
+        if (r != 0 && ((r < 0) != (b < 0))) {
+            q = q - 1;
+        }
+        return q;
+    }
+
+    private static func floorMod(int a, int b): int {
+        int r = a % b;
+        if (r != 0 && ((r < 0) != (b < 0))) {
+            r = r + b;
+        }
+        return r;
+    }
+
+    private static func pad2(int v): string {
+        if (v < 10) {
+            return "0" + v;
+        }
+        return "" + v;
+    }
+
+    private static func pad3(int v): string {
+        if (v < 10) {
+            return "00" + v;
+        }
+        if (v < 100) {
+            return "0" + v;
+        }
+        return "" + v;
+    }
+
+    private static func padYear4(int y): string {
+        if (y >= 0 && y < 10) { return "000" + y; }
+        if (y >= 0 && y < 100) { return "00" + y; }
+        if (y >= 0 && y < 1000) { return "0" + y; }
+        return "" + y;
+    }
+
+    private static func parseDigitsStrict(string text, string fieldName): int {
+        if (text.length() == 0) {
+            throw "Invalid ISO-8601 " + fieldName + ": empty field";
+        }
+        int val = 0;
+        int i = 0;
+        while (i < text.length()) {
+            int code = text.charCodeAt(i);
+            if (code < 48 || code > 57) {
+                throw "Invalid ISO-8601 " + fieldName + ": non-digit character in '" + text + "'";
+            }
+            val = val * 10 + (code - 48);
+            i = i + 1;
+        }
+        return val;
+    }
+
+    /// Returns `true` if `year` is a proleptic Gregorian leap year.
+    ///
+    /// @param year Calendar year.
+    /// @returns `true` for leap years.
+    /// @since v0.1.0
+    public static func isLeapYear(int year): bool {
+        int m4 = DateTime.floorMod(year, 4);
+        int m100 = DateTime.floorMod(year, 100);
+        int m400 = DateTime.floorMod(year, 400);
+        return (m4 == 0) && (m100 != 0 || m400 == 0);
+    }
+
+    /// Returns the number of days in `month` (`1`..`12`) for `year`.
+    ///
+    /// @param year Calendar year.
+    /// @param month Month (`1`..`12`).
+    /// @returns Day count (`28`..`31`), or `0` if `month` is out of range.
+    /// @since v0.1.0
+    public static func daysInMonth(int year, int month): int {
+        if (month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12) {
+            return 31;
+        }
+        if (month == 4 || month == 6 || month == 9 || month == 11) {
+            return 30;
+        }
+        if (month == 2) {
+            if (DateTime.isLeapYear(year)) {
+                return 29;
+            }
+            return 28;
+        }
+        return 0;
+    }
+
+    /// Constructs a validated UTC `DateTime`, throwing on invalid calendar dates or times.
+    ///
+    /// @since v0.1.0
+    public static func fromYmdHms(int year, int month, int day, int hour, int minute, int second): DateTime {
+        return DateTime.fromYmdHmsMs(year, month, day, hour, minute, second, 0);
+    }
+
+    /// Constructs a validated UTC `DateTime` with millisecond precision, throwing on out-of-range fields.
+    ///
+    /// @since v0.1.0
+    public static func fromYmdHmsMs(int year, int month, int day, int hour, int minute, int second, int millisecond): DateTime {
+        if (year < 0 || year > 9999) {
+            throw "DateTime year out of supported range [0..9999]: " + year;
+        }
+        int dim = DateTime.daysInMonth(year, month);
+        if (dim == 0 || day < 1 || day > dim) {
+            throw "Invalid calendar date: " + year + "-" + month + "-" + day;
+        }
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+            throw "Invalid time of day: " + hour + ":" + minute + ":" + second;
+        }
+        if (millisecond < 0 || millisecond > 999) {
+            throw "Invalid millisecond component: " + millisecond;
+        }
+        return new DateTime(year, month, day, hour, minute, second, millisecond);
+    }
+
+    /// Returns the current system wall-clock time as a UTC `DateTime`.
+    ///
+    /// @since v0.1.0
+    public static func nowUtc(): DateTime {
+        return DateTime.fromUnixMs(System.timeMs());
+    }
+
+    /// Converts Unix epoch milliseconds into a UTC `DateTime`.
+    ///
+    /// @param unixMs Milliseconds since `1970-01-01T00:00:00Z`.
+    /// @returns Equivalent UTC `DateTime`.
+    /// @since v0.1.0
+    public static func fromUnixMs(int unixMs): DateTime {
+        int msPerDay = 86400000;
+        int days = DateTime.floorDiv(unixMs, msPerDay);
+        int remMs = DateTime.floorMod(unixMs, msPerDay);
+
+        int hour = remMs / 3600000;
+        int remAfterHour = remMs - hour * 3600000;
+        int minute = remAfterHour / 60000;
+        int remAfterMin = remAfterHour - minute * 60000;
+        int second = remAfterMin / 1000;
+        int ms = remAfterMin - second * 1000;
+
+        int z = days + 719468;
+        int era = DateTime.floorDiv(z, 146097);
+        int doe = z - era * 146097;
+        int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        int y = yoe + era * 400;
+        int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        int mp = (5 * doy + 2) / 153;
+        int d = doy - (153 * mp + 2) / 5 + 1;
+        int m = mp + 3;
+        if (mp >= 10) {
+            m = mp - 9;
+        }
+        if (m <= 2) {
+            y = y + 1;
+        }
+
+        return new DateTime(y, m, d, hour, minute, second, ms);
+    }
+
+    /// Parses an ISO-8601 UTC or numeric-offset timestamp string (`YYYY-MM-DDTHH:MM:SSZ`,
+    /// `YYYY-MM-DDTHH:MM:SS.sssZ`, or `YYYY-MM-DDTHH:MM:SS+HH:MM`), normalizing to UTC.
+    ///
+    /// @param iso ISO-8601 formatted timestamp string.
+    /// @returns Normalized UTC `DateTime`.
+    /// @since v0.1.0
+    public static func parseIso8601(string iso): DateTime {
+        int len = iso.length();
+        if (len < 20) {
+            throw "Invalid ISO-8601 timestamp (too short): '" + iso + "'";
+        }
+        if (iso.charAt(4) != "-" || iso.charAt(7) != "-" || (iso.charAt(10) != "T" && iso.charAt(10) != "t") || iso.charAt(13) != ":" || iso.charAt(16) != ":") {
+            throw "Invalid ISO-8601 separator layout: '" + iso + "'";
+        }
+
+        int year = DateTime.parseDigitsStrict(iso.substring(0, 4), "year");
+        int month = DateTime.parseDigitsStrict(iso.substring(5, 7), "month");
+        int day = DateTime.parseDigitsStrict(iso.substring(8, 10), "day");
+        int hour = DateTime.parseDigitsStrict(iso.substring(11, 13), "hour");
+        int minute = DateTime.parseDigitsStrict(iso.substring(14, 16), "minute");
+        int second = DateTime.parseDigitsStrict(iso.substring(17, 19), "second");
+
+        int idx = 19;
+        int ms = 0;
+        if (idx < len && iso.charAt(idx) == ".") {
+            idx = idx + 1;
+            int fracDigits = 0;
+            int scale = 100;
+            while (idx < len && iso.charCodeAt(idx) >= 48 && iso.charCodeAt(idx) <= 57) {
+                int d = iso.charCodeAt(idx) - 48;
+                if (scale >= 1) {
+                    ms = ms + d * scale;
+                    scale = scale / 10;
+                }
+                fracDigits = fracDigits + 1;
+                idx = idx + 1;
+            }
+            if (fracDigits == 0) {
+                throw "Invalid ISO-8601 fractional seconds in '" + iso + "'";
+            }
+        }
+
+        int offsetSeconds = 0;
+        if (idx == len - 1 && (iso.charAt(idx) == "Z" || iso.charAt(idx) == "z")) {
+            offsetSeconds = 0;
+        } else if (idx + 6 == len && (iso.charAt(idx) == "+" || iso.charAt(idx) == "-")) {
+            int sign = 1;
+            if (iso.charAt(idx) == "-") {
+                sign = -1;
+            }
+            if (iso.charAt(idx + 3) != ":") {
+                throw "Invalid ISO-8601 timezone offset in '" + iso + "'";
+            }
+            int offH = DateTime.parseDigitsStrict(iso.substring(idx + 1, idx + 3), "offset hour");
+            int offM = DateTime.parseDigitsStrict(iso.substring(idx + 4, idx + 6), "offset minute");
+            if (offH > 23 || offM > 59) {
+                throw "ISO-8601 timezone offset out of range in '" + iso + "'";
+            }
+            offsetSeconds = sign * (offH * 3600 + offM * 60);
+        } else {
+            throw "Invalid or missing ISO-8601 timezone designator in '" + iso + "'";
+        }
+
+        DateTime baseDt = DateTime.fromYmdHmsMs(year, month, day, hour, minute, second, ms);
+        if (offsetSeconds != 0) {
+            return DateTime.fromUnixMs(baseDt.toUnixMs() - offsetSeconds * 1000);
+        }
+        return baseDt;
+    }
+
+    /// Converts this UTC `DateTime` back to Unix epoch milliseconds.
+    ///
+    /// @returns Milliseconds since `1970-01-01T00:00:00Z`.
+    /// @since v0.1.0
+    public func toUnixMs(): int {
+        int y = this.year;
+        int m = this.month;
+        if (m <= 2) {
+            y = y - 1;
+        }
+        int era = DateTime.floorDiv(y, 400);
+        int yoe = y - era * 400;
+        int mAdj = m - 3;
+        if (m <= 2) {
+            mAdj = m + 9;
+        }
+        int doy = (153 * mAdj + 2) / 5 + this.day - 1;
+        int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        int days = era * 146097 + doe - 719468;
+
+        int dayMs = ((this.hour * 3600 + this.minute * 60 + this.second) * 1000) + this.millisecond;
+        return days * 86400000 + dayMs;
+    }
+
+    /// Formats this UTC `DateTime` as canonical ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ` or `.sssZ` when `millisecond != 0`).
+    ///
+    /// @returns Formatted ISO-8601 UTC timestamp.
+    /// @since v0.1.0
+    public func toIso8601(): string {
+        string baseStr = DateTime.padYear4(this.year)
+            + "-"
+            + DateTime.pad2(this.month)
+            + "-"
+            + DateTime.pad2(this.day)
+            + "T"
+            + DateTime.pad2(this.hour)
+            + ":"
+            + DateTime.pad2(this.minute)
+            + ":"
+            + DateTime.pad2(this.second);
+        if (this.millisecond != 0) {
+            return baseStr + "." + DateTime.pad3(this.millisecond) + "Z";
+        }
+        return baseStr + "Z";
+    }
+
+    /// Returns a new `DateTime` shifted by `seconds`.
+    public func addSeconds(int seconds): DateTime {
+        return DateTime.fromUnixMs(this.toUnixMs() + seconds * 1000);
+    }
+
+    /// Returns a new `DateTime` shifted by `minutes`.
+    public func addMinutes(int minutes): DateTime {
+        return DateTime.fromUnixMs(this.toUnixMs() + minutes * 60000);
+    }
+
+    /// Returns a new `DateTime` shifted by `hours`.
+    public func addHours(int hours): DateTime {
+        return DateTime.fromUnixMs(this.toUnixMs() + hours * 3600000);
+    }
+
+    /// Returns a new `DateTime` shifted by `days`.
+    public func addDays(int days): DateTime {
+        return DateTime.fromUnixMs(this.toUnixMs() + days * 86400000);
+    }
+
+    /// Returns the signed duration `this - other` in milliseconds.
+    public func diffMs(DateTime other): int {
+        return this.toUnixMs() - other.toUnixMs();
+    }
+}

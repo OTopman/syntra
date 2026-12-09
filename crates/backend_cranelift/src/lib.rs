@@ -5,11 +5,13 @@
 //! Supports x86-64 and aarch64 (Apple Silicon / Linux ARM64).
 
 pub mod compiler;
+pub mod dwarf;
 
 pub use compiler::{
-    compile_module_to_object, compile_module_to_object_target, link_executable,
-    link_executable_target, BackendError,
+    compile_module_to_object, compile_module_to_object_target, compile_module_to_object_with_debug,
+    link_executable, link_executable_target, BackendError,
 };
+pub use dwarf::DebugSourceInfo;
 
 #[cfg(test)]
 mod tests {
@@ -1814,5 +1816,160 @@ func main(): int {
 
         let _ = fs::remove_file(obj_path);
         let _ = fs::remove_file(bin_path);
+    }
+
+    #[test]
+    fn test_unary_neg_bitnot_and_float_neg_parity() {
+        let code = r#"
+class Holder {
+    public int x;
+    constructor(int x) {
+        this.x = x;
+    }
+}
+
+fn main(): int {
+    Holder h = new Holder(7);
+    int[] arr = [10, 20];
+    int a = -h.x;
+    int b = -arr[1];
+    int c = ~0;
+    float fv = 2.5;
+    float nf = -fv;
+    bool cmp = 1 < 2 && 5 > 3;
+    if (a == -7 && b == -20 && c == -1 && nf < -2.0 && nf > -3.0 && cmp) {
+        return 42;
+    }
+    return 1;
+}
+"#;
+        let prog = syntra_syntax::parse(code).expect("Parse failed");
+        syntra_frontend::check(&prog).expect("Type check failed");
+
+        let interp_res = syntra_runtime::run(&prog).expect("Interpreter execution failed");
+        assert_eq!(interp_res, syntra_runtime::Value::Int(42));
+
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
+        let dir = temp_test_dir("unary_parity");
+        let obj_path = dir.join("test_unary.o");
+        let bin_path = dir.join("test_unary_bin");
+
+        compile_module_to_object(&module, &obj_path).expect("Object compilation failed");
+        link_executable(&obj_path, &bin_path).expect("Link failed");
+
+        let output = Command::new(&bin_path)
+            .output()
+            .expect("Failed to execute binary");
+        assert_eq!(output.status.code(), Some(42));
+
+        let _ = fs::remove_file(obj_path);
+        let _ = fs::remove_file(bin_path);
+    }
+
+    #[test]
+    fn test_native_dwarf_debug_sections_roundtrip() {
+        use object::{Object, ObjectSection};
+        use std::borrow::Cow;
+
+        let code = r#"
+func add(int a, int b): int {
+    int sum = a + b;
+    return sum;
+}
+
+func main(): int {
+    return add(20, 22);
+}
+"#;
+        let prog = syntra_syntax::parse(code).expect("Parse failed");
+        syntra_frontend::check(&prog).expect("Type check failed");
+        let module = syntra_sir::lower_and_verify(&prog).expect("SIR failed");
+
+        let dir = temp_test_dir("dwarf_roundtrip");
+        let obj_path = dir.join("dwarf_test.o");
+        let dbg = DebugSourceInfo {
+            file_name: "dwarf_test.syn".to_string(),
+            directory: dir.display().to_string(),
+            source: code.to_string(),
+        };
+
+        compile_module_to_object_with_debug(&module, &obj_path, None, Some(&dbg))
+            .expect("Object compilation with DWARF failed");
+        let obj_bytes = fs::read(&obj_path).expect("read compiled object");
+        let obj_file = object::File::parse(&*obj_bytes).expect("parse emitted object file");
+
+        let load_section = |id: gimli::SectionId| -> Result<
+            gimli::EndianSlice<'_, gimli::RunTimeEndian>,
+            gimli::Error,
+        > {
+            let dot_name = id.name();
+            let macho_name = dot_name.strip_prefix('.').map(|s| format!("__{s}"));
+            let data = obj_file
+                .section_by_name(dot_name)
+                .or_else(|| {
+                    macho_name
+                        .as_deref()
+                        .and_then(|m| obj_file.section_by_name(m))
+                })
+                .and_then(|sec| sec.uncompressed_data().ok())
+                .unwrap_or(Cow::Borrowed(&[]));
+            let leaked: &'static [u8] = Box::leak(data.into_owned().into_boxed_slice());
+            let endian = if obj_file.is_little_endian() {
+                gimli::RunTimeEndian::Little
+            } else {
+                gimli::RunTimeEndian::Big
+            };
+            Ok(gimli::EndianSlice::new(leaked, endian))
+        };
+
+        let dwarf = gimli::Dwarf::load(load_section).expect("load DWARF sections");
+        let mut units = dwarf.units();
+        let header = units
+            .next()
+            .expect("iterate DWARF units")
+            .expect("at least one DWARF compilation unit");
+        let unit = dwarf.unit(header).expect("parse DWARF unit");
+
+        let mut subprograms = Vec::new();
+        let mut entries = unit.entries();
+        while let Some((_, entry)) = entries.next_dfs().expect("walk DWARF DIEs") {
+            if entry.tag() == gimli::DW_TAG_subprogram {
+                if let Some(attr) = entry
+                    .attr_value(gimli::DW_AT_name)
+                    .expect("read DW_AT_name")
+                {
+                    if let Ok(name) = dwarf.attr_string(&unit, attr) {
+                        subprograms.push(name.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        assert!(
+            subprograms.contains(&"add".to_string()) && subprograms.contains(&"main".to_string()),
+            "expected DWARF subprograms for 'add' and 'main', got {subprograms:?}"
+        );
+
+        let line_prog = dwarf
+            .debug_line
+            .program(
+                gimli::DebugLineOffset(0),
+                unit.header.address_size(),
+                unit.comp_dir,
+                unit.name,
+            )
+            .expect("parse DWARF debug_line program");
+        let mut rows = line_prog.rows();
+        let mut line_count = 0usize;
+        while let Some((_, row)) = rows.next_row().expect("read DWARF line row") {
+            if row.line().is_some() {
+                line_count += 1;
+            }
+        }
+        assert!(
+            line_count >= 2,
+            "expected DWARF line rows, got {line_count}"
+        );
+
+        let _ = fs::remove_file(obj_path);
     }
 }

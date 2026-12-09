@@ -853,10 +853,19 @@ impl LspServer {
 
     fn publish_diagnostics(&self, uri: &str, text: &str) -> Option<JsonValue> {
         let mut diag_items = Vec::new();
+        let strict_domains = uri
+            .strip_prefix("file://")
+            .and_then(|raw_path| {
+                crate::package::load_verified_package_manifest(std::path::Path::new(raw_path)).ok()
+            })
+            .flatten()
+            .is_some_and(|(_, manifest)| manifest.strict_memory_domains());
 
         match syntra_syntax::parse(text) {
             Ok(program) => {
-                if let Err(type_diags) = syntra_frontend::check(&program) {
+                if let Err(type_diags) =
+                    syntra_frontend::check_with_domains(&program, strict_domains)
+                {
                     for d in type_diags {
                         diag_items.push(self.create_diagnostic(
                             text,

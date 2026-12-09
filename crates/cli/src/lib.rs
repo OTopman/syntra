@@ -20,7 +20,7 @@ use learn::{handle_learn_command, LearnCommand};
 use mail::{handle_mail_command, MailCommand};
 
 #[derive(ClapParser)]
-#[command(name = "syn")]
+#[command(name = "syn", version)]
 #[command(about = "The Syntra Programming Language & Whole-Program Adaptive Platform", long_about = None)]
 struct Cli {
     #[command(subcommand)]
@@ -63,6 +63,12 @@ enum Commands {
         /// Path to custom profile snapshot or lockfile for PGO
         #[arg(long)]
         profile: Option<PathBuf>,
+        /// Emit a companion .syndbg.json native source-span debug map
+        #[arg(long)]
+        debug_map: bool,
+        /// Emit native DWARF v4 debug sections (-g / --debug-info) into compiled binaries
+        #[arg(short = 'g', long)]
+        debug_info: bool,
     },
     /// Check a Syntra source file for syntax and type errors
     Check {
@@ -169,7 +175,26 @@ enum Commands {
         package: String,
     },
     /// Install dependencies specified in syntra.toml and generate syntra.lock
-    Install,
+    Install {
+        /// Static package registry root directory (or SYNTRA_REGISTRY_DIR env var)
+        #[arg(long)]
+        registry: Option<PathBuf>,
+        /// Expected Ed25519 public key (64-hex) for signed registry packages (or SYNTRA_REGISTRY_SIGNER)
+        #[arg(long)]
+        expected_signer: Option<String>,
+    },
+    /// Publish a cryptographically signed .synpkg release to a static registry directory
+    Publish {
+        /// Destination static registry directory
+        #[arg(long)]
+        registry: PathBuf,
+        /// Path to Ed25519 64-hex seed signing key file
+        #[arg(long)]
+        sign_key: PathBuf,
+        /// Bundle vendored dependencies inside the published archive
+        #[arg(long)]
+        vendor: bool,
+    },
     /// Freeze dependencies and verify cryptographic checksums in Package.lock
     Lock {
         /// Check if the existing lockfile is up to date without updating it
@@ -198,6 +223,17 @@ enum Commands {
     },
     /// Launch the Syntra Language Server (LSP) for real-time editor integration
     Lsp,
+    /// Discover and run Syntra test files (*_test.syn / test_*.syn)
+    Test {
+        /// Path to a specific .syn test file or directory (defaults to tests/ or current directory)
+        path: Option<PathBuf>,
+        /// Only run test files whose path matches this substring
+        #[arg(long)]
+        filter: Option<String>,
+        /// Compile and execute tests as native binaries via Cranelift
+        #[arg(long)]
+        native: bool,
+    },
     /// Perform whole-program escape analysis and call-graph verification
     Analyze {
         /// Path to the .syn source file
@@ -301,24 +337,19 @@ fn normalize_logical_source_path(path: &Path, base_dir: Option<&Path>) -> String
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn load_program_full_or_exit(file: &PathBuf) -> LoadedProgram {
-    let filename = file.display().to_string();
+enum LoadFailure {
+    Security(Vec<String>),
+    Diagnostics {
+        diagnostics: Vec<syntra_diagnostics::Diagnostic>,
+        fallback_source: String,
+    },
+}
 
+fn try_load_program_full(file: &Path) -> Result<LoadedProgram, LoadFailure> {
     // Parse once, verify this representation's lock, then pass it to module
     // resolution so both gates use the same manifest snapshot.
-    let loaded_manifest = match package::load_verified_package_manifest(file) {
-        Ok(manifest) => manifest,
-        Err(errors) => {
-            eprintln!("❌ Security Error: Package manifest or dependency verification failed:\n");
-            for error in errors {
-                eprintln!("   • {error}");
-            }
-            eprintln!(
-                "\nRefusing to compile or execute until the package manifest and lock verify."
-            );
-            exit(1);
-        }
-    };
+    let loaded_manifest =
+        package::load_verified_package_manifest(file).map_err(LoadFailure::Security)?;
 
     let (policy_digest, dependency_lock_digest, manifest_dir_opt) = match loaded_manifest.as_ref() {
         Some((manifest_path, _)) => {
@@ -337,15 +368,14 @@ fn load_program_full_or_exit(file: &PathBuf) -> LoadedProgram {
         None => (None, None, None),
     };
 
-    let loader = match loaded_manifest.as_ref() {
+    let mut loader = match loaded_manifest.as_ref() {
         Some((manifest_path, manifest)) => syntra_frontend::ModuleLoader::new()
             .with_package_manifest(manifest_path.clone(), manifest.clone()),
         None => syntra_frontend::ModuleLoader::new(),
     };
-    let mut loader = loader;
     match loader.load_program(file) {
         Ok(program) => {
-            let canonical = file.canonicalize().unwrap_or_else(|_| file.clone());
+            let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
             let source = loader.sources.get(&canonical).cloned().unwrap_or_default();
             let base_dir = manifest_dir_opt
                 .as_deref()
@@ -363,18 +393,41 @@ fn load_program_full_or_exit(file: &PathBuf) -> LoadedProgram {
                 .collect();
             sources.sort();
             let manifest = loaded_manifest.map(|(_, manifest)| manifest);
-            LoadedProgram {
+            Ok(LoadedProgram {
                 program,
                 source,
                 sources,
                 manifest,
                 dependency_lock_digest,
                 policy_digest,
-            }
+            })
         }
-        Err(diagnostics) => {
+        Err(diagnostics) => Err(LoadFailure::Diagnostics {
+            diagnostics,
+            fallback_source: fs::read_to_string(file).unwrap_or_default(),
+        }),
+    }
+}
+
+fn load_program_full_or_exit(file: &Path) -> LoadedProgram {
+    let filename = file.display().to_string();
+    match try_load_program_full(file) {
+        Ok(loaded) => loaded,
+        Err(LoadFailure::Security(errors)) => {
+            eprintln!("❌ Security Error: Package manifest or dependency verification failed:\n");
+            for error in errors {
+                eprintln!("   • {error}");
+            }
+            eprintln!(
+                "\nRefusing to compile or execute until the package manifest and lock verify."
+            );
+            exit(1);
+        }
+        Err(LoadFailure::Diagnostics {
+            diagnostics,
+            fallback_source,
+        }) => {
             eprintln!("❌ Error loading '{filename}':\n");
-            let fallback_source = fs::read_to_string(file).unwrap_or_default();
             for diag in diagnostics {
                 diag.emit(&filename, &fallback_source);
             }
@@ -384,7 +437,7 @@ fn load_program_full_or_exit(file: &PathBuf) -> LoadedProgram {
 }
 
 fn load_program_or_exit(
-    file: &PathBuf,
+    file: &Path,
 ) -> (
     syntra_syntax::ast::Program,
     String,
@@ -394,20 +447,57 @@ fn load_program_or_exit(
     (loaded.program, loaded.source, loaded.manifest)
 }
 
-fn execute_file(file: &PathBuf, args: Vec<String>, sar: bool) {
-    let filename = file.display().to_string();
-    let (program, source, manifest) = load_program_or_exit(file);
-    let strict_domains = manifest
-        .as_ref()
-        .is_some_and(syntra_frontend::PackageManifest::strict_memory_domains);
-
-    // Stage 2: Type Checking & Strict Memory Domain Verification
-    if let Err(diagnostics) = syntra_frontend::check_with_domains(&program, strict_domains) {
+fn enforce_frontend_and_strict_domains(
+    filename: &str,
+    program: &syntra_syntax::ast::Program,
+    source: &str,
+    manifest: Option<&syntra_frontend::PackageManifest>,
+) -> bool {
+    let strict_domains =
+        manifest.is_some_and(syntra_frontend::PackageManifest::strict_memory_domains);
+    if let Err(diagnostics) = syntra_frontend::check_with_domains(program, strict_domains) {
         eprintln!("❌ Type / Memory-Domain Error:\n");
         for diag in diagnostics {
-            diag.emit(&filename, &source);
+            diag.emit(filename, source);
         }
         exit(1);
+    }
+    strict_domains
+}
+
+fn lower_verify_and_check_strict_domains(
+    program: &syntra_syntax::ast::Program,
+    strict_domains: bool,
+) -> syntra_sir::ir::SirModule {
+    let sir_module = match syntra_sir::lower_and_verify(program) {
+        Ok(m) => m,
+        Err(diagnostics) => {
+            eprintln!("❌ SIR Verification Error:\n");
+            for diag in diagnostics {
+                eprintln!("[{}] {}", diag.code, diag.message);
+            }
+            exit(1);
+        }
+    };
+    if strict_domains {
+        if let Err(errs) = syntra_analysis::EscapeAnalyzer::verify_strict_domains(&sir_module) {
+            eprintln!("❌ Strict SIR Memory-Domain Error:\n");
+            for err in errs {
+                eprintln!("  {err}");
+            }
+            exit(1);
+        }
+    }
+    sir_module
+}
+
+fn execute_file(file: &Path, args: Vec<String>, sar: bool) {
+    let filename = file.display().to_string();
+    let (program, source, manifest) = load_program_or_exit(file);
+    let strict_domains =
+        enforce_frontend_and_strict_domains(&filename, &program, &source, manifest.as_ref());
+    if strict_domains {
+        let _ = lower_verify_and_check_strict_domains(&program, true);
     }
 
     let sar_engine = if sar {
@@ -476,6 +566,8 @@ struct PreparedBuild {
     manifest: syntra_provenance::BuildIdentity,
     passes_applied: usize,
     pgo_applied: bool,
+    primary_source: String,
+    source_path: String,
 }
 
 fn resolve_matching_approved_strategy(
@@ -535,7 +627,7 @@ fn resolve_matching_approved_strategy(
 }
 
 fn prepare_build_artifact(
-    file: &PathBuf,
+    file: &Path,
     target: Option<String>,
     pgo: bool,
     profile_override: Option<PathBuf>,
@@ -545,40 +637,15 @@ fn prepare_build_artifact(
     let effective_target = target.unwrap_or_else(|| host_target_triple().to_string());
 
     let loaded = load_program_full_or_exit(file);
-    let strict_domains = loaded
-        .manifest
-        .as_ref()
-        .is_some_and(syntra_frontend::PackageManifest::strict_memory_domains);
-
-    // 2. Semantic Analysis & Strict Memory-Domain Verification
-    if let Err(diagnostics) = syntra_frontend::check_with_domains(&loaded.program, strict_domains) {
-        eprintln!("❌ Type / Memory-Domain Error:\n");
-        for diag in diagnostics {
-            diag.emit(&filename, &loaded.source);
-        }
-        exit(1);
-    }
+    let strict_domains = enforce_frontend_and_strict_domains(
+        &filename,
+        &loaded.program,
+        &loaded.source,
+        loaded.manifest.as_ref(),
+    );
 
     // 3. SIR Lowering & Invariant Verification
-    let mut sir_module = match syntra_sir::lower_and_verify(&loaded.program) {
-        Ok(m) => m,
-        Err(diagnostics) => {
-            eprintln!("❌ SIR Verification Error:\n");
-            for diag in diagnostics {
-                eprintln!("[{}] {}", diag.code, diag.message);
-            }
-            exit(1);
-        }
-    };
-    if strict_domains {
-        if let Err(errs) = syntra_analysis::EscapeAnalyzer::verify_strict_domains(&sir_module) {
-            eprintln!("❌ Strict SIR Memory-Domain Error:\n");
-            for err in errs {
-                eprintln!("  {err}");
-            }
-            exit(1);
-        }
-    }
+    let mut sir_module = lower_verify_and_check_strict_domains(&loaded.program, strict_domains);
 
     // Check PackageManifest for optimization settings
     let explicit_pgo = pgo || profile_override.is_some();
@@ -756,15 +823,111 @@ fn prepare_build_artifact(
         manifest,
         passes_applied: opt_report.mutated_passes.len(),
         pgo_applied,
+        primary_source: loaded.source,
+        source_path: filename,
     }
 }
 
+fn compute_line_starts(src: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (idx, b) in src.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn offset_to_line_col(line_starts: &[usize], offset: usize) -> (usize, usize) {
+    let line_idx = match line_starts.binary_search(&offset) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    };
+    let line_start = line_starts.get(line_idx).copied().unwrap_or(0);
+    (line_idx + 1, offset.saturating_sub(line_start) + 1)
+}
+
+fn emit_native_debug_map(binary_path: &Path, prepared: &PreparedBuild) -> Result<PathBuf, String> {
+    use crate::lsp::JsonValue;
+    use std::collections::{BTreeSet, HashMap};
+
+    let line_starts = compute_line_starts(&prepared.primary_source);
+    let source_len = prepared.primary_source.len();
+
+    let mut fn_entries = Vec::with_capacity(prepared.sir_module.functions.len());
+    for func in &prepared.sir_module.functions {
+        let symbol = if func.name == "main" {
+            "main".to_string()
+        } else {
+            format!("syn_fn_{}", func.name)
+        };
+        let mut inst_count = 0usize;
+        let mut locs: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for blk in &func.blocks {
+            inst_count += blk.instructions.len();
+            for inst in &blk.instructions {
+                if inst.span.end > inst.span.start && inst.span.start < source_len {
+                    locs.insert(offset_to_line_col(&line_starts, inst.span.start));
+                }
+            }
+        }
+
+        let line_objs: Vec<JsonValue> = locs
+            .into_iter()
+            .map(|(line, col)| {
+                let mut m = HashMap::new();
+                m.insert("line".to_string(), JsonValue::Number(line as f64));
+                m.insert("col".to_string(), JsonValue::Number(col as f64));
+                JsonValue::Object(m)
+            })
+            .collect();
+
+        let mut fn_obj = HashMap::new();
+        fn_obj.insert("name".to_string(), JsonValue::String(func.name.clone()));
+        fn_obj.insert("symbol".to_string(), JsonValue::String(symbol));
+        fn_obj.insert(
+            "blocks".to_string(),
+            JsonValue::Number(func.blocks.len() as f64),
+        );
+        fn_obj.insert(
+            "instructions".to_string(),
+            JsonValue::Number(inst_count as f64),
+        );
+        fn_obj.insert("lines".to_string(), JsonValue::Array(line_objs));
+        fn_entries.push(JsonValue::Object(fn_obj));
+    }
+
+    let mut root = HashMap::new();
+    root.insert("format_version".to_string(), JsonValue::Number(1.0));
+    root.insert(
+        "build_manifest_id".to_string(),
+        JsonValue::String(prepared.manifest.composite_manifest_id.clone()),
+    );
+    root.insert(
+        "target_triple".to_string(),
+        JsonValue::String(prepared.effective_target.clone()),
+    );
+    root.insert(
+        "source".to_string(),
+        JsonValue::String(prepared.source_path.clone()),
+    );
+    root.insert("functions".to_string(), JsonValue::Array(fn_entries));
+
+    let map_path = PathBuf::from(format!("{}.syndbg.json", binary_path.display()));
+    let json_text = JsonValue::Object(root).to_json_string();
+    package::atomic_write_file(&map_path, &json_text)
+        .map_err(|e| format!("failed to write debug map '{}': {e}", map_path.display()))?;
+    Ok(map_path)
+}
+
 fn build_native_binary(
-    file: &PathBuf,
+    file: &Path,
     output: Option<PathBuf>,
     target: Option<String>,
     pgo: bool,
     profile_override: Option<PathBuf>,
+    debug_map: bool,
+    debug_info: bool,
 ) -> bool {
     let filename = file.display().to_string();
     let target_name = output.unwrap_or_else(|| {
@@ -790,12 +953,38 @@ fn build_native_binary(
         prepared.manifest.composite_manifest_id
     );
 
+    let dwarf_info = if debug_info {
+        let file_name = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("main.syn")
+            .to_string();
+        let directory = file
+            .parent()
+            .and_then(|p| {
+                if p.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(p.display().to_string())
+                }
+            })
+            .unwrap_or_else(|| ".".to_string());
+        Some(syntra_backend_cranelift::DebugSourceInfo {
+            file_name,
+            directory,
+            source: prepared.primary_source.clone(),
+        })
+    } else {
+        None
+    };
+
     // 6. Cranelift Native Machine Code Emission
     let temp_obj = target_name.with_extension("o");
-    if let Err(err) = syntra_backend_cranelift::compile_module_to_object_target(
+    if let Err(err) = syntra_backend_cranelift::compile_module_to_object_with_debug(
         &prepared.sir_module,
         &temp_obj,
         Some(&prepared.effective_target),
+        dwarf_info.as_ref(),
     ) {
         eprintln!("❌ Native Compilation Error: {err}");
         exit(1);
@@ -815,6 +1004,18 @@ fn build_native_binary(
     // Clean up temporary .o
     let _ = fs::remove_file(&temp_obj);
 
+    if debug_map {
+        match emit_native_debug_map(&target_name, &prepared) {
+            Ok(map_path) => {
+                println!("🗺️  Debug Source Map: {}", map_path.display());
+            }
+            Err(err) => {
+                eprintln!("❌ Failed to emit native debug map: {err}");
+                exit(1);
+            }
+        }
+    }
+
     println!(
         "✅ Successfully compiled native executable: {}",
         target_name.display()
@@ -823,29 +1024,13 @@ fn build_native_binary(
     prepared.pgo_applied
 }
 
-fn optimize_file(file: &PathBuf) {
+fn optimize_file(file: &Path) {
     let filename = file.display().to_string();
     let (program, source, manifest) = load_program_or_exit(file);
-    let strict_domains = manifest
-        .as_ref()
-        .is_some_and(syntra_frontend::PackageManifest::strict_memory_domains);
-    if let Err(diagnostics) = syntra_frontend::check_with_domains(&program, strict_domains) {
-        eprintln!("❌ Check failed:\n");
-        for diag in diagnostics {
-            diag.emit(&filename, &source);
-        }
-        exit(1);
-    }
+    let strict_domains =
+        enforce_frontend_and_strict_domains(&filename, &program, &source, manifest.as_ref());
 
-    let mut sir_module = match syntra_sir::lower_and_verify(&program) {
-        Ok(m) => m,
-        Err(diags) => {
-            for d in diags {
-                eprintln!("[{}] {}", d.code, d.message);
-            }
-            exit(1);
-        }
-    };
+    let mut sir_module = lower_verify_and_check_strict_domains(&program, strict_domains);
 
     println!("⚡ Running Syntra Canonical Optimization Pipeline...");
     let pipeline = syntra_opt::OptimizationPipeline::default_pipeline();
@@ -867,18 +1052,13 @@ fn optimize_file(file: &PathBuf) {
     }
 }
 
-fn plan_file(file: &PathBuf) {
-    let (program, _source, _) = load_program_or_exit(file);
+fn plan_file(file: &Path) {
+    let filename = file.display().to_string();
+    let (program, source, manifest) = load_program_or_exit(file);
+    let strict_domains =
+        enforce_frontend_and_strict_domains(&filename, &program, &source, manifest.as_ref());
 
-    let sir_module = match syntra_sir::lower_and_verify(&program) {
-        Ok(m) => m,
-        Err(diags) => {
-            for d in diags {
-                eprintln!("[{}] {}", d.code, d.message);
-            }
-            exit(1);
-        }
-    };
+    let sir_module = lower_verify_and_check_strict_domains(&program, strict_domains);
 
     let analysis = syntra_analysis::analyze_module(&sir_module);
 
@@ -974,7 +1154,7 @@ fn manifest_file(opts: ManifestOptions) {
     }
 }
 
-fn check_file(file: &PathBuf, dump_ast: bool, dump_sir: bool) {
+fn check_file(file: &Path, dump_ast: bool, dump_sir: bool) {
     let filename = file.display().to_string();
     println!("🔍 Checking '{filename}'...");
 
@@ -1009,27 +1189,276 @@ fn check_file(file: &PathBuf, dump_ast: bool, dump_sir: bool) {
     }
 
     if dump_sir {
-        emit_sir(&program);
+        emit_sir(&program, strict_domains);
+    } else if strict_domains {
+        let _ = lower_verify_and_check_strict_domains(&program, true);
     }
 }
 
-fn emit_sir(program: &syntra_syntax::ast::Program) {
-    match syntra_sir::lower_and_verify(program) {
-        Ok(module) => {
-            println!("✅ SIR verifier checks passed for this module.");
-            println!("\n--- Syntra Intermediate Representation (SIR) ---");
-            println!("{}", syntra_sir::print_sir_module(&module));
+fn emit_sir(program: &syntra_syntax::ast::Program, strict_domains: bool) {
+    let module = lower_verify_and_check_strict_domains(program, strict_domains);
+    println!("✅ SIR verifier checks passed for this module.");
+    println!("\n--- Syntra Intermediate Representation (SIR) ---");
+    println!("{}", syntra_sir::print_sir_module(&module));
+}
+
+struct TempTestBuildDir(PathBuf);
+
+impl TempTestBuildDir {
+    fn create() -> Result<Self, String> {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| format!("system clock error: {e}"))?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "syntra_cli_test_runner_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create temp test directory: {e}"))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempTestBuildDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_syntra_test_filename(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.ends_with(".syn") && (name.starts_with("test_") || name.ends_with("_test.syn"))
+}
+
+fn collect_syntra_test_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read directory '{}': {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("directory iteration error: {e}"))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("failed to inspect entry '{}': {e}", entry.path().display()))?;
+        if file_type.is_symlink() {
+            continue;
         }
-        Err(diagnostics) => {
-            eprintln!(
-                "❌ SIR Verification failed with {} error(s):\n",
-                diagnostics.len()
-            );
-            for diag in diagnostics {
-                eprintln!("[{}] {}", diag.code, diag.message);
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if matches!(name, ".git" | ".syntra" | "target" | "node_modules") {
+                continue;
             }
+            collect_syntra_test_files(&path, out)?;
+        } else if file_type.is_file() && is_syntra_test_filename(&path) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn execute_single_test_file(
+    file: &Path,
+    native: bool,
+    temp_dir: Option<&Path>,
+    index: usize,
+) -> Result<(), String> {
+    let loaded = try_load_program_full(file).map_err(|err| match err {
+        LoadFailure::Security(errors) => {
+            format!("package verification failed: {}", errors.join("; "))
+        }
+        LoadFailure::Diagnostics { diagnostics, .. } => diagnostics
+            .into_iter()
+            .map(|d| format!("[{}] {}", d.code, d.message))
+            .collect::<Vec<_>>()
+            .join("; "),
+    })?;
+
+    let strict_domains = loaded
+        .manifest
+        .as_ref()
+        .is_some_and(syntra_frontend::PackageManifest::strict_memory_domains);
+    syntra_frontend::check_with_domains(&loaded.program, strict_domains).map_err(|diags| {
+        diags
+            .into_iter()
+            .map(|d| format!("[{}] {}", d.code, d.message))
+            .collect::<Vec<_>>()
+            .join("; ")
+    })?;
+
+    if !native {
+        if strict_domains {
+            let sir_module = syntra_sir::lower_and_verify(&loaded.program).map_err(|diags| {
+                diags
+                    .into_iter()
+                    .map(|d| format!("[{}] {}", d.code, d.message))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })?;
+            syntra_analysis::EscapeAnalyzer::verify_strict_domains(&sir_module)
+                .map_err(|errs| errs.join("; "))?;
+        }
+        return match syntra_runtime::run_with_args(&loaded.program, Vec::new()) {
+            Ok(
+                syntra_runtime::Value::Void
+                | syntra_runtime::Value::Int(0)
+                | syntra_runtime::Value::Bool(true),
+            ) => Ok(()),
+            Ok(syntra_runtime::Value::Int(code)) => {
+                Err(format!("main exited with non-zero code {code}"))
+            }
+            Ok(syntra_runtime::Value::Bool(false)) => Err("main returned false".to_string()),
+            Ok(other) => Err(format!("unexpected test return value: {other}")),
+            Err(err) => Err(format!("runtime error: {err}")),
+        };
+    }
+
+    let mut sir_module = syntra_sir::lower_and_verify(&loaded.program).map_err(|diags| {
+        diags
+            .into_iter()
+            .map(|d| format!("[{}] {}", d.code, d.message))
+            .collect::<Vec<_>>()
+            .join("; ")
+    })?;
+    if strict_domains {
+        syntra_analysis::EscapeAnalyzer::verify_strict_domains(&sir_module)
+            .map_err(|errs| errs.join("; "))?;
+    }
+    syntra_opt::OptimizationPipeline::default_pipeline()
+        .optimize_with_report(&mut sir_module)
+        .map_err(|diags| {
+            diags
+                .into_iter()
+                .map(|d| format!("[{}] {}", d.code, d.message))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })?;
+
+    let build_dir = temp_dir.ok_or_else(|| "missing native test temp directory".to_string())?;
+    let target = host_target_triple();
+    let obj_path = build_dir.join(format!("test_{index}.o"));
+    let bin_path = build_dir.join(format!("test_{index}{}", std::env::consts::EXE_SUFFIX));
+
+    syntra_backend_cranelift::compile_module_to_object_target(&sir_module, &obj_path, Some(target))
+        .map_err(|e| format!("native compile failed: {e}"))?;
+    syntra_backend_cranelift::link_executable_target(&obj_path, &bin_path, Some(target))
+        .map_err(|e| format!("native link failed: {e}"))?;
+    let _ = fs::remove_file(&obj_path);
+
+    let output = std::process::Command::new(&bin_path)
+        .output()
+        .map_err(|e| format!("failed to execute native test binary: {e}"))?;
+    let _ = fs::remove_file(&bin_path);
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            Err(format!(
+                "native binary exited with status {}",
+                output.status
+            ))
+        } else {
+            Err(format!(
+                "native binary exited with status {}: {detail}",
+                output.status
+            ))
+        }
+    }
+}
+
+fn run_tests(path: Option<PathBuf>, filter: Option<String>, native: bool) {
+    let target_root = match path {
+        Some(p) => p,
+        None => {
+            let default_tests = PathBuf::from("tests");
+            if default_tests.is_dir() {
+                default_tests
+            } else {
+                PathBuf::from(".")
+            }
+        }
+    };
+
+    let mut discovered = Vec::new();
+    if target_root.is_file() {
+        discovered.push(target_root);
+    } else if target_root.is_dir() {
+        if let Err(err) = collect_syntra_test_files(&target_root, &mut discovered) {
+            eprintln!("❌ Test discovery failed: {err}");
             exit(1);
         }
+    } else {
+        eprintln!(
+            "❌ Test path '{}' does not exist.",
+            target_root.to_string_lossy()
+        );
+        exit(1);
+    }
+
+    discovered.sort();
+    if let Some(ref pat) = filter {
+        discovered.retain(|p| p.to_string_lossy().contains(pat.as_str()));
+    }
+    if discovered.is_empty() {
+        eprintln!("❌ No Syntra test files matched.");
+        exit(1);
+    }
+
+    let temp_dir = if native {
+        match TempTestBuildDir::create() {
+            Ok(dir) => Some(dir),
+            Err(err) => {
+                eprintln!("❌ Failed to initialize native test build directory: {err}");
+                exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    let mode_label = if native { "native" } else { "interpreter" };
+    println!("running {} test(s) ({mode_label})...", discovered.len());
+
+    let suite_start = std::time::Instant::now();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+
+    for (idx, test_path) in discovered.iter().enumerate() {
+        let start = std::time::Instant::now();
+        let display = test_path.display();
+        match execute_single_test_file(
+            test_path,
+            native,
+            temp_dir.as_ref().map(|d| d.0.as_path()),
+            idx,
+        ) {
+            Ok(()) => {
+                passed += 1;
+                println!("test {display} ... ok ({}ms)", start.elapsed().as_millis());
+            }
+            Err(err) => {
+                failed += 1;
+                eprintln!(
+                    "test {display} ... FAILED ({}ms): {err}",
+                    start.elapsed().as_millis()
+                );
+            }
+        }
+    }
+
+    let status_word = if failed == 0 { "ok" } else { "FAILED" };
+    println!(
+        "\ntest result: {status_word}. {passed} passed; {failed} failed; {}ms total",
+        suite_start.elapsed().as_millis()
+    );
+    if failed > 0 {
+        exit(1);
     }
 }
 
@@ -1503,7 +1932,7 @@ fn add_dependency(
                     .unwrap_or_else(|_| "HEAD".to_string());
                 println!("📦 Cloned into '{}'", cloned_path.display());
                 println!("🔒 Locked '{package}' to commit {commit}");
-                install_dependencies();
+                install_dependencies(None, None);
             }
             Err(e) => {
                 eprintln!("❌ Failed to resolve git dependency '{package}': {e}");
@@ -1642,7 +2071,7 @@ fn remove_dependency(package: String) {
     );
 }
 
-fn install_dependencies() {
+fn install_dependencies(registry: Option<PathBuf>, expected_signer: Option<String>) {
     let manifest_path = match syntra_frontend::find_package_manifest(Path::new(".")) {
         Some(p) => p,
         None => {
@@ -1677,6 +2106,13 @@ fn install_dependencies() {
     };
     let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
     let packages_dir = manifest_dir.join(".syntra").join("packages");
+    if let Err(error) = package::make_tree_writable(&packages_dir) {
+        eprintln!(
+            "❌ Failed to unlock package directory '{}': {error}",
+            packages_dir.display()
+        );
+        exit(1);
+    }
     if let Err(error) = fs::create_dir_all(&packages_dir) {
         eprintln!(
             "❌ Failed to create package directory '{}': {error}",
@@ -1685,12 +2121,38 @@ fn install_dependencies() {
         exit(1);
     }
 
-    // Resolve remote git dependencies if any
+    let resolved_registry = registry.or_else(|| {
+        std::env::var_os("SYNTRA_REGISTRY_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let resolved_signer = expected_signer.or_else(|| {
+        std::env::var("SYNTRA_REGISTRY_SIGNER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
+
+    // Resolve remote git or signed registry dependencies
     for dep in &manifest.dependencies {
         if dep.git.is_some() {
             if let Err(e) = syntra_frontend::resolve_git_dependency(manifest_dir, dep) {
                 eprintln!("❌ Failed to resolve git dependency '{}': {e}", dep.name);
                 exit(1);
+            }
+        } else if dep.path.is_none() {
+            if let Some(ref reg_dir) = resolved_registry {
+                if let Err(e) = package::install_registry_dependency(
+                    manifest_dir,
+                    dep,
+                    reg_dir,
+                    resolved_signer.as_deref(),
+                ) {
+                    eprintln!(
+                        "❌ Failed to install signed registry dependency '{}': {e}",
+                        dep.name
+                    );
+                    exit(1);
+                }
             }
         }
     }
@@ -1765,59 +2227,31 @@ fn install_dependencies() {
     }
 }
 
-fn analyze_file(file: &PathBuf) {
+fn analyze_file(file: &Path) {
     let filename = file.display().to_string();
     println!("🔍 Performing Whole-Program Analysis for '{filename}'...\n");
 
-    let (program, source, _) = load_program_or_exit(file);
-    if let Err(diagnostics) = syntra_frontend::check(&program) {
-        eprintln!("❌ Type Error:\n");
-        for diag in diagnostics {
-            diag.emit(&filename, &source);
-        }
-        exit(1);
-    }
+    let (program, source, manifest) = load_program_or_exit(file);
+    let strict_domains =
+        enforce_frontend_and_strict_domains(&filename, &program, &source, manifest.as_ref());
 
-    let sir_module = match syntra_sir::lower_and_verify(&program) {
-        Ok(m) => m,
-        Err(diagnostics) => {
-            eprintln!("❌ SIR Verification Error:\n");
-            for diag in diagnostics {
-                eprintln!("[{}] {}", diag.code, diag.message);
-            }
-            exit(1);
-        }
-    };
+    let sir_module = lower_verify_and_check_strict_domains(&program, strict_domains);
 
     let report = syntra_analysis::analyze_module(&sir_module);
     println!("{}", report.print_summary());
 }
 
-fn experiment_file(file: &PathBuf, iterations: usize) {
+fn experiment_file(file: &Path, iterations: usize) {
     let filename = file.display().to_string();
     println!("⚡ Launching Syntra Experimental Compilation Engine (SECE)...");
     println!("   Target: {filename}");
     println!("   Benchmark Iterations: {iterations}\n");
 
-    let (program, source, _) = load_program_or_exit(file);
-    if let Err(diagnostics) = syntra_frontend::check(&program) {
-        eprintln!("❌ Type Error:\n");
-        for diag in diagnostics {
-            diag.emit(&filename, &source);
-        }
-        exit(1);
-    }
+    let (program, source, manifest) = load_program_or_exit(file);
+    let strict_domains =
+        enforce_frontend_and_strict_domains(&filename, &program, &source, manifest.as_ref());
 
-    let sir_module = match syntra_sir::lower_and_verify(&program) {
-        Ok(m) => m,
-        Err(diagnostics) => {
-            eprintln!("❌ SIR Verification Error:\n");
-            for diag in diagnostics {
-                eprintln!("[{}] {}", diag.code, diag.message);
-            }
-            exit(1);
-        }
-    };
+    let sir_module = lower_verify_and_check_strict_domains(&program, strict_domains);
 
     match syntra_sandbox::ExperimentalCompilationEngine::run_experiment(
         &filename,
@@ -1852,17 +2286,15 @@ fn approve_candidate(candidate_id: String, dir_opt: Option<PathBuf>, source_opt:
     }
 }
 
-fn profile_file(file: &PathBuf, output: Option<PathBuf>, lock: bool, args: Vec<String>) {
+fn profile_file(file: &Path, output: Option<PathBuf>, lock: bool, args: Vec<String>) {
     let filename = file.display().to_string();
     println!("⏱️ Profiling runtime execution for '{filename}'...\n");
 
-    let (program, source, _) = load_program_or_exit(file);
-    if let Err(diagnostics) = syntra_frontend::check(&program) {
-        eprintln!("❌ Type Error:\n");
-        for diag in diagnostics {
-            diag.emit(&filename, &source);
-        }
-        exit(1);
+    let (program, source, manifest) = load_program_or_exit(file);
+    let strict_domains =
+        enforce_frontend_and_strict_domains(&filename, &program, &source, manifest.as_ref());
+    if strict_domains {
+        let _ = lower_verify_and_check_strict_domains(&program, true);
     }
 
     match syntra_runtime::run_with_profiling(&program, args) {
@@ -1928,7 +2360,7 @@ fn profile_file(file: &PathBuf, output: Option<PathBuf>, lock: bool, args: Vec<S
     }
 }
 
-fn tune_file(file: &PathBuf, iterations: usize, output: Option<PathBuf>, args: Vec<String>) {
+fn tune_file(file: &Path, iterations: usize, output: Option<PathBuf>, args: Vec<String>) {
     let filename = file.display().to_string();
     println!("═════════════════════════════════════════════════════════════════════════");
     println!("       Syntra Autonomous PGO Tuning Engine (syn tune)                    ");
@@ -1938,13 +2370,11 @@ fn tune_file(file: &PathBuf, iterations: usize, output: Option<PathBuf>, args: V
 
     // Phase 1: Runtime Profiling & Lockfile Generation (Subsystem 9 SAR)
     println!("--- [Phase 1/4] Profiling Runtime Workload (SAR Telemetry) ---");
-    let (program, source, _) = load_program_or_exit(file);
-    if let Err(diagnostics) = syntra_frontend::check(&program) {
-        eprintln!("❌ Type Error:\n");
-        for diag in diagnostics {
-            diag.emit(&filename, &source);
-        }
-        exit(1);
+    let (program, source, manifest) = load_program_or_exit(file);
+    let strict_domains =
+        enforce_frontend_and_strict_domains(&filename, &program, &source, manifest.as_ref());
+    if strict_domains {
+        let _ = lower_verify_and_check_strict_domains(&program, true);
     }
 
     match syntra_runtime::run_with_profiling(&program, args) {
@@ -2068,6 +2498,8 @@ fn tune_file(file: &PathBuf, iterations: usize, output: Option<PathBuf>, args: V
         None,
         true,
         Some(PathBuf::from("profile.synlock")),
+        false,
+        false,
     );
 
     if !pgo_applied {
@@ -2093,8 +2525,10 @@ pub fn run() {
             target,
             pgo,
             profile,
+            debug_map,
+            debug_info,
         }) => {
-            build_native_binary(&file, output, target, pgo, profile);
+            build_native_binary(&file, output, target, pgo, profile, debug_map, debug_info);
         }
         Some(Commands::Check {
             file,
@@ -2106,18 +2540,13 @@ pub fn run() {
         Some(Commands::Sir { file }) => {
             let filename = file.display().to_string();
             let (program, source, manifest) = load_program_or_exit(&file);
-            let strict_domains = manifest
-                .as_ref()
-                .is_some_and(syntra_frontend::PackageManifest::strict_memory_domains);
-            if let Err(diagnostics) = syntra_frontend::check_with_domains(&program, strict_domains)
-            {
-                eprintln!("❌ Check failed:\n");
-                for diag in diagnostics {
-                    diag.emit(&filename, &source);
-                }
-                exit(1);
-            }
-            emit_sir(&program);
+            let strict_domains = enforce_frontend_and_strict_domains(
+                &filename,
+                &program,
+                &source,
+                manifest.as_ref(),
+            );
+            emit_sir(&program, strict_domains);
         }
         Some(Commands::Opt { file }) => {
             optimize_file(&file);
@@ -2175,9 +2604,30 @@ pub fn run() {
         Some(Commands::Remove { package }) => {
             remove_dependency(package);
         }
-        Some(Commands::Install) => {
-            install_dependencies();
+        Some(Commands::Install {
+            registry,
+            expected_signer,
+        }) => {
+            install_dependencies(registry, expected_signer);
         }
+        Some(Commands::Publish {
+            registry,
+            sign_key,
+            vendor,
+        }) => match package::publish_package(&registry, &sign_key, vendor) {
+            Ok((archive_path, sig_path, signer_pub)) => {
+                println!(
+                    "✅ Published signed package archive: {}",
+                    archive_path.display()
+                );
+                println!("🔏 Signature manifest: {}", sig_path.display());
+                println!("🔑 Signer public key:  {signer_pub}");
+            }
+            Err(err) => {
+                eprintln!("❌ Publish failed: {err}");
+                exit(1);
+            }
+        },
         Some(Commands::Lock { check }) => {
             package::lock_dependencies(check);
         }
@@ -2200,6 +2650,13 @@ pub fn run() {
         }
         Some(Commands::Lsp) => {
             lsp::run_server();
+        }
+        Some(Commands::Test {
+            path,
+            filter,
+            native,
+        }) => {
+            run_tests(path, filter, native);
         }
         Some(Commands::Analyze { file }) => {
             analyze_file(&file);
@@ -2396,6 +2853,26 @@ mod tests {
             }
             _ => panic!("Expected Commands::Lock"),
         }
+
+        let test_args = ["syn", "test", "tests/", "--filter", "smoke", "--native"];
+        let cli_test = Cli::try_parse_from(test_args).expect("Parse test command");
+        match cli_test.command {
+            Some(Commands::Test {
+                path,
+                filter,
+                native,
+            }) => {
+                assert_eq!(path, Some(PathBuf::from("tests/")));
+                assert_eq!(filter.as_deref(), Some("smoke"));
+                assert!(native);
+            }
+            _ => panic!("Expected Commands::Test"),
+        }
+
+        let ver_err = Cli::try_parse_from(["syn", "--version"])
+            .err()
+            .expect("--version should trigger clap DisplayVersion");
+        assert_eq!(ver_err.kind(), clap::error::ErrorKind::DisplayVersion);
     }
 
     #[test]

@@ -1,0 +1,182 @@
+// Syntra Standard Library: CLI Argument Parsing
+// Typed parser for command-line flags, key/value options, `--` separators, and positional arguments.
+
+/// Parsed representation of command-line arguments.
+///
+/// Supports boolean flags (`--verbose`, `-v`), key-value options (`--port=8080`,
+/// `--port 8080`, `-p 8080`), bundled short flags (`-abc`), `--` end-of-options
+/// delimiter, and positional arguments.
+///
+/// @example
+/// ```syntra
+/// import cli;
+///
+/// CliArgs args = CliArgs.fromSystem();
+/// if (args.hasFlag("verbose")) {
+///     string port = args.getOptionOr("port", "8080");
+///     println("Port: " + port);
+/// }
+/// ```
+/// @since v0.1.0
+class CliArgs {
+    private Map<string, bool> flags;
+    private Map<string, string> options;
+    private string[] positionalArgs;
+
+    new() {
+        this.flags = new Map<string, bool>();
+        this.options = new Map<string, string>();
+        this.positionalArgs = [];
+    }
+
+    /// Parses command-line arguments from `System.args()`.
+    ///
+    /// @returns A parsed `CliArgs` instance.
+    /// @since v0.1.0
+    public static func fromSystem(): CliArgs {
+        return CliArgs.parse(System.args());
+    }
+
+    /// Parses an explicit `string[]` argument vector.
+    ///
+    /// @param rawArgs Argument tokens to parse.
+    /// @returns A parsed `CliArgs` instance.
+    /// @since v0.1.0
+    public static func parse(string[] rawArgs): CliArgs {
+        CliArgs parsed = new CliArgs();
+        bool onlyPositional = false;
+        int i = 0;
+
+        while (i < rawArgs.length()) {
+            string tok = rawArgs[i];
+
+            if (onlyPositional) {
+                parsed.positionalArgs.push(tok);
+                i = i + 1;
+            } else if (tok == "--") {
+                onlyPositional = true;
+                i = i + 1;
+            } else if (tok.startsWith("--") && tok.length() > 2) {
+                string body = tok.substring(2, tok.length());
+                int eqIdx = body.indexOf("=");
+                if (eqIdx >= 0) {
+                    string key = body.substring(0, eqIdx);
+                    string val = body.substring(eqIdx + 1, body.length());
+                    if (key.length() == 0) {
+                        throw "Invalid CLI option syntax '" + tok + "'";
+                    }
+                    parsed.options.set(key, val);
+                    i = i + 1;
+                } else if (i + 1 < rawArgs.length() && CliArgs.isValueToken(rawArgs[i + 1])) {
+                    parsed.options.set(body, rawArgs[i + 1]);
+                    i = i + 2;
+                } else {
+                    parsed.flags.set(body, true);
+                    i = i + 1;
+                }
+            } else if (tok.startsWith("-") && tok.length() > 1) {
+                string shortBody = tok.substring(1, tok.length());
+                if (shortBody.length() == 1) {
+                    if (i + 1 < rawArgs.length() && CliArgs.isValueToken(rawArgs[i + 1])) {
+                        parsed.options.set(shortBody, rawArgs[i + 1]);
+                        i = i + 2;
+                    } else {
+                        parsed.flags.set(shortBody, true);
+                        i = i + 1;
+                    }
+                } else {
+                    int s = 0;
+                    while (s < shortBody.length()) {
+                        string ch = shortBody.charAt(s);
+                        parsed.flags.set(ch, true);
+                        s = s + 1;
+                    }
+                    i = i + 1;
+                }
+            } else {
+                parsed.positionalArgs.push(tok);
+                i = i + 1;
+            }
+        }
+
+        return parsed;
+    }
+
+    private static func isValueToken(string tok): bool {
+        if (tok == "--" || tok == "-") {
+            return false;
+        }
+        return tok.startsWith("-") == false;
+    }
+
+    /// Returns `true` if boolean flag `name` (long or short) was provided.
+    ///
+    /// @param name Flag name without leading dashes.
+    /// @returns `true` if present.
+    /// @since v0.1.0
+    public func hasFlag(string name): bool {
+        return this.flags.has(name);
+    }
+
+    /// Returns `true` if key-value option `name` was provided.
+    ///
+    /// @param name Option name without leading dashes.
+    /// @returns `true` if present.
+    /// @since v0.1.0
+    public func hasOption(string name): bool {
+        return this.options.has(name);
+    }
+
+    /// Retrieves the string value of option `name`, or throws if missing.
+    ///
+    /// @param name Option name without leading dashes.
+    /// @returns Option value string.
+    /// @since v0.1.0
+    public func getOption(string name): string {
+        if (this.options.has(name) == false) {
+            throw "Missing required CLI option '--" + name + "'";
+        }
+        return this.options.get(name);
+    }
+
+    /// Retrieves the string value of option `name`, returning `defaultVal` when absent.
+    ///
+    /// @param name Option name without leading dashes.
+    /// @param defaultVal Fallback value if option was omitted.
+    /// @returns Option value string or `defaultVal`.
+    /// @since v0.1.0
+    public func getOptionOr(string name, string defaultVal): string {
+        if (this.options.has(name)) {
+            return this.options.get(name);
+        }
+        return defaultVal;
+    }
+
+    /// Returns all positional arguments in encounter order.
+    ///
+    /// @returns Array of positional argument strings.
+    /// @since v0.1.0
+    public func positionals(): string[] {
+        return this.positionalArgs;
+    }
+
+    /// Returns the number of positional arguments.
+    ///
+    /// @returns Positional argument count.
+    /// @since v0.1.0
+    public func positionalCount(): int {
+        return this.positionalArgs.length();
+    }
+
+    /// Retrieves the positional argument at `index`, throwing if out of range.
+    ///
+    /// @param index 0-based positional index.
+    /// @returns Positional argument string.
+    /// @since v0.1.0
+    public func positionalAt(int index): string {
+        if (index < 0 || index >= this.positionalArgs.length()) {
+            throw "Positional argument index " + index + " is out of bounds";
+        }
+        return this.positionalArgs[index];
+    }
+}

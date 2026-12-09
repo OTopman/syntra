@@ -827,3 +827,274 @@ fn test_self_hosting_stage2_and_stage3_bootstrap_convergence() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_self_hosting_for_map_and_try_catch_parity() {
+    let temp_dir = unique_temp_dir("syntra_self_host_sprint4");
+    let root = repo_root();
+    let syn_self_bin = build_syn_self(&temp_dir);
+
+    let test_src = temp_dir.join("sprint4_parity.syn");
+    fs::write(
+        &test_src,
+        r#"
+func riskyOp(bool shouldFail): int {
+    if (shouldFail) {
+        throw "boom_from_riskyOp";
+    }
+    return 11;
+}
+
+func main(): int {
+    int sum = 0;
+    for (int i = 1; i <= 5; i = i + 1) {
+        sum = sum + i;
+    }
+    if (sum != 15) {
+        return 1;
+    }
+
+    Map<string, int> counts = new Map<string, int>();
+    counts.set("alpha", 10);
+    counts.set("beta", 20);
+    counts.set("gamma", 30);
+    if (counts.len() != 3 || counts.has("beta") == false) {
+        return 2;
+    }
+    if (counts.get("alpha") + counts.get("gamma") != 40) {
+        return 3;
+    }
+    counts.delete("beta");
+    if (counts.len() != 2 || counts.has("beta")) {
+        return 4;
+    }
+    string[] keys = counts.keys();
+    if (keys.length() != 2) {
+        return 5;
+    }
+
+    Map<string, string> labels = new Map<string, string>();
+    labels.set("greeting", "hello_syntra");
+    if (labels.get("greeting") != "hello_syntra") {
+        return 6;
+    }
+
+    string caught = "";
+    int okRes = 0;
+    try {
+        okRes = riskyOp(false);
+        riskyOp(true);
+        okRes = 999;
+    } catch (err) {
+        caught = err;
+    }
+    if (okRes != 11 || caught != "boom_from_riskyOp") {
+        return 7;
+    }
+
+    return 0;
+}
+"#,
+    )
+    .expect("write sprint4 parity test source");
+
+    // 1. Interpreter parity via syn test
+    let interp_out = Command::new(syn_bin())
+        .arg("test")
+        .arg(&test_src)
+        .current_dir(&root)
+        .output()
+        .expect("run syn test interpreter");
+    assert!(
+        interp_out.status.success(),
+        "interpreter parity failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&interp_out.stdout),
+        String::from_utf8_lossy(&interp_out.stderr)
+    );
+
+    // 2. Cranelift parity via syn test --native
+    let cranelift_out = Command::new(syn_bin())
+        .arg("test")
+        .arg("--native")
+        .arg(&test_src)
+        .current_dir(&root)
+        .output()
+        .expect("run syn test --native");
+    assert!(
+        cranelift_out.status.success(),
+        "Cranelift native parity failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&cranelift_out.stdout),
+        String::from_utf8_lossy(&cranelift_out.stderr)
+    );
+
+    // 3. Self-hosted native parity via syn_self_bin
+    let self_bin = temp_dir.join("sprint4_parity_self");
+    let self_compile = Command::new(&syn_self_bin)
+        .arg(&test_src)
+        .arg("-o")
+        .arg(&self_bin)
+        .current_dir(&root)
+        .output()
+        .expect("compile sprint4 parity via syn_self");
+    assert!(
+        self_compile.status.success(),
+        "syn_self failed to compile sprint4_parity.syn:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&self_compile.stdout),
+        String::from_utf8_lossy(&self_compile.stderr)
+    );
+    let self_run = Command::new(&self_bin)
+        .output()
+        .expect("execute sprint4_parity_self");
+    assert_eq!(
+        self_run.status.code(),
+        Some(0),
+        "sprint4_parity_self exited with {:?}",
+        self_run.status.code()
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_self_hosting_float_arithmetic_and_comparisons_parity() {
+    let root = repo_root();
+    let temp_dir = unique_temp_dir("sprint6_float_parity");
+    let syn_self_bin = build_syn_self(&temp_dir);
+
+    let float_src = r#"
+func scaleAndShift(float x, float factor, float offset): float {
+    float neg = -x;
+    return (neg * factor) + offset;
+}
+
+func main(): int {
+    float a = 3.5;
+    float b = 1.25;
+    float sum = a + b;
+    float diff = a - b;
+    float prod = a * b;
+    float quot = a / 2.0;
+    float added = 2.0 + 1.5;
+    float helper = scaleAndShift(2.5, 4.0, 12.0);
+
+    println(sum);
+    println(diff);
+    println(prod);
+    println(quot);
+    println("added=" + added);
+    println("helper=" + helper);
+
+    println(a > b);
+    println(b < a);
+    println(sum == 4.75);
+    println(diff != 2.0);
+    println(quot <= 1.75);
+    println(helper >= 2.0);
+
+    if (sum != 4.75 || diff != 2.25 || prod != 4.375 || quot != 1.75 || added != 3.5) {
+        return 1;
+    }
+    if (helper != 2.0) {
+        return 2;
+    }
+    return 0;
+}
+"#;
+    let src_path = temp_dir.join("float_parity.syn");
+    fs::write(&src_path, float_src).expect("write float_parity.syn");
+
+    // 1. Interpreter via syn run
+    let interp_out = Command::new(syn_bin())
+        .arg("run")
+        .arg(&src_path)
+        .current_dir(&temp_dir)
+        .output()
+        .expect("run syn run interpreter");
+    assert!(
+        interp_out.status.success(),
+        "interpreter float parity failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&interp_out.stdout),
+        String::from_utf8_lossy(&interp_out.stderr)
+    );
+    let interp_stdout_raw = String::from_utf8_lossy(&interp_out.stdout).into_owned();
+    let interp_stdout = interp_stdout_raw
+        .strip_suffix("\n[Program exited with code: 0]\n")
+        .unwrap_or(&interp_stdout_raw)
+        .to_string();
+
+    // 2. Cranelift native via syn build
+    let cranelift_bin = temp_dir.join("float_parity_cranelift");
+    let cranelift_build = Command::new(syn_bin())
+        .arg("build")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&cranelift_bin)
+        .current_dir(&temp_dir)
+        .output()
+        .expect("syn build float_parity");
+    assert!(
+        cranelift_build.status.success(),
+        "syn build float_parity failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&cranelift_build.stdout),
+        String::from_utf8_lossy(&cranelift_build.stderr)
+    );
+    let cranelift_run = Command::new(&cranelift_bin)
+        .output()
+        .expect("execute float_parity_cranelift");
+    assert_eq!(cranelift_run.status.code(), Some(0));
+    let cranelift_stdout = String::from_utf8_lossy(&cranelift_run.stdout).into_owned();
+
+    // 3. Self-hosted native via syn_self_bin
+    let self_bin = temp_dir.join("float_parity_self");
+    let self_build = Command::new(&syn_self_bin)
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&self_bin)
+        .current_dir(&root)
+        .output()
+        .expect("syn_self build float_parity");
+    assert!(
+        self_build.status.success(),
+        "syn_self failed on float_parity.syn:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&self_build.stdout),
+        String::from_utf8_lossy(&self_build.stderr)
+    );
+    let self_run = Command::new(&self_bin)
+        .output()
+        .expect("execute float_parity_self");
+    assert_eq!(
+        self_run.status.code(),
+        Some(0),
+        "float_parity_self exited with {:?}",
+        self_run.status.code()
+    );
+    let self_stdout = String::from_utf8_lossy(&self_run.stdout).into_owned();
+
+    assert_eq!(self_stdout, interp_stdout);
+    assert_eq!(self_stdout, cranelift_stdout);
+
+    // 4. Verify AArch64 float codegen emits expected NEON instructions
+    let arm64_asm = temp_dir.join("float_parity_arm64.s");
+    let arm64_out = Command::new(&syn_self_bin)
+        .arg(&src_path)
+        .arg("-S")
+        .arg("--arch")
+        .arg("aarch64")
+        .arg("-o")
+        .arg(&arm64_asm)
+        .current_dir(&root)
+        .output()
+        .expect("syn_self --arch aarch64 -S float_parity");
+    assert!(
+        arm64_out.status.success(),
+        "syn_self --arch aarch64 -S failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&arm64_out.stdout),
+        String::from_utf8_lossy(&arm64_out.stderr)
+    );
+    let arm64_text = fs::read_to_string(&arm64_asm).unwrap();
+    assert!(arm64_text.contains("fadd d0, d0, d1"));
+    assert!(arm64_text.contains("fmul d0, d0, d1"));
+    assert!(arm64_text.contains("fcmp d0, d1"));
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

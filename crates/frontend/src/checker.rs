@@ -9,6 +9,7 @@ pub struct TypeChecker {
     diagnostics: Vec<Diagnostic>,
     current_return_type: Option<Type>,
     current_class: Option<String>,
+    current_generic_params: Vec<String>,
     lambda_returns: Vec<Vec<(Type, Span)>>,
 }
 
@@ -25,10 +26,15 @@ impl TypeChecker {
             diagnostics: Vec::new(),
             current_return_type: None,
             current_class: None,
+            current_generic_params: Vec::new(),
             lambda_returns: Vec::new(),
         };
         checker.register_builtins();
         checker
+    }
+
+    fn resolve_type(&self, type_ref: &TypeRef) -> Type {
+        bind_generic_params(&Type::from_ast(type_ref), &self.current_generic_params)
     }
 
     fn register_builtins(&mut self) {
@@ -1380,6 +1386,8 @@ impl TypeChecker {
     // --- Pass 3: Body & Expression Checking ---
     fn check_class_body(&mut self, cls: &ClassDecl) {
         self.current_class = Some(cls.name.clone());
+        let prev_generics = self.current_generic_params.clone();
+        self.current_generic_params = cls.generic_params.clone();
 
         for member in &cls.members {
             match member {
@@ -1387,7 +1395,7 @@ impl TypeChecker {
                     self.symbols.enter_scope();
                     // Inject parameters into scope
                     for p in &c.params {
-                        let ty = Type::from_ast(&p.ty);
+                        let ty = self.resolve_type(&p.ty);
                         let _ = self.symbols.define_var(VariableSymbol {
                             name: p.name.clone(),
                             ty,
@@ -1405,7 +1413,7 @@ impl TypeChecker {
                 ClassMember::Field(f) => {
                     if let Some(init) = &f.init {
                         let init_ty = self.check_expression(init);
-                        let field_ty = Type::from_ast(&f.ty);
+                        let field_ty = self.resolve_type(&f.ty);
                         if !init_ty.is_assignable_to(&field_ty) {
                             self.error(
                                 format!("Cannot initialize field '{}' of type '{}' with value of type '{}'", f.name, field_ty, init_ty),
@@ -1417,14 +1425,22 @@ impl TypeChecker {
             }
         }
 
+        self.current_generic_params = prev_generics;
         self.current_class = None;
     }
 
     fn check_function(&mut self, func: &FunctionDecl) {
+        let prev_generics = self.current_generic_params.clone();
+        for gp in &func.generic_params {
+            if !self.current_generic_params.contains(gp) {
+                self.current_generic_params.push(gp.clone());
+            }
+        }
+
         let return_type = func
             .return_type
             .as_ref()
-            .map(Type::from_ast)
+            .map(|t| self.resolve_type(t))
             .unwrap_or(Type::Void);
 
         self.current_return_type = Some(return_type.clone());
@@ -1432,7 +1448,7 @@ impl TypeChecker {
 
         // Inject parameters into scope
         for p in &func.params {
-            let ty = Type::from_ast(&p.ty);
+            let ty = self.resolve_type(&p.ty);
             if let Err(existing) = self.symbols.define_var(VariableSymbol {
                 name: p.name.clone(),
                 ty,
@@ -1461,6 +1477,7 @@ impl TypeChecker {
         }
         self.symbols.exit_scope();
         self.current_return_type = None;
+        self.current_generic_params = prev_generics;
     }
 
     fn check_block(&mut self, block: &Block) {
@@ -1478,7 +1495,7 @@ impl TypeChecker {
                 init,
                 span,
             } => {
-                let declared_ty = Type::from_ast(ty);
+                let declared_ty = self.resolve_type(ty);
                 let init_ty = self.check_expression(init);
 
                 if !init_ty.is_assignable_to(&declared_ty) {
@@ -1745,6 +1762,39 @@ impl TypeChecker {
                         *span,
                     );
                     Type::Unknown
+                }
+            }
+            Expr::Unary { op, expr, span } => {
+                let operand_ty = self.check_expression(expr);
+                match op {
+                    UnaryOp::Neg => {
+                        if operand_ty == Type::Int || operand_ty == Type::Float {
+                            operand_ty
+                        } else if operand_ty == Type::Unknown {
+                            Type::Unknown
+                        } else {
+                            self.error(
+                                format!(
+                                    "Unary '-' requires numeric operand (int or float), found '{operand_ty}'"
+                                ),
+                                *span,
+                            );
+                            Type::Unknown
+                        }
+                    }
+                    UnaryOp::BitNot => {
+                        if operand_ty == Type::Int {
+                            Type::Int
+                        } else if operand_ty == Type::Unknown {
+                            Type::Unknown
+                        } else {
+                            self.error(
+                                format!("Bitwise '~' requires 'int' operand, found '{operand_ty}'"),
+                                *span,
+                            );
+                            Type::Unknown
+                        }
+                    }
                 }
             }
             Expr::Binary {
@@ -3598,6 +3648,14 @@ impl TypeChecker {
                                             return Type::Class("Route".to_string());
                                         }
                                     }
+                                    let mut raw_builtin_mapping = HashMap::new();
+                                    if !cls.generic_params.is_empty()
+                                        && matches!(cls_name.as_str(), "Channel" | "Task" | "Map")
+                                    {
+                                        for gp in &cls.generic_params {
+                                            raw_builtin_mapping.insert(gp.clone(), Type::Unknown);
+                                        }
+                                    }
                                     if m.params.len() != args.len() {
                                         self.error(
                                             format!("Method '{}' on class '{}' expects {} arguments, but got {}", member, cls_name, m.params.len(), args.len()),
@@ -3607,15 +3665,30 @@ impl TypeChecker {
                                         for (arg_expr, (_, param_ty)) in args.iter().zip(&m.params)
                                         {
                                             let arg_ty = self.check_expression(arg_expr);
-                                            if !arg_ty.is_assignable_to(param_ty) {
+                                            let expected_ty = if raw_builtin_mapping.is_empty() {
+                                                param_ty.clone()
+                                            } else {
+                                                substitute_type_mapping(
+                                                    param_ty,
+                                                    &raw_builtin_mapping,
+                                                )
+                                            };
+                                            if !arg_ty.is_assignable_to(&expected_ty) {
                                                 self.error(
-                                                    format!("Argument type '{arg_ty}' does not match method parameter type '{param_ty}'"),
+                                                    format!("Argument type '{arg_ty}' does not match method parameter type '{expected_ty}'"),
                                                     arg_expr.span(),
                                                 );
                                             }
                                         }
                                     }
-                                    return m.return_type.clone();
+                                    return if raw_builtin_mapping.is_empty() {
+                                        m.return_type.clone()
+                                    } else {
+                                        substitute_type_mapping(
+                                            &m.return_type,
+                                            &raw_builtin_mapping,
+                                        )
+                                    };
                                 } else if let Some(field) = cls.fields.get(member) {
                                     self.check_member_visibility(
                                         cls_name,
@@ -3716,7 +3789,8 @@ impl TypeChecker {
                 args,
                 span,
             } => {
-                let gen_types: Vec<Type> = generic_args.iter().map(Type::from_ast).collect();
+                let gen_types: Vec<Type> =
+                    generic_args.iter().map(|t| self.resolve_type(t)).collect();
                 if class_name == "Map" {
                     if !gen_types.is_empty() {
                         if gen_types.first() != Some(&Type::String) {
@@ -3968,7 +4042,7 @@ impl TypeChecker {
                     .and_then(|exp| exp.get(idx).cloned())
                     .unwrap_or(Type::Unknown)
             } else {
-                Type::from_ast(&p.ty)
+                self.resolve_type(&p.ty)
             };
             let _ = self.symbols.define_var(crate::symbols::VariableSymbol {
                 name: p.name.clone(),

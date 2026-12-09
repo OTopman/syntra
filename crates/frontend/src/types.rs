@@ -50,24 +50,35 @@ impl Type {
         matches!(self, Type::Int | Type::Float)
     }
 
-    pub fn is_assignable_to(&self, target: &Type) -> bool {
-        if self == target || *self == Type::Unknown || *target == Type::Unknown {
+    fn is_invariant_compatible(&self, other: &Type) -> bool {
+        if self == other || *self == Type::Unknown || *other == Type::Unknown {
             return true;
         }
+        if let (Type::Array(a), Type::Array(b)) = (self, other) {
+            return a.is_invariant_compatible(b);
+        }
+        if let (Type::GenericInstance(c1, a1), Type::GenericInstance(c2, a2)) = (self, other) {
+            return c1 == c2
+                && a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2.iter())
+                    .all(|(x, y)| x.is_invariant_compatible(y));
+        }
+        false
+    }
 
-        if matches!(self, Type::Class(_)) && *target == Type::String {
+    pub fn is_assignable_to(&self, target: &Type) -> bool {
+        if self == target || *self == Type::Unknown || *target == Type::Unknown {
             return true;
         }
 
         if let (Type::GenericParam(p1), Type::GenericParam(p2)) = (self, target) {
             return p1 == p2;
         }
-        if matches!(self, Type::GenericParam(_)) || matches!(target, Type::GenericParam(_)) {
-            return true;
-        }
 
         if let (Type::Array(src_elem), Type::Array(dst_elem)) = (self, target) {
-            return src_elem.is_assignable_to(dst_elem);
+            return src_elem.is_invariant_compatible(dst_elem);
         }
 
         if let (Type::GenericInstance(cls1, args1), Type::GenericInstance(cls2, args2)) =
@@ -77,17 +88,19 @@ impl Type {
                 return args1
                     .iter()
                     .zip(args2.iter())
-                    .all(|(a1, a2)| a1.is_assignable_to(a2));
+                    .all(|(a1, a2)| a1.is_invariant_compatible(a2));
             }
             return false;
         }
 
+        // Only legacy unparameterized built-in handles (Channel, Task, Map) erase between raw
+        // and parameterized forms (e.g. `Channel<int>[]` passed to `Channel.select(Channel[])`).
         if let (Type::GenericInstance(cls1, _), Type::Class(cls2)) = (self, target) {
-            return cls1 == cls2;
+            return cls1 == cls2 && matches!(cls1.as_str(), "Channel" | "Task" | "Map");
         }
 
         if let (Type::Class(cls1), Type::GenericInstance(cls2, _)) = (self, target) {
-            return cls1 == cls2;
+            return cls1 == cls2 && matches!(cls1.as_str(), "Channel" | "Task" | "Map");
         }
 
         if let (

@@ -302,4 +302,54 @@ mod tests {
         let prog = parse(&http_src).expect("Should parse http.syn");
         assert!(!prog.items.is_empty());
     }
+
+    #[test]
+    fn test_parse_unary_postfix_and_generic_lookahead() {
+        let src = r#"
+        fn main(): void {
+            int a = -obj.field;
+            int b = -arr[0];
+            int c = ~flags[1];
+            bool ok = a < b && c > d;
+        }
+        "#;
+        let prog = parse(src).expect("Unary postfix and generic-like comparison should parse");
+        let Item::Function(f) = &prog.items[0] else {
+            panic!("expected function");
+        };
+        assert_eq!(f.body.statements.len(), 4);
+        let Stmt::VarDecl { init: init0, .. } = &f.body.statements[0] else {
+            panic!("expected first VarDecl");
+        };
+        assert!(matches!(
+            init0,
+            ast::Expr::Unary {
+                op: ast::UnaryOp::Neg,
+                expr,
+                ..
+            } if matches!(**expr, ast::Expr::MemberAccess { .. })
+        ));
+        let Stmt::VarDecl { init: init1, .. } = &f.body.statements[1] else {
+            panic!("expected second VarDecl");
+        };
+        assert!(matches!(
+            init1,
+            ast::Expr::Unary {
+                op: ast::UnaryOp::Neg,
+                expr,
+                ..
+            } if matches!(**expr, ast::Expr::Index { .. })
+        ));
+        let Stmt::VarDecl { init: init2, .. } = &f.body.statements[2] else {
+            panic!("expected third VarDecl");
+        };
+        assert!(matches!(
+            init2,
+            ast::Expr::Unary {
+                op: ast::UnaryOp::BitNot,
+                expr,
+                ..
+            } if matches!(**expr, ast::Expr::Index { .. })
+        ));
+    }
 }

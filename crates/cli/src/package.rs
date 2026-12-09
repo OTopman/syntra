@@ -328,6 +328,50 @@ pub fn hash_directory_tree_sha256(dir: &Path) -> Result<String, String> {
     Ok(to_hex(&hasher.finalize()))
 }
 
+/// Restores writable permissions across a package store directory so updates or
+/// cleanups can proceed safely after prior read-only hardening.
+pub fn make_tree_writable(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+    }
+
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read directory '{}': {e}", dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("Directory iteration error: {e}"))?;
+        let p = entry.path();
+        let sym_meta = fs::symlink_metadata(&p)
+            .map_err(|e| format!("Metadata error for '{}': {e}", p.display()))?;
+        if sym_meta.is_dir() {
+            make_tree_writable(&p)?;
+        } else if sym_meta.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if is_executable(&sym_meta) {
+                    0o755
+                } else {
+                    0o644
+                };
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode));
+            }
+            #[cfg(not(unix))]
+            {
+                let mut perms = sym_meta.permissions();
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&p, perms);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Hardens an installed package tree by setting read-only permissions on all files and directories,
 /// mitigating Time-of-Check / Time-of-Use (TOCTOU) mutations between verification and compilation.
 pub fn protect_package_store_readonly(dir: &Path) -> Result<(), String> {
@@ -385,10 +429,9 @@ pub fn protect_package_store_readonly(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Atomically writes content to a file using temporary file creation and atomic rename.
-/// Flushes and syncs file contents to disk before atomic replacement, preventing partial
-/// writes or corruption during process termination or concurrent inspection.
-pub fn atomic_write_file(target_path: &Path, content: &str) -> Result<(), io::Error> {
+/// Atomically writes raw bytes to a file using temporary file creation and atomic rename.
+/// Flushes and syncs contents to disk before atomic replacement.
+pub fn atomic_write_bytes(target_path: &Path, bytes: &[u8]) -> Result<(), io::Error> {
     let parent = target_path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -415,7 +458,7 @@ pub fn atomic_write_file(target_path: &Path, content: &str) -> Result<(), io::Er
         .create_new(true)
         .open(&tmp_path)?;
     let write_result = (|| {
-        file.write_all(content.as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_all()
     })();
     drop(file);
@@ -430,6 +473,11 @@ pub fn atomic_write_file(target_path: &Path, content: &str) -> Result<(), io::Er
     }
 
     Ok(())
+}
+
+/// Atomically writes UTF-8 text content to a file using `atomic_write_bytes`.
+pub fn atomic_write_file(target_path: &Path, content: &str) -> Result<(), io::Error> {
+    atomic_write_bytes(target_path, content.as_bytes())
 }
 
 /// Atomically writes the primary lockfile and companion backward-compatibility syntra.lock.
@@ -1098,6 +1146,664 @@ pub fn lock_dependencies(check: bool) {
     }
 }
 
+struct TempStageDir(PathBuf);
+
+impl TempStageDir {
+    fn create(parent: &Path, label: &str) -> Result<Self, String> {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create staging parent '{}': {e}",
+                parent.display()
+            )
+        })?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = parent.join(format!(".staging_{label}_{}_{nonce}", std::process::id()));
+        if dir.exists() {
+            let _ = make_tree_writable(&dir);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create staging dir '{}': {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempStageDir {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = make_tree_writable(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn validate_package_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('-')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!("Invalid package name '{name}'"));
+    }
+    Ok(())
+}
+
+fn validate_package_version(version: &str) -> Result<(), String> {
+    if version.is_empty()
+        || version.len() > 64
+        || version.starts_with('-')
+        || version.starts_with('.')
+        || version.contains("..")
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    {
+        return Err(format!("Invalid package version '{version}'"));
+    }
+    Ok(())
+}
+
+fn absolutize_path(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()
+            .map_err(|e| format!("Failed to resolve current working directory: {e}"))?
+            .join(path))
+    }
+}
+
+fn validate_tar_archive_entries(archive_path: &Path) -> Result<(), String> {
+    let output = std::process::Command::new("tar")
+        .arg("-tzf")
+        .arg(archive_path)
+        .output()
+        .map_err(|e| format!("Failed to inspect package archive with tar: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Invalid or corrupted .synpkg archive '{}': {}",
+            archive_path.display(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let listing = String::from_utf8(output.stdout)
+        .map_err(|_| "Package archive contains non-UTF8 entry paths".to_string())?;
+    for raw_entry in listing.lines() {
+        let entry = raw_entry.trim_end_matches('\r');
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.starts_with('/')
+            || entry.starts_with('\\')
+            || entry.starts_with('-')
+            || entry.contains('\0')
+            || entry.bytes().any(|b| b < 0x20)
+        {
+            return Err(format!(
+                "Unsafe path entry '{entry}' rejected inside package archive"
+            ));
+        }
+        for comp in Path::new(entry).components() {
+            match comp {
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(format!(
+                        "Path traversal component rejected inside package archive: '{entry}'"
+                    ));
+                }
+                std::path::Component::CurDir | std::path::Component::Normal(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_extracted_symlinks(root_dir: &Path) -> Result<(), String> {
+    let mut stack = vec![root_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("Failed to scan extracted dir '{}': {e}", dir.display()))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| format!("Directory iteration error: {e}"))?;
+            let p = entry.path();
+            let meta = fs::symlink_metadata(&p)
+                .map_err(|e| format!("Failed to inspect extracted path '{}': {e}", p.display()))?;
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.file_type().is_symlink() {
+                let target = fs::read_link(&p).map_err(|e| {
+                    format!("Failed to read extracted symlink '{}': {e}", p.display())
+                })?;
+                validate_and_normalize_symlink_target(root_dir, &p, &target)?;
+            } else if !meta.is_file() {
+                return Err(format!(
+                    "Unsupported special file rejected in extracted package: '{}'",
+                    p.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn create_verified_package_archive(
+    manifest_dir: &Path,
+    manifest_path: &Path,
+    lock_path: &Path,
+    archive_path: &Path,
+    vendor: bool,
+) -> Result<(usize, String), String> {
+    let canonical_root = manifest_dir
+        .canonicalize()
+        .unwrap_or_else(|_| manifest_dir.to_path_buf());
+    let mut raw_files: Vec<PathBuf> = Vec::new();
+    if manifest_path.exists() {
+        raw_files.push(manifest_path.to_path_buf());
+    }
+    if lock_path.exists() {
+        raw_files.push(lock_path.to_path_buf());
+    }
+
+    for sub in ["src", "stdlib"] {
+        let sub_dir = manifest_dir.join(sub);
+        if sub_dir.is_dir() {
+            collect_files_recursive(&sub_dir, &mut raw_files)?;
+        }
+    }
+    for doc in ["README.md", "README", "LICENSE", "LICENSE.md"] {
+        let p = manifest_dir.join(doc);
+        if p.is_file() {
+            raw_files.push(p);
+        }
+    }
+    if vendor {
+        let vendor_dir = manifest_dir.join(".syntra").join("packages");
+        if vendor_dir.is_dir() {
+            collect_files_recursive(&vendor_dir, &mut raw_files)?;
+        }
+    }
+
+    let mut rel_paths: Vec<String> = Vec::with_capacity(raw_files.len());
+    let mut seen = HashSet::new();
+    for file in raw_files {
+        let sym_meta = fs::symlink_metadata(&file)
+            .map_err(|e| format!("Failed to stat '{}': {e}", file.display()))?;
+        if sym_meta.file_type().is_symlink() {
+            let target = fs::read_link(&file)
+                .map_err(|e| format!("Failed to read symlink '{}': {e}", file.display()))?;
+            validate_and_normalize_symlink_target(manifest_dir, &file, &target)?;
+        } else if !sym_meta.is_file() {
+            return Err(format!(
+                "Unsupported non-regular file in package: '{}'",
+                file.display()
+            ));
+        } else {
+            let canon_file = file
+                .canonicalize()
+                .map_err(|e| format!("Failed to canonicalize '{}': {e}", file.display()))?;
+            if !canon_file.starts_with(&canonical_root) {
+                return Err(format!(
+                    "File '{}' escapes package directory '{}'",
+                    file.display(),
+                    manifest_dir.display()
+                ));
+            }
+        }
+
+        let rel = file.strip_prefix(manifest_dir).map_err(|_| {
+            format!(
+                "File '{}' is not inside package directory '{}'",
+                file.display(),
+                manifest_dir.display()
+            )
+        })?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty()
+            || rel_str.starts_with('-')
+            || rel_str.starts_with('/')
+            || rel_str.contains('\0')
+            || rel_str.bytes().any(|b| b < 0x20)
+            || rel
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("Unsafe relative path in package: '{rel_str}'"));
+        }
+        if seen.insert(rel_str.clone()) {
+            rel_paths.push(rel_str);
+        }
+    }
+    rel_paths.sort();
+
+    let abs_archive = absolutize_path(archive_path)?;
+    if let Some(parent) = abs_archive.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create archive output directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let mut tar_cmd = std::process::Command::new("tar");
+    tar_cmd
+        .current_dir(manifest_dir)
+        .arg("-czf")
+        .arg(&abs_archive)
+        .arg("--");
+    for rel in &rel_paths {
+        tar_cmd.arg(rel);
+    }
+
+    let output = tar_cmd
+        .output()
+        .map_err(|e| format!("Error executing tar: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Failed to create archive: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    let bytes = fs::read(&abs_archive).map_err(|e| {
+        format!(
+            "Failed to read packaged archive '{}': {e}",
+            abs_archive.display()
+        )
+    })?;
+    Ok((rel_paths.len(), hash_bytes_sha256(&bytes)))
+}
+
+#[derive(Debug, Clone)]
+pub struct PackageReleaseManifest {
+    pub format_version: u32,
+    pub name: String,
+    pub version: String,
+    pub archive_file: String,
+    pub archive_sha256: String,
+    pub tree_sha256: String,
+    pub signer_public_key: Option<String>,
+    pub signature: Option<String>,
+}
+
+impl PackageReleaseManifest {
+    pub fn signing_payload(&self) -> String {
+        format!(
+            "syntra-package-release-v1\nname={}\nversion={}\narchive_file={}\narchive_sha256={}\ntree_sha256={}\n",
+            self.name, self.version, self.archive_file, self.archive_sha256, self.tree_sha256
+        )
+    }
+
+    pub fn sign_with_seed_hex(&mut self, seed_hex: &str) -> Result<(), String> {
+        let keypair = syntra_provenance::ed25519::Ed25519KeyPair::from_seed_hex(seed_hex.trim())?;
+        let sig = keypair.sign(self.signing_payload().as_bytes());
+        self.signer_public_key = Some(keypair.public_key_hex());
+        self.signature = Some(syntra_provenance::ed25519::to_hex_bytes(&sig));
+        Ok(())
+    }
+
+    pub fn verify(&self, expected_signer: Option<&str>) -> Result<(), String> {
+        if self.format_version != 1 {
+            return Err(format!(
+                "Unsupported package release manifest version: {}",
+                self.format_version
+            ));
+        }
+        validate_package_name(&self.name)?;
+        validate_package_version(&self.version)?;
+        let expected_archive = format!("{}-{}.synpkg", self.name, self.version);
+        if self.archive_file != expected_archive {
+            return Err(format!(
+                "Release manifest archive_file '{}' does not match expected '{}'",
+                self.archive_file, expected_archive
+            ));
+        }
+        syntra_provenance::ed25519::parse_fixed_hex::<32>(&self.archive_sha256, "archive_sha256")?;
+        syntra_provenance::ed25519::parse_fixed_hex::<32>(&self.tree_sha256, "tree_sha256")?;
+
+        let signer_hex = self.signer_public_key.as_deref().ok_or_else(|| {
+            "Release manifest is unsigned (missing signer_public_key)".to_string()
+        })?;
+        let sig_hex = self
+            .signature
+            .as_deref()
+            .ok_or_else(|| "Release manifest is unsigned (missing signature)".to_string())?;
+
+        if let Some(expected) = expected_signer {
+            let exp_bytes = syntra_provenance::ed25519::parse_fixed_hex::<32>(
+                expected.trim(),
+                "expected_signer",
+            )?;
+            let act_bytes =
+                syntra_provenance::ed25519::parse_fixed_hex::<32>(signer_hex, "signer_public_key")?;
+            if exp_bytes != act_bytes {
+                return Err(format!(
+                    "Untrusted package signer '{signer_hex}' (expected '{}')",
+                    syntra_provenance::ed25519::to_hex_bytes(&exp_bytes)
+                ));
+            }
+        }
+
+        let pk =
+            syntra_provenance::ed25519::parse_fixed_hex::<32>(signer_hex, "signer_public_key")?;
+        let sig = syntra_provenance::ed25519::parse_fixed_hex::<64>(sig_hex, "signature")?;
+        syntra_provenance::ed25519::verify_ed25519_signature(
+            &pk,
+            self.signing_payload().as_bytes(),
+            &sig,
+        )
+    }
+
+    pub fn to_json(&self) -> String {
+        use crate::lsp::JsonValue;
+        let mut root = HashMap::new();
+        root.insert(
+            "format_version".to_string(),
+            JsonValue::Number(f64::from(self.format_version)),
+        );
+        root.insert("name".to_string(), JsonValue::String(self.name.clone()));
+        root.insert(
+            "version".to_string(),
+            JsonValue::String(self.version.clone()),
+        );
+        root.insert(
+            "archive_file".to_string(),
+            JsonValue::String(self.archive_file.clone()),
+        );
+        root.insert(
+            "archive_sha256".to_string(),
+            JsonValue::String(self.archive_sha256.clone()),
+        );
+        root.insert(
+            "tree_sha256".to_string(),
+            JsonValue::String(self.tree_sha256.clone()),
+        );
+        if let Some(ref pk) = self.signer_public_key {
+            root.insert(
+                "signer_public_key".to_string(),
+                JsonValue::String(pk.clone()),
+            );
+        }
+        if let Some(ref sig) = self.signature {
+            root.insert("signature".to_string(), JsonValue::String(sig.clone()));
+        }
+        JsonValue::Object(root).to_json_string()
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        use crate::lsp::JsonParser;
+        let parsed =
+            JsonParser::parse(raw).map_err(|e| format!("Invalid release manifest JSON: {e}"))?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| "Release manifest JSON root must be an object".to_string())?;
+
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "format_version"
+                    | "name"
+                    | "version"
+                    | "archive_file"
+                    | "archive_sha256"
+                    | "tree_sha256"
+                    | "signer_public_key"
+                    | "signature"
+            ) {
+                return Err(format!("Unknown field '{key}' in package release manifest"));
+            }
+        }
+
+        let fmt_i64 = obj
+            .get("format_version")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| "Missing or invalid 'format_version' in release manifest".to_string())?;
+        let format_version =
+            u32::try_from(fmt_i64).map_err(|_| "Invalid 'format_version'".to_string())?;
+
+        let req_str = |k: &str| -> Result<String, String> {
+            obj.get(k)
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .ok_or_else(|| format!("Missing or non-string '{k}' in release manifest"))
+        };
+
+        Ok(Self {
+            format_version,
+            name: req_str("name")?,
+            version: req_str("version")?,
+            archive_file: req_str("archive_file")?,
+            archive_sha256: req_str("archive_sha256")?,
+            tree_sha256: req_str("tree_sha256")?,
+            signer_public_key: obj
+                .get("signer_public_key")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            signature: obj
+                .get("signature")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+        })
+    }
+}
+
+/// Publishes the current project as a cryptographically signed `.synpkg` release
+/// into a static registry directory (`<registry>/<name>/<version>/`).
+pub fn publish_package(
+    registry_dir: &Path,
+    sign_key_path: &Path,
+    vendor: bool,
+) -> Result<(PathBuf, PathBuf, String), String> {
+    let manifest_path =
+        syntra_frontend::find_package_manifest(Path::new(".")).ok_or_else(|| {
+            "No package manifest found ('Package.syn' or 'syntra.toml'). Run 'syn init' first."
+                .to_string()
+        })?;
+    let content = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("Failed to read manifest '{}': {e}", manifest_path.display()))?;
+    let manifest = syntra_frontend::PackageManifest::parse_checked(&content).map_err(|errs| {
+        format!(
+            "Invalid package manifest '{}': {}",
+            manifest_path.display(),
+            errs.join("; ")
+        )
+    })?;
+    validate_package_name(&manifest.name)?;
+    validate_package_version(&manifest.version)?;
+
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let is_syn = manifest_path
+        .file_name()
+        .map(|n| n == "Package.syn")
+        .unwrap_or(false);
+    let primary_lock = if is_syn {
+        "Package.lock"
+    } else {
+        "syntra.lock"
+    };
+    let lock_path = manifest_dir.join(primary_lock);
+    if lock_path.exists() {
+        let lock_str = fs::read_to_string(&lock_path)
+            .map_err(|e| format!("Failed to read '{}': {e}", lock_path.display()))?;
+        verify_locked_dependencies(manifest_dir, &manifest, &lock_str).map_err(|mismatches| {
+            format!("Lockfile verification failed: {}", mismatches.join("; "))
+        })?;
+    }
+
+    let seed_hex = fs::read_to_string(sign_key_path).map_err(|e| {
+        format!(
+            "Failed to read signing key '{}': {e}",
+            sign_key_path.display()
+        )
+    })?;
+
+    let stage_root = TempStageDir::create(&std::env::temp_dir(), "publish")?;
+    let archive_name = format!("{}-{}.synpkg", manifest.name, manifest.version);
+    let stage_archive = stage_root.0.join(&archive_name);
+    let (_, archive_sha256) = create_verified_package_archive(
+        manifest_dir,
+        &manifest_path,
+        &lock_path,
+        &stage_archive,
+        vendor,
+    )?;
+
+    validate_tar_archive_entries(&stage_archive)?;
+    let extract_dir = stage_root.0.join("extracted");
+    fs::create_dir_all(&extract_dir)
+        .map_err(|e| format!("Failed to create publish extraction dir: {e}"))?;
+    let extract_out = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(&stage_archive)
+        .arg("-C")
+        .arg(&extract_dir)
+        .output()
+        .map_err(|e| format!("Failed to extract archive for tree hashing: {e}"))?;
+    if !extract_out.status.success() {
+        return Err(format!(
+            "Archive verification extract failed: {}",
+            String::from_utf8_lossy(&extract_out.stderr)
+        ));
+    }
+    validate_extracted_symlinks(&extract_dir)?;
+    let tree_sha256 = hash_directory_tree_sha256(&extract_dir)?;
+
+    let mut release = PackageReleaseManifest {
+        format_version: 1,
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        archive_file: archive_name.clone(),
+        archive_sha256,
+        tree_sha256,
+        signer_public_key: None,
+        signature: None,
+    };
+    release.sign_with_seed_hex(&seed_hex)?;
+    let signer_pub = release.signer_public_key.clone().unwrap_or_default();
+
+    let dest_dir = registry_dir.join(&manifest.name).join(&manifest.version);
+    let dest_archive = dest_dir.join(&archive_name);
+    let dest_sig = dest_dir.join(format!("{archive_name}.sig.json"));
+
+    let archive_bytes =
+        fs::read(&stage_archive).map_err(|e| format!("Failed to read staged archive: {e}"))?;
+    atomic_write_bytes(&dest_archive, &archive_bytes)
+        .map_err(|e| format!("Failed to write '{}': {e}", dest_archive.display()))?;
+    atomic_write_file(&dest_sig, &release.to_json())
+        .map_err(|e| format!("Failed to write '{}': {e}", dest_sig.display()))?;
+
+    Ok((dest_archive, dest_sig, signer_pub))
+}
+
+/// Verifies and installs a signed package dependency from a static registry directory
+/// into `<manifest_dir>/.syntra/packages/<name>` using verify-before-extract & staging.
+pub fn install_registry_dependency(
+    manifest_dir: &Path,
+    dep: &syntra_frontend::PackageDependency,
+    registry_dir: &Path,
+    expected_signer: Option<&str>,
+) -> Result<(), String> {
+    validate_package_name(&dep.name)?;
+    let version = dep.version.as_deref().ok_or_else(|| {
+        format!(
+            "Registry dependency '{}' must declare an explicit version",
+            dep.name
+        )
+    })?;
+    validate_package_version(version)?;
+
+    let release_dir = registry_dir.join(&dep.name).join(version);
+    let archive_name = format!("{}-{}.synpkg", dep.name, version);
+    let sig_path = release_dir.join(format!("{archive_name}.sig.json"));
+    let archive_path = release_dir.join(&archive_name);
+
+    let sig_raw = fs::read_to_string(&sig_path).map_err(|e| {
+        format!(
+            "Missing signed release manifest '{}': {e}",
+            sig_path.display()
+        )
+    })?;
+    let release = PackageReleaseManifest::from_json(&sig_raw)?;
+    if release.name != dep.name || release.version != version {
+        return Err(format!(
+            "Release manifest identity ({}@{}) does not match requested '{}@{}'",
+            release.name, release.version, dep.name, version
+        ));
+    }
+    release.verify(expected_signer)?;
+
+    let archive_bytes = fs::read(&archive_path)
+        .map_err(|e| format!("Missing package archive '{}': {e}", archive_path.display()))?;
+    let actual_archive_sha = hash_bytes_sha256(&archive_bytes);
+    if actual_archive_sha != release.archive_sha256 {
+        return Err(format!(
+            "Archive SHA-256 mismatch for '{}': expected {}, got {}",
+            archive_name, release.archive_sha256, actual_archive_sha
+        ));
+    }
+
+    validate_tar_archive_entries(&archive_path)?;
+
+    let packages_dir = manifest_dir.join(".syntra").join("packages");
+    make_tree_writable(&packages_dir)?;
+    fs::create_dir_all(&packages_dir).map_err(|e| {
+        format!(
+            "Failed to prepare package store '{}': {e}",
+            packages_dir.display()
+        )
+    })?;
+
+    let stage_dir = TempStageDir::create(&packages_dir, &dep.name)?;
+    let extract_out = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&stage_dir.0)
+        .output()
+        .map_err(|e| format!("Failed to extract '{archive_name}' with tar: {e}"))?;
+    if !extract_out.status.success() {
+        return Err(format!(
+            "Failed to extract '{}': {}",
+            archive_name,
+            String::from_utf8_lossy(&extract_out.stderr)
+        ));
+    }
+
+    validate_extracted_symlinks(&stage_dir.0)?;
+    let actual_tree_sha = hash_directory_tree_sha256(&stage_dir.0)?;
+    if actual_tree_sha != release.tree_sha256 {
+        return Err(format!(
+            "Extracted package tree SHA-256 mismatch for '{}': expected {}, got {}",
+            dep.name, release.tree_sha256, actual_tree_sha
+        ));
+    }
+
+    let dest_dir = packages_dir.join(&dep.name);
+    if dest_dir.exists() {
+        make_tree_writable(&dest_dir)?;
+        fs::remove_dir_all(&dest_dir).map_err(|e| {
+            format!(
+                "Failed to remove previous installation '{}': {e}",
+                dest_dir.display()
+            )
+        })?;
+    }
+    fs::rename(&stage_dir.0, &dest_dir).map_err(|e| {
+        format!(
+            "Failed to install staged package to '{}': {e}",
+            dest_dir.display()
+        )
+    })?;
+    protect_package_store_readonly(&dest_dir)?;
+    Ok(())
+}
+
 /// Package current project into a distributable .synpkg archive (syn pack)
 pub fn pack_project(out: Option<PathBuf>, vendor: bool) {
     let manifest_path = match syntra_frontend::find_package_manifest(Path::new(".")) {
@@ -1154,77 +1860,32 @@ pub fn pack_project(out: Option<PathBuf>, vendor: bool) {
         manifest.name, manifest.version
     );
 
-    let mut files_to_pack: Vec<PathBuf> = Vec::new();
-    if manifest_path.exists() {
-        files_to_pack.push(manifest_path.clone());
-    }
-    if lock_path.exists() {
-        files_to_pack.push(lock_path.clone());
-    }
-
-    let src_dir = manifest_dir.join("src");
-    if src_dir.is_dir() {
-        if let Err(e) = collect_files_recursive(&src_dir, &mut files_to_pack) {
-            eprintln!("❌ Error reading source files: {e}");
-            exit(1);
-        }
-    }
-    let stdlib_dir = manifest_dir.join("stdlib");
-    if stdlib_dir.is_dir() {
-        if let Err(e) = collect_files_recursive(&stdlib_dir, &mut files_to_pack) {
-            eprintln!("❌ Error reading stdlib files: {e}");
-            exit(1);
-        }
-    }
-
-    for doc in &["README.md", "README", "LICENSE", "LICENSE.md"] {
-        let p = manifest_dir.join(doc);
-        if p.is_file() {
-            files_to_pack.push(p);
-        }
-    }
-
     if vendor {
         let vendor_dir = manifest_dir.join(".syntra").join("packages");
         if vendor_dir.is_dir() {
-            if let Err(e) = collect_files_recursive(&vendor_dir, &mut files_to_pack) {
-                eprintln!("❌ Error reading vendor directory: {e}");
-                exit(1);
-            }
             println!("   Bundling vendored dependencies from .syntra/packages (offline mode)...");
         }
     }
 
-    let mut tar_cmd = std::process::Command::new("tar");
-    tar_cmd.arg("-czf").arg(&archive_path);
-    for file in &files_to_pack {
-        let rel = file.strip_prefix(manifest_dir).unwrap_or(file);
-        tar_cmd.arg(rel);
-    }
-
-    match tar_cmd.output() {
-        Ok(output) if output.status.success() => {
-            let metadata = fs::metadata(&archive_path).ok();
-            let size = metadata.map(|m| m.len()).unwrap_or(0);
-            let bytes = fs::read(&archive_path).unwrap_or_default();
-            let hash_hex = hash_bytes_sha256(&bytes);
+    match create_verified_package_archive(
+        manifest_dir,
+        &manifest_path,
+        &lock_path,
+        &archive_path,
+        vendor,
+    ) {
+        Ok((file_count, hash_hex)) => {
+            let size = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
             println!(
                 "✅ Successfully created package archive: {}",
                 archive_path.display()
             );
-            println!("   Files packaged: {}", files_to_pack.len());
+            println!("   Files packaged: {file_count}");
             println!("   Archive size:   {size} bytes");
             println!("   Checksum:       sha256:{hash_hex}");
         }
-        Ok(output) => {
-            eprintln!(
-                "❌ Failed to create archive: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            exit(1);
-        }
-        Err(e) => {
-            eprintln!("❌ Error executing tar: {e}");
+        Err(err) => {
+            eprintln!("❌ {err}");
             exit(1);
         }
     }

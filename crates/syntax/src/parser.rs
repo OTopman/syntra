@@ -801,17 +801,27 @@ impl<'a> Parser<'a> {
                         let mut depth: i32 = 1;
                         let mut idx = self.cursor + 2;
                         while idx < self.tokens.len() && depth > 0 {
-                            if self.tokens[idx].0 == Token::Less {
-                                depth += 1;
-                            } else if self.tokens[idx].0 == Token::Greater {
-                                depth -= 1;
-                            } else if self.tokens[idx].0 == Token::GreaterGreater {
-                                if depth >= 2 {
-                                    depth -= 2;
-                                } else {
-                                    depth = -1;
-                                    break;
+                            match &self.tokens[idx].0 {
+                                Token::Less => depth += 1,
+                                Token::Greater => depth -= 1,
+                                Token::GreaterGreater => {
+                                    if depth >= 2 {
+                                        depth -= 2;
+                                    } else {
+                                        depth = -1;
+                                        break;
+                                    }
                                 }
+                                Token::Ident(_)
+                                | Token::IntType
+                                | Token::FloatType
+                                | Token::BoolType
+                                | Token::StringType
+                                | Token::VoidType
+                                | Token::Comma
+                                | Token::LBracket
+                                | Token::RBracket => {}
+                                _ => return false,
                             }
                             idx += 1;
                         }
@@ -989,16 +999,17 @@ impl<'a> Parser<'a> {
             Some(Token::Minus) => {
                 let minus_span = self.peek_span();
                 self.advance(); // consume '-'
-                let expr = self.parse_primary()?;
+                let expr = self.parse_expression(21)?;
                 match expr {
-                    Expr::Integer(val, span) => Ok(Expr::Integer(-val, minus_span.merge(span))),
+                    Expr::Integer(val, span) => {
+                        Ok(Expr::Integer(val.wrapping_neg(), minus_span.merge(span)))
+                    }
                     Expr::Float(val, span) => Ok(Expr::Float(-val, minus_span.merge(span))),
                     other => {
                         let span = minus_span.merge(other.span());
-                        Ok(Expr::Binary {
-                            op: BinaryOp::Sub,
-                            left: Box::new(Expr::Integer(0, minus_span)),
-                            right: Box::new(other),
+                        Ok(Expr::Unary {
+                            op: UnaryOp::Neg,
+                            expr: Box::new(other),
                             span,
                         })
                     }
@@ -1007,12 +1018,11 @@ impl<'a> Parser<'a> {
             Some(Token::Tilde) => {
                 let tilde_span = self.peek_span();
                 self.advance(); // consume '~'
-                let expr = self.parse_primary()?;
+                let expr = self.parse_expression(21)?;
                 let span = tilde_span.merge(expr.span());
-                Ok(Expr::Binary {
-                    op: BinaryOp::BitwiseXor,
-                    left: Box::new(expr),
-                    right: Box::new(Expr::Integer(-1, tilde_span)),
+                Ok(Expr::Unary {
+                    op: UnaryOp::BitNot,
+                    expr: Box::new(expr),
                     span,
                 })
             }

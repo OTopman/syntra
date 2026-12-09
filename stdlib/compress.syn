@@ -1,0 +1,358 @@
+// Syntra Standard Library: Bounded Compression & Checksums
+// Pure-Syntra implementations of CRC-32 (IEEE 802.3), Adler-32 (RFC 1950),
+// and bounded LZ77 framing ("SLZ1") with explicit decompression-bomb caps and
+// trailer checksum verification.
+
+/// UTF-8 conversion helpers used by checksum and compression codecs.
+class CompressUtf8 {
+    public static func encodeString(string text): int[] {
+        int[] bytes = [];
+        int i = 0;
+        int cp = text.charCodeAt(i);
+        while (cp >= 0) {
+            if (cp < 128) {
+                bytes.push(cp);
+            } else if (cp < 2048) {
+                bytes.push(192 | ((cp >> 6) & 31));
+                bytes.push(128 | (cp & 63));
+            } else if (cp < 65536) {
+                bytes.push(224 | ((cp >> 12) & 15));
+                bytes.push(128 | ((cp >> 6) & 63));
+                bytes.push(128 | (cp & 63));
+            } else {
+                bytes.push(240 | ((cp >> 18) & 7));
+                bytes.push(128 | ((cp >> 12) & 63));
+                bytes.push(128 | ((cp >> 6) & 63));
+                bytes.push(128 | (cp & 63));
+            }
+            i = i + 1;
+            cp = text.charCodeAt(i);
+        }
+        return bytes;
+    }
+
+    public static func decodeString(int[] bytes): string {
+        string out = "";
+        int len = bytes.length();
+        int i = 0;
+        while (i < len) {
+            int b0 = bytes[i] & 255;
+            if (b0 < 128) {
+                out = out + String.fromCharCode(b0);
+                i = i + 1;
+            } else if (b0 >= 192 && b0 < 224 && i + 1 < len) {
+                int b1 = bytes[i + 1] & 255;
+                int cp2 = ((b0 & 31) << 6) | (b1 & 63);
+                out = out + String.fromCharCode(cp2);
+                i = i + 2;
+            } else if (b0 >= 224 && b0 < 240 && i + 2 < len) {
+                int b1 = bytes[i + 1] & 255;
+                int b2 = bytes[i + 2] & 255;
+                int cp3 = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+                out = out + String.fromCharCode(cp3);
+                i = i + 3;
+            } else if (b0 >= 240 && i + 3 < len) {
+                int b1 = bytes[i + 1] & 255;
+                int b2 = bytes[i + 2] & 255;
+                int b3 = bytes[i + 3] & 255;
+                int cp4 = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63);
+                out = out + String.fromCharCode(cp4);
+                i = i + 4;
+            } else {
+                out = out + String.fromCharCode(65533);
+                i = i + 1;
+            }
+        }
+        return out;
+    }
+
+    public static func toHex8(int value): string {
+        string digits = "0123456789abcdef";
+        int u = value & 4294967295;
+        string out = "";
+        int shift = 28;
+        while (shift >= 0) {
+            int nibble = (u >> shift) & 15;
+            out = out + digits.charAt(nibble);
+            shift = shift - 4;
+        }
+        return out;
+    }
+}
+
+/// IEEE 802.3 CRC-32 checksum calculator (reflected polynomial 0xEDB88320).
+///
+/// @since v0.1.0
+class Crc32 {
+    public static func computeBytes(int[] data): int {
+        int crc = 4294967295; // 0xFFFFFFFF
+        int poly = 3988292384; // 0xEDB88320
+        int len = data.length();
+        int i = 0;
+        while (i < len) {
+            int b = data[i] & 255;
+            crc = (crc ^ b) & 4294967295;
+            int bit = 0;
+            while (bit < 8) {
+                if ((crc & 1) != 0) {
+                    crc = ((crc >> 1) ^ poly) & 4294967295;
+                } else {
+                    crc = (crc >> 1) & 4294967295;
+                }
+                bit = bit + 1;
+            }
+            i = i + 1;
+        }
+        return (crc ^ 4294967295) & 4294967295;
+    }
+
+    public static func computeString(string text): int {
+        int[] bytes = CompressUtf8.encodeString(text);
+        return Crc32.computeBytes(bytes);
+    }
+
+    public static func toHex(int crc): string {
+        return CompressUtf8.toHex8(crc);
+    }
+}
+
+/// RFC 1950 Adler-32 rolling checksum calculator (modulus 65521).
+///
+/// @since v0.1.0
+class Adler32 {
+    public static func computeBytes(int[] data): int {
+        int modBase = 65521;
+        int s1 = 1;
+        int s2 = 0;
+        int len = data.length();
+        int i = 0;
+        while (i < len) {
+            int b = data[i] & 255;
+            s1 = (s1 + b) % modBase;
+            s2 = (s2 + s1) % modBase;
+            i = i + 1;
+        }
+        return ((s2 << 16) | s1) & 4294967295;
+    }
+
+    public static func computeString(string text): int {
+        int[] bytes = CompressUtf8.encodeString(text);
+        return Adler32.computeBytes(bytes);
+    }
+
+    public static func toHex(int sum): string {
+        return CompressUtf8.toHex8(sum);
+    }
+}
+
+/// Bounded LZ77 stream codec using the `SLZ1` container format:
+/// - 4-byte magic: `"SLZ1"`
+/// - 4-byte LE uncompressed length
+/// - Sequence of literal (`0x00..0x7F`) and back-reference (`0x80..0xFF`) tokens
+/// - 4-byte LE CRC-32 trailer over the uncompressed payload
+///
+/// Decompression enforces caller-supplied `maxOutputBytes`, exact window bounds,
+/// and trailer checksum verification before returning decoded bytes.
+///
+/// @since v0.1.0
+class LzCodec {
+    private static func pushU32Le(int[] buf, int val) {
+        int u = val & 4294967295;
+        buf.push(u & 255);
+        buf.push((u >> 8) & 255);
+        buf.push((u >> 16) & 255);
+        buf.push((u >> 24) & 255);
+    }
+
+    private static func readU32Le(int[] buf, int offset): int {
+        int b0 = buf[offset] & 255;
+        int b1 = buf[offset + 1] & 255;
+        int b2 = buf[offset + 2] & 255;
+        int b3 = buf[offset + 3] & 255;
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+
+    private static func emitLiterals(int[] out, int[] data, int start, int count) {
+        int pos = start;
+        int rem = count;
+        while (rem > 0) {
+            int chunk = rem;
+            if (chunk > 128) {
+                chunk = 128;
+            }
+            out.push(chunk - 1);
+            int k = 0;
+            while (k < chunk) {
+                out.push(data[pos + k] & 255);
+                k = k + 1;
+            }
+            pos = pos + chunk;
+            rem = rem - chunk;
+        }
+    }
+
+    public static func compressBytes(int[] data): int[] {
+        int n = data.length();
+        if (n > 16777216) {
+            throw "LzCodec: input exceeds maximum supported size (16 MiB)";
+        }
+
+        int[] out = [];
+        // Header: "SLZ1"
+        out.push(83);
+        out.push(76);
+        out.push(90);
+        out.push(49);
+        LzCodec.pushU32Le(out, n);
+
+        // 4096-entry direct-mapped 3-byte hash table initialized to -1
+        int tableSize = 4096;
+        int[] head = [];
+        int hInit = 0;
+        while (hInit < tableSize) {
+            head.push(-1);
+            hInit = hInit + 1;
+        }
+
+        int litStart = 0;
+        int i = 0;
+        while (i < n) {
+            int matchDist = 0;
+            int matchLen = 0;
+
+            if (i + 3 <= n) {
+                int b0 = data[i] & 255;
+                int b1 = data[i + 1] & 255;
+                int b2 = data[i + 2] & 255;
+                int h = ((b0 * 2654435761) ^ (b1 * 40503) ^ (b2 * 12289)) & 4095;
+                int cand = head[h];
+                head[h] = i;
+
+                if (cand >= 0) {
+                    int dist = i - cand;
+                    if (dist >= 1 && dist <= 65535) {
+                        int maxLen = n - i;
+                        if (maxLen > 130) {
+                            maxLen = 130;
+                        }
+                        int k = 0;
+                        while (k < maxLen && (data[cand + k] & 255) == (data[i + k] & 255)) {
+                            k = k + 1;
+                        }
+                        if (k >= 3) {
+                            matchDist = dist;
+                            matchLen = k;
+                        }
+                    }
+                }
+            }
+
+            if (matchLen >= 3) {
+                if (i > litStart) {
+                    LzCodec.emitLiterals(out, data, litStart, i - litStart);
+                }
+                out.push(128 | (matchLen - 3));
+                out.push(matchDist & 255);
+                out.push((matchDist >> 8) & 255);
+                i = i + matchLen;
+                litStart = i;
+            } else {
+                i = i + 1;
+            }
+        }
+
+        if (n > litStart) {
+            LzCodec.emitLiterals(out, data, litStart, n - litStart);
+        }
+
+        int crc = Crc32.computeBytes(data);
+        LzCodec.pushU32Le(out, crc);
+        return out;
+    }
+
+    public static func decompressBytes(int[] compressed, int maxOutputBytes): int[] {
+        if (maxOutputBytes < 0) {
+            throw "LzCodec: maxOutputBytes must be non-negative";
+        }
+        int totalLen = compressed.length();
+        // Minimum valid frame: 4 (magic) + 4 (length) + 4 (CRC32) = 12 bytes
+        if (totalLen < 12) {
+            throw "LzCodec: truncated SLZ1 frame";
+        }
+        if ((compressed[0] & 255) != 83 || (compressed[1] & 255) != 76 || (compressed[2] & 255) != 90 || (compressed[3] & 255) != 49) {
+            throw "LzCodec: invalid SLZ1 magic header";
+        }
+
+        int declaredLen = LzCodec.readU32Le(compressed, 4);
+        if (declaredLen < 0 || declaredLen > maxOutputBytes) {
+            throw "LzCodec: declared output length exceeds maxOutputBytes limit";
+        }
+
+        int streamEnd = totalLen - 4;
+        int expectedCrc = LzCodec.readU32Le(compressed, streamEnd);
+        int[] out = [];
+        int pos = 8;
+
+        while (pos < streamEnd) {
+            int token = compressed[pos] & 255;
+            pos = pos + 1;
+
+            if (token < 128) {
+                int litLen = token + 1;
+                if (pos + litLen > streamEnd) {
+                    throw "LzCodec: truncated literal run in SLZ1 stream";
+                }
+                if (out.length() + litLen > declaredLen || out.length() + litLen > maxOutputBytes) {
+                    throw "LzCodec: decompressed payload exceeds length bound";
+                }
+                int k = 0;
+                while (k < litLen) {
+                    out.push(compressed[pos + k] & 255);
+                    k = k + 1;
+                }
+                pos = pos + litLen;
+            } else {
+                int matchLen = (token & 127) + 3;
+                if (pos + 2 > streamEnd) {
+                    throw "LzCodec: truncated back-reference in SLZ1 stream";
+                }
+                int dist = (compressed[pos] & 255) | ((compressed[pos + 1] & 255) << 8);
+                pos = pos + 2;
+
+                if (dist < 1 || dist > out.length()) {
+                    throw "LzCodec: back-reference distance out of bounds";
+                }
+                if (out.length() + matchLen > declaredLen || out.length() + matchLen > maxOutputBytes) {
+                    throw "LzCodec: decompressed match exceeds length bound";
+                }
+                int k = 0;
+                while (k < matchLen) {
+                    int copyByte = out[out.length() - dist];
+                    out.push(copyByte);
+                    k = k + 1;
+                }
+            }
+        }
+
+        if (out.length() != declaredLen) {
+            throw "LzCodec: decompressed length mismatch against SLZ1 header";
+        }
+
+        int actualCrc = Crc32.computeBytes(out);
+        if (actualCrc != expectedCrc) {
+            throw "LzCodec: CRC-32 checksum mismatch in SLZ1 trailer";
+        }
+
+        return out;
+    }
+
+    public static func compressString(string text): int[] {
+        int[] raw = CompressUtf8.encodeString(text);
+        return LzCodec.compressBytes(raw);
+    }
+
+    public static func decompressString(int[] compressed, int maxOutputBytes): string {
+        int[] raw = LzCodec.decompressBytes(compressed, maxOutputBytes);
+        return CompressUtf8.decodeString(raw);
+    }
+}
