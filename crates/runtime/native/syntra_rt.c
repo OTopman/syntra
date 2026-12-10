@@ -162,29 +162,6 @@ static void syntra_string_registry_register(syntra_str_hdr_t* hdr) {
     pthread_mutex_unlock(&g_syntra_string_registry_lock);
 }
 
-static int syntra_string_registry_length(const char* value, size_t* length) {
-    if (!value || !length) return 0;
-    size_t bucket = syntra_string_registry_bucket(value);
-    syntra_string_length_cache_t* cache = &g_syntra_string_length_cache[bucket];
-    uint64_t generation = __atomic_load_n(&cache->generation, __ATOMIC_ACQUIRE);
-    uint64_t cached_generation =
-        __atomic_load_n(&cache->cached_generation, __ATOMIC_ACQUIRE);
-    uintptr_t cached_value = __atomic_load_n(&cache->value, __ATOMIC_RELAXED);
-    if (cached_generation == generation && cached_value == (uintptr_t)value) {
-        *length = __atomic_load_n(&cache->length, __ATOMIC_RELAXED);
-        return 1;
-    }
-
-    pthread_mutex_lock(&g_syntra_string_registry_lock);
-    syntra_str_hdr_t* hdr = *syntra_string_registry_link_locked(value);
-    if (hdr) {
-        *length = (size_t)hdr->len;
-        syntra_string_length_cache_publish_locked(value, *length);
-    }
-    pthread_mutex_unlock(&g_syntra_string_registry_lock);
-    return hdr != NULL;
-}
-
 static syntra_str_hdr_t* syntra_string_registry_find(const char* value) {
     if (!value) return NULL;
     pthread_mutex_lock(&g_syntra_string_registry_lock);
@@ -1034,6 +1011,18 @@ static void syntra_gc_mark_address(uintptr_t ptr) {
     }
 }
 
+#if defined(__clang__) || defined(__GNUC__)
+#define SYNTRA_NO_SANITIZE_ADDR __attribute__((no_sanitize("address")))
+#else
+#define SYNTRA_NO_SANITIZE_ADDR
+#endif
+
+SYNTRA_NO_SANITIZE_ADDR
+static uintptr_t syntra_gc_read_stack_word(const uintptr_t* p) {
+    return *(const volatile uintptr_t*)p;
+}
+
+SYNTRA_NO_SANITIZE_ADDR
 static void syntra_gc_collect_internal(void) {
     syntra_gc_init_stack_base();
 
@@ -1054,7 +1043,10 @@ static void syntra_gc_collect_internal(void) {
     }
     void* cur_sp = __builtin_frame_address(0);
     uintptr_t low = (uintptr_t)cur_sp;
-    uintptr_t high = (uintptr_t)g_stack_base;
+    void* thread_top = (g_main_thread_init && pthread_equal(pthread_self(), g_main_thread))
+        ? g_stack_base
+        : syntra_current_thread_stack_top();
+    uintptr_t high = thread_top ? (uintptr_t)thread_top : low;
     if (high < low) {
         uintptr_t tmp = low;
         low = high;
@@ -1069,7 +1061,7 @@ static void syntra_gc_collect_internal(void) {
     uintptr_t* p = (uintptr_t*)low;
     uintptr_t* end = (uintptr_t*)high;
     while (p < end) {
-        syntra_gc_mark_address(*p);
+        syntra_gc_mark_address(syntra_gc_read_stack_word(p));
         p++;
     }
 

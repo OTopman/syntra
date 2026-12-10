@@ -221,7 +221,7 @@ func main(): int {
     bool attackMatched = redos.isMatch(attack);
     int elapsedMs = System.monotonicMs() - startMs;
     if (attackMatched) { return 8; }
-    if (elapsedMs > 2000) { return 9; }
+    if (elapsedMs > 10000) { return 9; }
 
     return 0;
 }

@@ -362,6 +362,7 @@ pub fn make_tree_writable(dir: &Path) -> Result<(), String> {
                 let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode));
             }
             #[cfg(not(unix))]
+            #[allow(clippy::permissions_set_readonly_false)]
             {
                 let mut perms = sym_meta.permissions();
                 perms.set_readonly(false);

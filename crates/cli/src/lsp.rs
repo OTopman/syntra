@@ -1378,8 +1378,7 @@ impl LspServer {
                         let ret_str = f
                             .return_type
                             .as_ref()
-                            .map(|r| r.name.clone())
-                            .unwrap_or_else(|| "void".to_string());
+                            .map_or_else(|| "void".to_string(), |r| r.name.clone());
                         let doc_str = f
                             .doc
                             .as_ref()
@@ -1508,10 +1507,10 @@ impl LspServer {
             (Some(p), None) => vec![p.clone()],
             _ => Vec::new(),
         };
-        let (enclosing_class, locals) = match &prog_opt {
-            Some(p) => collect_scope_at_offset(p, offset),
-            None => (None, Vec::new()),
-        };
+        let (enclosing_class, locals) = prog_opt.as_ref().map_or_else(
+            || (None, Vec::new()),
+            |p| collect_scope_at_offset(p, offset),
+        );
 
         // Check for member access (`receiver.` or `receiver.partial` or `hero.name.`)
         if let Some(text) = text_opt {
@@ -1547,7 +1546,7 @@ impl LspServer {
                     let mut cur_class = Some(res.type_name.clone());
                     let mut visited_classes = std::collections::HashSet::new();
                     while let Some(cls_name) = cur_class {
-                        if !visited_classes.insert(cls_name.clone()) {
+                        if visited_classes.contains(&cls_name) {
                             break;
                         }
                         let mut next_parent: Option<String> = None;
@@ -1589,8 +1588,10 @@ impl LspServer {
                                                         .func
                                                         .return_type
                                                         .as_ref()
-                                                        .map(|r| r.name.clone())
-                                                        .unwrap_or_else(|| "void".to_string());
+                                                        .map_or_else(
+                                                            || "void".to_string(),
+                                                            |r| r.name.clone(),
+                                                        );
                                                     let vis = if method.is_public {
                                                         "public"
                                                     } else {
@@ -1642,11 +1643,10 @@ impl LspServer {
                                                 })
                                                 .collect::<Vec<_>>()
                                                 .join(", ");
-                                            let ret_str = sig
-                                                .return_type
-                                                .as_ref()
-                                                .map(|r| r.name.clone())
-                                                .unwrap_or_else(|| "void".to_string());
+                                            let ret_str = sig.return_type.as_ref().map_or_else(
+                                                || "void".to_string(),
+                                                |r| r.name.clone(),
+                                            );
                                             push_unique(
                                                 &sig.name,
                                                 &format!(
@@ -1661,6 +1661,7 @@ impl LspServer {
                                 }
                             }
                         }
+                        visited_classes.insert(cls_name);
                         cur_class = next_parent;
                     }
                     if found_user_type {
@@ -1845,8 +1846,7 @@ impl LspServer {
                         let ret_str = f
                             .return_type
                             .as_ref()
-                            .map(|r| r.name.clone())
-                            .unwrap_or_else(|| "void".to_string());
+                            .map_or_else(|| "void".to_string(), |r| r.name.clone());
                         push_unique(
                             &f.name,
                             &format!("func {}({params_str}): {ret_str}", f.name),
@@ -1993,7 +1993,7 @@ impl LspServer {
         let mut cur_name = Some(class_name.to_string());
         let mut visited = std::collections::HashSet::new();
         while let Some(target_cls) = cur_name {
-            if !visited.insert(target_cls.clone()) {
+            if visited.contains(&target_cls) {
                 break;
             }
             let mut next_parent: Option<String> = None;
@@ -2044,6 +2044,7 @@ impl LspServer {
                     _ => {}
                 }
             }
+            visited.insert(target_cls);
             cur_name = next_parent;
         }
         None
@@ -2495,8 +2496,7 @@ impl LspServer {
                                 let ret = f
                                     .return_type
                                     .as_ref()
-                                    .map(|r| r.name.clone())
-                                    .unwrap_or_else(|| "void".to_string());
+                                    .map_or_else(|| "void".to_string(), |r| r.name.clone());
                                 sig_label = Some(format!(
                                     "func {}({}): {}",
                                     f.name,
@@ -2543,12 +2543,11 @@ impl LspServer {
                                                         format!("{} {}", param.ty.name, param.name)
                                                     })
                                                     .collect();
-                                                let ret = method
-                                                    .func
-                                                    .return_type
-                                                    .as_ref()
-                                                    .map(|r| r.name.clone())
-                                                    .unwrap_or_else(|| "void".to_string());
+                                                let ret =
+                                                    method.func.return_type.as_ref().map_or_else(
+                                                        || "void".to_string(),
+                                                        |r| r.name.clone(),
+                                                    );
                                                 sig_label = Some(format!(
                                                     "{}.{}({}): {}",
                                                     cls.name,
@@ -3136,11 +3135,10 @@ fn parse_with_recovery(text: &str, offset: usize) -> Option<syntra_syntax::ast::
         return Some(prog);
     }
     let clamped = offset.min(text.len());
-    let line_start = text[..clamped].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_start = text[..clamped].rfind('\n').map_or(0, |i| i + 1);
     let line_end = text[clamped..]
         .find('\n')
-        .map(|i| clamped + i)
-        .unwrap_or(text.len());
+        .map_or(text.len(), |i| clamped + i);
 
     let mut patched = String::with_capacity(text.len());
     patched.push_str(&text[..line_start]);
@@ -3285,29 +3283,27 @@ fn collect_block_locals(
                 init, body, span, ..
             } => {
                 if span.start <= offset && offset <= span.end {
-                    if let Some(init_stmt) = init {
-                        if let syntra_syntax::ast::Stmt::VarDecl {
-                            is_const,
-                            ty,
-                            name,
-                            init,
-                            span: vspan,
-                        } = init_stmt.as_ref()
-                        {
-                            let (type_name, is_array) = if ty.name == "auto" || ty.name.is_empty() {
-                                infer_type_from_expr(init)
-                            } else {
-                                (ty.name.clone(), ty.is_array)
-                            };
-                            out.push(LocalBinding {
-                                name: name.clone(),
-                                type_name,
-                                is_array,
-                                is_const: *is_const,
-                                is_param: false,
-                                span: *vspan,
-                            });
-                        }
+                    if let Some(syntra_syntax::ast::Stmt::VarDecl {
+                        is_const,
+                        ty,
+                        name,
+                        init,
+                        span: vspan,
+                    }) = init.as_deref()
+                    {
+                        let (type_name, is_array) = if ty.name == "auto" || ty.name.is_empty() {
+                            infer_type_from_expr(init)
+                        } else {
+                            (ty.name.clone(), ty.is_array)
+                        };
+                        out.push(LocalBinding {
+                            name: name.clone(),
+                            type_name,
+                            is_array,
+                            is_const: *is_const,
+                            is_param: false,
+                            span: *vspan,
+                        });
                     }
                     collect_block_locals(body, offset, out);
                 }
@@ -3472,7 +3468,12 @@ fn extract_dot_chain_before(text: &str, before_idx: usize) -> Option<Vec<String>
     }
     let parts: Vec<String> = raw_chain
         .split('.')
-        .map(|seg| seg.split('(').next().unwrap_or("").trim().to_string())
+        .map(|seg| {
+            seg.split_once('(')
+                .map_or(seg, |(head, _)| head)
+                .trim()
+                .to_string()
+        })
         .filter(|seg| !seg.is_empty())
         .collect();
     if parts.is_empty() {
@@ -3559,7 +3560,7 @@ fn find_member_hover(
     let mut cur_name = Some(class_name.to_string());
     let mut visited = std::collections::HashSet::new();
     while let Some(target_cls) = cur_name {
-        if !visited.insert(target_cls.clone()) {
+        if visited.contains(&target_cls) {
             break;
         }
         let mut next_parent: Option<String> = None;
@@ -3586,8 +3587,7 @@ fn find_member_hover(
                                         .func
                                         .return_type
                                         .as_ref()
-                                        .map(|r| r.name.clone())
-                                        .unwrap_or_else(|| "void".to_string());
+                                        .map_or_else(|| "void".to_string(), |r| r.name.clone());
                                     let vis = if method.is_public {
                                         "public"
                                     } else {
@@ -3597,9 +3597,8 @@ fn find_member_hover(
                                     let doc_str = method
                                         .func
                                         .doc
-                                        .as_ref()
-                                        .map(|d| format!("\n\n{d}"))
-                                        .unwrap_or_default();
+                                        .as_deref()
+                                        .map_or_else(String::new, |d| format!("\n\n{d}"));
                                     return Some(format!(
                                         "```syntra\n{vis}{st} func {}.{}({params_str}): {ret_str}\n```{doc_str}",
                                         cls.name, method.func.name
@@ -3635,8 +3634,7 @@ fn find_member_hover(
                                 let ret_str = sig
                                     .return_type
                                     .as_ref()
-                                    .map(|r| r.name.clone())
-                                    .unwrap_or_else(|| "void".to_string());
+                                    .map_or_else(|| "void".to_string(), |r| r.name.clone());
                                 return Some(format!(
                                     "```syntra\ninterface func {}.{}({params_str}): {ret_str}\n```",
                                     iface.name, sig.name
@@ -3648,6 +3646,7 @@ fn find_member_hover(
                 }
             }
         }
+        visited.insert(target_cls);
         cur_name = next_parent;
     }
     None

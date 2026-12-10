@@ -5296,15 +5296,15 @@ impl Lowerer {
 
                     if first_is_known_string && chain.len() >= 3 {
                         let mut str_vals = Vec::with_capacity(chain.len());
-                        for part_expr in &chain {
+                        for &part_expr in &chain {
                             let val = self.lower_expression(part_expr);
-                            let ty = self.value_types.get(&val).cloned().unwrap_or(Type::Int);
-                            let str_val = if ty == Type::String {
+                            let ty = self.value_types.get(&val).unwrap_or(&Type::Int);
+                            let str_val = if *ty == Type::String {
                                 val
                             } else {
-                                let fn_name = if ty == Type::Bool {
+                                let fn_name = if *ty == Type::Bool {
                                     "syntra_bool_to_str"
-                                } else if ty == Type::Float {
+                                } else if *ty == Type::Float {
                                     "syntra_float_to_str"
                                 } else {
                                     "syntra_int_to_str"

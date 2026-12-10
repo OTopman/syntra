@@ -514,23 +514,23 @@ fn fast_run_cache_key(program_debug: &str, source: &str) -> String {
 }
 
 fn resolve_fast_run_cache_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("SYNTRA_CACHE_DIR") {
-        if !dir.trim().is_empty() {
-            let p = PathBuf::from(dir).join("run");
-            if fs::create_dir_all(&p).is_ok() {
-                return p;
-            }
+    if let Some(dir) = std::env::var("SYNTRA_CACHE_DIR")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+    {
+        let p = PathBuf::from(dir).join("run");
+        if fs::create_dir_all(&p).is_ok() {
+            return p;
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            let p = PathBuf::from(home).join(".cache/syntra/run");
-            if fs::create_dir_all(&p).is_ok() {
-                let probe = p.join(format!(".probe_{}", std::process::id()));
-                if fs::write(&probe, b"").is_ok() {
-                    let _ = fs::remove_file(&probe);
-                    return p;
-                }
+    if let Some(home) = std::env::var("HOME").ok().filter(|h| !h.trim().is_empty()) {
+        let p = PathBuf::from(home).join(".cache/syntra/run");
+        if fs::create_dir_all(&p).is_ok() {
+            let pid = std::process::id();
+            let probe = p.join(format!(".probe_{pid}"));
+            if fs::write(&probe, b"").is_ok() {
+                let _ = fs::remove_file(&probe);
+                return p;
             }
         }
     }
@@ -551,8 +551,7 @@ fn execute_file_fast(file: &Path, args: Vec<String>) {
 
     if !cached_bin
         .metadata()
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false)
+        .is_ok_and(|m| m.is_file() && m.len() > 0)
     {
         let mut sir_module = lower_verify_and_check_strict_domains(&program, strict_domains);
         let opt_pipeline = syntra_opt::OptimizationPipeline::default_pipeline();
