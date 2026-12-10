@@ -43,6 +43,9 @@ enum Commands {
         /// Enable Self-Adapting Runtime (SAR) dynamic governor
         #[arg(long)]
         sar: bool,
+        /// Compile and execute via cached native Cranelift binary for near-instant native speed
+        #[arg(long, alias = "native")]
+        fast: bool,
         /// Arguments passed to the Syntra program
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -489,6 +492,105 @@ fn lower_verify_and_check_strict_domains(
         }
     }
     sir_module
+}
+
+fn fast_run_cache_key(program_debug: &str, source: &str) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for part in [
+        b"syntra_fast_run_v1".as_slice(),
+        env!("CARGO_PKG_VERSION").as_bytes(),
+        source.as_bytes(),
+        program_debug.as_bytes(),
+    ] {
+        for &b in part {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_mul(0x9e3779b97f4a7c15) ^ u64::from(b);
+            h2 = h2.rotate_left(13);
+        }
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn resolve_fast_run_cache_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("SYNTRA_CACHE_DIR") {
+        if !dir.trim().is_empty() {
+            let p = PathBuf::from(dir).join("run");
+            if fs::create_dir_all(&p).is_ok() {
+                return p;
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            let p = PathBuf::from(home).join(".cache/syntra/run");
+            if fs::create_dir_all(&p).is_ok() {
+                let probe = p.join(format!(".probe_{}", std::process::id()));
+                if fs::write(&probe, b"").is_ok() {
+                    let _ = fs::remove_file(&probe);
+                    return p;
+                }
+            }
+        }
+    }
+    let fallback = std::env::temp_dir().join("syntra_run_cache");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
+
+fn execute_file_fast(file: &Path, args: Vec<String>) {
+    let filename = file.display().to_string();
+    let (program, source, manifest) = load_program_or_exit(file);
+    let strict_domains =
+        enforce_frontend_and_strict_domains(&filename, &program, &source, manifest.as_ref());
+
+    let cache_dir = resolve_fast_run_cache_dir();
+    let key = fast_run_cache_key(&format!("{program:?}"), &source);
+    let cached_bin = cache_dir.join(format!("syn_run_{key}"));
+
+    if !cached_bin
+        .metadata()
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+    {
+        let mut sir_module = lower_verify_and_check_strict_domains(&program, strict_domains);
+        let opt_pipeline = syntra_opt::OptimizationPipeline::default_pipeline();
+        let _ = opt_pipeline.optimize(&mut sir_module);
+
+        let pid = std::process::id();
+        let tmp_obj = cache_dir.join(format!("syn_run_{key}_{pid}.o"));
+        let tmp_bin = cache_dir.join(format!("syn_run_{key}_{pid}.bin"));
+        if let Err(err) =
+            syntra_backend_cranelift::compile_module_to_object_target(&sir_module, &tmp_obj, None)
+        {
+            eprintln!("❌ Native JIT Compilation Error: {err}");
+            exit(1);
+        }
+        if let Err(err) = syntra_backend_cranelift::link_executable_target(&tmp_obj, &tmp_bin, None)
+        {
+            let _ = fs::remove_file(&tmp_obj);
+            eprintln!("❌ Native JIT Linker Error: {err}");
+            exit(1);
+        }
+        let _ = fs::remove_file(&tmp_obj);
+        if fs::rename(&tmp_bin, &cached_bin).is_err() {
+            let _ = fs::remove_file(&tmp_bin);
+        }
+    }
+
+    let status = std::process::Command::new(&cached_bin).args(&args).status();
+    match status {
+        Ok(s) => {
+            if !s.success() {
+                exit(s.code().unwrap_or(1));
+            }
+        }
+        Err(err) => {
+            eprintln!("❌ Failed to execute cached native binary: {err}");
+            exit(1);
+        }
+    }
 }
 
 fn execute_file(file: &Path, args: Vec<String>, sar: bool) {
@@ -2516,8 +2618,17 @@ pub fn run() {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Commands::Run { file, sar, args }) => {
-            execute_file(&file, args, sar);
+        Some(Commands::Run {
+            file,
+            sar,
+            fast,
+            args,
+        }) => {
+            if fast {
+                execute_file_fast(&file, args);
+            } else {
+                execute_file(&file, args, sar);
+            }
         }
         Some(Commands::Build {
             file,
@@ -2743,12 +2854,35 @@ mod tests {
         let run_args = ["syn", "run", "--sar", "test.syn", "arg1", "arg2"];
         let cli_run = Cli::try_parse_from(run_args).expect("Parse run command");
         match cli_run.command {
-            Some(Commands::Run { file, sar, args }) => {
+            Some(Commands::Run {
+                file,
+                sar,
+                fast,
+                args,
+            }) => {
                 assert_eq!(file, PathBuf::from("test.syn"));
                 assert!(sar);
+                assert!(!fast);
                 assert_eq!(args, vec!["arg1", "arg2"]);
             }
             _ => panic!("Expected Commands::Run"),
+        }
+
+        let fast_args = ["syn", "run", "--fast", "test.syn", "arg1"];
+        let cli_fast = Cli::try_parse_from(fast_args).expect("Parse fast run command");
+        match cli_fast.command {
+            Some(Commands::Run {
+                file,
+                sar,
+                fast,
+                args,
+            }) => {
+                assert_eq!(file, PathBuf::from("test.syn"));
+                assert!(!sar);
+                assert!(fast);
+                assert_eq!(args, vec!["arg1"]);
+            }
+            _ => panic!("Expected Commands::Run --fast"),
         }
     }
 

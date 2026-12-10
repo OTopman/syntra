@@ -1269,10 +1269,70 @@ impl LspServer {
 
     fn compute_hover(&self, uri: &str, text: &str, line: u32, col: u32) -> Option<String> {
         let offset = position_to_offset(text, line, col);
-        let word = extract_word_at(text, offset)?;
+        let (word_start, _word_end, word) = extract_word_span_at(text, offset)?;
 
-        // 1. Built-in keywords & core types
+        let prog_opt = parse_with_recovery(text, offset);
+        let all_progs: Vec<syntra_syntax::ast::Program> = match &prog_opt {
+            Some(p) => {
+                let mut v = vec![p.clone()];
+                for (_, _, sub) in self.load_imported_programs(uri, p) {
+                    v.push(sub);
+                }
+                v
+            }
+            None => Vec::new(),
+        };
+
+        if let Some(ref prog) = prog_opt {
+            let (enclosing_class, locals) = collect_scope_at_offset(prog, offset);
+
+            // Check if preceded by '.' (member access hover: hero.health, this.score, hero.take_damage)
+            if let Some(chain) = extract_dot_chain_before(text, word_start) {
+                if let Some(resolved) =
+                    resolve_chain_type(&chain, enclosing_class.as_deref(), &locals, &all_progs)
+                {
+                    if let Some(doc) = find_member_hover(&all_progs, &resolved.type_name, word) {
+                        return Some(doc);
+                    }
+                }
+            }
+
+            if word == "this" {
+                if let Some(cls_name) = enclosing_class {
+                    return Some(format!(
+                        "```syntra\n(this) {cls_name}\n```\nCurrent instance of class `{cls_name}`."
+                    ));
+                }
+            }
+
+            if let Some(local) = locals.iter().rev().find(|b| b.name == word) {
+                let ty_display = if local.is_array {
+                    format!("{}[]", local.type_name)
+                } else {
+                    local.type_name.clone()
+                };
+                if local.is_const {
+                    return Some(format!("```syntra\nconst {ty_display} {}\n```", local.name));
+                }
+                if local.is_param {
+                    return Some(format!(
+                        "```syntra\n(parameter) {ty_display} {}\n```",
+                        local.name
+                    ));
+                }
+                return Some(format!(
+                    "```syntra\n(local) {ty_display} {}\n```",
+                    local.name
+                ));
+            }
+        }
+
+        // 1. Built-in global functions, keywords & core types
         match word {
+            "println" => return Some("```syntra\nfunc println(any value): void\n```\nPrints a value to standard output followed by a newline.".to_string()),
+            "print" => return Some("```syntra\nfunc print(any value): void\n```\nPrints a value to standard output without a trailing newline.".to_string()),
+            "readln" => return Some("```syntra\nfunc readln(): string\n```\nReads a single line from standard input.".to_string()),
+            "abs" => return Some("```syntra\nfunc abs(int | float x): int | float\n```\nReturns the absolute value of a numeric argument.".to_string()),
             "Task" => return Some("```syntra\nclass Task\n```\nSyntra Task concurrency primitive (`Task.spawn`, `Task.sleep`, `join()`).".to_string()),
             "Channel" => return Some("```syntra\nclass Channel<T>\n```\nSyntra thread-safe synchronization channel (`send`, `recv`, `trySend`, `tryRecv`, `Channel.select`, `close`, `len`).".to_string()),
             "ThreadPool" => return Some("```syntra\nclass ThreadPool\n```\nSyntra thread pool task executor (`new ThreadPool(workers)`, `submit(fn, arg)`, `shutdown()`, `workers()`).".to_string()),
@@ -1295,14 +1355,9 @@ impl LspServer {
         }
 
         // 2. Program symbols from AST (current file + imported modules)
-        if let Ok(prog) = syntra_syntax::parse(text) {
-            if let Some(doc) = Self::find_hover_in_program(&prog, word) {
+        for p in &all_progs {
+            if let Some(doc) = Self::find_hover_in_program(p, word) {
                 return Some(doc);
-            }
-            for (_, _, sub_prog) in self.load_imported_programs(uri, &prog) {
-                if let Some(doc) = Self::find_hover_in_program(&sub_prog, word) {
-                    return Some(doc);
-                }
             }
         }
 
@@ -1436,214 +1491,401 @@ impl LspServer {
             }
         };
 
-        let mut after_dot = false;
-        let mut prev_word: Option<String> = None;
-
-        if let (Some(u), Some(l), Some(c)) = (uri, line, col) {
-            if let Some(text) = self.documents.get(u) {
-                let offset = position_to_offset(text, l, c);
-                if offset > 0 {
-                    let before = &text[..offset];
-                    // Allow both `Receiver.` and `Receiver.partialPrefix`
-                    let trimmed =
-                        before.trim_end_matches(|ch: char| ch.is_alphanumeric() || ch == '_');
-                    if let Some(stripped) = trimmed.trim_end().strip_suffix('.') {
-                        after_dot = true;
-                        let without_dot = stripped.trim_end();
-                        let last_word_start = without_dot
-                            .rfind(|ch: char| !ch.is_alphanumeric() && ch != '_')
-                            .map(|idx| idx + 1)
-                            .unwrap_or(0);
-                        let w = without_dot[last_word_start..].to_string();
-                        if !w.is_empty() {
-                            prev_word = Some(w);
-                        }
-                    }
+        let text_opt = uri.and_then(|u| self.documents.get(u));
+        let offset = match (text_opt, line, col) {
+            (Some(text), Some(l), Some(c)) => position_to_offset(text, l, c),
+            _ => 0,
+        };
+        let prog_opt = text_opt.and_then(|t| parse_with_recovery(t, offset));
+        let all_progs: Vec<syntra_syntax::ast::Program> = match (&prog_opt, uri) {
+            (Some(p), Some(u)) => {
+                let mut v = vec![p.clone()];
+                for (_, _, sub) in self.load_imported_programs(u, p) {
+                    v.push(sub);
                 }
+                v
             }
-        }
+            (Some(p), None) => vec![p.clone()],
+            _ => Vec::new(),
+        };
+        let (enclosing_class, locals) = match &prog_opt {
+            Some(p) => collect_scope_at_offset(p, offset),
+            None => (None, Vec::new()),
+        };
 
-        if after_dot {
-            let mut found_class_members = false;
-            // Check user/imported class members matching prev_word first
-            if let (Some(u), Some(recv)) = (uri, prev_word.as_deref()) {
-                if let Some(text) = self.documents.get(u) {
-                    if let Ok(prog) = syntra_syntax::parse(text) {
-                        let mut all_progs = vec![prog.clone()];
-                        for (_, _, sub) in self.load_imported_programs(u, &prog) {
-                            all_progs.push(sub);
+        // Check for member access (`receiver.` or `receiver.partial` or `hero.name.`)
+        if let Some(text) = text_opt {
+            let before = &text[..offset.min(text.len())];
+            let trimmed_prefix =
+                before.trim_end_matches(|ch: char| ch.is_alphanumeric() || ch == '_');
+            if let Some(chain) = extract_dot_chain_before(text, trimmed_prefix.len()) {
+                if let Some(res) =
+                    resolve_chain_type(&chain, enclosing_class.as_deref(), &locals, &all_progs)
+                {
+                    if res.is_array {
+                        for (l, d, k) in [
+                            ("length", "arr.length(): int", 2),
+                            ("len", "arr.len(): int", 2),
+                            ("isEmpty", "arr.isEmpty(): bool", 2),
+                            ("push", "arr.push(item): void", 2),
+                            ("pop", "arr.pop(): T", 2),
+                            ("get", "arr.get(index): T", 2),
+                            ("set", "arr.set(index, value): void", 2),
+                            ("join", "arr.join(sep): string", 2),
+                            ("contains", "arr.contains(item): bool", 2),
+                            ("map", "arr.map(fn): Array", 2),
+                            ("filter", "arr.filter(fn): Array", 2),
+                            ("reduce", "arr.reduce(init, fn): T", 2),
+                        ] {
+                            push_unique(l, d, k);
                         }
+                        return results;
+                    }
+
+                    // User / imported ClassDecl (including `extends` chain) or InterfaceDecl
+                    let mut found_user_type = false;
+                    let mut cur_class = Some(res.type_name.clone());
+                    let mut visited_classes = std::collections::HashSet::new();
+                    while let Some(cls_name) = cur_class {
+                        if !visited_classes.insert(cls_name.clone()) {
+                            break;
+                        }
+                        let mut next_parent: Option<String> = None;
                         for p in &all_progs {
                             for item in &p.items {
-                                if let syntra_syntax::ast::Item::Class(cls) = item {
-                                    if cls.name == recv {
+                                match item {
+                                    syntra_syntax::ast::Item::Class(cls)
+                                        if cls.name == cls_name =>
+                                    {
+                                        found_user_type = true;
+                                        if let Some(ref ext) = cls.extends {
+                                            next_parent = Some(ext.clone());
+                                        }
                                         for m in &cls.members {
                                             match m {
                                                 syntra_syntax::ast::ClassMember::Method(method) => {
+                                                    if res.is_static_access && !method.is_static {
+                                                        continue;
+                                                    }
+                                                    if !res.is_static_access && method.is_static {
+                                                        continue;
+                                                    }
+                                                    if !method.is_public && !res.is_this {
+                                                        continue;
+                                                    }
+                                                    let params_str = method
+                                                        .func
+                                                        .params
+                                                        .iter()
+                                                        .map(|param| {
+                                                            format!(
+                                                                "{} {}",
+                                                                param.ty.name, param.name
+                                                            )
+                                                        })
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ");
+                                                    let ret_str = method
+                                                        .func
+                                                        .return_type
+                                                        .as_ref()
+                                                        .map(|r| r.name.clone())
+                                                        .unwrap_or_else(|| "void".to_string());
+                                                    let vis = if method.is_public {
+                                                        "public"
+                                                    } else {
+                                                        "private"
+                                                    };
                                                     push_unique(
                                                         &method.func.name,
-                                                        &format!(
-                                                            "{}.{}(...)",
-                                                            cls.name, method.func.name
-                                                        ),
+                                                        &format!("{vis} func {}({params_str}): {ret_str}", method.func.name),
                                                         2,
                                                     );
-                                                    found_class_members = true;
                                                 }
                                                 syntra_syntax::ast::ClassMember::Field(field) => {
+                                                    if res.is_static_access {
+                                                        continue;
+                                                    }
+                                                    if !field.is_public && !res.is_this {
+                                                        continue;
+                                                    }
+                                                    let vis = if field.is_public {
+                                                        "public"
+                                                    } else {
+                                                        "private"
+                                                    };
+                                                    let ty = if field.ty.is_array {
+                                                        format!("{}[]", field.ty.name)
+                                                    } else {
+                                                        field.ty.name.clone()
+                                                    };
                                                     push_unique(
                                                         &field.name,
-                                                        &format!(
-                                                            "{}: {}",
-                                                            field.name, field.ty.name
-                                                        ),
+                                                        &format!("{vis} {ty} {}", field.name),
                                                         5,
                                                     );
-                                                    found_class_members = true;
                                                 }
                                                 _ => {}
                                             }
                                         }
                                     }
+                                    syntra_syntax::ast::Item::Interface(iface)
+                                        if iface.name == cls_name =>
+                                    {
+                                        found_user_type = true;
+                                        for sig in &iface.methods {
+                                            let params_str = sig
+                                                .params
+                                                .iter()
+                                                .map(|param| {
+                                                    format!("{} {}", param.ty.name, param.name)
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join(", ");
+                                            let ret_str = sig
+                                                .return_type
+                                                .as_ref()
+                                                .map(|r| r.name.clone())
+                                                .unwrap_or_else(|| "void".to_string());
+                                            push_unique(
+                                                &sig.name,
+                                                &format!(
+                                                    "func {}({params_str}): {ret_str}",
+                                                    sig.name
+                                                ),
+                                                2,
+                                            );
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
+                        cur_class = next_parent;
+                    }
+                    if found_user_type {
+                        return results;
+                    }
+
+                    match res.type_name.as_str() {
+                        "string" => {
+                            for (l, d, k) in [
+                                ("length", "str.length(): int", 2),
+                                ("len", "str.len(): int", 2),
+                                ("isEmpty", "str.isEmpty(): bool", 2),
+                                ("charAt", "str.charAt(index): string", 2),
+                                ("charCodeAt", "str.charCodeAt(index): int", 2),
+                                ("substring", "str.substring(start, end): string", 2),
+                                ("contains", "str.contains(sub): bool", 2),
+                                ("startsWith", "str.startsWith(prefix): bool", 2),
+                                ("endsWith", "str.endsWith(suffix): bool", 2),
+                                ("indexOf", "str.indexOf(sub): int", 2),
+                                ("replace", "str.replace(old, new): string", 2),
+                                ("split", "str.split(delim): string[]", 2),
+                                ("trim", "str.trim(): string", 2),
+                                ("toUpper", "str.toUpper(): string", 2),
+                                ("toLower", "str.toLower(): string", 2),
+                                ("toInt", "str.toInt(): int", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "String" => {
+                            push_unique("fromCharCode", "String.fromCharCode(cp): string", 2);
+                            return results;
+                        }
+                        "Map" => {
+                            for (l, d, k) in [
+                                ("set", "map.set(key, value): void", 2),
+                                ("get", "map.get(key): V", 2),
+                                ("has", "map.has(key): bool", 2),
+                                ("delete", "map.delete(key): bool", 2),
+                                ("remove", "map.remove(key): bool", 2),
+                                ("len", "map.len(): int", 2),
+                                ("keys", "map.keys(): K[]", 2),
+                                ("values", "map.values(): V[]", 2),
+                                ("clear", "map.clear(): void", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "Channel" if !res.is_static_access => {
+                            for (l, d, k) in [
+                                ("send", "ch.send(val): void", 2),
+                                ("recv", "ch.recv(): T", 2),
+                                ("trySend", "ch.trySend(val): bool", 2),
+                                ("tryRecv", "ch.tryRecv(): T", 2),
+                                ("close", "ch.close(): void", 2),
+                                ("len", "ch.len(): int", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "Task" if !res.is_static_access => {
+                            for (l, d, k) in [
+                                ("join", "task.join(): T", 2),
+                                ("isDone", "task.isDone(): bool", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "ThreadPool" => {
+                            for (l, d, k) in [
+                                ("submit", "pool.submit(fn, arg): Task", 2),
+                                ("shutdown", "pool.shutdown(): void", 2),
+                                ("workers", "pool.workers(): int", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "System" => {
+                            for (l, d, k) in [
+                                ("println", "System.println(msg): void", 2),
+                                ("print", "System.print(msg): void", 2),
+                                ("args", "System.args(): string[]", 2),
+                                ("exit", "System.exit(code): void", 2),
+                                ("getEnv", "System.getEnv(key): string", 2),
+                                ("timeMs", "System.timeMs(): int", 2),
+                                ("monotonicMs", "System.monotonicMs(): int", 2),
+                                ("arch", "System.arch(): string", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "Task" => {
+                            for (l, d, k) in [
+                                ("spawn", "Task.spawn(fn): Task", 2),
+                                ("sleep", "Task.sleep(ms): void", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "Channel" => {
+                            push_unique("select", "Channel.select(channels): int", 2);
+                            return results;
+                        }
+                        "Math" => {
+                            for (l, d, k) in [
+                                ("min", "Math.min(a, b)", 2),
+                                ("max", "Math.max(a, b)", 2),
+                                ("abs", "Math.abs(x)", 2),
+                                ("clamp", "Math.clamp(x, min, max)", 2),
+                                ("pow", "Math.pow(base, exp)", 2),
+                                ("sqrt", "Math.sqrt(x)", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "File" => {
+                            for (l, d, k) in [
+                                ("readText", "File.readText(path): string", 2),
+                                ("writeText", "File.writeText(path, text): bool", 2),
+                                ("appendText", "File.appendText(path, text): bool", 2),
+                                ("exists", "File.exists(path): bool", 2),
+                                ("delete", "File.delete(path): bool", 2),
+                                ("size", "File.size(path): int", 2),
+                                ("readLines", "File.readLines(path): string[]", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "Json" => {
+                            for (l, d, k) in [
+                                ("parse", "Json.parse(jsonStr): any", 2),
+                                ("stringify", "Json.stringify(value): string", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        _ => {}
                     }
                 }
-            }
-
-            if found_class_members {
                 return results;
             }
+        }
 
-            match prev_word.as_deref() {
-                Some("System") => {
-                    for (l, d, k) in [
-                        ("println", "System.println(msg) - Print with newline", 2),
-                        ("print", "System.print(msg) - Print without newline", 2),
-                        ("args", "System.args() - Command line arguments", 2),
-                        ("exit", "System.exit(code) - Terminate process", 2),
-                        (
-                            "getEnv",
-                            "System.getEnv(key) - Read environment variable",
-                            2,
-                        ),
-                        ("timeMs", "System.timeMs() - Current UTC timestamp in ms", 2),
-                        (
-                            "monotonicMs",
-                            "System.monotonicMs() - Monotonic clock in ms",
-                            2,
-                        ),
-                        ("arch", "System.arch() - Host CPU architecture", 2),
-                    ] {
-                        push_unique(l, d, k);
+        // 1. In-scope local variables, constants, and parameters
+        for local in &locals {
+            let ty = if local.is_array {
+                format!("{}[]", local.type_name)
+            } else {
+                local.type_name.clone()
+            };
+            let (detail, kind) = if local.is_const {
+                (format!("const {ty} {}", local.name), 21)
+            } else if local.is_param {
+                (format!("(parameter) {ty} {}", local.name), 6)
+            } else {
+                (format!("{ty} {}", local.name), 6)
+            };
+            push_unique(&local.name, &detail, kind);
+        }
+
+        // 2. Current-file and imported functions, classes, interfaces, namespaces
+        for p in &all_progs {
+            for item in &p.items {
+                match item {
+                    syntra_syntax::ast::Item::Function(f) => {
+                        let params_str = f
+                            .params
+                            .iter()
+                            .map(|param| format!("{} {}", param.ty.name, param.name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let ret_str = f
+                            .return_type
+                            .as_ref()
+                            .map(|r| r.name.clone())
+                            .unwrap_or_else(|| "void".to_string());
+                        push_unique(
+                            &f.name,
+                            &format!("func {}({params_str}): {ret_str}", f.name),
+                            3,
+                        );
                     }
-                    return results;
-                }
-                Some("Task") => {
-                    for (l, d, k) in [
-                        ("spawn", "Task.spawn(fn) - Spawn asynchronous task", 2),
-                        ("sleep", "Task.sleep(ms) - Sleep current task", 2),
-                    ] {
-                        push_unique(l, d, k);
+                    syntra_syntax::ast::Item::Class(c) => {
+                        push_unique(&c.name, &format!("class {}", c.name), 7);
                     }
-                    return results;
-                }
-                Some("Channel") => {
-                    push_unique(
-                        "select",
-                        "Channel.select(channels) - Channel multiplexer",
-                        2,
-                    );
-                    return results;
-                }
-                Some("Math") => {
-                    for (l, d, k) in [
-                        ("min", "Math.min(a, b)", 2),
-                        ("max", "Math.max(a, b)", 2),
-                        ("abs", "Math.abs(x)", 2),
-                        ("clamp", "Math.clamp(x, min, max)", 2),
-                        ("pow", "Math.pow(base, exp)", 2),
-                        ("sqrt", "Math.sqrt(x)", 2),
-                    ] {
-                        push_unique(l, d, k);
+                    syntra_syntax::ast::Item::Interface(i) => {
+                        push_unique(&i.name, &format!("interface {}", i.name), 8);
                     }
-                    return results;
-                }
-                Some("File") => {
-                    for (l, d, k) in [
-                        ("readText", "File.readText(path) - Read file as string", 2),
-                        (
-                            "writeText",
-                            "File.writeText(path, text) - Write string to file",
-                            2,
-                        ),
-                        (
-                            "appendText",
-                            "File.appendText(path, text) - Append string to file",
-                            2,
-                        ),
-                        ("exists", "File.exists(path) - Check file existence", 2),
-                        ("delete", "File.delete(path) - Delete file", 2),
-                        ("size", "File.size(path) - Get file size in bytes", 2),
-                        (
-                            "readLines",
-                            "File.readLines(path) - Read file as array of lines",
-                            2,
-                        ),
-                    ] {
-                        push_unique(l, d, k);
+                    syntra_syntax::ast::Item::Namespace(ns) => {
+                        push_unique(&ns.name, &format!("namespace {}", ns.name), 9);
                     }
-                    return results;
-                }
-                Some("Json") => {
-                    for (l, d, k) in [
-                        ("parse", "Json.parse(jsonStr) - Parse JSON string", 2),
-                        (
-                            "stringify",
-                            "Json.stringify(value) - Serialize to JSON string",
-                            2,
-                        ),
-                    ] {
-                        push_unique(l, d, k);
-                    }
-                    return results;
-                }
-                _ => {
-                    for (l, d, k) in [
-                        ("length", "collection.length() - Get length", 2),
-                        ("push", "array.push(val) - Append element", 2),
-                        ("pop", "array.pop() - Remove last element", 2),
-                        ("send", "ch.send(val) - Send value into channel", 2),
-                        ("recv", "ch.recv() - Receive value from channel", 2),
-                        ("trySend", "ch.trySend(val) - Non-blocking send", 2),
-                        ("tryRecv", "ch.tryRecv() - Non-blocking receive", 2),
-                        ("close", "ch.close() - Close channel", 2),
-                        ("len", "collection.len() - Get length / count", 2),
-                        ("submit", "pool.submit(fn) - Submit task to ThreadPool", 2),
-                        (
-                            "shutdown",
-                            "pool.shutdown() - Gracefully shutdown ThreadPool",
-                            2,
-                        ),
-                        ("join", "task.join() - Wait for task completion", 2),
-                        ("isDone", "task.isDone() - Check task status", 2),
-                        ("get", "map.get(key) - Get item from map", 2),
-                        ("set", "map.set(key, val) - Set item in map", 2),
-                        ("has", "map.has(key) - Check key existence", 2),
-                        ("delete", "map.delete(key) - Delete key from map", 2),
-                        ("remove", "map.remove(key) - Remove key from map", 2),
-                        ("keys", "map.keys() - Get all keys", 2),
-                        ("values", "map.values() - Get all values", 2),
-                        ("clear", "map.clear() - Clear all entries", 2),
-                    ] {
-                        push_unique(l, d, k);
-                    }
-                    return results;
+                    _ => {}
                 }
             }
         }
 
+        // 3. Global built-in language functions
+        for (l, d, k) in [
+            (
+                "println",
+                "println(value): void - Print to stdout with newline",
+                3,
+            ),
+            (
+                "print",
+                "print(value): void - Print to stdout without newline",
+                3,
+            ),
+            ("readln", "readln(): string - Read line from stdin", 3),
+            ("abs", "abs(x): int | float - Absolute value", 3),
+        ] {
+            push_unique(l, d, k);
+        }
+
+        // 4. Language keywords & core types
         for (l, d, k) in [
             ("func", "Function declaration", 14),
             ("fn", "Function declaration", 14),
@@ -1662,6 +1904,7 @@ impl LspServer {
             ("continue", "Next loop iteration", 14),
             ("new", "Object instantiation", 14),
             ("this", "Current class instance", 14),
+            ("const", "Constant declaration", 14),
             ("public", "Public visibility", 14),
             ("private", "Private visibility", 14),
             ("static", "Static member modifier", 14),
@@ -1689,60 +1932,120 @@ impl LspServer {
             push_unique(l, d, k);
         }
 
-        if let Some(u) = uri {
-            if let Some(text) = self.documents.get(u) {
-                if let Ok(prog) = syntra_syntax::parse(text) {
-                    let mut all_progs = vec![prog.clone()];
-                    for (_, _, sub) in self.load_imported_programs(u, &prog) {
-                        all_progs.push(sub);
-                    }
-                    for p in &all_progs {
-                        for item in &p.items {
-                            match item {
-                                syntra_syntax::ast::Item::Function(f) => {
-                                    push_unique(&f.name, &format!("func {}(...)", f.name), 3);
-                                    for param in &f.params {
-                                        push_unique(
-                                            &param.name,
-                                            &format!("parameter: {}", param.ty.name),
-                                            6,
-                                        );
-                                    }
-                                }
-                                syntra_syntax::ast::Item::Class(c) => {
-                                    push_unique(&c.name, &format!("class {}", c.name), 7);
-                                }
-                                syntra_syntax::ast::Item::Interface(i) => {
-                                    push_unique(&i.name, &format!("interface {}", i.name), 8);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         results
     }
 
     fn compute_definition(&self, uri: &str, text: &str, line: u32, col: u32) -> Option<JsonValue> {
         let offset = position_to_offset(text, line, col);
-        let word = extract_word_at(text, offset)?;
+        let (word_start, _word_end, word) = extract_word_span_at(text, offset)?;
 
-        if let Ok(prog) = syntra_syntax::parse(text) {
-            if let Some(loc) = self.find_definition_in_program(uri, text, &prog, word) {
-                return Some(loc);
+        if let Some(prog) = parse_with_recovery(text, offset) {
+            let mut all_sources: Vec<(String, String, syntra_syntax::ast::Program)> =
+                vec![(uri.to_string(), text.to_string(), prog.clone())];
+            all_sources.extend(self.load_imported_programs(uri, &prog));
+            let all_progs: Vec<syntra_syntax::ast::Program> =
+                all_sources.iter().map(|(_, _, p)| p.clone()).collect();
+
+            let (enclosing_class, locals) = collect_scope_at_offset(&prog, offset);
+
+            if let Some(chain) = extract_dot_chain_before(text, word_start) {
+                if let Some(resolved) =
+                    resolve_chain_type(&chain, enclosing_class.as_deref(), &locals, &all_progs)
+                {
+                    for (src_uri, src_text, src_prog) in &all_sources {
+                        if let Some(loc) = self.find_member_definition_in_program(
+                            src_uri,
+                            src_text,
+                            src_prog,
+                            &resolved.type_name,
+                            word,
+                        ) {
+                            return Some(loc);
+                        }
+                    }
+                }
             }
-            for (imp_uri, imp_text, imp_prog) in self.load_imported_programs(uri, &prog) {
+
+            if let Some(local) = locals.iter().rev().find(|b| b.name == word) {
+                return Some(self.create_location(uri, text, local.span.start, local.span.end));
+            }
+
+            for (src_uri, src_text, src_prog) in &all_sources {
                 if let Some(loc) =
-                    self.find_definition_in_program(&imp_uri, &imp_text, &imp_prog, word)
+                    self.find_definition_in_program(src_uri, src_text, src_prog, word)
                 {
                     return Some(loc);
                 }
             }
         }
 
+        None
+    }
+
+    fn find_member_definition_in_program(
+        &self,
+        uri: &str,
+        text: &str,
+        prog: &syntra_syntax::ast::Program,
+        class_name: &str,
+        member_name: &str,
+    ) -> Option<JsonValue> {
+        let mut cur_name = Some(class_name.to_string());
+        let mut visited = std::collections::HashSet::new();
+        while let Some(target_cls) = cur_name {
+            if !visited.insert(target_cls.clone()) {
+                break;
+            }
+            let mut next_parent: Option<String> = None;
+            for item in &prog.items {
+                match item {
+                    syntra_syntax::ast::Item::Class(cls) if cls.name == target_cls => {
+                        if let Some(ref ext) = cls.extends {
+                            next_parent = Some(ext.clone());
+                        }
+                        for m in &cls.members {
+                            match m {
+                                syntra_syntax::ast::ClassMember::Method(method)
+                                    if method.func.name == member_name =>
+                                {
+                                    return Some(self.create_location(
+                                        uri,
+                                        text,
+                                        method.func.span.start,
+                                        method.func.span.end,
+                                    ));
+                                }
+                                syntra_syntax::ast::ClassMember::Field(field)
+                                    if field.name == member_name =>
+                                {
+                                    return Some(self.create_location(
+                                        uri,
+                                        text,
+                                        field.span.start,
+                                        field.span.end,
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    syntra_syntax::ast::Item::Interface(iface) if iface.name == target_cls => {
+                        for sig in &iface.methods {
+                            if sig.name == member_name {
+                                return Some(self.create_location(
+                                    uri,
+                                    text,
+                                    iface.span.start,
+                                    iface.span.end,
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            cur_name = next_parent;
+        }
         None
     }
 
@@ -2130,56 +2433,156 @@ impl LspServer {
         let mut sig_label: Option<String> = None;
         let mut param_labels: Vec<String> = Vec::new();
 
-        if let Ok(prog) = syntra_syntax::parse(text) {
-            let mut all_progs = vec![prog.clone()];
-            for (_, _, sub) in self.load_imported_programs(uri, &prog) {
-                all_progs.push(sub);
+        // 1. Built-in global functions
+        match callee_name.as_str() {
+            "println" => {
+                sig_label = Some("func println(any value): void".to_string());
+                param_labels = vec!["any value".to_string()];
             }
-            'search: for p in &all_progs {
-                for item in &p.items {
-                    match item {
-                        syntra_syntax::ast::Item::Function(f) if f.name == callee_name => {
-                            param_labels = f
-                                .params
-                                .iter()
-                                .map(|param| format!("{} {}", param.ty.name, param.name))
-                                .collect();
-                            let ret = f
-                                .return_type
-                                .as_ref()
-                                .map(|r| r.name.clone())
-                                .unwrap_or_else(|| "void".to_string());
-                            sig_label = Some(format!(
-                                "func {}({}): {}",
-                                f.name,
-                                param_labels.join(", "),
-                                ret
-                            ));
-                            break 'search;
-                        }
-                        syntra_syntax::ast::Item::Class(cls) => {
-                            for m in &cls.members {
-                                if let syntra_syntax::ast::ClassMember::Method(method) = m {
-                                    let qualified = format!("{}.{}", cls.name, method.func.name);
-                                    if method.func.name == callee_name || qualified == callee_name {
-                                        param_labels = method
-                                            .func
+            "print" => {
+                sig_label = Some("func print(any value): void".to_string());
+                param_labels = vec!["any value".to_string()];
+            }
+            "readln" => {
+                sig_label = Some("func readln(): string".to_string());
+            }
+            "abs" => {
+                sig_label = Some("func abs(int | float x): int | float".to_string());
+                param_labels = vec!["int | float x".to_string()];
+            }
+            _ => {}
+        }
+
+        // 2. Program & imported functions, methods (via receiver resolution), and constructors
+        if sig_label.is_none() {
+            if let Some(prog) = parse_with_recovery(text, offset) {
+                let mut all_progs = vec![prog.clone()];
+                for (_, _, sub) in self.load_imported_programs(uri, &prog) {
+                    all_progs.push(sub);
+                }
+
+                let (resolved_cls, method_lookup_name): (Option<String>, &str) =
+                    if let Some((recv_raw, member)) = callee_name.rsplit_once('.') {
+                        let (enclosing_class, locals) = collect_scope_at_offset(&prog, offset);
+                        let chain: Vec<String> = recv_raw
+                            .split('.')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let cls = resolve_chain_type(
+                            &chain,
+                            enclosing_class.as_deref(),
+                            &locals,
+                            &all_progs,
+                        )
+                        .map(|r| r.type_name);
+                        (cls, member)
+                    } else {
+                        (None, callee_name.as_str())
+                    };
+
+                'search: for p in &all_progs {
+                    for item in &p.items {
+                        match item {
+                            syntra_syntax::ast::Item::Function(f)
+                                if resolved_cls.is_none() && f.name == callee_name =>
+                            {
+                                param_labels = f
+                                    .params
+                                    .iter()
+                                    .map(|param| format!("{} {}", param.ty.name, param.name))
+                                    .collect();
+                                let ret = f
+                                    .return_type
+                                    .as_ref()
+                                    .map(|r| r.name.clone())
+                                    .unwrap_or_else(|| "void".to_string());
+                                sig_label = Some(format!(
+                                    "func {}({}): {}",
+                                    f.name,
+                                    param_labels.join(", "),
+                                    ret
+                                ));
+                                break 'search;
+                            }
+                            syntra_syntax::ast::Item::Class(cls) => {
+                                // Match constructor `new ClassName(...)`
+                                if resolved_cls.is_none() && cls.name == callee_name {
+                                    for m in &cls.members {
+                                        if let syntra_syntax::ast::ClassMember::Constructor(ctor) =
+                                            m
+                                        {
+                                            param_labels = ctor
+                                                .params
+                                                .iter()
+                                                .map(|param| {
+                                                    format!("{} {}", param.ty.name, param.name)
+                                                })
+                                                .collect();
+                                            sig_label = Some(format!(
+                                                "{}.new({})",
+                                                cls.name,
+                                                param_labels.join(", ")
+                                            ));
+                                            break 'search;
+                                        }
+                                    }
+                                }
+                                let class_matches = resolved_cls
+                                    .as_deref()
+                                    .is_none_or(|target| target == cls.name);
+                                if class_matches {
+                                    for m in &cls.members {
+                                        if let syntra_syntax::ast::ClassMember::Method(method) = m {
+                                            if method.func.name == method_lookup_name {
+                                                param_labels = method
+                                                    .func
+                                                    .params
+                                                    .iter()
+                                                    .map(|param| {
+                                                        format!("{} {}", param.ty.name, param.name)
+                                                    })
+                                                    .collect();
+                                                let ret = method
+                                                    .func
+                                                    .return_type
+                                                    .as_ref()
+                                                    .map(|r| r.name.clone())
+                                                    .unwrap_or_else(|| "void".to_string());
+                                                sig_label = Some(format!(
+                                                    "{}.{}({}): {}",
+                                                    cls.name,
+                                                    method.func.name,
+                                                    param_labels.join(", "),
+                                                    ret
+                                                ));
+                                                break 'search;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            syntra_syntax::ast::Item::Interface(iface)
+                                if resolved_cls.as_deref() == Some(iface.name.as_str()) =>
+                            {
+                                for sig in &iface.methods {
+                                    if sig.name == method_lookup_name {
+                                        param_labels = sig
                                             .params
                                             .iter()
                                             .map(|param| {
                                                 format!("{} {}", param.ty.name, param.name)
                                             })
                                             .collect();
-                                        let ret = method
-                                            .func
+                                        let ret = sig
                                             .return_type
                                             .as_ref()
                                             .map(|r| r.name.clone())
                                             .unwrap_or_else(|| "void".to_string());
                                         sig_label = Some(format!(
                                             "{}.{}({}): {}",
-                                            cls.name,
-                                            method.func.name,
+                                            iface.name,
+                                            sig.name,
                                             param_labels.join(", "),
                                             ret
                                         ));
@@ -2187,8 +2590,8 @@ impl LspServer {
                                     }
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
             }
@@ -2632,49 +3035,620 @@ fn find_identifier_occurrences(text: &str, word: &str) -> Vec<(usize, usize)> {
 fn find_enclosing_call(text: &str, offset: usize) -> Option<(String, u32)> {
     let before = &text[..offset.min(text.len())];
     let bytes = before.as_bytes();
-    let mut depth = 0i32;
-    let mut commas = 0u32;
+    let mut stack: Vec<(String, u32)> = Vec::new();
+    let mut i = 0;
     let mut in_str = false;
+    let mut escape = false;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
 
-    let mut i = bytes.len();
-    while i > 0 {
-        i -= 1;
+    while i < bytes.len() {
         let b = bytes[i];
-        if b == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
-            in_str = !in_str;
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if i + 1 < bytes.len() && b == b'*' && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
             continue;
         }
         if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+            in_block_comment = true;
+            i += 2;
             continue;
         }
         match b {
-            b')' => depth += 1,
+            b'"' => in_str = true,
             b'(' => {
-                if depth == 0 {
-                    // Extract identifier (or Class.method) immediately before '('
-                    let mut end = i;
-                    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-                        end -= 1;
-                    }
-                    let mut start = end;
-                    while start > 0
-                        && (bytes[start - 1].is_ascii_alphanumeric()
-                            || bytes[start - 1] == b'_'
-                            || bytes[start - 1] == b'.')
-                    {
-                        start -= 1;
-                    }
-                    let callee = before[start..end].trim();
-                    if !callee.is_empty() {
-                        return Some((callee.to_string(), commas));
-                    }
-                    return None;
+                let mut end = i;
+                while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                    end -= 1;
                 }
-                depth -= 1;
+                let mut start = end;
+                while start > 0
+                    && (bytes[start - 1].is_ascii_alphanumeric()
+                        || bytes[start - 1] == b'_'
+                        || bytes[start - 1] == b'.')
+                {
+                    start -= 1;
+                }
+                let callee = before[start..end].trim().to_string();
+                stack.push((callee, 0));
             }
-            b',' if depth == 0 => commas += 1,
+            b')' => {
+                stack.pop();
+            }
+            b',' => {
+                if let Some((_, commas)) = stack.last_mut() {
+                    *commas += 1;
+                }
+            }
             _ => {}
         }
+        i += 1;
+    }
+
+    stack.into_iter().rev().find(|(c, _)| !c.is_empty())
+}
+
+struct LocalBinding {
+    name: String,
+    type_name: String,
+    is_array: bool,
+    is_const: bool,
+    is_param: bool,
+    span: syntra_diagnostics::Span,
+}
+
+struct ResolvedReceiver {
+    type_name: String,
+    is_array: bool,
+    is_static_access: bool,
+    is_this: bool,
+}
+
+fn parse_with_recovery(text: &str, offset: usize) -> Option<syntra_syntax::ast::Program> {
+    if let Ok(prog) = syntra_syntax::parse(text) {
+        return Some(prog);
+    }
+    let clamped = offset.min(text.len());
+    let line_start = text[..clamped].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = text[clamped..]
+        .find('\n')
+        .map(|i| clamped + i)
+        .unwrap_or(text.len());
+
+    let mut patched = String::with_capacity(text.len());
+    patched.push_str(&text[..line_start]);
+    patched.push_str(&" ".repeat(line_end.saturating_sub(line_start)));
+    patched.push_str(&text[line_end..]);
+    if let Ok(prog) = syntra_syntax::parse(&patched) {
+        return Some(prog);
+    }
+
+    // Fallback 2: preserve structural braces on the cursor line
+    let mut brace_preserving = String::with_capacity(text.len());
+    brace_preserving.push_str(&text[..line_start]);
+    for ch in text[line_start..line_end].chars() {
+        if ch == '{' || ch == '}' {
+            brace_preserving.push(ch);
+        } else {
+            brace_preserving.push(' ');
+        }
+    }
+    brace_preserving.push_str(&text[line_end..]);
+    if let Ok(prog) = syntra_syntax::parse(&brace_preserving) {
+        return Some(prog);
+    }
+
+    // Fallback 3: sanitize incomplete lines anywhere in the buffer (e.g. `    hero.`)
+    // and close any unclosed blocks so AST scopes remain available mid-edit.
+    let mut sanitized = String::with_capacity(text.len() + 16);
+    let mut open_braces = 0i32;
+    let mut cur_offset = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let line_len = raw_line.len();
+        let line_body = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line_body.trim();
+        let is_cursor_line = cur_offset <= clamped && clamped <= cur_offset + line_len;
+        let looks_incomplete = is_cursor_line
+            || trimmed.ends_with('.')
+            || (!trimmed.is_empty()
+                && !trimmed.starts_with("//")
+                && !trimmed.starts_with("/*")
+                && !trimmed.starts_with('*')
+                && !trimmed.ends_with(';')
+                && !trimmed.ends_with('{')
+                && !trimmed.ends_with('}')
+                && !trimmed.ends_with(','));
+
+        if looks_incomplete {
+            for ch in line_body.chars() {
+                if ch == '{' {
+                    open_braces += 1;
+                    sanitized.push('{');
+                } else if ch == '}' {
+                    open_braces -= 1;
+                    sanitized.push('}');
+                } else {
+                    sanitized.push(' ');
+                }
+            }
+            if raw_line.ends_with('\n') {
+                sanitized.push('\n');
+            }
+        } else {
+            for ch in raw_line.chars() {
+                if ch == '{' {
+                    open_braces += 1;
+                } else if ch == '}' {
+                    open_braces -= 1;
+                }
+            }
+            sanitized.push_str(raw_line);
+        }
+        cur_offset += line_len;
+    }
+    while open_braces > 0 {
+        sanitized.push_str("\n}");
+        open_braces -= 1;
+    }
+    syntra_syntax::parse(&sanitized).ok()
+}
+
+fn infer_type_from_expr(expr: &syntra_syntax::ast::Expr) -> (String, bool) {
+    match expr {
+        syntra_syntax::ast::Expr::New { class_name, .. } => (class_name.clone(), false),
+        syntra_syntax::ast::Expr::Integer(_, _) => ("int".to_string(), false),
+        syntra_syntax::ast::Expr::Float(_, _) => ("float".to_string(), false),
+        syntra_syntax::ast::Expr::BoolLit(_, _) => ("bool".to_string(), false),
+        syntra_syntax::ast::Expr::StringLit(_, _) => ("string".to_string(), false),
+        syntra_syntax::ast::Expr::ArrayLit { .. } => ("any".to_string(), true),
+        _ => ("any".to_string(), false),
+    }
+}
+
+fn collect_block_locals(
+    block: &syntra_syntax::ast::Block,
+    offset: usize,
+    out: &mut Vec<LocalBinding>,
+) {
+    for stmt in &block.statements {
+        match stmt {
+            syntra_syntax::ast::Stmt::VarDecl {
+                is_const,
+                ty,
+                name,
+                init,
+                span,
+            } => {
+                if span.start <= offset {
+                    let (type_name, is_array) = if ty.name == "auto" || ty.name.is_empty() {
+                        infer_type_from_expr(init)
+                    } else {
+                        (ty.name.clone(), ty.is_array)
+                    };
+                    out.push(LocalBinding {
+                        name: name.clone(),
+                        type_name,
+                        is_array,
+                        is_const: *is_const,
+                        is_param: false,
+                        span: *span,
+                    });
+                }
+            }
+            syntra_syntax::ast::Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                if then_branch.span.start <= offset && offset <= then_branch.span.end {
+                    collect_block_locals(then_branch, offset, out);
+                }
+                if let Some(eb) = else_branch {
+                    if eb.span.start <= offset && offset <= eb.span.end {
+                        collect_block_locals(eb, offset, out);
+                    }
+                }
+            }
+            syntra_syntax::ast::Stmt::While { body, .. } => {
+                if body.span.start <= offset && offset <= body.span.end {
+                    collect_block_locals(body, offset, out);
+                }
+            }
+            syntra_syntax::ast::Stmt::For {
+                init, body, span, ..
+            } => {
+                if span.start <= offset && offset <= span.end {
+                    if let Some(init_stmt) = init {
+                        if let syntra_syntax::ast::Stmt::VarDecl {
+                            is_const,
+                            ty,
+                            name,
+                            init,
+                            span: vspan,
+                        } = init_stmt.as_ref()
+                        {
+                            let (type_name, is_array) = if ty.name == "auto" || ty.name.is_empty() {
+                                infer_type_from_expr(init)
+                            } else {
+                                (ty.name.clone(), ty.is_array)
+                            };
+                            out.push(LocalBinding {
+                                name: name.clone(),
+                                type_name,
+                                is_array,
+                                is_const: *is_const,
+                                is_param: false,
+                                span: *vspan,
+                            });
+                        }
+                    }
+                    collect_block_locals(body, offset, out);
+                }
+            }
+            syntra_syntax::ast::Stmt::ForIn {
+                item_name,
+                body,
+                span,
+                ..
+            } => {
+                if span.start <= offset && offset <= span.end {
+                    out.push(LocalBinding {
+                        name: item_name.clone(),
+                        type_name: "any".to_string(),
+                        is_array: false,
+                        is_const: false,
+                        is_param: false,
+                        span: *span,
+                    });
+                    collect_block_locals(body, offset, out);
+                }
+            }
+            syntra_syntax::ast::Stmt::TryCatch {
+                try_block,
+                catch_param,
+                catch_block,
+                finally_block,
+                ..
+            } => {
+                if try_block.span.start <= offset && offset <= try_block.span.end {
+                    collect_block_locals(try_block, offset, out);
+                }
+                if let Some(cb) = catch_block {
+                    if cb.span.start <= offset && offset <= cb.span.end {
+                        if let Some(cp) = catch_param {
+                            out.push(LocalBinding {
+                                name: cp.clone(),
+                                type_name: "string".to_string(),
+                                is_array: false,
+                                is_const: false,
+                                is_param: false,
+                                span: cb.span,
+                            });
+                        }
+                        collect_block_locals(cb, offset, out);
+                    }
+                }
+                if let Some(fb) = finally_block {
+                    if fb.span.start <= offset && offset <= fb.span.end {
+                        collect_block_locals(fb, offset, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_scope_at_offset(
+    prog: &syntra_syntax::ast::Program,
+    offset: usize,
+) -> (Option<String>, Vec<LocalBinding>) {
+    let mut enclosing_class: Option<String> = None;
+    let mut locals: Vec<LocalBinding> = Vec::new();
+
+    for item in &prog.items {
+        match item {
+            syntra_syntax::ast::Item::Function(f) => {
+                if f.span.start <= offset && offset <= f.span.end {
+                    for p in &f.params {
+                        locals.push(LocalBinding {
+                            name: p.name.clone(),
+                            type_name: p.ty.name.clone(),
+                            is_array: p.ty.is_array,
+                            is_const: false,
+                            is_param: true,
+                            span: p.span,
+                        });
+                    }
+                    collect_block_locals(&f.body, offset, &mut locals);
+                }
+            }
+            syntra_syntax::ast::Item::Class(cls) => {
+                if cls.span.start <= offset && offset <= cls.span.end {
+                    enclosing_class = Some(cls.name.clone());
+                    for m in &cls.members {
+                        match m {
+                            syntra_syntax::ast::ClassMember::Constructor(ctor)
+                                if ctor.span.start <= offset && offset <= ctor.span.end =>
+                            {
+                                for p in &ctor.params {
+                                    locals.push(LocalBinding {
+                                        name: p.name.clone(),
+                                        type_name: p.ty.name.clone(),
+                                        is_array: p.ty.is_array,
+                                        is_const: false,
+                                        is_param: true,
+                                        span: p.span,
+                                    });
+                                }
+                                collect_block_locals(&ctor.body, offset, &mut locals);
+                            }
+                            syntra_syntax::ast::ClassMember::Method(method)
+                                if method.func.span.start <= offset
+                                    && offset <= method.func.span.end =>
+                            {
+                                for p in &method.func.params {
+                                    locals.push(LocalBinding {
+                                        name: p.name.clone(),
+                                        type_name: p.ty.name.clone(),
+                                        is_array: p.ty.is_array,
+                                        is_const: false,
+                                        is_param: true,
+                                        span: p.span,
+                                    });
+                                }
+                                collect_block_locals(&method.func.body, offset, &mut locals);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (enclosing_class, locals)
+}
+
+fn extract_dot_chain_before(text: &str, before_idx: usize) -> Option<Vec<String>> {
+    let prefix = text[..before_idx.min(text.len())].trim_end();
+    let without_dot = prefix.strip_suffix('.')?.trim_end();
+    if without_dot.is_empty() {
+        return None;
+    }
+
+    let bytes = without_dot.as_bytes();
+    let mut start = bytes.len();
+    let mut paren_depth = 0usize;
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b == b')' {
+            paren_depth += 1;
+            start -= 1;
+        } else if b == b'(' {
+            if paren_depth == 0 {
+                break;
+            }
+            paren_depth -= 1;
+            start -= 1;
+        } else if paren_depth > 0 || b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let raw_chain = without_dot[start..].trim();
+    if raw_chain.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = raw_chain
+        .split('.')
+        .map(|seg| seg.split('(').next().unwrap_or("").trim().to_string())
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
+}
+
+fn resolve_chain_type(
+    chain: &[String],
+    enclosing_class: Option<&str>,
+    locals: &[LocalBinding],
+    all_progs: &[syntra_syntax::ast::Program],
+) -> Option<ResolvedReceiver> {
+    let first = chain.first()?.as_str();
+    let mut current = if first == "this" {
+        ResolvedReceiver {
+            type_name: enclosing_class?.to_string(),
+            is_array: false,
+            is_static_access: false,
+            is_this: true,
+        }
+    } else if let Some(local) = locals.iter().rev().find(|b| b.name == first) {
+        ResolvedReceiver {
+            type_name: local.type_name.clone(),
+            is_array: local.is_array,
+            is_static_access: false,
+            is_this: false,
+        }
+    } else {
+        ResolvedReceiver {
+            type_name: first.to_string(),
+            is_array: false,
+            is_static_access: true,
+            is_this: false,
+        }
+    };
+
+    for seg in &chain[1..] {
+        let mut next: Option<(String, bool)> = None;
+        'lookup: for p in all_progs {
+            for item in &p.items {
+                if let syntra_syntax::ast::Item::Class(cls) = item {
+                    if cls.name == current.type_name {
+                        for m in &cls.members {
+                            match m {
+                                syntra_syntax::ast::ClassMember::Field(f) if &f.name == seg => {
+                                    next = Some((f.ty.name.clone(), f.ty.is_array));
+                                    break 'lookup;
+                                }
+                                syntra_syntax::ast::ClassMember::Method(method)
+                                    if &method.func.name == seg =>
+                                {
+                                    if let Some(ref rt) = method.func.return_type {
+                                        next = Some((rt.name.clone(), rt.is_array));
+                                    }
+                                    break 'lookup;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (ty_name, is_arr) = next?;
+        current = ResolvedReceiver {
+            type_name: ty_name,
+            is_array: is_arr,
+            is_static_access: false,
+            is_this: false,
+        };
+    }
+
+    Some(current)
+}
+
+fn find_member_hover(
+    all_progs: &[syntra_syntax::ast::Program],
+    class_name: &str,
+    member_name: &str,
+) -> Option<String> {
+    let mut cur_name = Some(class_name.to_string());
+    let mut visited = std::collections::HashSet::new();
+    while let Some(target_cls) = cur_name {
+        if !visited.insert(target_cls.clone()) {
+            break;
+        }
+        let mut next_parent: Option<String> = None;
+        for p in all_progs {
+            for item in &p.items {
+                match item {
+                    syntra_syntax::ast::Item::Class(cls) if cls.name == target_cls => {
+                        if let Some(ref ext) = cls.extends {
+                            next_parent = Some(ext.clone());
+                        }
+                        for m in &cls.members {
+                            match m {
+                                syntra_syntax::ast::ClassMember::Method(method)
+                                    if method.func.name == member_name =>
+                                {
+                                    let params_str = method
+                                        .func
+                                        .params
+                                        .iter()
+                                        .map(|p| format!("{} {}", p.ty.name, p.name))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    let ret_str = method
+                                        .func
+                                        .return_type
+                                        .as_ref()
+                                        .map(|r| r.name.clone())
+                                        .unwrap_or_else(|| "void".to_string());
+                                    let vis = if method.is_public {
+                                        "public"
+                                    } else {
+                                        "private"
+                                    };
+                                    let st = if method.is_static { " static" } else { "" };
+                                    let doc_str = method
+                                        .func
+                                        .doc
+                                        .as_ref()
+                                        .map(|d| format!("\n\n{d}"))
+                                        .unwrap_or_default();
+                                    return Some(format!(
+                                        "```syntra\n{vis}{st} func {}.{}({params_str}): {ret_str}\n```{doc_str}",
+                                        cls.name, method.func.name
+                                    ));
+                                }
+                                syntra_syntax::ast::ClassMember::Field(field)
+                                    if field.name == member_name =>
+                                {
+                                    let vis = if field.is_public { "public" } else { "private" };
+                                    let ty = if field.ty.is_array {
+                                        format!("{}[]", field.ty.name)
+                                    } else {
+                                        field.ty.name.clone()
+                                    };
+                                    return Some(format!(
+                                        "```syntra\n(field) {vis} {ty} {}.{}\n```",
+                                        cls.name, field.name
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    syntra_syntax::ast::Item::Interface(iface) if iface.name == target_cls => {
+                        for sig in &iface.methods {
+                            if sig.name == member_name {
+                                let params_str = sig
+                                    .params
+                                    .iter()
+                                    .map(|p| format!("{} {}", p.ty.name, p.name))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let ret_str = sig
+                                    .return_type
+                                    .as_ref()
+                                    .map(|r| r.name.clone())
+                                    .unwrap_or_else(|| "void".to_string());
+                                return Some(format!(
+                                    "```syntra\ninterface func {}.{}({params_str}): {ret_str}\n```",
+                                    iface.name, sig.name
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        cur_name = next_parent;
     }
     None
 }
@@ -2945,5 +3919,119 @@ mod jsonrpc_frame_tests {
                 .and_then(JsonValue::as_i64),
             Some(-32601)
         );
+    }
+
+    #[test]
+    fn member_and_local_scope_resolution_on_hello_style_program() {
+        let mut server = LspServer::new();
+        let src = r#"class Player {
+    public string name;
+    public int health;
+    private int score;
+
+    new(string name, int health) {
+        this.name = name;
+        this.health = health;
+        this.score = 0;
+    }
+
+    public func take_damage(int amount): void {
+        this.score = this.score - amount;
+    }
+}
+
+func main(): int {
+    const int STARTING_HEALTH = 100;
+    Player hero = new Player("Knight", STARTING_HEALTH);
+    hero.take_damage(35);
+    println(hero.health);
+    hero.
+    return 0;
+}"#;
+        let uri = "file:///hello_test.syn";
+        server.documents.insert(uri.to_string(), src.to_string());
+
+        // 1. Mid-edit completion on `hero.` (line 21, after '.') shows Player public members only
+        let hero_items = server.compute_completions(Some(uri), Some(21), Some(9));
+        let labels: Vec<&str> = hero_items
+            .iter()
+            .filter_map(|item| item.get("label").and_then(|v| v.as_str()))
+            .collect();
+        assert!(labels.contains(&"name"), "missing field name: {labels:?}");
+        assert!(
+            labels.contains(&"health"),
+            "missing field health: {labels:?}"
+        );
+        assert!(
+            labels.contains(&"take_damage"),
+            "missing method take_damage: {labels:?}"
+        );
+        assert!(
+            !labels.contains(&"score"),
+            "private field score should not be offered on external hero.: {labels:?}"
+        );
+
+        // 2. Non-dot completion inside main() (line 20) includes local `hero`, constant `STARTING_HEALTH`, and builtin `println`
+        let scope_items = server.compute_completions(Some(uri), Some(20), Some(4));
+        let scope_labels: Vec<&str> = scope_items
+            .iter()
+            .filter_map(|item| item.get("label").and_then(|v| v.as_str()))
+            .collect();
+        assert!(scope_labels.contains(&"hero"));
+        assert!(scope_labels.contains(&"STARTING_HEALTH"));
+        assert!(scope_labels.contains(&"println"));
+
+        // 3. Hover on `hero.take_damage`, `hero.health`, `STARTING_HEALTH`, `this`, `println`
+        let hover_method = server
+            .compute_hover(uri, src, 19, 10)
+            .expect("hover on take_damage");
+        assert!(
+            hover_method.contains("Player.take_damage(int amount): void"),
+            "{hover_method}"
+        );
+
+        let hover_const = server
+            .compute_hover(uri, src, 18, 42)
+            .expect("hover on STARTING_HEALTH");
+        assert!(
+            hover_const.contains("const int STARTING_HEALTH"),
+            "{hover_const}"
+        );
+
+        let hover_this = server
+            .compute_hover(uri, src, 12, 9)
+            .expect("hover on this");
+        assert!(hover_this.contains("(this) Player"), "{hover_this}");
+
+        let hover_println = server
+            .compute_hover(uri, src, 20, 6)
+            .expect("hover on println");
+        assert!(hover_println.contains("func println"), "{hover_println}");
+
+        // 4. Go-to-definition on `hero.take_damage` -> line 11 (`public func take_damage`)
+        let def_loc = server
+            .compute_definition(uri, src, 19, 10)
+            .expect("def on hero.take_damage");
+        let def_line = def_loc
+            .get("range")
+            .and_then(|r| r.get("start"))
+            .and_then(|s| s.get("line"))
+            .and_then(JsonValue::as_i64);
+        assert_eq!(def_line, Some(11));
+
+        // 5. SignatureHelp on `hero.take_damage(35)` and `new Player(...)`
+        let sig_method = server
+            .compute_signature_help(uri, src, 19, 22)
+            .expect("sig help on hero.take_damage");
+        assert!(sig_method
+            .to_json_string()
+            .contains("Player.take_damage(int amount): void"));
+
+        let sig_ctor = server
+            .compute_signature_help(uri, src, 18, 40)
+            .expect("sig help on new Player");
+        assert!(sig_ctor
+            .to_json_string()
+            .contains("Player.new(string name, int health)"));
     }
 }

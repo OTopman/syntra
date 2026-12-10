@@ -14,30 +14,39 @@ import { getManifestSignatureInfo } from './manifest';
  * inside string literals and nested parentheses.
  */
 export function parseActiveCall(beforeCursor: string): { callee: string; activeParameter: number } | null {
-    let depth = 0;
-    let commas = 0;
+    const stack: Array<{ callee: string; commas: number }> = [];
     let inString = false;
+    let escaped = false;
 
-    for (let i = beforeCursor.length - 1; i >= 0; i--) {
+    for (let i = 0; i < beforeCursor.length; i++) {
         const ch = beforeCursor[i];
-        if (ch === '"' && (i === 0 || beforeCursor[i - 1] !== '\\')) {
-            inString = !inString;
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch === '\\') {
+                escaped = true;
+            } else if (ch === '"') {
+                inString = false;
+            }
             continue;
         }
-        if (inString) continue;
 
-        if (ch === ')') {
-            depth++;
+        if (ch === '"') {
+            inString = true;
         } else if (ch === '(') {
-            if (depth === 0) {
-                const prefix = beforeCursor.slice(0, i).trimEnd();
-                const m = prefix.match(/([A-Za-z_][A-Za-z0-9_.]*)$/);
-                if (!m) return null;
-                return { callee: m[1], activeParameter: commas };
-            }
-            depth--;
-        } else if (ch === ',' && depth === 0) {
-            commas++;
+            const prefix = beforeCursor.slice(0, i).trimEnd();
+            const m = prefix.match(/([A-Za-z_][A-Za-z0-9_.]*)$/);
+            stack.push({ callee: m ? m[1] : '', commas: 0 });
+        } else if (ch === ')') {
+            stack.pop();
+        } else if (ch === ',' && stack.length > 0) {
+            stack[stack.length - 1].commas++;
+        }
+    }
+
+    for (let i = stack.length - 1; i >= 0; i--) {
+        if (stack[i].callee) {
+            return { callee: stack[i].callee, activeParameter: stack[i].commas };
         }
     }
     return null;
@@ -117,6 +126,16 @@ function createSig(
 }
 
 const SIGNATURE_REGISTRY: Record<string, vscode.SignatureInformation> = {
+    'println': createSig('println(value: any): void', 'Prints value to stdout followed by a newline', [
+        { label: 'value: any', doc: 'Value or string to print' },
+    ]),
+    'print': createSig('print(value: any): void', 'Prints value to stdout without a trailing newline', [
+        { label: 'value: any', doc: 'Value or string to print' },
+    ]),
+    'readln': createSig('readln(): string', 'Reads a line from standard input', []),
+    'abs': createSig('abs(x: int | float): int | float', 'Returns absolute value of x', [
+        { label: 'x: int | float', doc: 'Numeric value' },
+    ]),
     'System.println': createSig('System.println(msg: string): void', 'Prints string to stdout with newline', [
         { label: 'msg: string', doc: 'The string message to display' },
     ]),

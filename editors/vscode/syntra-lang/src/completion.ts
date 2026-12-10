@@ -98,8 +98,15 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         }
 
         // 3. Context-specific client-side completions merged with LSP results
+        const isMemberAccess = /\.[A-Za-z0-9_]*$/.test(linePrefix);
+        // When LSP resolved receiver-specific members (e.g. `hero.`, `this.`, `str.`),
+        // return them directly without polluting with unrelated generic methods.
+        if (isMemberAccess && lspItems.length > 0) {
+            return lspItems;
+        }
+
         let localItems: vscode.CompletionItem[];
-        if (/\.[A-Za-z0-9_]*$/.test(linePrefix)) {
+        if (isMemberAccess) {
             localItems = this.getMemberAccessCompletions(linePrefix);
         } else if (linePrefix.endsWith(':') || trimmed.endsWith(':') || /:\s*$/.test(linePrefix)) {
             localItems = this.getTypeCompletions();
@@ -345,8 +352,12 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         // 2. Types
         items.push(...this.getTypeCompletions());
 
-        // 3. Built-in Standard Library Modules
+        // 3. Built-in Global Functions & Standard Library Modules
         items.push(
+            this.createSnippet('println', 'Print value to stdout with newline', 'println(${1:"message"});', vscode.CompletionItemKind.Function),
+            this.createSnippet('print', 'Print value to stdout without newline', 'print(${1:"message"});', vscode.CompletionItemKind.Function),
+            this.createSnippet('readln', 'Read a line from stdin', 'readln()', vscode.CompletionItemKind.Function),
+            this.createSnippet('abs', 'Absolute value of a number', 'abs(${1:x})', vscode.CompletionItemKind.Function),
             this.createModule('System', 'Operating system, I/O, process, and CLI argument interfaces'),
             this.createModule('Math', 'Mathematical operations, trigonometrics, and constants'),
             this.createModule('File', 'File system read, write, and query APIs'),

@@ -85,9 +85,10 @@ typedef struct syntra_str_hdr {
 } syntra_str_hdr_t;
 
 #define SYNTRA_STR_POOL_CAP 16
-#define SYNTRA_STRING_REGISTRY_BUCKETS 1024
+#define SYNTRA_STRING_REGISTRY_BUCKETS 16384
 static __thread syntra_str_hdr_t* tl_str_pool[SYNTRA_STR_POOL_CAP];
 static __thread int tl_str_pool_count = 0;
+static __thread syntra_str_hdr_t* tl_last_str_hdr = NULL;
 static syntra_str_hdr_t* g_syntra_string_registry[SYNTRA_STRING_REGISTRY_BUCKETS];
 static pthread_mutex_t g_syntra_string_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static char s_ascii_table[256][2];
@@ -97,7 +98,7 @@ typedef struct syntra_owned_string_node {
     struct syntra_owned_string_node* next;
 } syntra_owned_string_node_t;
 
-#define SYNTRA_OWNED_STRING_BUCKETS 1024
+#define SYNTRA_OWNED_STRING_BUCKETS SYNTRA_STRING_REGISTRY_BUCKETS
 static syntra_owned_string_node_t* g_syntra_owned_strings[SYNTRA_OWNED_STRING_BUCKETS];
 
 typedef struct {
@@ -200,6 +201,7 @@ static syntra_str_hdr_t* syntra_string_registry_take(const char* value) {
     if (hdr) {
         *link = hdr->registry_next;
         hdr->registry_next = NULL;
+        if (tl_last_str_hdr == hdr) tl_last_str_hdr = NULL;
         syntra_string_registry_changed(value);
     }
     pthread_mutex_unlock(&g_syntra_string_registry_lock);
@@ -313,18 +315,40 @@ static inline int syntra_str_pool_push(syntra_str_hdr_t* hdr) {
     return 0;
 }
 
-static __thread char tl_int_buf[32];
-static __thread size_t tl_int_len = 0;
+static __thread char tl_int_ring[16][32];
+static __thread unsigned int tl_int_ring_idx = 0;
+
+static inline int syntra_is_tl_int_buf(const char* ptr) {
+    uintptr_t address = (uintptr_t)ptr;
+    uintptr_t int_start = (uintptr_t)tl_int_ring;
+    return address >= int_start && address - int_start < sizeof(tl_int_ring);
+}
+
+static inline int syntra_string_length_cache_try_hit(const char* value, size_t* length) {
+    if (!value || !length) return 0;
+    size_t bucket = syntra_string_registry_bucket(value);
+    syntra_string_length_cache_t* cache = &g_syntra_string_length_cache[bucket];
+    uint64_t generation = __atomic_load_n(&cache->generation, __ATOMIC_ACQUIRE);
+    uint64_t cached_generation =
+        __atomic_load_n(&cache->cached_generation, __ATOMIC_ACQUIRE);
+    uintptr_t cached_value = __atomic_load_n(&cache->value, __ATOMIC_RELAXED);
+    if (cached_generation == generation && cached_value == (uintptr_t)value) {
+        *length = __atomic_load_n(&cache->length, __ATOMIC_RELAXED);
+        return 1;
+    }
+    return 0;
+}
 
 static inline size_t syntra_fast_str_len(const char* s) {
     if (__builtin_expect(!s, 0)) return 0;
     if (__builtin_expect(s[0] == '\0', 0)) return 0;
-    size_t length = 0;
-    if (syntra_string_registry_length(s, &length)) return length;
     if (s[1] == '\0') return 1;
     if (s[2] == '\0') return 2;
     if (s[3] == '\0') return 3;
     if (s[4] == '\0') return 4;
+    if (syntra_is_tl_int_buf(s)) return strlen(s);
+    size_t length = 0;
+    if (syntra_string_length_cache_try_hit(s, &length)) return length;
     return strlen(s);
 }
 
@@ -361,12 +385,161 @@ char* syntra_concat_str_new(const char* a, const char* b) {
     return data;
 }
 
+static char* syntra_concat_str_parts(const char* const* parts, size_t count) {
+    size_t lens[4];
+    size_t total = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char* s = parts[i] ? parts[i] : "";
+        size_t len = syntra_fast_str_len(s);
+        if (len >= UINT32_MAX || total > (size_t)UINT32_MAX - len - 1) {
+            syntra_set_error("string concatenation exceeds the supported string size");
+            return (char*)"";
+        }
+        lens[i] = len;
+        total += len;
+    }
+    size_t needed = total + 1;
+    size_t init_cap = (needed <= 64) ? 128 : ((needed <= 256) ? 1024 : ((needed <= 2048) ? 2048 : (needed * 2)));
+    if (init_cap < needed || init_cap > UINT32_MAX || init_cap > SIZE_MAX - sizeof(syntra_str_hdr_t)) {
+        init_cap = needed;
+    }
+
+    syntra_str_hdr_t* hdr = syntra_str_pool_pop(needed);
+    if (!hdr) {
+        hdr = (syntra_str_hdr_t*)malloc(sizeof(syntra_str_hdr_t) + init_cap);
+        if (__builtin_expect(!hdr, 0)) return (char*)"";
+        hdr->cap = (uint32_t)init_cap;
+        hdr->flags = 0;
+    }
+
+    hdr->magic = SYNTRA_STR_MAGIC;
+    hdr->len = (uint32_t)total;
+
+    char* data = (char*)(hdr + 1);
+    size_t offset = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char* s = parts[i] ? parts[i] : "";
+        size_t len = lens[i];
+        if (len > 0) {
+            memcpy(data + offset, s, len);
+            offset += len;
+        }
+    }
+    data[offset] = '\0';
+    syntra_string_registry_register(hdr);
+    tl_last_str_hdr = hdr;
+    return data;
+}
+
+char* syntra_concat_str3(const char* a, const char* b, const char* c) {
+    const char* parts[3] = {a, b, c};
+    return syntra_concat_str_parts(parts, 3);
+}
+
+char* syntra_concat_str4(const char* a, const char* b, const char* c, const char* d) {
+    const char* parts[4] = {a, b, c, d};
+    return syntra_concat_str_parts(parts, 4);
+}
+
+static char* syntra_concat_str_append_parts(const char* a, const char* const* tail, size_t count) {
+    size_t lens[3];
+    size_t add_total = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char* s = tail[i] ? tail[i] : "";
+        size_t len = syntra_fast_str_len(s);
+        if (len >= UINT32_MAX || add_total > (size_t)UINT32_MAX - len - 1) {
+            syntra_set_error("string concatenation exceeds the supported string size");
+            return (char*)"";
+        }
+        lens[i] = len;
+        add_total += len;
+    }
+
+    syntra_str_hdr_t* hdr_a = (tl_last_str_hdr
+        && (const char*)(tl_last_str_hdr + 1) == a
+        && tl_last_str_hdr->magic == SYNTRA_STR_MAGIC)
+        ? tl_last_str_hdr
+        : syntra_string_registry_find(a);
+    if (hdr_a) {
+        size_t la = (size_t)hdr_a->len;
+        if (la > (size_t)UINT32_MAX - add_total - 1) {
+            syntra_set_error("string concatenation exceeds the supported string size");
+            return (char*)"";
+        }
+        size_t needed = la + add_total + 1;
+        char* data = (char*)a;
+        int any_alias = 0;
+        uintptr_t a_start = (uintptr_t)a;
+        for (size_t i = 0; i < count; i++) {
+            const char* s = tail[i] ? tail[i] : "";
+            uintptr_t s_start = (uintptr_t)s;
+            if (s_start >= a_start && s_start - a_start <= la) {
+                any_alias = 1;
+                break;
+            }
+        }
+        if (!any_alias) {
+            if (needed > (size_t)hdr_a->cap) {
+                size_t new_cap = (needed < 1024) ? 1024 : (needed * 2);
+                if (new_cap < needed || new_cap > UINT32_MAX || new_cap > SIZE_MAX - sizeof(syntra_str_hdr_t)) {
+                    syntra_set_error("string concatenation exceeds the supported string size");
+                    return (char*)"";
+                }
+                syntra_str_hdr_t* new_hdr = syntra_string_registry_realloc(
+                    hdr_a,
+                    sizeof(syntra_str_hdr_t) + new_cap
+                );
+                if (__builtin_expect(!new_hdr, 0)) {
+                    syntra_set_error("string concatenation allocation failed");
+                    return (char*)"";
+                }
+                new_hdr->cap = (uint32_t)new_cap;
+                hdr_a = new_hdr;
+                tl_last_str_hdr = new_hdr;
+                data = (char*)(new_hdr + 1);
+            }
+            size_t offset = la;
+            for (size_t i = 0; i < count; i++) {
+                const char* s = tail[i] ? tail[i] : "";
+                size_t len = lens[i];
+                if (len > 0) {
+                    memcpy(data + offset, s, len);
+                    offset += len;
+                }
+            }
+            data[offset] = '\0';
+            hdr_a->len = (uint32_t)offset;
+            syntra_string_registry_changed(data);
+            return data;
+        }
+    }
+
+    const char* all[4];
+    all[0] = a;
+    for (size_t i = 0; i < count; i++) all[i + 1] = tail[i];
+    return syntra_concat_str_parts(all, count + 1);
+}
+
+char* syntra_concat_str_append3(const char* a, const char* b, const char* c) {
+    const char* tail[2] = {b, c};
+    return syntra_concat_str_append_parts(a, tail, 2);
+}
+
+char* syntra_concat_str_append4(const char* a, const char* b, const char* c, const char* d) {
+    const char* tail[3] = {b, c, d};
+    return syntra_concat_str_append_parts(a, tail, 3);
+}
+
 char* syntra_concat_str(const char* a, const char* b) {
     const char* sb = b ? b : "";
     size_t lb = syntra_fast_str_len(sb);
 
     // If 'a' is an unaliased Syntra dynamic string, append in-place with geometric growth
-    syntra_str_hdr_t* hdr_a = syntra_string_registry_find(a);
+    syntra_str_hdr_t* hdr_a = (tl_last_str_hdr
+        && (const char*)(tl_last_str_hdr + 1) == a
+        && tl_last_str_hdr->magic == SYNTRA_STR_MAGIC)
+        ? tl_last_str_hdr
+        : syntra_string_registry_find(a);
     if (hdr_a) {
         size_t la = (size_t)hdr_a->len;
         if (lb >= UINT32_MAX || la > (size_t)UINT32_MAX - lb - 1) {
@@ -423,66 +596,62 @@ static const char g_digits100[200] =
     "8081828384858687888990919293949596979899";
 
 char* syntra_int_to_str(int64_t v) {
+    char* buf = tl_int_ring[tl_int_ring_idx & 15u];
+    tl_int_ring_idx = (tl_int_ring_idx + 1u) & 15u;
     if (v >= 0) {
         if (v < 10) {
-            tl_int_buf[0] = (char)('0' + v);
-            tl_int_buf[1] = '\0';
-            tl_int_len = 1;
-            return tl_int_buf;
+            buf[0] = (char)('0' + v);
+            buf[1] = '\0';
+            return buf;
         }
         if (v < 100) {
             const char* d = &g_digits100[v * 2];
-            tl_int_buf[0] = d[0];
-            tl_int_buf[1] = d[1];
-            tl_int_buf[2] = '\0';
-            tl_int_len = 2;
-            return tl_int_buf;
+            buf[0] = d[0];
+            buf[1] = d[1];
+            buf[2] = '\0';
+            return buf;
         }
         if (v < 1000) {
-            tl_int_buf[0] = (char)('0' + (v / 100));
+            buf[0] = (char)('0' + (v / 100));
             const char* d = &g_digits100[(v % 100) * 2];
-            tl_int_buf[1] = d[0];
-            tl_int_buf[2] = d[1];
-            tl_int_buf[3] = '\0';
-            tl_int_len = 3;
-            return tl_int_buf;
+            buf[1] = d[0];
+            buf[2] = d[1];
+            buf[3] = '\0';
+            return buf;
         }
         if (v < 10000) {
             const char* d1 = &g_digits100[(v / 100) * 2];
             const char* d2 = &g_digits100[(v % 100) * 2];
-            tl_int_buf[0] = d1[0];
-            tl_int_buf[1] = d1[1];
-            tl_int_buf[2] = d2[0];
-            tl_int_buf[3] = d2[1];
-            tl_int_buf[4] = '\0';
-            tl_int_len = 4;
-            return tl_int_buf;
+            buf[0] = d1[0];
+            buf[1] = d1[1];
+            buf[2] = d2[0];
+            buf[3] = d2[1];
+            buf[4] = '\0';
+            return buf;
         }
         if (v < 100000) {
-            tl_int_buf[0] = (char)('0' + (v / 10000));
+            buf[0] = (char)('0' + (v / 10000));
             const char* d1 = &g_digits100[((v / 100) % 100) * 2];
             const char* d2 = &g_digits100[(v % 100) * 2];
-            tl_int_buf[1] = d1[0];
-            tl_int_buf[2] = d1[1];
-            tl_int_buf[3] = d2[0];
-            tl_int_buf[4] = d2[1];
-            tl_int_buf[5] = '\0';
-            tl_int_len = 5;
-            return tl_int_buf;
+            buf[1] = d1[0];
+            buf[2] = d1[1];
+            buf[3] = d2[0];
+            buf[4] = d2[1];
+            buf[5] = '\0';
+            return buf;
         }
         if (v < 1000000) {
             const char* d0 = &g_digits100[(v / 10000) * 2];
             const char* d1 = &g_digits100[((v / 100) % 100) * 2];
             const char* d2 = &g_digits100[(v % 100) * 2];
-            tl_int_buf[0] = d0[0];
-            tl_int_buf[1] = d0[1];
-            tl_int_buf[2] = d1[0];
-            tl_int_buf[3] = d1[1];
-            tl_int_buf[4] = d2[0];
-            tl_int_buf[5] = d2[1];
-            tl_int_buf[6] = '\0';
-            tl_int_len = 6;
-            return tl_int_buf;
+            buf[0] = d0[0];
+            buf[1] = d0[1];
+            buf[2] = d1[0];
+            buf[3] = d1[1];
+            buf[4] = d2[0];
+            buf[5] = d2[1];
+            buf[6] = '\0';
+            return buf;
         }
     }
     char temp[32];
@@ -490,19 +659,18 @@ char* syntra_int_to_str(int64_t v) {
     if (v == 0) {
         temp[idx++] = '0';
     } else {
-        long long n = v < 0 ? -v : v;
+        uint64_t n = v < 0 ? (uint64_t)(-(v + 1)) + 1u : (uint64_t)v;
         while (n > 0) {
-            temp[idx++] = (char)('0' + (n % 10));
-            n /= 10;
+            temp[idx++] = (char)('0' + (n % 10u));
+            n /= 10u;
         }
         if (v < 0) temp[idx++] = '-';
     }
     for (int j = 0; j < idx; j++) {
-        tl_int_buf[j] = temp[idx - 1 - j];
+        buf[j] = temp[idx - 1 - j];
     }
-    tl_int_buf[idx] = '\0';
-    tl_int_len = (size_t)idx;
-    return tl_int_buf;
+    buf[idx] = '\0';
+    return buf;
 }
 
 char* syntra_float_to_str(double x) {
@@ -1010,10 +1178,9 @@ void syntra_free(void* ptr) {
     if (!ptr) return;
     uintptr_t address = (uintptr_t)ptr;
     uintptr_t sha_start = (uintptr_t)tl_sha_ring;
-    uintptr_t int_start = (uintptr_t)tl_int_buf;
     uintptr_t ascii_start = (uintptr_t)s_ascii_table;
     if ((address >= sha_start && address - sha_start < sizeof(tl_sha_ring))
-        || (address >= int_start && address - int_start < sizeof(tl_int_buf))
+        || syntra_is_tl_int_buf((const char*)ptr)
         || (address >= ascii_start && address - ascii_start < sizeof(s_ascii_table))) {
         return;
     }
@@ -1244,6 +1411,21 @@ void syntra_test_force_array_realloc_fail(int enable) {
 }
 #endif
 
+static void syntra_gc_account_external_growth(void* gc_obj, size_t delta_bytes) {
+    if (!gc_obj || delta_bytes == 0) return;
+    syntra_gc_header_t* hdr = ((syntra_gc_header_t*)gc_obj) - 1;
+    pthread_mutex_lock(&g_gc_lock);
+    if (hdr->magic == SYNTRA_GC_MAGIC) {
+        if (g_gc_allocated_bytes + delta_bytes > g_gc_threshold
+            && (!g_main_thread_init || pthread_equal(pthread_self(), g_main_thread))) {
+            syntra_gc_collect_internal();
+        }
+        hdr->size += delta_bytes;
+        g_gc_allocated_bytes += delta_bytes;
+    }
+    pthread_mutex_unlock(&g_gc_lock);
+}
+
 static int syntra_array_reserve(syntra_array_t* arr, int64_t required) {
     if (!arr || required < 0 || required > SYNTRA_ARRAY_MAX_ELEMENTS) {
         syntra_set_error("array size exceeds the supported element limit");
@@ -1251,7 +1433,8 @@ static int syntra_array_reserve(syntra_array_t* arr, int64_t required) {
     }
     if (required <= arr->capacity) return 1;
 
-    int64_t new_capacity = arr->capacity > 0 ? arr->capacity : 16;
+    int64_t old_capacity = arr->capacity;
+    int64_t new_capacity = old_capacity > 0 ? old_capacity : 16;
     if (new_capacity > SYNTRA_ARRAY_MAX_ELEMENTS) {
         syntra_set_error("array capacity is invalid");
         return 0;
@@ -1268,6 +1451,18 @@ static int syntra_array_reserve(syntra_array_t* arr, int64_t required) {
         return 0;
     }
 
+    size_t delta_bytes = (new_capacity > old_capacity)
+        ? ((size_t)(new_capacity - old_capacity) * sizeof(int64_t))
+        : 0;
+    if (delta_bytes >= 64 * 1024) {
+        pthread_mutex_lock(&g_gc_lock);
+        if (g_gc_allocated_bytes + delta_bytes > g_gc_threshold
+            && (!g_main_thread_init || pthread_equal(pthread_self(), g_main_thread))) {
+            syntra_gc_collect_internal();
+        }
+        pthread_mutex_unlock(&g_gc_lock);
+    }
+
 #ifdef SYNTRA_TESTING
     int64_t* elements = g_syntra_force_array_realloc_fail
         ? NULL
@@ -1282,15 +1477,24 @@ static int syntra_array_reserve(syntra_array_t* arr, int64_t required) {
         syntra_set_error("array allocation failed");
         return 0;
     }
-    if (new_capacity > arr->capacity) {
+    if (new_capacity > old_capacity) {
         memset(
-            elements + arr->capacity,
+            elements + old_capacity,
             0,
-            (size_t)(new_capacity - arr->capacity) * sizeof(int64_t)
+            (size_t)(new_capacity - old_capacity) * sizeof(int64_t)
         );
     }
     arr->elements = elements;
     arr->capacity = new_capacity;
+    if (delta_bytes > 0) {
+        syntra_gc_header_t* hdr = ((syntra_gc_header_t*)arr) - 1;
+        pthread_mutex_lock(&g_gc_lock);
+        if (hdr->magic == SYNTRA_GC_MAGIC) {
+            hdr->size += delta_bytes;
+            g_gc_allocated_bytes += delta_bytes;
+        }
+        pthread_mutex_unlock(&g_gc_lock);
+    }
     return 1;
 }
 
@@ -1317,6 +1521,7 @@ void* syntra_alloc_array(int64_t length) {
         syntra_set_error("array element allocation failed");
         return NULL;
     }
+    syntra_gc_account_external_growth(arr, (size_t)cap * sizeof(int64_t));
     return arr;
 }
 
@@ -1619,7 +1824,7 @@ static int syntra_utf8_scalar_bounds(const char* text, int64_t index, size_t* st
     size_t offset = 0;
     int64_t scalar_index = 0;
     int best_slot = -1;
-    if (text != tl_int_buf) {
+    if (!syntra_is_tl_int_buf(text)) {
         for (int i = 0; i < 4; i++) {
             syntra_utf8_cursor_cache_t* c = &tl_utf8_cursors[i];
             if (c->text == text
@@ -1640,7 +1845,7 @@ static int syntra_utf8_scalar_bounds(const char* text, int64_t index, size_t* st
         size_t scalar_width = syntra_utf8_scalar_width((const unsigned char*)text + offset, bytes - offset);
         if (scalar_width == 0) return 0;
         if (scalar_index == index) {
-            if (text != tl_int_buf) {
+            if (!syntra_is_tl_int_buf(text)) {
                 int target_slot = best_slot;
                 if (target_slot < 0) {
                     target_slot = tl_utf8_cursor_next;
@@ -3695,28 +3900,34 @@ void syntra_array_set_len(void* array_ptr, int64_t len) {
     arr->length = len;
 }
 
-// Map Runtime Subsystem
-#define SYNTRA_MAP_STATIC_ENTRIES 8
+// Map Runtime Subsystem — Resizing Open-Addressed Hash Table with SSO
+#define SYNTRA_MAP_INLINE_CAP 8
+#define SYNTRA_MAP_SSO_LEN 24
+#define SYNTRA_MAP_SLOT_EMPTY 0
+#define SYNTRA_MAP_SLOT_OCCUPIED 1
+#define SYNTRA_MAP_SLOT_TOMBSTONE 2
 
 typedef struct syntra_map_entry {
+    uint64_t hash;
     char* key;
     int64_t value;
     int val_type; // 0 = integer, 1 = string, 2 = owned map, 3 = bool, 4 = null, 5 = float, 6 = borrowed reference
-    struct syntra_map_entry* next;
-    char static_key[64];
-    int is_static;
+    uint8_t state;
+    uint8_t key_heap;
+    uint16_t key_len; // exact length when < 0xFFFF, else 0xFFFF
+    char inline_key[SYNTRA_MAP_SSO_LEN];
 } syntra_map_entry_t;
 
 typedef struct syntra_map {
     int64_t size;
     int64_t capacity;
-    syntra_map_entry_t** buckets;
-    syntra_map_entry_t static_entries[SYNTRA_MAP_STATIC_ENTRIES];
-    int static_entry_count;
-    int uses_inline_entries;
+    int64_t tombstones;
+    syntra_map_entry_t* entries;
     uint32_t magic;
     uint8_t json_owned;
+    uint8_t uses_heap_entries;
     struct syntra_map* registry_next;
+    syntra_map_entry_t inline_entries[SYNTRA_MAP_INLINE_CAP];
 } syntra_map_t;
 
 #define SYNTRA_MAP_MAGIC UINT32_C(0x53594D50)
@@ -3732,14 +3943,37 @@ static pthread_mutex_t g_heap_map_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static syntra_map_t* g_heap_map_registry = NULL;
 static syntra_json_array_meta_t* g_json_array_meta_registry = NULL;
 
-static uint64_t syntra_hash_str(const char* str) {
-    uint64_t hash = 5381;
-    int c;
-    if (!str) return 0;
-    while ((c = (unsigned char)*str++)) {
-        hash = ((hash << 5) + hash) + c;
+static inline uint64_t syntra_hash_str_len(const char* str, size_t* out_len) {
+    if (!str) {
+        if (out_len) *out_len = 0;
+        return 0;
     }
-    return hash;
+    uint64_t h = UINT64_C(14695981039346656037);
+    const unsigned char* p = (const unsigned char*)str;
+    while (*p) {
+        h ^= (uint64_t)(*p++);
+        h *= UINT64_C(1099511628211);
+    }
+    h ^= h >> 33;
+    h *= UINT64_C(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    if (out_len) *out_len = (size_t)(p - (const unsigned char*)str);
+    return h;
+}
+
+static inline int syntra_map_key_equals(
+    const syntra_map_entry_t* e,
+    uint64_t hash,
+    const char* key,
+    size_t klen
+) {
+    if (e->hash != hash) return 0;
+    if (klen < 0xFFFFu) {
+        if ((size_t)e->key_len != klen) return 0;
+        return memcmp(e->key, key, klen) == 0;
+    }
+    if (e->key_len != 0xFFFFu) return 0;
+    return strcmp(e->key, key) == 0;
 }
 
 void syntra_map_clear(void* map_ptr);
@@ -3803,9 +4037,10 @@ static int syntra_is_registered_map(const void* ptr, int* out_json_owned) {
 static void syntra_gc_mark_map_roots(void) {
     pthread_mutex_lock(&g_heap_map_registry_lock);
     for (const syntra_map_t* map = g_heap_map_registry; map; map = map->registry_next) {
-        if (!map->buckets || map->capacity <= 0) continue;
+        if (!map->entries || map->capacity <= 0) continue;
         for (int64_t i = 0; i < map->capacity; i++) {
-            for (const syntra_map_entry_t* e = map->buckets[i]; e; e = e->next) {
+            const syntra_map_entry_t* e = &map->entries[i];
+            if (e->state == SYNTRA_MAP_SLOT_OCCUPIED) {
                 if (e->val_type == 6 || e->val_type == 7 || e->val_type >= 100) {
                     if (e->value) {
                         syntra_gc_mark_address((uintptr_t)e->value);
@@ -3856,16 +4091,14 @@ static void syntra_map_release_owned_value(int64_t value, int val_type) {
 }
 
 void* syntra_map_new(void) {
-    const size_t initial_capacity = 16;
-    size_t map_allocation_size = sizeof(syntra_map_t) + initial_capacity * sizeof(syntra_map_entry_t*);
-    syntra_map_t* map = (syntra_map_t*)calloc(1, map_allocation_size);
+    syntra_map_t* map = (syntra_map_t*)calloc(1, sizeof(syntra_map_t));
     if (!map) {
         syntra_set_error("map allocation failed");
         return NULL;
     }
-    map->capacity = (int64_t)initial_capacity;
-    map->buckets = (syntra_map_entry_t**)(map + 1);
-    map->uses_inline_entries = 1;
+    map->capacity = SYNTRA_MAP_INLINE_CAP;
+    map->entries = map->inline_entries;
+    map->uses_heap_entries = 0;
     map->magic = SYNTRA_MAP_MAGIC;
     pthread_mutex_lock(&g_heap_map_registry_lock);
     map->registry_next = g_heap_map_registry;
@@ -3884,52 +4117,115 @@ int syntra_try_free_pooled_map(void* ptr) {
     if (!map) return 0;
 
     syntra_map_clear(map);
+    if (map->uses_heap_entries && map->entries) {
+        free(map->entries);
+        map->entries = NULL;
+    }
     map->magic = 0;
     free(map);
+    return 1;
+}
+
+static int syntra_map_rehash(syntra_map_t* map, int64_t new_cap) {
+    if (new_cap < SYNTRA_MAP_INLINE_CAP || (new_cap & (new_cap - 1)) != 0) return 0;
+    syntra_map_entry_t* new_entries =
+        (syntra_map_entry_t*)calloc((size_t)new_cap, sizeof(syntra_map_entry_t));
+    if (!new_entries) {
+        syntra_set_error("map resize allocation failed");
+        return 0;
+    }
+    size_t mask = (size_t)(new_cap - 1);
+    syntra_map_entry_t* old_entries = map->entries;
+    int64_t old_cap = map->capacity;
+    for (int64_t i = 0; i < old_cap; i++) {
+        syntra_map_entry_t* src = &old_entries[i];
+        if (src->state != SYNTRA_MAP_SLOT_OCCUPIED) continue;
+        size_t idx = (size_t)src->hash & mask;
+        while (new_entries[idx].state == SYNTRA_MAP_SLOT_OCCUPIED) {
+            idx = (idx + 1) & mask;
+        }
+        syntra_map_entry_t* dst = &new_entries[idx];
+        dst->hash = src->hash;
+        dst->value = src->value;
+        dst->val_type = src->val_type;
+        dst->state = SYNTRA_MAP_SLOT_OCCUPIED;
+        dst->key_heap = src->key_heap;
+        dst->key_len = src->key_len;
+        if (src->key_heap) {
+            dst->key = src->key;
+        } else {
+            memcpy(dst->inline_key, src->inline_key, (size_t)src->key_len + 1);
+            dst->key = dst->inline_key;
+        }
+    }
+    if (map->uses_heap_entries) {
+        free(old_entries);
+    }
+    map->entries = new_entries;
+    map->capacity = new_cap;
+    map->tombstones = 0;
+    map->uses_heap_entries = 1;
     return 1;
 }
 
 void syntra_map_set_typed(void* map_ptr, const char* key, int64_t val, int val_type) {
     if (!map_ptr || !key) return;
     syntra_map_t* map = (syntra_map_t*)map_ptr;
-    uint64_t h = syntra_hash_str(key) % map->capacity;
-    syntra_map_entry_t* cur = map->buckets[h];
-    while (cur) {
-        if (strcmp(cur->key, key) == 0) {
-            if (cur->val_type != val_type || cur->value != val) {
-                syntra_map_release_owned_value(cur->value, cur->val_type);
+    if ((map->size + map->tombstones + 1) * 4 >= map->capacity * 3) {
+        int64_t target_cap = (map->size * 2 < map->capacity) ? map->capacity : (map->capacity * 2);
+        if (!syntra_map_rehash(map, target_cap)) {
+            return;
+        }
+    }
+    size_t klen = 0;
+    uint64_t h = syntra_hash_str_len(key, &klen);
+    size_t mask = (size_t)(map->capacity - 1);
+    size_t idx = (size_t)h & mask;
+    syntra_map_entry_t* first_tombstone = NULL;
+
+    for (;;) {
+        syntra_map_entry_t* e = &map->entries[idx];
+        if (e->state == SYNTRA_MAP_SLOT_EMPTY) {
+            syntra_map_entry_t* dst = first_tombstone ? first_tombstone : e;
+            if (dst->state == SYNTRA_MAP_SLOT_TOMBSTONE) {
+                map->tombstones--;
             }
-            cur->value = val;
-            cur->val_type = val_type;
+            if (klen < SYNTRA_MAP_SSO_LEN) {
+                memcpy(dst->inline_key, key, klen + 1);
+                dst->key = dst->inline_key;
+                dst->key_heap = 0;
+            } else {
+                char* heap_key = (char*)malloc(klen + 1);
+                if (!heap_key) {
+                    syntra_set_error("map key allocation failed");
+                    return;
+                }
+                memcpy(heap_key, key, klen + 1);
+                dst->key = heap_key;
+                dst->key_heap = 1;
+            }
+            dst->hash = h;
+            dst->key_len = (klen < 0xFFFFu) ? (uint16_t)klen : 0xFFFFu;
+            dst->value = val;
+            dst->val_type = val_type;
+            dst->state = SYNTRA_MAP_SLOT_OCCUPIED;
+            map->size++;
             return;
         }
-        cur = cur->next;
+        if (e->state == SYNTRA_MAP_SLOT_OCCUPIED) {
+            if (syntra_map_key_equals(e, h, key, klen)) {
+                if (e->val_type != val_type || e->value != val) {
+                    syntra_map_release_owned_value(e->value, e->val_type);
+                }
+                e->value = val;
+                e->val_type = val_type;
+                return;
+            }
+        } else if (!first_tombstone) {
+            first_tombstone = e;
+        }
+        idx = (idx + 1) & mask;
     }
-    syntra_map_entry_t* entry = NULL;
-    if (map->uses_inline_entries && map->static_entry_count < SYNTRA_MAP_STATIC_ENTRIES && strlen(key) < 63) {
-        entry = &map->static_entries[map->static_entry_count++];
-        strcpy(entry->static_key, key);
-        entry->key = entry->static_key;
-        entry->is_static = 1;
-    } else {
-        entry = (syntra_map_entry_t*)malloc(sizeof(syntra_map_entry_t));
-        if (!entry) {
-            syntra_set_error("map entry allocation failed");
-            return;
-        }
-        entry->key = strdup(key);
-        if (!entry->key) {
-            free(entry);
-            syntra_set_error("map key allocation failed");
-            return;
-        }
-        entry->is_static = 0;
-    }
-    entry->value = val;
-    entry->val_type = val_type;
-    entry->next = map->buckets[h];
-    map->buckets[h] = entry;
-    map->size++;
 }
 
 void syntra_map_set(void* map_ptr, const char* key, int64_t val) {
@@ -3972,15 +4268,19 @@ void syntra_map_set_array(void* map_ptr, const char* key, void* value, int64_t e
 int64_t syntra_map_get(void* map_ptr, const char* key) {
     if (!map_ptr || !key) return 0;
     syntra_map_t* map = (syntra_map_t*)map_ptr;
-    uint64_t h = syntra_hash_str(key) % map->capacity;
-    syntra_map_entry_t* cur = map->buckets[h];
-    while (cur) {
-        if (strcmp(cur->key, key) == 0) {
-            return cur->value;
+    if (map->size == 0) return 0;
+    size_t klen = 0;
+    uint64_t h = syntra_hash_str_len(key, &klen);
+    size_t mask = (size_t)(map->capacity - 1);
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+        const syntra_map_entry_t* e = &map->entries[idx];
+        if (e->state == SYNTRA_MAP_SLOT_EMPTY) return 0;
+        if (e->state == SYNTRA_MAP_SLOT_OCCUPIED && syntra_map_key_equals(e, h, key, klen)) {
+            return e->value;
         }
-        cur = cur->next;
+        idx = (idx + 1) & mask;
     }
-    return 0;
 }
 
 char* syntra_map_get_string(void* map_ptr, const char* key) {
@@ -4005,47 +4305,51 @@ double syntra_map_get_float(void* map_ptr, const char* key) {
 int64_t syntra_map_has(void* map_ptr, const char* key) {
     if (!map_ptr || !key) return 0;
     syntra_map_t* map = (syntra_map_t*)map_ptr;
-    uint64_t h = syntra_hash_str(key) % map->capacity;
-    syntra_map_entry_t* cur = map->buckets[h];
-    while (cur) {
-        if (strcmp(cur->key, key) == 0) {
+    if (map->size == 0) return 0;
+    size_t klen = 0;
+    uint64_t h = syntra_hash_str_len(key, &klen);
+    size_t mask = (size_t)(map->capacity - 1);
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+        const syntra_map_entry_t* e = &map->entries[idx];
+        if (e->state == SYNTRA_MAP_SLOT_EMPTY) return 0;
+        if (e->state == SYNTRA_MAP_SLOT_OCCUPIED && syntra_map_key_equals(e, h, key, klen)) {
             return 1;
         }
-        cur = cur->next;
+        idx = (idx + 1) & mask;
     }
-    return 0;
 }
 
 int64_t syntra_map_remove(void* map_ptr, const char* key) {
     if (!map_ptr || !key) return 0;
     syntra_map_t* map = (syntra_map_t*)map_ptr;
-    uint64_t h = syntra_hash_str(key) % map->capacity;
-    syntra_map_entry_t** cur = &map->buckets[h];
-    while (*cur) {
-        if (strcmp((*cur)->key, key) == 0) {
-            syntra_map_entry_t* to_free = *cur;
-            int is_static = to_free->is_static;
-            int val_type = to_free->val_type;
-            int64_t value = to_free->value;
-            *cur = to_free->next;
-            if (!is_static) {
-                free(to_free->key);
-                free(to_free);
-            } else {
-                to_free->key = NULL;
-                to_free->static_key[0] = '\0';
-                to_free->value = 0;
-                to_free->val_type = 0;
-                to_free->next = NULL;
-                to_free->is_static = 0;
+    if (map->size == 0) return 0;
+    size_t klen = 0;
+    uint64_t h = syntra_hash_str_len(key, &klen);
+    size_t mask = (size_t)(map->capacity - 1);
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+        syntra_map_entry_t* e = &map->entries[idx];
+        if (e->state == SYNTRA_MAP_SLOT_EMPTY) return 0;
+        if (e->state == SYNTRA_MAP_SLOT_OCCUPIED && syntra_map_key_equals(e, h, key, klen)) {
+            int val_type = e->val_type;
+            int64_t value = e->value;
+            if (e->key_heap) {
+                free(e->key);
             }
-            syntra_map_release_owned_value(value, val_type);
+            e->key = NULL;
+            e->value = 0;
+            e->val_type = 0;
+            e->key_heap = 0;
+            e->key_len = 0;
+            e->state = SYNTRA_MAP_SLOT_TOMBSTONE;
             map->size--;
+            map->tombstones++;
+            syntra_map_release_owned_value(value, val_type);
             return 1;
         }
-        cur = &(*cur)->next;
+        idx = (idx + 1) & mask;
     }
-    return 0;
 }
 
 int64_t syntra_map_len(void* map_ptr) {
@@ -4070,10 +4374,9 @@ void* syntra_map_keys(void* map_ptr) {
     if (!arr) return NULL;
     int64_t idx = 0;
     for (int64_t i = 0; i < map->capacity; i++) {
-        syntra_map_entry_t* cur = map->buckets[i];
-        while (cur) {
+        const syntra_map_entry_t* cur = &map->entries[i];
+        if (cur->state == SYNTRA_MAP_SLOT_OCCUPIED) {
             arr->elements[idx++] = (int64_t)syntra_map_dup_owned_str(cur->key);
-            cur = cur->next;
         }
     }
     return arr;
@@ -4086,14 +4389,13 @@ void* syntra_map_values(void* map_ptr) {
     if (!arr) return NULL;
     int64_t idx = 0;
     for (int64_t i = 0; i < map->capacity; i++) {
-        syntra_map_entry_t* cur = map->buckets[i];
-        while (cur) {
+        const syntra_map_entry_t* cur = &map->entries[i];
+        if (cur->state == SYNTRA_MAP_SLOT_OCCUPIED) {
             if (cur->val_type == 1) {
                 arr->elements[idx++] = (int64_t)syntra_map_dup_owned_str((const char*)cur->value);
             } else {
                 arr->elements[idx++] = cur->value;
             }
-            cur = cur->next;
         }
     }
     return arr;
@@ -4102,38 +4404,30 @@ void* syntra_map_values(void* map_ptr) {
 void syntra_map_clear(void* map_ptr) {
     if (!map_ptr) return;
     syntra_map_t* map = (syntra_map_t*)map_ptr;
-    if (map->size == 0) {
-        map->static_entry_count = 0;
+    if (map->size == 0 && map->tombstones == 0) {
         return;
     }
     for (int64_t i = 0; i < map->capacity; i++) {
-        syntra_map_entry_t* cur = map->buckets[i];
-        while (cur) {
-            syntra_map_entry_t* next = cur->next;
-            int is_static = cur->is_static;
+        syntra_map_entry_t* cur = &map->entries[i];
+        if (cur->state == SYNTRA_MAP_SLOT_OCCUPIED) {
             int val_type = cur->val_type;
             int64_t value = cur->value;
-            char* key = cur->key;
-            if (!cur->is_static) {
-                free(key);
+            if (cur->key_heap) {
+                free(cur->key);
             }
+            cur->key = NULL;
+            cur->value = 0;
+            cur->val_type = 0;
+            cur->key_heap = 0;
+            cur->key_len = 0;
+            cur->state = SYNTRA_MAP_SLOT_EMPTY;
             syntra_map_release_owned_value(value, val_type);
-            if (is_static) {
-                cur->key = NULL;
-                cur->static_key[0] = '\0';
-                cur->value = 0;
-                cur->val_type = 0;
-                cur->next = NULL;
-                cur->is_static = 0;
-            } else {
-                free(cur);
-            }
-            cur = next;
+        } else if (cur->state == SYNTRA_MAP_SLOT_TOMBSTONE) {
+            cur->state = SYNTRA_MAP_SLOT_EMPTY;
         }
-        map->buckets[i] = NULL;
     }
     map->size = 0;
-    map->static_entry_count = 0;
+    map->tombstones = 0;
 }
 
 // JSON Subsystem
@@ -4294,11 +4588,7 @@ invalid_escape:
 }
 
 static int syntra_json_key_exists(const syntra_map_t* map, const char* key) {
-    uint64_t bucket = syntra_hash_str(key) % (uint64_t)map->capacity;
-    for (const syntra_map_entry_t* entry = map->buckets[bucket]; entry; entry = entry->next) {
-        if (strcmp(entry->key, key) == 0) return 1;
-    }
-    return 0;
+    return (int)syntra_map_has((void*)map, key);
 }
 
 static int syntra_json_parse_value(
@@ -4862,10 +5152,9 @@ static int syntra_json_append_map(
     }
     size_t filled = 0;
     for (int64_t i = 0; i < map->capacity; i++) {
-        for (const syntra_map_entry_t* entry = map->buckets[i]; entry; entry = entry->next) {
-            if (filled < count) {
-                entries[filled++] = entry;
-            }
+        const syntra_map_entry_t* entry = &map->entries[i];
+        if (entry->state == SYNTRA_MAP_SLOT_OCCUPIED && filled < count) {
+            entries[filled++] = entry;
         }
     }
     if (filled > 1) {

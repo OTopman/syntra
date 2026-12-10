@@ -582,6 +582,18 @@ class Route {
     /// Whether this route contains dynamic parameter tokens (':') or wildcards ('*').
     public bool hasParams;
 
+    /// Precomputed literal path prefix before the first dynamic segment (':' or '*').
+    public string staticPrefix;
+
+    /// Byte length of `staticPrefix`.
+    public int staticPrefixLen;
+
+    /// Index of the first dynamic segment in `segments`.
+    public int firstDynamicSeg;
+
+    /// Whether the final segment is a tail wildcard (`*`).
+    public bool isWildcard;
+
     /// The closure invoked when an incoming request matches this route.
     public any handler;
 
@@ -714,6 +726,21 @@ class Router {
     /// Array of registered route rules.
     public Route[] routes;
 
+    /// Fast O(1) lookup maps for non-shadowed static routes.
+    private Map<string, Route> staticGet;
+    private Map<string, Route> staticPost;
+    private Map<string, Route> staticOther;
+    private bool hasStaticOther;
+
+    /// Filtered dynamic route tables to avoid scanning static routes.
+    private Route[] dynamicGet;
+    private Route[] dynamicAll;
+
+    /// Reusable scratch buffers for zero-allocation two-phase parameter extraction.
+    private int[] tmpParamSeg;
+    private int[] tmpParamStart;
+    private int[] tmpParamEnd;
+
     /// Cached negative route match to avoid allocations on 404 queries.
     public Route notFoundRoute;
 
@@ -725,9 +752,25 @@ class Router {
     /// @since v0.1.0
     new() {
         this.routes = [];
+        this.staticGet = new Map<string, Route>();
+        this.staticPost = new Map<string, Route>();
+        this.staticOther = new Map<string, Route>();
+        this.hasStaticOther = false;
+        this.dynamicGet = [];
+        this.dynamicAll = [];
+        this.tmpParamSeg = [0, 0, 0, 0, 0, 0, 0, 0];
+        this.tmpParamStart = [0, 0, 0, 0, 0, 0, 0, 0];
+        this.tmpParamEnd = [0, 0, 0, 0, 0, 0, 0, 0];
         this.notFoundRoute = new Route();
         this.notFoundRoute.isValid = false;
         this.reqParts = [];
+    }
+
+    private func normalizeMethod(string method): string {
+        if (method == "GET" || method == "POST" || method == "PUT" || method == "DELETE" || method == "PATCH" || method == "HEAD" || method == "OPTIONS" || method == "ALL") {
+            return method;
+        }
+        return method.toUpper();
     }
 
     /// Adds a new route entry to the router table.
@@ -740,7 +783,7 @@ class Router {
     public func addRoute(string method, string path, any handler): Route {
         Route r = new Route();
         r.isValid = true;
-        r.method = method.toUpper();
+        r.method = this.normalizeMethod(method);
         r.path = path;
         r.handler = handler;
         r.routeTag = "General";
@@ -759,20 +802,94 @@ class Router {
         r.segments = [];
         r.paramNames = [];
         int sIdx = 0;
+        int firstDyn = -1;
         while (sIdx < raw.length()) {
             if (raw[sIdx].length() > 0) {
                 string seg = raw[sIdx];
+                int curSegIdx = r.segments.length();
                 r.segments.push(seg);
                 int segLen = seg.length();
                 if (segLen > 0 && seg.charCodeAt(0) == 58) {
                     r.paramNames.push(seg.slice(1, segLen));
+                    if (firstDyn < 0) {
+                        firstDyn = curSegIdx;
+                    }
                 } else {
                     r.paramNames.push("");
+                    if (seg == "*" && firstDyn < 0) {
+                        firstDyn = curSegIdx;
+                    }
                 }
             }
             sIdx = sIdx + 1;
         }
-        r.hasParams = path.indexOf(":") >= 0 || path.indexOf("*") >= 0;
+        int segCount = r.segments.length();
+        r.hasParams = firstDyn >= 0;
+        if (firstDyn >= 0) {
+            r.firstDynamicSeg = firstDyn;
+        } else {
+            r.firstDynamicSeg = segCount;
+        }
+        r.isWildcard = segCount > 0 && r.segments[segCount - 1] == "*";
+
+        // Precompute exact static prefix up to the first dynamic segment (e.g. "/api/v1/users/")
+        if (r.hasParams) {
+            int colonIdx = path.indexOf(":");
+            int starIdx = path.indexOf("*");
+            int cut = -1;
+            if (colonIdx >= 0 && starIdx >= 0) {
+                if (colonIdx < starIdx) {
+                    cut = colonIdx;
+                } else {
+                    cut = starIdx;
+                }
+            } else if (colonIdx >= 0) {
+                cut = colonIdx;
+            } else {
+                cut = starIdx;
+            }
+            if (cut > 0) {
+                r.staticPrefix = path.slice(0, cut);
+                r.staticPrefixLen = cut;
+            } else {
+                r.staticPrefix = "";
+                r.staticPrefixLen = 0;
+            }
+        } else {
+            r.staticPrefix = path;
+            r.staticPrefixLen = path.length();
+        }
+
+        // Preserve exact registration precedence when indexing static routes:
+        // only place into O(1) static map if no earlier route already matches (method, path).
+        if (r.hasParams == false && r.method != "ALL") {
+            bool shadowed = false;
+            Map<string, string> probeParams = new Map<string, string>();
+            Route existing = this.match(r.method, r.path, probeParams);
+            if (existing.isValid) {
+                shadowed = true;
+            }
+            if (shadowed == false) {
+                if (r.method == "GET") {
+                    this.staticGet.set(r.path, r);
+                } else if (r.method == "POST") {
+                    this.staticPost.set(r.path, r);
+                } else {
+                    this.staticOther.set(r.method + " " + r.path, r);
+                    this.hasStaticOther = true;
+                }
+            } else {
+                this.dynamicAll.push(r);
+                if (r.method == "GET") {
+                    this.dynamicGet.push(r);
+                }
+            }
+        } else {
+            this.dynamicAll.push(r);
+            if (r.method == "GET" || r.method == "ALL") {
+                this.dynamicGet.push(r);
+            }
+        }
 
         this.routes.push(r);
         return r;
@@ -788,49 +905,54 @@ class Router {
     /// @returns The matched `Route`, or an invalid dummy route (`isValid == false`) if no match found.
     /// @since v0.1.0
     public func match(string method, string reqPath, Map<string, string> paramsOut): Route {
-        string meth = method.toUpper();
-        int reqLen = reqPath.length();
-        int reqPartsCount = -1;
+        string meth = this.normalizeMethod(method);
+
+        // 1. O(1) static route fast path (zero allocations)
+        if (meth == "GET") {
+            if (this.staticGet.has(reqPath)) {
+                return this.staticGet.get(reqPath);
+            }
+            int i = 0;
+            int dynLen = this.dynamicGet.length();
+            while (i < dynLen) {
+                Route r = this.dynamicGet[i];
+                if (r.hasParams == false) {
+                    if (r.path == reqPath) {
+                        return r;
+                    }
+                } else if (r.staticPrefixLen == 0 || reqPath.startsWith(r.staticPrefix)) {
+                    if (this.matchDirectFromPrefix(r, reqPath, paramsOut)) {
+                        return r;
+                    }
+                }
+                i = i + 1;
+            }
+            return this.notFoundRoute;
+        }
+
+        if (meth == "POST") {
+            if (this.staticPost.has(reqPath)) {
+                return this.staticPost.get(reqPath);
+            }
+        } else if (this.hasStaticOther) {
+            string staticKey = meth + " " + reqPath;
+            if (this.staticOther.has(staticKey)) {
+                return this.staticOther.get(staticKey);
+            }
+        }
 
         int i = 0;
-        while (i < this.routes.length()) {
-            Route r = this.routes[i];
+        int dynLen = this.dynamicAll.length();
+        while (i < dynLen) {
+            Route r = this.dynamicAll[i];
             if (r.method == meth || r.method == "ALL") {
-                // 1. Fast exact literal path match (O(1) string equality, zero allocations)
-                if (r.path == reqPath) {
-                    return r;
-                }
-
-                // 2. Only evaluate parameterized matching if route has dynamic tokens (':', '*')
-                if (r.hasParams) {
-                    if (reqPartsCount < 0) {
-                        reqPartsCount = 0;
-                        int q = 0;
-                        while (q < reqLen) {
-                            while (q < reqLen && reqPath.charCodeAt(q) == 47) {
-                                q = q + 1;
-                            }
-                            if (q < reqLen) {
-                                reqPartsCount = reqPartsCount + 1;
-                                while (q < reqLen && reqPath.charCodeAt(q) != 47) {
-                                    q = q + 1;
-                                }
-                            }
-                        }
+                if (r.hasParams == false) {
+                    if (r.path == reqPath) {
+                        return r;
                     }
-
-                    int patLen = r.segments.length();
-                    bool canMatch = patLen == reqPartsCount;
-                    if (canMatch == false && patLen > 0 && r.segments[patLen - 1] == "*") {
-                        if (reqPartsCount >= patLen - 1) {
-                            canMatch = true;
-                        }
-                    }
-
-                    if (canMatch) {
-                        if (this.matchDirect(r, reqPath, paramsOut)) {
-                            return r;
-                        }
+                } else if (r.staticPrefixLen == 0 || reqPath.startsWith(r.staticPrefix)) {
+                    if (this.matchDirectFromPrefix(r, reqPath, paramsOut)) {
+                        return r;
                     }
                 }
             }
@@ -845,6 +967,87 @@ class Router {
             paramsOut.remove(addedKeys[i]);
             i = i + 1;
         }
+    }
+
+    /// Zero-allocation two-phase suffix matcher: skips the already-verified `r.staticPrefix`,
+    /// validates remaining literal segments and records parameter offsets before mutating `paramsOut`.
+    private func matchDirectFromPrefix(Route r, string reqPath, Map<string, string> paramsOut): bool {
+        int numParts = r.segments.length();
+        int s = r.firstDynamicSeg;
+        if (s < numParts && r.segments[s] == "*") {
+            return true;
+        }
+
+        int reqLen = reqPath.length();
+        int q = r.staticPrefixLen;
+        int paramCount = 0;
+        int cap = this.tmpParamSeg.length();
+
+        while (s < numParts) {
+            while (q < reqLen && reqPath.charCodeAt(q) == 47) {
+                q = q + 1;
+            }
+            string pSeg = r.segments[s];
+            if (pSeg == "*") {
+                int k = 0;
+                while (k < paramCount) {
+                    paramsOut.set(r.paramNames[this.tmpParamSeg[k]], reqPath.slice(this.tmpParamStart[k], this.tmpParamEnd[k]));
+                    k = k + 1;
+                }
+                return true;
+            }
+            if (q >= reqLen) {
+                return false;
+            }
+
+            int qNext = q;
+            while (qNext < reqLen && reqPath.charCodeAt(qNext) != 47) {
+                qNext = qNext + 1;
+            }
+
+            string pName = r.paramNames[s];
+            if (pName.length() > 0) {
+                if (paramCount >= cap) {
+                    this.tmpParamSeg.push(s);
+                    this.tmpParamStart.push(q);
+                    this.tmpParamEnd.push(qNext);
+                    cap = cap + 1;
+                } else {
+                    this.tmpParamSeg[paramCount] = s;
+                    this.tmpParamStart[paramCount] = q;
+                    this.tmpParamEnd[paramCount] = qNext;
+                }
+                paramCount = paramCount + 1;
+            } else {
+                int pLen = pSeg.length();
+                if (qNext - q != pLen) {
+                    return false;
+                }
+                int m = 0;
+                while (m < pLen) {
+                    if (reqPath.charCodeAt(q + m) != pSeg.charCodeAt(m)) {
+                        return false;
+                    }
+                    m = m + 1;
+                }
+            }
+
+            q = qNext;
+            s = s + 1;
+        }
+
+        while (q < reqLen && reqPath.charCodeAt(q) == 47) {
+            q = q + 1;
+        }
+        if (s != numParts || q != reqLen) {
+            return false;
+        }
+        int k = 0;
+        while (k < paramCount) {
+            paramsOut.set(r.paramNames[this.tmpParamSeg[k]], reqPath.slice(this.tmpParamStart[k], this.tmpParamEnd[k]));
+            k = k + 1;
+        }
+        return true;
     }
 
     /// Zero-allocation segment matching: compares pre-tokenized route segments

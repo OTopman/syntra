@@ -106,7 +106,11 @@ export class SyntraHoverProvider implements vscode.HoverProvider {
 }
 
 const HOVER_DICTIONARY: Record<string, string> = {
-    // --- Core Keywords ---
+    // --- Core Keywords & Global Functions ---
+    'println': '```syntra\nfunc println(any value): void\n```\nPrints a value to standard output followed by a newline.',
+    'print': '```syntra\nfunc print(any value): void\n```\nPrints a value to standard output without a trailing newline.',
+    'readln': '```syntra\nfunc readln(): string\n```\nReads a line from standard input.',
+    'abs': '```syntra\nfunc abs(int | float x): int | float\n```\nReturns the absolute value of `x`.',
     'func': '```syntra\nfunc <name>(<params>): <type>\n```\nDeclares a named function with static parameter types and explicit return type.',
     'fn': '```syntra\nfn(<params>) { ... }\n```\nAnonymous lambda closure expression capturing surrounding lexical scope variables.',
     'class': '```syntra\nclass <Name> [implements <Interface>] { ... }\n```\nDefines an object-oriented class with typed fields, constructor (`new`), and instance/static methods.',

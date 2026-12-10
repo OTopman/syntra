@@ -5256,6 +5256,129 @@ impl Lowerer {
                     return res;
                 }
 
+                // Coalesce left-associative string `+` chains of length >= 3 (e.g. a + b + c + d)
+                // into single-allocation `syntra_concat_str3` / `syntra_concat_str4` calls.
+                if *op == BinaryOp::Add
+                    && matches!(
+                        left.as_ref(),
+                        Expr::Binary {
+                            op: BinaryOp::Add,
+                            ..
+                        }
+                    )
+                {
+                    let mut chain: Vec<&Expr> = Vec::new();
+                    let mut cur: &Expr = expr;
+                    while let Expr::Binary {
+                        left: l,
+                        op: BinaryOp::Add,
+                        right: r,
+                        ..
+                    } = cur
+                    {
+                        chain.push(r.as_ref());
+                        cur = l.as_ref();
+                    }
+                    chain.push(cur);
+                    chain.reverse();
+
+                    let first_is_known_string = match chain[0] {
+                        Expr::StringLit(_, _) => true,
+                        Expr::Variable(name, _) => {
+                            matches!(self.variable_types.get(name), Some(Type::String))
+                                || matches!(
+                                    self.parent_variable_types.get(name),
+                                    Some(Type::String)
+                                )
+                        }
+                        _ => false,
+                    };
+
+                    if first_is_known_string && chain.len() >= 3 {
+                        let mut str_vals = Vec::with_capacity(chain.len());
+                        for part_expr in &chain {
+                            let val = self.lower_expression(part_expr);
+                            let ty = self.value_types.get(&val).cloned().unwrap_or(Type::Int);
+                            let str_val = if ty == Type::String {
+                                val
+                            } else {
+                                let fn_name = if ty == Type::Bool {
+                                    "syntra_bool_to_str"
+                                } else if ty == Type::Float {
+                                    "syntra_float_to_str"
+                                } else {
+                                    "syntra_int_to_str"
+                                };
+                                let conv_val = self.alloc_val();
+                                self.current_instructions.push(Instruction {
+                                    result: conv_val,
+                                    ty: Type::String,
+                                    op: Op::Call {
+                                        func_name: fn_name.to_string(),
+                                        args: vec![val],
+                                    },
+                                    span: *span,
+                                });
+                                self.value_types.insert(conv_val, Type::String);
+                                conv_val
+                            };
+                            str_vals.push(str_val);
+                        }
+
+                        let mut acc = str_vals[0];
+                        let mut idx = 1;
+                        while idx < str_vals.len() {
+                            let remaining = str_vals.len() - idx;
+                            let is_first = idx == 1;
+                            let (func_name, args, step) = if remaining >= 3 {
+                                (
+                                    if is_first {
+                                        "syntra_concat_str4"
+                                    } else {
+                                        "syntra_concat_str_append4"
+                                    },
+                                    vec![acc, str_vals[idx], str_vals[idx + 1], str_vals[idx + 2]],
+                                    3,
+                                )
+                            } else if remaining == 2 {
+                                (
+                                    if is_first {
+                                        "syntra_concat_str3"
+                                    } else {
+                                        "syntra_concat_str_append3"
+                                    },
+                                    vec![acc, str_vals[idx], str_vals[idx + 1]],
+                                    2,
+                                )
+                            } else {
+                                (
+                                    if is_first {
+                                        "syntra_concat_str_new"
+                                    } else {
+                                        "syntra_concat_str"
+                                    },
+                                    vec![acc, str_vals[idx]],
+                                    1,
+                                )
+                            };
+                            let res = self.alloc_val();
+                            self.current_instructions.push(Instruction {
+                                result: res,
+                                ty: Type::String,
+                                op: Op::Call {
+                                    func_name: func_name.to_string(),
+                                    args,
+                                },
+                                span: *span,
+                            });
+                            self.value_types.insert(res, Type::String);
+                            acc = res;
+                            idx += step;
+                        }
+                        return acc;
+                    }
+                }
+
                 let l_val = self.lower_expression(left);
                 let r_val = self.lower_expression(right);
 

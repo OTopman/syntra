@@ -80,14 +80,17 @@ async function testLiveLsp() {
         '',
         'class Greeter {',
         '    public string prefix;',
+        '    private int secret;',
         '    public func greet(string name): string {',
         '        return this.prefix + name;',
         '    }',
         '}',
         '',
         'func main(): int {',
-        '    int x = 1;',
-        '    return x;',
+        '    const int LIMIT = 10;',
+        '    Greeter g = new Greeter();',
+        '    println(g.greet("world"));',
+        '    return LIMIT;',
         '}',
     ].join('\n');
     fs.writeFileSync(filePath, source, 'utf8');
@@ -124,15 +127,55 @@ async function testLiveLsp() {
         const diagNotif = await rpc.waitFor((m) => m.method === 'textDocument/publishDiagnostics');
         assert.deepEqual(diagNotif.params.diagnostics, [], 'valid file importing cli should produce zero diagnostics');
 
-        // 3. Hover on method `greet` includes method name
+        // 3. Hover on method `greet` and instance access `g.greet` includes method name
         rpc.send({
             jsonrpc: '2.0',
             id: 2,
             method: 'textDocument/hover',
-            params: { textDocument: { uri: fileUri }, position: { line: 4, character: 18 } },
+            params: { textDocument: { uri: fileUri }, position: { line: 5, character: 18 } },
         });
         const hoverResp = await rpc.waitFor((m) => m.id === 2);
         assert.match(hoverResp.result.contents.value, /Greeter\.greet\(/);
+
+        // 3b. Object member completion on `g.` and local/const/builtin completion in main()
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 20,
+            method: 'textDocument/completion',
+            params: { textDocument: { uri: fileUri }, position: { line: 13, character: 15 } },
+        });
+        const memberCompResp = await rpc.waitFor((m) => m.id === 20);
+        const memberLabels = memberCompResp.result.items.map((i) => i.label);
+        assert.ok(memberLabels.includes('greet') && memberLabels.includes('prefix'), 'g. should suggest Greeter public members');
+        assert.ok(!memberLabels.includes('secret'), 'g. must not expose private field secret');
+
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 21,
+            method: 'textDocument/completion',
+            params: { textDocument: { uri: fileUri }, position: { line: 13, character: 4 } },
+        });
+        const localCompResp = await rpc.waitFor((m) => m.id === 21);
+        const localLabels = localCompResp.result.items.map((i) => i.label);
+        assert.ok(localLabels.includes('LIMIT') && localLabels.includes('g') && localLabels.includes('println'), 'main() scope completion must include const LIMIT, local g, and println');
+
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 22,
+            method: 'textDocument/definition',
+            params: { textDocument: { uri: fileUri }, position: { line: 13, character: 15 } },
+        });
+        const memberDefResp = await rpc.waitFor((m) => m.id === 22);
+        assert.equal(memberDefResp.result.range.start.line, 5, 'g.greet go-to-definition must jump to line 5');
+
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 23,
+            method: 'textDocument/signatureHelp',
+            params: { textDocument: { uri: fileUri }, position: { line: 13, character: 21 } },
+        });
+        const sigResp = await rpc.waitFor((m) => m.id === 23);
+        assert.match(sigResp.result.signatures[0].label, /Greeter\.greet\(string name\): string/);
 
         // 4. DocumentSymbol includes nested children
         rpc.send({
