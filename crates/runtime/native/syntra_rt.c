@@ -46,7 +46,7 @@ void syntra_set_error(const char* msg);
 #define SYNTRA_HAS_CC_SHA256 1
 #endif
 #endif
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__SSSE3__)
 #include <tmmintrin.h>
 #endif
 #define syntra_access access
@@ -723,7 +723,7 @@ char* syntra_bool_to_str(int64_t v) {
     return (char*)(v ? "true" : "false");
 }
 
-#if !defined(__SSSE3__) && !defined(__x86_64__)
+#if !defined(__SSSE3__)
 static const char hex_pairs[512] =
     "000102030405060708090a0b0c0d0e0f"
     "101112131415161718191a1b1c1d1e1f"
@@ -852,7 +852,7 @@ char* syntra_crypto_sha256(const char* input) {
 #endif
     char* hex = tl_sha_ring[(tl_sha_ring_idx++) & 3];
 
-#if defined(__SSSE3__) || defined(__x86_64__)
+#if defined(__SSSE3__)
     __m128i lut = _mm_setr_epi8('0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f');
     __m128i mask = _mm_set1_epi8(0x0f);
 
@@ -890,10 +890,12 @@ typedef struct syntra_gc_header {
     struct syntra_gc_header* prev;
     struct syntra_gc_header* registry_next;
     size_t size;
+    size_t external_size;
     uint32_t flags;
     uint32_t magic;
     uint32_t type_id;
     uint32_t reserved_pad;
+    uint64_t reserved_pad2;
 } syntra_gc_header_t;
 
 static void syntra_gc_mark_map_roots(void);
@@ -1011,6 +1013,14 @@ static void syntra_gc_mark_address(uintptr_t ptr) {
     }
 }
 
+#if defined(_MSC_VER)
+#define SYNTRA_NOINLINE __declspec(noinline)
+#elif defined(__clang__) || defined(__GNUC__)
+#define SYNTRA_NOINLINE __attribute__((noinline))
+#else
+#define SYNTRA_NOINLINE
+#endif
+
 #if defined(__clang__) || defined(__GNUC__)
 #define SYNTRA_NO_SANITIZE_ADDR __attribute__((no_sanitize("address")))
 #else
@@ -1022,8 +1032,9 @@ static uintptr_t syntra_gc_read_stack_word(const uintptr_t* p) {
     return *(const volatile uintptr_t*)p;
 }
 
+SYNTRA_NOINLINE
 SYNTRA_NO_SANITIZE_ADDR
-static void syntra_gc_collect_internal(void) {
+static void syntra_gc_collect_with_regs(const volatile uintptr_t* reg_words, size_t reg_word_count) {
     syntra_gc_init_stack_base();
 
     // 1. Mark shadow stack roots
@@ -1033,16 +1044,15 @@ static void syntra_gc_collect_internal(void) {
         }
     }
 
-    // 2. Conservative stack scanning
-    jmp_buf regs;
-    (void)setjmp(regs);
-    const volatile uintptr_t* reg_words = (const volatile uintptr_t*)(const void*)&regs;
-    size_t reg_word_count = sizeof(regs) / (sizeof(uintptr_t));
+    // 2. Conservative register and stack scanning.
+    // Anchor `low` inside this noinline frame so caller callee-saved spill slots
+    // in `syntra_gc_collect_internal` (below its frame pointer) are always scanned.
+    volatile uintptr_t stack_anchor = 0;
+    (void)stack_anchor;
     for (size_t i = 0; i < reg_word_count; i++) {
         syntra_gc_mark_address(reg_words[i]);
     }
-    void* cur_sp = __builtin_frame_address(0);
-    uintptr_t low = (uintptr_t)cur_sp;
+    uintptr_t low = (uintptr_t)&stack_anchor;
     void* thread_top = (g_main_thread_init && pthread_equal(pthread_self(), g_main_thread))
         ? g_stack_base
         : syntra_current_thread_stack_top();
@@ -1093,8 +1103,9 @@ static void syntra_gc_collect_internal(void) {
                     arr->elements = NULL;
                 }
             }
-            g_gc_allocated_bytes -= h->size;
-            g_gc_total_freed += h->size;
+            size_t total_freed = h->size + h->external_size;
+            g_gc_allocated_bytes -= total_freed;
+            g_gc_total_freed += total_freed;
             h->magic = 0;
             free(h);
         } else {
@@ -1111,6 +1122,17 @@ static void syntra_gc_collect_internal(void) {
         : SIZE_MAX;
     if (new_thresh < 256 * 1024) new_thresh = 256 * 1024;
     g_gc_threshold = new_thresh;
+}
+
+SYNTRA_NOINLINE
+SYNTRA_NO_SANITIZE_ADDR
+static void syntra_gc_collect_internal(void) {
+    jmp_buf regs;
+    (void)setjmp(regs);
+    syntra_gc_collect_with_regs(
+        (const volatile uintptr_t*)(const void*)&regs,
+        sizeof(regs) / (sizeof(uintptr_t))
+    );
 }
 
 void* syntra_alloc(int64_t size) {
@@ -1220,8 +1242,9 @@ void syntra_free(void* ptr) {
         }
     }
 
-    g_gc_allocated_bytes -= hdr->size;
-    g_gc_total_freed += hdr->size;
+    size_t total_freed = hdr->size + hdr->external_size;
+    g_gc_allocated_bytes -= total_freed;
+    g_gc_total_freed += total_freed;
     hdr->magic = 0;
     free(hdr);
     pthread_mutex_unlock(&g_gc_lock);
@@ -1408,11 +1431,7 @@ static void syntra_gc_account_external_growth(void* gc_obj, size_t delta_bytes) 
     syntra_gc_header_t* hdr = ((syntra_gc_header_t*)gc_obj) - 1;
     pthread_mutex_lock(&g_gc_lock);
     if (hdr->magic == SYNTRA_GC_MAGIC) {
-        if (g_gc_allocated_bytes + delta_bytes > g_gc_threshold
-            && (!g_main_thread_init || pthread_equal(pthread_self(), g_main_thread))) {
-            syntra_gc_collect_internal();
-        }
-        hdr->size += delta_bytes;
+        hdr->external_size += delta_bytes;
         g_gc_allocated_bytes += delta_bytes;
     }
     pthread_mutex_unlock(&g_gc_lock);
@@ -1482,7 +1501,7 @@ static int syntra_array_reserve(syntra_array_t* arr, int64_t required) {
         syntra_gc_header_t* hdr = ((syntra_gc_header_t*)arr) - 1;
         pthread_mutex_lock(&g_gc_lock);
         if (hdr->magic == SYNTRA_GC_MAGIC) {
-            hdr->size += delta_bytes;
+            hdr->external_size += delta_bytes;
             g_gc_allocated_bytes += delta_bytes;
         }
         pthread_mutex_unlock(&g_gc_lock);
