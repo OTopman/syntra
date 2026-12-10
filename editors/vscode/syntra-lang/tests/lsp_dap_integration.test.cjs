@@ -1,0 +1,284 @@
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const repoRoot = path.resolve(__dirname, '..', '..', '..', '..');
+const exeName = process.platform === 'win32' ? 'syn.exe' : 'syn';
+const synBin = path.join(repoRoot, 'target', 'debug', exeName);
+
+function createFrameClient(proc) {
+    let buffer = Buffer.alloc(0);
+    const messages = [];
+    const waiters = [];
+
+    proc.stdout.on('data', (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        while (true) {
+            const headerEnd = buffer.indexOf('\r\n\r\n');
+            if (headerEnd === -1) break;
+            const headerStr = buffer.subarray(0, headerEnd).toString('ascii');
+            const m = headerStr.match(/Content-Length:\s*(\d+)/i);
+            if (!m) break;
+            const len = Number(m[1]);
+            const bodyStart = headerEnd + 4;
+            if (buffer.length < bodyStart + len) break;
+            const body = buffer.subarray(bodyStart, bodyStart + len).toString('utf8');
+            buffer = buffer.subarray(bodyStart + len);
+            const parsed = JSON.parse(body);
+            if (waiters.length > 0) {
+                const w = waiters.shift();
+                w.resolve(parsed);
+            } else {
+                messages.push(parsed);
+            }
+        }
+    });
+
+    function send(obj) {
+        const body = JSON.stringify(obj);
+        const frame = `Content-Length: ${Buffer.byteLength(body, 'utf8')}\r\n\r\n${body}`;
+        proc.stdin.write(frame);
+    }
+
+    function nextMessage(timeoutMs = 5000) {
+        if (messages.length > 0) {
+            return Promise.resolve(messages.shift());
+        }
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                const idx = waiters.findIndex((w) => w.resolve === wrappedResolve);
+                if (idx >= 0) waiters.splice(idx, 1);
+                reject(new Error(`Timed out waiting for message after ${timeoutMs}ms`));
+            }, timeoutMs);
+            const wrappedResolve = (msg) => {
+                clearTimeout(timer);
+                resolve(msg);
+            };
+            waiters.push({ resolve: wrappedResolve });
+        });
+    }
+
+    async function waitFor(predicate, timeoutMs = 5000) {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+            const msg = await nextMessage(Math.max(100, deadline - Date.now()));
+            if (predicate(msg)) return msg;
+        }
+        throw new Error('Timed out waiting for matching message');
+    }
+
+    return { send, nextMessage, waitFor };
+}
+
+async function testLiveLsp() {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'syntra_vscode_lsp_'));
+    const filePath = path.join(tmpDir, 'sample with space.syn');
+    const source = [
+        'import cli;',
+        '',
+        'class Greeter {',
+        '    public string prefix;',
+        '    public func greet(string name): string {',
+        '        return this.prefix + name;',
+        '    }',
+        '}',
+        '',
+        'func main(): int {',
+        '    int x = 1;',
+        '    return x;',
+        '}',
+    ].join('\n');
+    fs.writeFileSync(filePath, source, 'utf8');
+    const fileUri = `file://${filePath.replace(/\\/g, '/').replace(/ /g, '%20')}`;
+
+    const proc = spawn(synBin, ['lsp'], { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'] });
+    const stderrChunks = [];
+    proc.stderr.on('data', (c) => stderrChunks.push(c));
+    const rpc = createFrameClient(proc);
+
+    try {
+        // 1. initialize
+        rpc.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { processId: process.pid, rootUri: null, capabilities: {} } });
+        const initResp = await rpc.waitFor((m) => m.id === 1);
+        const caps = initResp.result.capabilities;
+        assert.equal(caps.textDocumentSync.change, 2);
+        assert.equal(caps.hoverProvider, true);
+        assert.equal(caps.definitionProvider, true);
+        assert.equal(caps.referencesProvider, true);
+        assert.equal(caps.documentFormattingProvider, true);
+        assert.equal(caps.signatureHelpProvider.triggerCharacters[0], '(');
+        assert.equal(caps.foldingRangeProvider, true);
+        assert.equal(caps.codeActionProvider, true);
+        assert.ok(caps.semanticTokensProvider.full === true);
+
+        rpc.send({ jsonrpc: '2.0', method: 'initialized', params: {} });
+
+        // 2. didOpen with `import cli;` -> 0 diagnostics
+        rpc.send({
+            jsonrpc: '2.0',
+            method: 'textDocument/didOpen',
+            params: { textDocument: { uri: fileUri, languageId: 'syntra', version: 1, text: source } },
+        });
+        const diagNotif = await rpc.waitFor((m) => m.method === 'textDocument/publishDiagnostics');
+        assert.deepEqual(diagNotif.params.diagnostics, [], 'valid file importing cli should produce zero diagnostics');
+
+        // 3. Hover on method `greet` includes method name
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'textDocument/hover',
+            params: { textDocument: { uri: fileUri }, position: { line: 4, character: 18 } },
+        });
+        const hoverResp = await rpc.waitFor((m) => m.id === 2);
+        assert.match(hoverResp.result.contents.value, /Greeter\.greet\(/);
+
+        // 4. DocumentSymbol includes nested children
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'textDocument/documentSymbol',
+            params: { textDocument: { uri: fileUri } },
+        });
+        const symResp = await rpc.waitFor((m) => m.id === 3);
+        const greeterSym = symResp.result.find((s) => s.name === 'Greeter');
+        assert.ok(greeterSym && Array.isArray(greeterSym.children));
+        assert.ok(greeterSym.children.some((c) => c.name === 'greet'));
+
+        // 5. References & Rename
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 4,
+            method: 'textDocument/references',
+            params: { textDocument: { uri: fileUri }, position: { line: 2, character: 8 } },
+        });
+        const refsResp = await rpc.waitFor((m) => m.id === 4);
+        assert.ok(Array.isArray(refsResp.result) && refsResp.result.length >= 1);
+
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 5,
+            method: 'textDocument/rename',
+            params: { textDocument: { uri: fileUri }, position: { line: 2, character: 8 }, newName: 'Welcomer' },
+        });
+        const renameResp = await rpc.waitFor((m) => m.id === 5);
+        assert.ok(renameResp.result.changes[fileUri].length >= 1);
+
+        // 6. Semantic tokens & Folding ranges
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 6,
+            method: 'textDocument/semanticTokens/full',
+            params: { textDocument: { uri: fileUri } },
+        });
+        const semResp = await rpc.waitFor((m) => m.id === 6);
+        assert.ok(Array.isArray(semResp.result.data) && semResp.result.data.length >= 5);
+
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 7,
+            method: 'textDocument/foldingRange',
+            params: { textDocument: { uri: fileUri } },
+        });
+        const foldResp = await rpc.waitFor((m) => m.id === 7);
+        assert.ok(Array.isArray(foldResp.result) && foldResp.result.length >= 2);
+
+        // 7. Unknown method returns JSON-RPC -32601 (never hangs)
+        rpc.send({ jsonrpc: '2.0', id: 8, method: 'syntra/nonexistent', params: {} });
+        const errResp = await rpc.waitFor((m) => m.id === 8);
+        assert.equal(errResp.error.code, -32601);
+
+        // 8. Graceful shutdown + exit
+        rpc.send({ jsonrpc: '2.0', id: 9, method: 'shutdown', params: null });
+        await rpc.waitFor((m) => m.id === 9);
+        rpc.send({ jsonrpc: '2.0', method: 'exit', params: null });
+
+        const exitCode = await new Promise((resolve) => proc.on('exit', resolve));
+        assert.equal(exitCode, 0, `syn lsp exited with ${exitCode}; stderr=${Buffer.concat(stderrChunks).toString('utf8')}`);
+    } finally {
+        try { proc.kill(); } catch (_) {}
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+}
+
+async function testLiveDapWithStdoutAndStopOnEntry() {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'syntra_vscode_dap_'));
+    const filePath = path.join(tmpDir, 'print_debug.syn');
+    fs.writeFileSync(
+        filePath,
+        [
+            'func main(): int {',
+            '    int x = 42;',
+            '    println("hello-dap-" + x);',
+            '    return 0;',
+            '}',
+        ].join('\n'),
+        'utf8'
+    );
+
+    const proc = spawn(synBin, ['debug', '--dap'], { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'] });
+    const dap = createFrameClient(proc);
+
+    try {
+        dap.send({ seq: 1, type: 'request', command: 'initialize', arguments: { adapterID: 'syntra' } });
+        const initResp = await dap.waitFor((m) => m.type === 'response' && m.command === 'initialize');
+        assert.equal(initResp.success, true);
+        await dap.waitFor((m) => m.type === 'event' && m.event === 'initialized');
+
+        // Launch with stopOnEntry: true
+        dap.send({
+            seq: 2,
+            type: 'request',
+            command: 'launch',
+            arguments: { program: filePath, stopOnEntry: true },
+        });
+        const launchResp = await dap.waitFor((m) => m.type === 'response' && m.command === 'launch');
+        assert.equal(launchResp.success, true);
+        const entryStop = await dap.waitFor((m) => m.type === 'event' && m.event === 'stopped');
+        assert.equal(entryStop.body.reason, 'entry');
+
+        // configurationDone must NOT resume past stopOnEntry: true
+        dap.send({ seq: 3, type: 'request', command: 'configurationDone' });
+        const cfgResp = await dap.waitFor((m) => m.type === 'response' && m.command === 'configurationDone');
+        assert.equal(cfgResp.success, true);
+
+        // Continue -> program prints via DAP output event (no stdout deadlock!) then terminates
+        dap.send({ seq: 4, type: 'request', command: 'continue', arguments: { threadId: 1 } });
+        const contResp = await dap.waitFor((m) => m.type === 'response' && m.command === 'continue');
+        assert.equal(contResp.success, true);
+
+        const outEv = await dap.waitFor((m) => m.type === 'event' && m.event === 'output');
+        assert.equal(outEv.body.category, 'stdout');
+        assert.equal(outEv.body.output, 'hello-dap-42\n');
+
+        const termEv = await dap.waitFor((m) => m.type === 'event' && m.event === 'terminated');
+        assert.equal(termEv.event, 'terminated');
+
+        dap.send({ seq: 5, type: 'request', command: 'disconnect' });
+        const discResp = await dap.waitFor((m) => m.type === 'response' && m.command === 'disconnect');
+        assert.equal(discResp.success, true);
+    } finally {
+        try { proc.kill(); } catch (_) {}
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+}
+
+async function main() {
+    if (!fs.existsSync(synBin)) {
+        if (process.env.SYNTRA_REQUIRE_LIVE_BIN === '1') {
+            throw new Error(`Expected built syn binary at ${synBin}`);
+        }
+        process.stdout.write(`Skipping live LSP/DAP integration tests (${synBin} not built).\n`);
+        return;
+    }
+
+    await testLiveLsp();
+    await testLiveDapWithStdoutAndStopOnEntry();
+    process.stdout.write('Live syn lsp and syn debug --dap integration tests passed.\n');
+}
+
+main().catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+});

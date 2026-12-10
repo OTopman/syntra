@@ -5,14 +5,25 @@ const path = require('node:path');
 const extensionRoot = path.resolve(__dirname, '..');
 const manifest = JSON.parse(fs.readFileSync(path.join(extensionRoot, 'package.json'), 'utf8'));
 const syntraLanguage = manifest.contributes.languages.find((language) => language.id === 'syntra');
+const syntraTomlLanguage = manifest.contributes.languages.find((language) => language.id === 'syntra-toml');
 
 assert.ok(syntraLanguage, 'Syntra language contribution must exist');
-assert.ok(syntraLanguage.filenames.includes('syntra.toml'), 'syntra.toml must receive the Syntra language ID');
+assert.ok(syntraTomlLanguage, 'Dedicated syntra-toml language contribution must exist');
+assert.ok(syntraTomlLanguage.filenames.includes('syntra.toml'), 'syntra.toml must be owned by syntra-toml');
+assert.ok(!syntraLanguage.filenames.includes('syntra.toml'), 'syntra.toml must not collide with .syn language ID');
 assert.ok(manifest.activationEvents.includes('onLanguage:syntra'), 'opening a Syntra-language document must activate the extension');
+assert.ok(manifest.activationEvents.includes('onLanguage:syntra-toml'), 'opening syntra.toml must activate the extension');
+assert.ok(!manifest.activationEvents.includes('onStartupFinished'), 'extension must not activate in non-Syntra workspaces via onStartupFinished');
+
+assert.ok(Array.isArray(manifest.contributes.debuggers) && manifest.contributes.debuggers.some((d) => d.type === 'syntra'), 'Syntra debugger must be contributed');
+assert.ok(Array.isArray(manifest.contributes.breakpoints) && manifest.contributes.breakpoints.some((b) => b.language === 'syntra'), 'Syntra breakpoints must be contributed');
+assert.ok(Array.isArray(manifest.contributes.taskDefinitions) && manifest.contributes.taskDefinitions.some((t) => t.type === 'syntra'), 'Syntra taskDefinitions must be contributed');
+assert.ok(Array.isArray(manifest.contributes.problemMatchers) && manifest.contributes.problemMatchers.some((p) => p.name === 'syntra'), '$syntra problemMatcher must be contributed');
 
 const entryPoint = fs.readFileSync(path.join(extensionRoot, 'src', 'extension.ts'), 'utf8');
 assert.match(entryPoint, /registerCompletionItemProvider\(\s*'syntra'/, 'manifest completions must be registered for the Syntra language');
 assert.match(entryPoint, /registerDocumentSymbolProvider\(\s*'syntra'/, 'manifest symbols must be registered for the Syntra language');
+assert.equal((entryPoint.match(/registerCompletionItemProvider/g) || []).length, 1, 'CompletionItemProvider must be registered exactly once');
 
 const manifestProvider = fs.readFileSync(path.join(extensionRoot, 'src', 'manifest.ts'), 'utf8');
 assert.match(manifestProvider, /endsWith\('syntra\.toml'\)/, 'the manifest provider must recognize syntra.toml');
@@ -21,8 +32,11 @@ assert.match(manifestProvider, /['"]memory_domains['"]/, 'strict memory_domains 
 const snippets = JSON.parse(fs.readFileSync(path.join(extensionRoot, 'snippets', 'syntra.json'), 'utf8'));
 const snippetText = Object.values(snippets).flatMap((snippet) => snippet.body).join('\n');
 assert.doesNotMatch(snippetText, /memory_domains/, 'package snippets must not add an unenforced memory-domain setting');
+assert.doesNotMatch(snippetText, /\$\{7\|/, 'package snippet must not skip tabstop $6');
 
 const packageExample = fs.readFileSync(path.join(extensionRoot, '..', '..', '..', 'Package.syn'), 'utf8');
 assert.doesNotMatch(packageExample, /memory_domains/, 'the checked-in package example must not select an unsupported mode');
 
-process.stdout.write('Syntra TOML language activation and manifest providers are registered.\n');
+assert.ok(fs.existsSync(path.join(extensionRoot, '.vscodeignore')), '.vscodeignore must exist for clean VSIX packaging');
+
+process.stdout.write('Syntra manifest, activation, debugger, tasks, and packaging checks passed.\n');

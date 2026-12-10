@@ -1,96 +1,95 @@
 /**
  * @fileoverview Go to Definition Provider for Syntra.
  *
- * Implements navigation to symbol declarations (classes, interfaces, functions, variables)
- * by delegating to the LSP server or falling back to high-speed regex-based lexical symbol scanning.
- *
- * @author Syntra Language Engineering Team
- * @version 0.1.0
+ * Delegates to the LSP server (supporting Location, Location[], and LocationLink[])
+ * and falls back to safe escaped-regex lexical scanning when offline.
  */
 
 import * as vscode from 'vscode';
 import { SyntraLspClient } from './client';
 
-/**
- * Definition provider enabling Go to Definition (`F12`) across Syntra files.
- *
- * @since v0.1.0
- */
+function escapeRegExp(value: string): string {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function toLocation(item: any): vscode.Location | null {
+    if (!item || typeof item !== 'object') return null;
+    if (typeof item.uri === 'string' && item.range) {
+        return new vscode.Location(
+            vscode.Uri.parse(item.uri),
+            new vscode.Range(
+                item.range.start.line,
+                item.range.start.character,
+                item.range.end.line,
+                item.range.end.character
+            )
+        );
+    }
+    if (typeof item.targetUri === 'string' && (item.targetSelectionRange || item.targetRange)) {
+        const r = item.targetSelectionRange || item.targetRange;
+        return new vscode.Location(
+            vscode.Uri.parse(item.targetUri),
+            new vscode.Range(r.start.line, r.start.character, r.end.line, r.end.character)
+        );
+    }
+    return null;
+}
+
 export class SyntraDefinitionProvider implements vscode.DefinitionProvider {
     private client: SyntraLspClient;
 
-    /**
-     * Initializes the definition provider.
-     *
-     * @param client - Active LSP client connection.
-     */
     constructor(client: SyntraLspClient) {
         this.client = client;
     }
 
-    /**
-     * Resolves the definition location for the symbol under the cursor.
-     *
-     * @param document - Active text document.
-     * @param position - Cursor position.
-     * @param _token - Cancellation token.
-     * @returns Target definition location or null if unresolved.
-     */
     public async provideDefinition(
         document: vscode.TextDocument,
         position: vscode.Position,
-        _token: vscode.CancellationToken
-    ): Promise<vscode.Location | null> {
-        // 1. Query LSP server if active
+        token: vscode.CancellationToken
+    ): Promise<vscode.Location | vscode.Location[] | null> {
         if (this.client.isRunning()) {
             try {
-                const res = await this.client.sendRequest('textDocument/definition', {
-                    textDocument: { uri: document.uri.toString() },
-                    position: { line: position.line, character: position.character },
-                });
+                const res = await this.client.sendRequest(
+                    'textDocument/definition',
+                    {
+                        textDocument: { uri: document.uri.toString() },
+                        position: { line: position.line, character: position.character },
+                    },
+                    token
+                );
 
-                if (res && res.range) {
-                    const targetUri = vscode.Uri.parse(res.uri);
-                    const targetRange = new vscode.Range(
-                        res.range.start.line,
-                        res.range.start.character,
-                        res.range.end.line,
-                        res.range.end.character
-                    );
-                    return new vscode.Location(targetUri, targetRange);
+                if (Array.isArray(res)) {
+                    const locs = res.map(toLocation).filter((l): l is vscode.Location => l !== null);
+                    if (locs.length > 0) return locs;
+                } else {
+                    const loc = toLocation(res);
+                    if (loc) return loc;
                 }
             } catch (_) {}
         }
 
-        // 2. Client-side heuristic symbol lookup
         const wordRange = document.getWordRangeAtPosition(position);
         if (!wordRange) return null;
         const targetWord = document.getText(wordRange);
+        const escaped = escapeRegExp(targetWord);
 
-        const text = document.getText();
-        const lines = text.split('\n');
-
-        // Look for declaration patterns: class Name, interface Name, func name, let name, const name
+        const lines = document.getText().split('\n');
         const patterns = [
-            new RegExp(`\\bclass\\s+${targetWord}\\b`),
-            new RegExp(`\\binterface\\s+${targetWord}\\b`),
-            new RegExp(`\\bfunc\\s+${targetWord}\\b`),
-            new RegExp(`\\bconst\\s+[^=]+\\b${targetWord}\\s*=`),
-            new RegExp(`\\blet\\s+${targetWord}\\s*=`),
-            new RegExp(`\\bnew\\s*\\([^)]*\\)\\s*`),
+            new RegExp(`\\bclass\\s+(${escaped})\\b`),
+            new RegExp(`\\binterface\\s+(${escaped})\\b`),
+            new RegExp(`\\b(?:async\\s+)?(?:func|fn)\\s+(${escaped})\\b`),
+            new RegExp(`\\bconst\\s+[^=]+\\b(${escaped})\\s*=`),
+            new RegExp(`\\blet\\s+(${escaped})\\s*=`),
         ];
 
         for (let l = 0; l < lines.length; l++) {
             const line = lines[l];
             for (const pat of patterns) {
-                const match = line.match(pat);
+                const match = pat.exec(line);
                 if (match && match.index !== undefined) {
-                    const col = line.indexOf(targetWord);
+                    const col = line.indexOf(targetWord, match.index);
                     if (col !== -1) {
-                        return new vscode.Location(
-                            document.uri,
-                            new vscode.Position(l, col)
-                        );
+                        return new vscode.Location(document.uri, new vscode.Position(l, col));
                     }
                 }
             }

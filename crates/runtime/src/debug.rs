@@ -1,5 +1,6 @@
 use crate::value::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -102,6 +103,7 @@ pub enum DebugEvent {
 
 pub struct DebugHookState {
     pub breakpoints: HashMap<String, HashSet<usize>>,
+    pub function_breakpoints: Arc<Mutex<HashSet<String>>>,
     pub step_mode: StepMode,
     pub cmd_rx: Receiver<DebugCommand>,
     pub event_tx: Sender<DebugEvent>,
@@ -110,6 +112,9 @@ pub struct DebugHookState {
     pub active_paused_task: Option<u64>,
     pub step_target_task: Option<u64>,
     pub pause_gate: Arc<Mutex<()>>,
+    pub capture_output: Arc<AtomicBool>,
+    pub pause_requested: Arc<AtomicBool>,
+    pub quit_requested: Arc<AtomicBool>,
 }
 
 pub struct DebugHandle {
@@ -145,6 +150,7 @@ pub fn create_debug_channel() -> (Arc<Mutex<DebugHookState>>, DebugHandle) {
     );
     let state = Arc::new(Mutex::new(DebugHookState {
         breakpoints: HashMap::new(),
+        function_breakpoints: Arc::new(Mutex::new(HashSet::new())),
         step_mode: StepMode::StepInto,
         cmd_rx,
         event_tx,
@@ -153,6 +159,9 @@ pub fn create_debug_channel() -> (Arc<Mutex<DebugHookState>>, DebugHandle) {
         active_paused_task: None,
         step_target_task: None,
         pause_gate: Arc::new(Mutex::new(())),
+        capture_output: Arc::new(AtomicBool::new(false)),
+        pause_requested: Arc::new(AtomicBool::new(false)),
+        quit_requested: Arc::new(AtomicBool::new(false)),
     }));
     let handle = DebugHandle { cmd_tx, event_rx };
     (state, handle)

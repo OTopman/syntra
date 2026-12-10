@@ -138,7 +138,7 @@
       "\t}",
       "",
       "\tnetwork {",
-      "\t\ttls_provider = \"${7|pure,native,rustls,openssl|}\"",
+      "\t\ttls_provider = \"${6|pure,native,rustls,openssl|}\"",
       "\t}",
       "",
       "\tdependencies = [",
@@ -210,5 +210,59 @@
       "}"
     ],
     "description": "Network and TLS provider configuration block"
+  },
+  "Try Catch": {
+    "prefix": "try",
+    "body": [
+      "try {",
+      "\t$1",
+      "} catch (${2:err}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Try/catch error handling block"
+  },
+  "Interface Declaration": {
+    "prefix": "interface",
+    "body": [
+      "interface ${1:Name} {",
+      "\tfunc ${2:method}(${3:params}): ${4:void};",
+      "}"
+    ],
+    "description": "Declare an interface"
+  },
+  "Import Module": {
+    "prefix": "import",
+    "body": [
+      "import ${1|cli,datetime,regex,compress,http,json,crypto|};"
+    ],
+    "description": "Import a standard library module"
+  },
+  "Async Function": {
+    "prefix": "async",
+    "body": [
+      "async func ${1:name}(${2:params}): Task<${3:void}> {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Declare an async function"
+  },
+  "Test Function": {
+    "prefix": "test",
+    "body": [
+      "func test_${1:feature}(): int {",
+      "\t$0",
+      "\treturn 0;",
+      "}"
+    ],
+    "description": "Declare a Syntra test function for syn test / Test Explorer"
+  },
+  "Map Collection": {
+    "prefix": "map",
+    "body": [
+      "Map<${1:string}, ${2:int}> ${3:items} = new Map<${1:string}, ${2:int}>();",
+      "$0"
+    ],
+    "description": "Instantiate a typed Map<K, V>"
   }
 }

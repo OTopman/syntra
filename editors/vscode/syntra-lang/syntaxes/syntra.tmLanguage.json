@@ -6,9 +6,9 @@
     { "include": "#comments" },
     { "include": "#strings" },
     { "include": "#constants" },
+    { "include": "#functions" },
     { "include": "#keywords" },
     { "include": "#types" },
-    { "include": "#functions" },
     { "include": "#operators" }
   ],
   "repository": {
@@ -46,7 +46,14 @@
               "end": "}",
               "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.syntra" } },
               "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.syntra" } },
-              "patterns": [{ "include": "$self" }]
+              "patterns": [
+                {
+                  "begin": "\\{",
+                  "end": "\\}",
+                  "patterns": [{ "include": "$self" }]
+                },
+                { "include": "$self" }
+              ]
             }
           ]
         }
@@ -72,7 +79,7 @@
         },
         {
           "name": "constant.numeric.float.syntra",
-          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?\\b"
+          "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]+)?|[eE][+-]?[0-9_]+)\\b"
         },
         {
           "name": "constant.numeric.integer.syntra",
@@ -84,7 +91,7 @@
       "patterns": [
         {
           "name": "keyword.control.syntra",
-          "match": "\\b(if|else|while|for|in|return|try|catch|finally|throw|select|case|default)\\b"
+          "match": "\\b(if|else|while|for|in|break|continue|match|return|try|catch|finally|throw|select|case|default)\\b"
         },
         {
           "name": "keyword.declaration.function.syntra",
@@ -92,7 +99,7 @@
         },
         {
           "name": "keyword.declaration.type.syntra",
-          "match": "\\b(class|interface|namespace|package)\\b"
+          "match": "\\b(class|interface|enum|struct|namespace|package)\\b"
         },
         {
           "name": "keyword.other.syntra",
@@ -108,7 +115,7 @@
         },
         {
           "name": "entity.name.type.class.builtin.syntra",
-          "match": "\\b(Array|Map|Task|Channel|ThreadPool|File|Math|System|Json|Dependency)\\b"
+          "match": "\\b(Array|Map|Task|Channel|ThreadPool|File|Math|System|Json|CliArgs|DateTime|Regex|RegexMatch|Crc32|Adler32|LzCodec|Dependency)\\b"
         },
         {
           "name": "entity.name.type.class.syntra",

@@ -275,6 +275,25 @@ impl Interpreter {
         }
     }
 
+    fn emit_stdout(&self, text: &str) {
+        if let Some(ref dbg) = self.debug_state {
+            if let Ok(state) = dbg.lock() {
+                if state
+                    .capture_output
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    let _ = state
+                        .event_tx
+                        .send(crate::debug::DebugEvent::Output(text.to_string()));
+                    return;
+                }
+            }
+        }
+        print!("{text}");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+    }
+
     fn spawn_worker_interpreter(&mut self, task_name: String) -> (Self, DebugTaskDropGuard) {
         let mut sub_interp = self.clone();
         if let Some(ref dbg) = self.debug_state {
@@ -450,6 +469,16 @@ impl Interpreter {
                 }
             }
 
+            if state
+                .quit_requested
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(ControlFlow::Error(RuntimeError::General {
+                    message: "Debugger terminated".to_string(),
+                    span,
+                }));
+            }
+
             // 1. Check if breakpoint hit
             let base_file = std::path::Path::new(&cur_file)
                 .file_name()
@@ -461,7 +490,19 @@ impl Interpreter {
                 .iter()
                 .any(|(f, lines)| (f == &cur_file || f == base_file) && lines.contains(&line));
 
-            if hit_bp {
+            let hit_fn_bp = !self.current_fn.is_empty()
+                && state
+                    .function_breakpoints
+                    .lock()
+                    .is_ok_and(|fbs| fbs.contains(&self.current_fn));
+
+            if state
+                .pause_requested
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                should_pause = true;
+                pause_reason = crate::debug::PauseReason::Step;
+            } else if hit_bp || hit_fn_bp {
                 should_pause = true;
                 pause_reason = crate::debug::PauseReason::Breakpoint {
                     file: cur_file.clone(),
@@ -1543,14 +1584,14 @@ impl Interpreter {
                         // Check built-in functions
                         if fn_name == "println" {
                             if let Some(first) = evaluated_args.first() {
-                                println!("{first}");
+                                self.emit_stdout(&format!("{first}\n"));
                             } else {
-                                println!();
+                                self.emit_stdout("\n");
                             }
                             return Ok(Value::Void);
                         } else if fn_name == "print" {
                             if let Some(first) = evaluated_args.first() {
-                                print!("{first}");
+                                self.emit_stdout(&format!("{first}"));
                             }
                             return Ok(Value::Void);
                         } else if fn_name == "readln" {
@@ -2067,15 +2108,13 @@ impl Interpreter {
                                     "println" => {
                                         let out: Vec<String> =
                                             evaluated_args.iter().map(|v| v.to_string()).collect();
-                                        println!("{}", out.join(" "));
+                                        self.emit_stdout(&format!("{}\n", out.join(" ")));
                                         return Ok(Value::Void);
                                     }
                                     "print" => {
                                         let out: Vec<String> =
                                             evaluated_args.iter().map(|v| v.to_string()).collect();
-                                        print!("{}", out.join(" "));
-                                        use std::io::Write;
-                                        let _ = std::io::stdout().flush();
+                                        self.emit_stdout(&out.join(" "));
                                         return Ok(Value::Void);
                                     }
                                     _ => {

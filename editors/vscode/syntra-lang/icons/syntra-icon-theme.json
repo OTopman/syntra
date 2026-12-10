@@ -17,6 +17,7 @@
   },
   "fileNames": {
     "Package.syn": "_syntra_manifest",
+    "syntra.toml": "_syntra_manifest",
     "Package.lock": "_syntra_lock",
     "syntra.lock": "_syntra_lock",
     "profile.synlock": "_syntra_lock"

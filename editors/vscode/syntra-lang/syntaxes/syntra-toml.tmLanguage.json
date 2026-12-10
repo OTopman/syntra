@@ -1,0 +1,73 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Syntra Manifest (TOML)",
+  "scopeName": "source.syntra-toml",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#tables" },
+    { "include": "#keyvalues" },
+    { "include": "#strings" },
+    { "include": "#constants" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.number-sign.toml",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "tables": {
+      "patterns": [
+        {
+          "name": "entity.name.section.toml",
+          "match": "^\\s*\\[\\[?[^\\]]+\\]\\]?"
+        }
+      ]
+    },
+    "keyvalues": {
+      "patterns": [
+        {
+          "match": "^\\s*([A-Za-z0-9_.-]+)\\s*(=)",
+          "captures": {
+            "1": { "name": "support.type.property-name.toml" },
+            "2": { "name": "keyword.operator.assignment.toml" }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.toml",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.toml",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.toml",
+          "begin": "'",
+          "end": "'"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.toml",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "constant.numeric.toml",
+          "match": "\\b[+-]?[0-9][0-9_]*(\\.[0-9_]+)?\\b"
+        }
+      ]
+    }
+  }
+}

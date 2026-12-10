@@ -1,14 +1,14 @@
 {
   "name": "syntra-lang",
   "displayName": "Syntra Language Support",
-  "description": "Full IntelliSense, syntax autocomplete, diagnostics, formatting, and Language Server support for the Syntra programming language.",
+  "description": "Full IntelliSense, LSP diagnostics, interactive DAP debugging, Test Explorer, formatting, tasks, and syntax support for the Syntra programming language.",
   "version": "0.2.0",
   "publisher": "syntra-lang",
   "icon": "icons/syntra-logo.png",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/syntra-lang/syntra"
+    "url": "https://github.com/OTopman/syntra"
   },
   "engines": {
     "vscode": "^1.75.0"
@@ -17,22 +17,28 @@
     "Programming Languages",
     "Linters",
     "Snippets",
-    "Formatters"
+    "Formatters",
+    "Debuggers",
+    "Testing"
   ],
   "keywords": [
     "syntra",
     "syn",
     "lsp",
+    "dap",
+    "debugger",
     "intellisense",
     "autocomplete",
     "language-server"
   ],
   "activationEvents": [
     "onLanguage:syntra",
+    "onLanguage:syntra-toml",
     "workspaceContains:**/*.syn",
     "workspaceContains:**/*.sy",
     "workspaceContains:**/syntra.toml",
-    "onStartupFinished"
+    "onDebugResolve:syntra",
+    "onDebugInitialConfigurations"
   ],
   "main": "./out/extension.js",
   "scripts": {
@@ -40,6 +46,9 @@
     "test:offline-outline": "npm run compile && node tests/offline_symbols.test.cjs",
     "test:manifest-activation": "node tests/manifest_activation.test.cjs",
     "test:api-catalog": "node tests/api_catalog.test.cjs",
+    "test:providers": "npm run compile && node tests/providers.test.cjs",
+    "test:lsp-dap": "npm run compile && node tests/lsp_dap_integration.test.cjs",
+    "test": "npm run compile && node tests/offline_symbols.test.cjs && node tests/manifest_activation.test.cjs && node tests/api_catalog.test.cjs && node tests/providers.test.cjs && node tests/lsp_dap_integration.test.cjs",
     "watch": "tsc -watch -p ./",
     "build": "tsc -p ./"
   },
@@ -62,12 +71,26 @@
           ".sy"
         ],
         "filenames": [
-          "syntra.toml"
+          "Package.syn"
         ],
         "configuration": "./language-configuration.json",
         "icon": {
           "light": "./icons/syntra-file.svg",
           "dark": "./icons/syntra-file.svg"
+        }
+      },
+      {
+        "id": "syntra-toml",
+        "aliases": [
+          "Syntra Manifest (TOML)"
+        ],
+        "filenames": [
+          "syntra.toml"
+        ],
+        "configuration": "./toml-language-configuration.json",
+        "icon": {
+          "light": "./icons/syntra-manifest.svg",
+          "dark": "./icons/syntra-manifest.svg"
         }
       }
     ],
@@ -83,12 +106,143 @@
         "language": "syntra",
         "scopeName": "source.syn",
         "path": "./syntaxes/syntra.tmLanguage.json"
+      },
+      {
+        "language": "syntra-toml",
+        "scopeName": "source.syntra-toml",
+        "path": "./syntaxes/syntra-toml.tmLanguage.json"
       }
     ],
     "snippets": [
       {
         "language": "syntra",
         "path": "./snippets/syntra.json"
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "syntra"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "syntra",
+        "label": "Syntra Debug",
+        "languages": [
+          "syntra"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Absolute path to the Syntra (.syn) source file to debug.",
+                "default": "${file}"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Command-line arguments passed to the Syntra program.",
+                "default": []
+              },
+              "cwd": {
+                "type": "string",
+                "description": "Working directory for the debugged program.",
+                "default": "${workspaceFolder}"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Automatically pause on entry before executing main().",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "syntra",
+            "request": "launch",
+            "name": "Debug Current Syntra File",
+            "program": "${file}",
+            "stopOnEntry": false,
+            "args": []
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Syntra: Launch Active File",
+            "description": "Launch and debug the active Syntra file via syn debug --dap",
+            "body": {
+              "type": "syntra",
+              "request": "launch",
+              "name": "Debug Syntra File",
+              "program": "^\"\\${file}\"",
+              "stopOnEntry": false,
+              "args": []
+            }
+          }
+        ]
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "syntra",
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "enum": [
+              "run",
+              "build",
+              "test",
+              "check",
+              "doc"
+            ],
+            "description": "The Syntra CLI subcommand to run."
+          },
+          "file": {
+            "type": "string",
+            "description": "Optional target .syn file path."
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Additional arguments passed to syn."
+          }
+        }
+      }
+    ],
+    "problemMatchers": [
+      {
+        "name": "syntra",
+        "owner": "syntra",
+        "fileLocation": [
+          "autoDetect",
+          "${workspaceFolder}"
+        ],
+        "pattern": [
+          {
+            "regexp": "^\\[([A-Z]+-\\d+)\\]\\s+(Error|Warning):\\s+(.*)$",
+            "code": 1,
+            "severity": 2,
+            "message": 3
+          },
+          {
+            "regexp": "^\\s*╭─\\[(.+):(\\d+):(\\d+)\\]$",
+            "file": 1,
+            "line": 2,
+            "column": 3
+          }
+        ]
       }
     ],
     "configuration": {
@@ -98,7 +252,7 @@
         "syntra.lsp.path": {
           "type": "string",
           "default": "syn",
-          "description": "Path to the 'syn' executable. Defaults to workspace target/debug/syn, ~/.cargo/bin/syn, or system PATH."
+          "description": "Path to the 'syn' executable (supports '~' expansion). Defaults to workspace target/debug/syn, /opt/homebrew/bin/syn, ~/.cargo/bin/syn, or PATH."
         },
         "syntra.lsp.enabled": {
           "type": "boolean",
@@ -108,7 +262,7 @@
         "syntra.format.onSave": {
           "type": "boolean",
           "default": false,
-          "description": "Automatically format Syntra files on save using 'syn fmt'."
+          "description": "Automatically format Syntra files on save."
         },
         "syntra.sar.enabled": {
           "type": "boolean",
@@ -118,7 +272,7 @@
         "syntra.intellisense.clientSideCompletions": {
           "type": "boolean",
           "default": true,
-          "description": "Enable client-side language, manifest, and standard-library completions. LSP-provided completions remain available when disabled."
+          "description": "Enable client-side language, manifest, and standard-library completions merged with LSP completions."
         }
       }
     },
@@ -128,6 +282,12 @@
         "title": "Syntra: Run File",
         "category": "Syntra",
         "icon": "$(play)"
+      },
+      {
+        "command": "syntra.debugFile",
+        "title": "Syntra: Debug Active File",
+        "category": "Syntra",
+        "icon": "$(debug-alt)"
       },
       {
         "command": "syntra.runWithSar",
@@ -140,6 +300,24 @@
         "title": "Syntra: Build Native Standalone Binary",
         "category": "Syntra",
         "icon": "$(package)"
+      },
+      {
+        "command": "syntra.buildDebug",
+        "title": "Syntra: Build Native Binary with Debug Info (-g --debug-map)",
+        "category": "Syntra",
+        "icon": "$(bug)"
+      },
+      {
+        "command": "syntra.testFile",
+        "title": "Syntra: Run Tests (Interpreter)",
+        "category": "Syntra",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "syntra.testNative",
+        "title": "Syntra: Run Tests (Native)",
+        "category": "Syntra",
+        "icon": "$(rocket)"
       },
       {
         "command": "syntra.checkFile",
@@ -157,10 +335,26 @@
         "category": "Syntra"
       },
       {
+        "command": "syntra.generateDocs",
+        "title": "Syntra: Generate Documentation (syn doc)",
+        "category": "Syntra"
+      },
+      {
+        "command": "syntra.installPackages",
+        "title": "Syntra: Install Dependencies (syn install)",
+        "category": "Syntra"
+      },
+      {
         "command": "syntra.restartLsp",
         "title": "Syntra: Restart Language Server",
         "category": "Syntra",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "syntra.showLspOutput",
+        "title": "Syntra: Show Language Server Output",
+        "category": "Syntra",
+        "icon": "$(output)"
       },
       {
         "command": "syntra.showMenu",
@@ -177,25 +371,35 @@
         },
         {
           "when": "resourceLangId == syntra",
-          "command": "syntra.runWithSar",
+          "command": "syntra.debugFile",
           "group": "Syntra@2"
         },
         {
           "when": "resourceLangId == syntra",
-          "command": "syntra.buildNative",
+          "command": "syntra.testFile",
           "group": "Syntra@3"
         },
         {
           "when": "resourceLangId == syntra",
-          "command": "syntra.checkFile",
+          "command": "syntra.buildNative",
           "group": "Syntra@4"
+        },
+        {
+          "when": "resourceLangId == syntra",
+          "command": "syntra.checkFile",
+          "group": "Syntra@5"
         }
       ],
       "editor/title": [
         {
           "when": "resourceLangId == syntra",
           "command": "syntra.runFile",
-          "group": "navigation"
+          "group": "navigation@1"
+        },
+        {
+          "when": "resourceLangId == syntra",
+          "command": "syntra.debugFile",
+          "group": "navigation@2"
         }
       ]
     }

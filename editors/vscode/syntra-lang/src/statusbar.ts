@@ -31,7 +31,9 @@ export class SyntraStatusBar {
         context.subscriptions.push(this.item);
 
         this.updateStatus(client.isRunning());
-        client.onStatusChange((running) => this.updateStatus(running));
+        context.subscriptions.push(
+            client.onStatusChange((running) => this.updateStatus(running))
+        );
 
         context.subscriptions.push(
             vscode.commands.registerCommand('syntra.showMenu', () => this.showQuickMenu())
@@ -74,6 +76,21 @@ export class SyntraStatusBar {
                 detail: 'Execute Syntra file with interpreter (syn run)',
                 command: 'syntra.runFile',
             },
+            {
+                label: '$(debug-alt) Debug Current File',
+                detail: 'Start interactive DAP debug session (syn debug --dap)',
+                command: 'syntra.debugFile',
+            },
+            {
+                label: '$(beaker) Run Tests (Interpreter)',
+                detail: 'Execute Syntra tests in current file/workspace (syn test)',
+                command: 'syntra.testFile',
+            },
+            {
+                label: '$(rocket) Run Tests (Native)',
+                detail: 'Compile and execute Syntra tests natively (syn test --native)',
+                command: 'syntra.testNative',
+            },
             ...(vscode.workspace.getConfiguration('syntra').get<boolean>('sar.enabled', true) ? [{
                 label: '$(zap) Run with SAR Adaptive Governor',
                 detail: 'Execute with dynamic worker scaling and memory pacing (syn run --sar)',
@@ -81,18 +98,18 @@ export class SyntraStatusBar {
             }] : []),
             {
                 label: '$(package) Build Native Standalone Binary',
-                detail: 'Compile to native Mach-O/ELF binary via Cranelift (syn build)',
+                detail: 'Compile to native binary via Cranelift (syn build)',
                 command: 'syntra.buildNative',
             },
             {
-                label: '$(check) Check Current File',
-                detail: 'Check syntax and types (syn check)',
-                command: 'syntra.checkFile',
+                label: '$(bug) Build Native with Debug Info (-g --debug-map)',
+                detail: 'Compile native binary with DWARF v4 and .syndbg.json sidecar',
+                command: 'syntra.buildDebug',
             },
             {
-                label: '$(beaker) Run Autonomous Experimentation (SECE)',
-                detail: 'Execute sandbox candidate benchmarks and Pareto tuning (syn experiment)',
-                command: 'syntra.experiment',
+                label: '$(check) Check Current File',
+                detail: 'Check syntax, types, and memory domains (syn check)',
+                command: 'syntra.checkFile',
             },
             {
                 label: '$(paintcan) Format Document',
@@ -103,6 +120,11 @@ export class SyntraStatusBar {
                 label: '$(refresh) Restart Language Server',
                 detail: 'Restart background LSP server process',
                 command: 'syntra.restartLsp',
+            },
+            {
+                label: '$(output) Show Language Server Output',
+                detail: 'Open Syntra Language Server logs',
+                command: 'syntra.showLspOutput',
             },
         ];
 

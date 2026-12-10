@@ -39,7 +39,7 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         const linePrefix = document.lineAt(position).text.substring(0, position.character);
         const trimmed = linePrefix.trim();
 
-        // 1. Manifest Document IntelliSense (Package.syn / syntra.toml)
+        // 1. Manifest Document IntelliSense (Package.syn)
         if (clientCompletionsEnabled && isManifestDocument(document)) {
             const manifestCompletions = getManifestCompletions(document, position, linePrefix);
             if (manifestCompletions.length > 0) {
@@ -47,28 +47,18 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             }
         }
 
-        // 2. Member Access completions triggered by '.'
-        if (clientCompletionsEnabled && linePrefix.endsWith('.')) {
-            const memberItems = this.getMemberAccessCompletions(linePrefix);
-            if (memberItems.length > 0) {
-                return memberItems;
-            }
-        }
-
-        // 3. Type annotation completions triggered by ':'
-        if (clientCompletionsEnabled &&
-            (linePrefix.endsWith(':') || trimmed.endsWith(':') || /:\s*$/.test(linePrefix))) {
-            return this.getTypeCompletions();
-        }
-
-        // 3. Query LSP server if active
+        // 2. Always query LSP server first when connected (including after '.' and ':')
         let lspItems: vscode.CompletionItem[] = [];
         if (this.client.isRunning()) {
             try {
-                const res = await this.client.sendRequest('textDocument/completion', {
-                    textDocument: { uri: document.uri.toString() },
-                    position: { line: position.line, character: position.character },
-                });
+                const res = await this.client.sendRequest(
+                    'textDocument/completion',
+                    {
+                        textDocument: { uri: document.uri.toString() },
+                        position: { line: position.line, character: position.character },
+                    },
+                    token
+                );
 
                 let rawItems: any[] = [];
                 if (Array.isArray(res)) {
@@ -77,36 +67,52 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
                     rawItems = res.items;
                 }
 
-                lspItems = rawItems.map((item) => {
-                    let kind = vscode.CompletionItemKind.Property;
-                    if (typeof item.kind === 'number') {
-                        kind = Math.max(0, item.kind - 1);
-                    }
-                    const ci = new vscode.CompletionItem(item.label, kind);
-                    ci.detail = item.detail;
-                    if (item.insertText) {
-                        ci.insertText = new vscode.SnippetString(item.insertText);
-                    }
-                    if (item.documentation) {
-                        ci.documentation = new vscode.MarkdownString(
-                            typeof item.documentation === 'object'
-                                ? item.documentation.value
-                                : String(item.documentation)
-                        );
-                    }
-                    return ci;
-                });
+                lspItems = rawItems
+                    .filter((item) => item && typeof item.label === 'string')
+                    .map((item) => {
+                        let kind = vscode.CompletionItemKind.Property;
+                        if (typeof item.kind === 'number') {
+                            kind = Math.max(0, item.kind - 1);
+                        }
+                        const ci = new vscode.CompletionItem(item.label, kind);
+                        ci.detail = item.detail;
+                        if (typeof item.insertText === 'string') {
+                            ci.insertText = item.insertTextFormat === 2
+                                ? new vscode.SnippetString(item.insertText)
+                                : item.insertText;
+                        }
+                        if (item.documentation) {
+                            ci.documentation = new vscode.MarkdownString(
+                                typeof item.documentation === 'object'
+                                    ? item.documentation.value
+                                    : String(item.documentation)
+                            );
+                        }
+                        return ci;
+                    });
             } catch (_) {}
         }
 
-        // 4. Merge LSP items with full client-side standard library & syntax knowledge base
-        const localItems = clientCompletionsEnabled ? this.getAllLanguageCompletions() : [];
-        const existingLabels = new Set(lspItems.map((i) => (typeof i.label === 'string' ? i.label : i.label.label)));
+        if (!clientCompletionsEnabled) {
+            return lspItems;
+        }
 
+        // 3. Context-specific client-side completions merged with LSP results
+        let localItems: vscode.CompletionItem[];
+        if (/\.[A-Za-z0-9_]*$/.test(linePrefix)) {
+            localItems = this.getMemberAccessCompletions(linePrefix);
+        } else if (linePrefix.endsWith(':') || trimmed.endsWith(':') || /:\s*$/.test(linePrefix)) {
+            localItems = this.getTypeCompletions();
+        } else {
+            localItems = this.getAllLanguageCompletions();
+        }
+
+        const existingLabels = new Set(lspItems.map((i) => (typeof i.label === 'string' ? i.label : i.label.label)));
         const merged: vscode.CompletionItem[] = [...lspItems];
         for (const item of localItems) {
             const labelStr = typeof item.label === 'string' ? item.label : item.label.label;
-            if (!existingLabels.has(labelStr)) {
+            const baseName = labelStr.replace(/\([^)]*\)$/, '');
+            if (!existingLabels.has(labelStr) && !existingLabels.has(baseName)) {
                 merged.push(item);
             }
         }
@@ -115,7 +121,7 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
     }
 
     private getMemberAccessCompletions(linePrefix: string): vscode.CompletionItem[] {
-        const match = linePrefix.match(/([a-zA-Z0-9_]+)\.\s*$/);
+        const match = linePrefix.match(/([a-zA-Z0-9_]+)\.[a-zA-Z0-9_]*$/);
         const receiver = match ? match[1] : '';
 
         // Standard Modules
@@ -133,6 +139,16 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             return this.getChannelMembers();
         } else if (receiver === 'ThreadPool') {
             return this.getThreadPoolMembers();
+        } else if (receiver === 'CliArgs') {
+            return this.getCliArgsMembers();
+        } else if (receiver === 'DateTime') {
+            return this.getDateTimeMembers();
+        } else if (receiver === 'Regex') {
+            return this.getRegexMembers();
+        } else if (receiver === 'Crc32' || receiver === 'Adler32') {
+            return this.getChecksumMembers();
+        } else if (receiver === 'LzCodec') {
+            return this.getLzCodecMembers();
         } else if (receiver === 'Dependency') {
             return getDependencyStaticMethods();
         }
@@ -145,16 +161,17 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             this.createMethod('get(key_or_index)', 'value', 'Retrieves value by index or map key.', 'get(${1:index})'),
             this.createMethod('set(key_or_index, value)', 'void', 'Sets value at index or map key.', 'set(${1:key}, ${2:val})'),
             this.createMethod('has(key)', 'bool', 'Checks if key exists in map or set.', 'has(${1:key})'),
+            this.createMethod('delete(key)', 'bool', 'Deletes key from map.', 'delete(${1:key})'),
             this.createMethod('contains(item)', 'bool', 'Checks if item exists in collection or substring in string.', 'contains(${1:item})'),
-            this.createMethod('keys()', 'Array<string>', 'Returns array of map keys.', 'keys()'),
-            this.createMethod('values()', 'Array<any>', 'Returns array of map values.', 'values()'),
+            this.createMethod('keys()', 'string[]', 'Returns array of map keys.', 'keys()'),
+            this.createMethod('values()', 'any[]', 'Returns array of map values.', 'values()'),
             this.createMethod('substring(start, end)', 'string', 'Returns substring from start to end index.', 'substring(${1:start}, ${2:end})'),
-            this.createMethod('to_upper()', 'string', 'Converts string to uppercase.', 'to_upper()'),
-            this.createMethod('to_lower()', 'string', 'Converts string to lowercase.', 'to_lower()'),
+            this.createMethod('toUpper()', 'string', 'Converts string to uppercase.', 'toUpper()'),
+            this.createMethod('toLower()', 'string', 'Converts string to lowercase.', 'toLower()'),
             this.createMethod('trim()', 'string', 'Trims whitespace from both ends.', 'trim()'),
-            this.createMethod('split(delim)', 'Array<string>', 'Splits string by delimiter.', 'split(${1:delim})'),
+            this.createMethod('split(delim)', 'string[]', 'Splits string by delimiter.', 'split(${1:delim})'),
             this.createMethod('send(msg)', 'void', 'Sends message through channel.', 'send(${1:msg})'),
-            this.createMethod('recv()', 'msg', 'Receives message from channel (blocking/async).', 'recv()'),
+            this.createMethod('recv()', 'msg', 'Receives message from channel.', 'recv()'),
             this.createMethod('join()', 'result', 'Awaits task completion and returns result.', 'join()'),
             this.createMethod('isDone()', 'bool', 'Returns true if task execution has finished.', 'isDone()'),
         ];
@@ -162,13 +179,14 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
 
     private getSystemMembers(): vscode.CompletionItem[] {
         return [
-            this.createMethod('println(msg)', 'void', 'Prints message to standard output with trailing newline.', 'println(${1:\"message\"});'),
-            this.createMethod('print(msg)', 'void', 'Prints message to standard output without newline.', 'print(${1:\"message\"});'),
-            this.createMethod('args()', 'Array<string>', 'Returns CLI command-line arguments.', 'args()'),
+            this.createMethod('println(msg)', 'void', 'Prints message to standard output with trailing newline.', 'println(${1:"message"});'),
+            this.createMethod('print(msg)', 'void', 'Prints message to standard output without newline.', 'print(${1:"message"});'),
+            this.createMethod('args()', 'string[]', 'Returns CLI command-line arguments.', 'args()'),
             this.createMethod('exit(code)', 'void', 'Terminates the process with exit code.', 'exit(${1:0});'),
             this.createMethod('timeMs()', 'int', 'Returns current Unix epoch time in milliseconds.', 'timeMs()'),
             this.createMethod('monotonicMs()', 'int', 'Returns milliseconds from a monotonic clock origin.', 'monotonicMs()'),
-            this.createMethod('getEnv(key)', 'string', 'Reads an environment variable value.', 'getEnv(${1:\"VAR_NAME\"})'),
+            this.createMethod('getEnv(key)', 'string', 'Reads an environment variable value.', 'getEnv(${1:"VAR_NAME"})'),
+            this.createMethod('arch()', 'string', 'Returns the host CPU architecture string.', 'arch()'),
         ];
     }
 
@@ -191,10 +209,13 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
 
     private getFileMembers(): vscode.CompletionItem[] {
         return [
-            this.createMethod('readText(path)', 'string', 'Reads entire file into a UTF-8 string; runtime errors are catchable.', 'readText(${1:\"path/to/file\"})'),
-            this.createMethod('writeText(path, content)', 'bool', 'Writes string content to target file path.', 'writeText(${1:\"path/to/file\"}, ${2:content})'),
-            this.createMethod('exists(path)', 'bool', 'Checks if target file exists.', 'exists(${1:\"path/to/file\"})'),
-            this.createMethod('delete(path)', 'void', 'Deletes file at path.', 'delete(${1:\"path/to/file\"})'),
+            this.createMethod('readText(path)', 'string', 'Reads entire file into a UTF-8 string; runtime errors are catchable.', 'readText(${1:"path/to/file"})'),
+            this.createMethod('writeText(path, content)', 'bool', 'Writes string content to target file path.', 'writeText(${1:"path/to/file"}, ${2:content})'),
+            this.createMethod('appendText(path, content)', 'bool', 'Appends string content to target file path.', 'appendText(${1:"path/to/file"}, ${2:content})'),
+            this.createMethod('exists(path)', 'bool', 'Checks if target file exists.', 'exists(${1:"path/to/file"})'),
+            this.createMethod('delete(path)', 'bool', 'Deletes file at path.', 'delete(${1:"path/to/file"})'),
+            this.createMethod('size(path)', 'int', 'Returns file size in bytes, or -1 if missing.', 'size(${1:"path/to/file"})'),
+            this.createMethod('readLines(path)', 'string[]', 'Reads file and splits into lines.', 'readLines(${1:"path/to/file"})'),
         ];
     }
 
@@ -219,7 +240,48 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
     }
 
     private getThreadPoolMembers(): vscode.CompletionItem[] {
-        return [];
+        return [
+            this.createMethod('submit(fn, arg)', 'Task', 'Submits a job to the bounded worker pool.', 'submit(${1:workerFn}, ${2:arg})'),
+            this.createMethod('shutdown()', 'void', 'Gracefully shuts down the worker pool.', 'shutdown()'),
+            this.createMethod('workers()', 'int', 'Returns the configured worker count.', 'workers()'),
+        ];
+    }
+
+    private getCliArgsMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('parse(argv)', 'CliArgs', 'Parses CLI flags, options, and positionals.', 'parse(${1:System.args()})'),
+        ];
+    }
+
+    private getDateTimeMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('nowUtc()', 'DateTime', 'Returns current UTC DateTime.', 'nowUtc()'),
+            this.createMethod('fromEpochMs(ms)', 'DateTime', 'Creates a UTC DateTime from epoch milliseconds.', 'fromEpochMs(${1:ms})'),
+            this.createMethod('parseIso(iso)', 'DateTime', 'Parses an ISO-8601 UTC timestamp.', 'parseIso(${1:"2026-01-01T00:00:00Z"})'),
+        ];
+    }
+
+    private getRegexMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('compile(pattern)', 'Regex', 'Compiles a linear-time Thompson-NFA regular expression.', 'compile(${1:"[a-z]+"})'),
+        ];
+    }
+
+    private getChecksumMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('computeString(text)', 'int', 'Computes 32-bit checksum over UTF-8 string.', 'computeString(${1:text})'),
+            this.createMethod('computeBytes(data)', 'int', 'Computes 32-bit checksum over byte array.', 'computeBytes(${1:data})'),
+            this.createMethod('toHex(val)', 'string', 'Formats 32-bit checksum as 8 lowercase hex chars.', 'toHex(${1:val})'),
+        ];
+    }
+
+    private getLzCodecMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('compressString(text)', 'int[]', 'Compresses UTF-8 string into an SLZ1 frame.', 'compressString(${1:text})'),
+            this.createMethod('decompressString(data, maxBytes)', 'string', 'Decompresses an SLZ1 frame with maxOutputBytes cap.', 'decompressString(${1:data}, ${2:65536})'),
+            this.createMethod('compressBytes(data)', 'int[]', 'Compresses byte array into an SLZ1 frame.', 'compressBytes(${1:data})'),
+            this.createMethod('decompressBytes(data, maxBytes)', 'int[]', 'Decompresses an SLZ1 byte frame with maxOutputBytes cap.', 'decompressBytes(${1:data}, ${2:65536})'),
+        ];
     }
 
     private getTypeCompletions(): vscode.CompletionItem[] {
@@ -292,6 +354,12 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             this.createModule('Task', 'Asynchronous concurrent execution task manager'),
             this.createModule('Channel', 'Bounded/unbounded FIFO concurrency channel primitive'),
             this.createModule('ThreadPool', 'Bounded thread pool concurrency executor'),
+            this.createModule('CliArgs', 'Typed CLI flag & option parser (import cli;)'),
+            this.createModule('DateTime', 'UTC calendar & ISO-8601 datetime library (import datetime;)'),
+            this.createModule('Regex', 'Linear-time Thompson-NFA regular expression engine (import regex;)'),
+            this.createModule('Crc32', 'IEEE 802.3 CRC-32 checksum calculator (import compress;)'),
+            this.createModule('Adler32', 'RFC 1950 Adler-32 rolling checksum (import compress;)'),
+            this.createModule('LzCodec', 'Bounded SLZ1 LZ77 stream codec with bomb protection (import compress;)'),
             this.createModule('Dependency', 'Package manifest dependency constructor module (Package.syn)')
         );
 

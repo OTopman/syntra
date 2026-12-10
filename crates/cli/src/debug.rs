@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use crate::lsp::JsonValue;
 use syntra_runtime::{
-    create_debug_channel, DebugCommand, DebugEvent, DebugHandle, Interpreter, PauseReason, Value,
+    create_debug_channel, DebugCommand, DebugEvent, Interpreter, PauseReason, Value,
 };
 use syntra_syntax::ast::{Block, ClassMember, Expr, Item, Stmt};
 
@@ -608,21 +610,88 @@ fn lookup_executable_lines<'a>(
     None
 }
 
+struct DapTransport {
+    seq: i64,
+}
+
+impl DapTransport {
+    fn new() -> Self {
+        Self { seq: 1 }
+    }
+
+    fn write_frame(json_text: &str) {
+        let msg = format!("Content-Length: {}\r\n\r\n{}", json_text.len(), json_text);
+        let stdout = io::stdout();
+        let mut guard = stdout.lock();
+        let _ = guard.write_all(msg.as_bytes());
+        let _ = guard.flush();
+    }
+
+    fn send_response(
+        &mut self,
+        request_seq: i64,
+        command: &str,
+        success: bool,
+        message: Option<&str>,
+        body: Option<JsonValue>,
+    ) {
+        let mut map = HashMap::new();
+        map.insert("seq".to_string(), JsonValue::Number(self.seq as f64));
+        map.insert(
+            "type".to_string(),
+            JsonValue::String("response".to_string()),
+        );
+        map.insert(
+            "request_seq".to_string(),
+            JsonValue::Number(request_seq as f64),
+        );
+        map.insert(
+            "command".to_string(),
+            JsonValue::String(command.to_string()),
+        );
+        map.insert("success".to_string(), JsonValue::Bool(success));
+        if let Some(msg) = message {
+            map.insert("message".to_string(), JsonValue::String(msg.to_string()));
+        }
+        if let Some(b) = body {
+            map.insert("body".to_string(), b);
+        }
+        self.seq += 1;
+        Self::write_frame(&JsonValue::Object(map).to_json_string());
+    }
+
+    fn send_event(&mut self, event: &str, body: Option<JsonValue>) {
+        let mut map = HashMap::new();
+        map.insert("seq".to_string(), JsonValue::Number(self.seq as f64));
+        map.insert("type".to_string(), JsonValue::String("event".to_string()));
+        map.insert("event".to_string(), JsonValue::String(event.to_string()));
+        if let Some(b) = body {
+            map.insert("body".to_string(), b);
+        }
+        self.seq += 1;
+        Self::write_frame(&JsonValue::Object(map).to_json_string());
+    }
+}
+
 /// Runs the official Debug Adapter Protocol (DAP) JSON-RPC server on stdin/stdout
 pub fn run_dap_server() {
     let stdin = io::stdin();
     let mut reader = stdin.lock();
 
-    let stdout = io::stdout();
-    let mut writer = stdout.lock();
-
-    let mut debug_handle: Option<DebugHandle> = None;
+    let transport = Arc::new(Mutex::new(DapTransport::new()));
+    let mut cmd_tx: Option<Sender<DebugCommand>> = None;
+    let mut pause_flag: Option<Arc<AtomicBool>> = None;
+    let mut quit_flag: Option<Arc<AtomicBool>> = None;
+    let mut fn_bps_shared: Option<Arc<Mutex<HashSet<String>>>> = None;
     let mut worker_thread: Option<thread::JoinHandle<Result<Value, syntra_runtime::RuntimeError>>> =
         None;
+    let mut event_thread: Option<thread::JoinHandle<()>> = None;
 
     let mut sources_cache: HashMap<String, String> = HashMap::new();
     let mut executable_lines_cache: HashMap<String, HashSet<usize>> = HashMap::new();
-    let mut seq = 1;
+    let mut pending_breakpoints: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut pending_fn_breakpoints: Vec<String> = Vec::new();
+    let mut stop_on_entry_flag = false;
 
     loop {
         let req = match crate::lsp::read_jsonrpc_frame(&mut reader) {
@@ -653,34 +722,42 @@ pub fn run_dap_server() {
                     "supportsEvaluateForHovers".to_string(),
                     JsonValue::Bool(true),
                 );
+                caps.insert(
+                    "supportsTerminateRequest".to_string(),
+                    JsonValue::Bool(true),
+                );
                 caps.insert("supportsStepBack".to_string(), JsonValue::Bool(false));
 
-                send_dap_response(
-                    &mut writer,
-                    &mut seq,
-                    req_seq,
-                    command,
-                    true,
-                    Some(JsonValue::Object(caps)),
-                );
-
-                // Send initialized event
-                send_dap_event(&mut writer, &mut seq, "initialized", None);
+                let mut t = transport.lock().unwrap();
+                t.send_response(req_seq, command, true, None, Some(JsonValue::Object(caps)));
+                t.send_event("initialized", None);
             }
             "launch" => {
                 let program_path = args.get("program").and_then(|v| v.as_str()).unwrap_or("");
+                if program_path.is_empty() {
+                    transport.lock().unwrap().send_response(
+                        req_seq,
+                        command,
+                        false,
+                        Some("Missing required 'program' path in launch configuration"),
+                        None,
+                    );
+                    continue;
+                }
                 let path = Path::new(program_path);
 
                 let loaded_manifest = match crate::package::load_verified_package_manifest(path) {
                     Ok(manifest) => manifest,
                     Err(mismatches) => {
-                        eprintln!(
-                        "❌ Security Error: Package manifest or dependency verification failed during DAP launch:"
-                    );
-                        for m in &mismatches {
-                            eprintln!("   • {m}");
-                        }
-                        send_dap_response(&mut writer, &mut seq, req_seq, command, false, None);
+                        let summary =
+                            format!("Package verification failed: {}", mismatches.join("; "));
+                        transport.lock().unwrap().send_response(
+                            req_seq,
+                            command,
+                            false,
+                            Some(&summary),
+                            None,
+                        );
                         continue;
                     }
                 };
@@ -699,60 +776,185 @@ pub fn run_dap_server() {
                         .with_package_manifest(manifest_path.clone(), manifest.clone()),
                     None => syntra_frontend::loader::ModuleLoader::new(),
                 };
-                if let Ok(prog) = loader.load_program(path) {
-                    let strict_domains = loaded_manifest
-                        .as_ref()
-                        .is_some_and(|(_, m)| m.strict_memory_domains());
-                    if strict_domains {
-                        let domain_ok = syntra_frontend::check_with_domains(&prog, true).is_ok()
-                            && syntra_sir::lower_and_verify(&prog).is_ok_and(|sir_module| {
-                                syntra_analysis::EscapeAnalyzer::verify_strict_domains(&sir_module)
+                match loader.load_program(path) {
+                    Ok(prog) => {
+                        let strict_domains = loaded_manifest
+                            .as_ref()
+                            .is_some_and(|(_, m)| m.strict_memory_domains());
+                        if strict_domains {
+                            let domain_ok = syntra_frontend::check_with_domains(&prog, true)
+                                .is_ok()
+                                && syntra_sir::lower_and_verify(&prog).is_ok_and(|sir_module| {
+                                    syntra_analysis::EscapeAnalyzer::verify_strict_domains(
+                                        &sir_module,
+                                    )
                                     .is_ok()
-                            });
-                        if !domain_ok {
-                            send_dap_response(&mut writer, &mut seq, req_seq, command, false, None);
-                            continue;
+                                });
+                            if !domain_ok {
+                                transport.lock().unwrap().send_response(
+                                    req_seq,
+                                    command,
+                                    false,
+                                    Some("Strict memory-domain verification failed"),
+                                    None,
+                                );
+                                continue;
+                            }
                         }
-                    }
-                    for (p, src) in &loader.sources {
-                        let key = p.display().to_string();
-                        executable_lines_cache.insert(key.clone(), collect_executable_lines(src));
-                        sources_cache.insert(key, src.clone());
-                    }
-                    if let Ok(src) = std::fs::read_to_string(program_path) {
-                        executable_lines_cache
-                            .insert(program_path.to_string(), collect_executable_lines(&src));
-                        sources_cache.insert(program_path.to_string(), src);
-                    }
 
-                    let (debug_state, handle) = create_debug_channel();
-                    let sources_w = sources_cache.clone();
-                    let file_w = program_path.to_string();
+                        sources_cache.clear();
+                        executable_lines_cache.clear();
+                        for (p, src) in &loader.sources {
+                            let key = p.display().to_string();
+                            executable_lines_cache
+                                .insert(key.clone(), collect_executable_lines(src));
+                            sources_cache.insert(key, src.clone());
+                        }
+                        if let Ok(src) = std::fs::read_to_string(program_path) {
+                            executable_lines_cache
+                                .insert(program_path.to_string(), collect_executable_lines(&src));
+                            sources_cache.insert(program_path.to_string(), src);
+                        }
 
-                    worker_thread = Some(
-                        thread::Builder::new()
-                            .name("syn-debug-worker".to_string())
-                            .stack_size(16 * 1024 * 1024)
-                            .spawn(move || {
-                                let mut interp = Interpreter::new();
-                                interp.set_args(cmd_args);
-                                interp.attach_debugger(debug_state);
-                                for (f, s) in sources_w {
-                                    interp.set_source(&f, &s);
+                        let (debug_state, handle) = create_debug_channel();
+                        let (p_flag, q_flag, fb_arc) = {
+                            let mut st = debug_state.lock().unwrap();
+                            st.capture_output.store(true, Ordering::Relaxed);
+                            for (bp_file, lines) in &pending_breakpoints {
+                                if let Some(exec) =
+                                    lookup_executable_lines(&executable_lines_cache, bp_file)
+                                {
+                                    let entry = st.breakpoints.entry(bp_file.clone()).or_default();
+                                    for &line in lines {
+                                        if line > 0 && exec.contains(&line) {
+                                            entry.insert(line);
+                                        }
+                                    }
                                 }
-                                interp.current_file = file_w;
-                                interp.run_program(&prog)
-                            })
-                            .expect("spawn debugger worker thread"),
-                    );
+                            }
+                            if let Ok(mut fbs) = st.function_breakpoints.lock() {
+                                for fn_name in &pending_fn_breakpoints {
+                                    fbs.insert(fn_name.clone());
+                                }
+                            }
+                            (
+                                Arc::clone(&st.pause_requested),
+                                Arc::clone(&st.quit_requested),
+                                Arc::clone(&st.function_breakpoints),
+                            )
+                        };
 
-                    let stop_on_entry = args
-                        .get("stopOnEntry")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    // Wait for worker to enter execution and hold at entry
-                    if let Ok(DebugEvent::Paused { .. }) = handle.recv_event() {
-                        if stop_on_entry {
+                        let sources_w = sources_cache.clone();
+                        let file_w = program_path.to_string();
+                        let state_for_worker = Arc::clone(&debug_state);
+
+                        worker_thread = Some(
+                            thread::Builder::new()
+                                .name("syn-debug-worker".to_string())
+                                .stack_size(16 * 1024 * 1024)
+                                .spawn(move || {
+                                    let mut interp = Interpreter::new();
+                                    interp.set_args(cmd_args);
+                                    interp.attach_debugger(state_for_worker);
+                                    for (f, s) in sources_w {
+                                        interp.set_source(&f, &s);
+                                    }
+                                    interp.current_file = file_w;
+                                    interp.run_program(&prog)
+                                })
+                                .expect("spawn debugger worker thread"),
+                        );
+
+                        stop_on_entry_flag = args
+                            .get("stopOnEntry")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+
+                        // Wait for worker to reach initial entry pause before starting async forwarder
+                        let entry_paused =
+                            matches!(handle.recv_event(), Ok(DebugEvent::Paused { .. }));
+
+                        let tx_clone = handle.cmd_tx.clone();
+                        let event_rx = handle.event_rx;
+                        let transport_ev = Arc::clone(&transport);
+                        let cmd_tx_ev = handle.cmd_tx.clone();
+                        event_thread = Some(
+                            thread::Builder::new()
+                                .name("syn-dap-events".to_string())
+                                .spawn(move || {
+                                    while let Ok(ev) = event_rx.recv() {
+                                        match ev {
+                                            DebugEvent::Output(text) => {
+                                                let mut body = HashMap::new();
+                                                body.insert(
+                                                    "category".to_string(),
+                                                    JsonValue::String("stdout".to_string()),
+                                                );
+                                                body.insert(
+                                                    "output".to_string(),
+                                                    JsonValue::String(text),
+                                                );
+                                                transport_ev.lock().unwrap().send_event(
+                                                    "output",
+                                                    Some(JsonValue::Object(body)),
+                                                );
+                                            }
+                                            DebugEvent::Paused { reason, .. } => {
+                                                let reason_str = match reason {
+                                                    PauseReason::Breakpoint { .. } => "breakpoint",
+                                                    PauseReason::Step => "step",
+                                                    PauseReason::Entry => "entry",
+                                                    PauseReason::Exception(_) => "exception",
+                                                };
+                                                let mut active_tid = 1u64;
+                                                let (reply_tx, reply_rx) = mpsc::channel();
+                                                if cmd_tx_ev
+                                                    .send(DebugCommand::GetActiveThread(reply_tx))
+                                                    .is_ok()
+                                                {
+                                                    if let Ok(tid) = reply_rx.recv() {
+                                                        active_tid = tid;
+                                                    }
+                                                }
+                                                let mut body = HashMap::new();
+                                                body.insert(
+                                                    "reason".to_string(),
+                                                    JsonValue::String(reason_str.to_string()),
+                                                );
+                                                body.insert(
+                                                    "threadId".to_string(),
+                                                    JsonValue::Number(active_tid as f64),
+                                                );
+                                                body.insert(
+                                                    "allThreadsStopped".to_string(),
+                                                    JsonValue::Bool(true),
+                                                );
+                                                transport_ev.lock().unwrap().send_event(
+                                                    "stopped",
+                                                    Some(JsonValue::Object(body)),
+                                                );
+                                            }
+                                            DebugEvent::Terminated { .. } => {
+                                                transport_ev
+                                                    .lock()
+                                                    .unwrap()
+                                                    .send_event("terminated", None);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                })
+                                .expect("spawn DAP event forwarder"),
+                        );
+
+                        cmd_tx = Some(tx_clone);
+                        pause_flag = Some(p_flag);
+                        quit_flag = Some(q_flag);
+                        fn_bps_shared = Some(fb_arc);
+
+                        let mut t = transport.lock().unwrap();
+                        t.send_response(req_seq, command, true, None, None);
+                        if entry_paused && stop_on_entry_flag {
                             let mut body = HashMap::new();
                             body.insert(
                                 "reason".to_string(),
@@ -760,19 +962,18 @@ pub fn run_dap_server() {
                             );
                             body.insert("threadId".to_string(), JsonValue::Number(1.0));
                             body.insert("allThreadsStopped".to_string(), JsonValue::Bool(true));
-                            send_dap_event(
-                                &mut writer,
-                                &mut seq,
-                                "stopped",
-                                Some(JsonValue::Object(body)),
-                            );
+                            t.send_event("stopped", Some(JsonValue::Object(body)));
                         }
                     }
-
-                    debug_handle = Some(handle);
-                    send_dap_response(&mut writer, &mut seq, req_seq, command, true, None);
-                } else {
-                    send_dap_response(&mut writer, &mut seq, req_seq, command, false, None);
+                    Err(err) => {
+                        transport.lock().unwrap().send_response(
+                            req_seq,
+                            command,
+                            false,
+                            Some(&format!("Failed to load '{program_path}': {err:?}")),
+                            None,
+                        );
+                    }
                 }
             }
             "setBreakpoints" => {
@@ -781,25 +982,27 @@ pub fn run_dap_server() {
                     .and_then(|s| s.get("path"))
                     .and_then(|p| p.as_str())
                     .unwrap_or("");
-                if let Some(ref handle) = debug_handle {
-                    let _ = handle.send(DebugCommand::ClearBreakpoints {
+                if let Some(ref tx) = cmd_tx {
+                    let _ = tx.send(DebugCommand::ClearBreakpoints {
                         file: source_path.to_string(),
                     });
                 }
                 let exec_lines = lookup_executable_lines(&executable_lines_cache, source_path);
                 let mut verified_bps = Vec::new();
+                let mut requested_lines = Vec::new();
 
                 if let Some(bps) = args.get("breakpoints").and_then(|b| b.as_array()) {
                     for bp in bps {
                         let line = bp.get("line").and_then(|l| l.as_i64()).unwrap_or(0) as usize;
+                        requested_lines.push(line);
                         let is_valid = line > 0
                             && exec_lines
                                 .map(|lines| lines.contains(&line))
                                 .unwrap_or(false);
                         let mut bp_obj = HashMap::new();
                         if is_valid {
-                            if let Some(ref handle) = debug_handle {
-                                let _ = handle.send(DebugCommand::SetBreakpoint {
+                            if let Some(ref tx) = cmd_tx {
+                                let _ = tx.send(DebugCommand::SetBreakpoint {
                                     file: source_path.to_string(),
                                     line,
                                 });
@@ -818,31 +1021,83 @@ pub fn run_dap_server() {
                         verified_bps.push(JsonValue::Object(bp_obj));
                     }
                 }
+                pending_breakpoints.insert(source_path.to_string(), requested_lines);
 
                 let mut body = HashMap::new();
                 body.insert("breakpoints".to_string(), JsonValue::Array(verified_bps));
-                send_dap_response(
-                    &mut writer,
-                    &mut seq,
+                transport.lock().unwrap().send_response(
                     req_seq,
                     command,
                     true,
+                    None,
+                    Some(JsonValue::Object(body)),
+                );
+            }
+            "setFunctionBreakpoints" => {
+                let mut verified_bps = Vec::new();
+                let mut fn_names = Vec::new();
+                if let Some(bps) = args.get("breakpoints").and_then(|b| b.as_array()) {
+                    for bp in bps {
+                        if let Some(name) = bp.get("name").and_then(|n| n.as_str()) {
+                            let trimmed = name.trim();
+                            if !trimmed.is_empty() {
+                                fn_names.push(trimmed.to_string());
+                                let mut obj = HashMap::new();
+                                obj.insert("verified".to_string(), JsonValue::Bool(true));
+                                verified_bps.push(JsonValue::Object(obj));
+                            }
+                        }
+                    }
+                }
+                pending_fn_breakpoints = fn_names.clone();
+                if let Some(ref fbs) = fn_bps_shared {
+                    if let Ok(mut guard) = fbs.lock() {
+                        *guard = fn_names.into_iter().collect();
+                    }
+                }
+                let mut body = HashMap::new();
+                body.insert("breakpoints".to_string(), JsonValue::Array(verified_bps));
+                transport.lock().unwrap().send_response(
+                    req_seq,
+                    command,
+                    true,
+                    None,
                     Some(JsonValue::Object(body)),
                 );
             }
             "configurationDone" => {
-                send_dap_response(&mut writer, &mut seq, req_seq, command, true, None);
-                // Continue to first breakpoint or pause
-                if let Some(ref handle) = debug_handle {
-                    let _ = handle.send(DebugCommand::Continue);
-                    check_dap_event(handle, &mut writer, &mut seq);
+                transport
+                    .lock()
+                    .unwrap()
+                    .send_response(req_seq, command, true, None, None);
+                if !stop_on_entry_flag {
+                    if let Some(ref tx) = cmd_tx {
+                        let _ = tx.send(DebugCommand::Continue);
+                    }
+                }
+            }
+            "pause" => {
+                if let Some(ref flag) = pause_flag {
+                    flag.store(true, Ordering::Relaxed);
+                    transport
+                        .lock()
+                        .unwrap()
+                        .send_response(req_seq, command, true, None, None);
+                } else {
+                    transport.lock().unwrap().send_response(
+                        req_seq,
+                        command,
+                        false,
+                        Some("No active debug session to pause"),
+                        None,
+                    );
                 }
             }
             "threads" => {
                 let mut threads_arr = Vec::new();
-                if let Some(ref handle) = debug_handle {
+                if let Some(ref tx) = cmd_tx {
                     let (reply_tx, reply_rx) = mpsc::channel();
-                    if handle.send(DebugCommand::GetThreads(reply_tx)).is_ok() {
+                    if tx.send(DebugCommand::GetThreads(reply_tx)).is_ok() {
                         if let Ok(list) = reply_rx.recv() {
                             for t in list {
                                 let mut obj = HashMap::new();
@@ -862,12 +1117,11 @@ pub fn run_dap_server() {
 
                 let mut body = HashMap::new();
                 body.insert("threads".to_string(), JsonValue::Array(threads_arr));
-                send_dap_response(
-                    &mut writer,
-                    &mut seq,
+                transport.lock().unwrap().send_response(
                     req_seq,
                     command,
                     true,
+                    None,
                     Some(JsonValue::Object(body)),
                 );
             }
@@ -877,7 +1131,7 @@ pub fn run_dap_server() {
                     .get("threadId")
                     .and_then(JsonValue::as_i64)
                     .and_then(|v| u64::try_from(v).ok());
-                if let Some(ref handle) = debug_handle {
+                if let Some(ref tx) = cmd_tx {
                     let (reply_tx, reply_rx) = mpsc::channel();
                     let cmd = match req_thread_id {
                         Some(thread_id) => DebugCommand::GetStackTraceForThread {
@@ -886,7 +1140,7 @@ pub fn run_dap_server() {
                         },
                         None => DebugCommand::GetStackTrace(reply_tx),
                     };
-                    let _ = handle.send(cmd);
+                    let _ = tx.send(cmd);
                     if let Ok(frames) = reply_rx.recv() {
                         for f in frames {
                             let mut frame = HashMap::new();
@@ -906,12 +1160,11 @@ pub fn run_dap_server() {
 
                 let mut body = HashMap::new();
                 body.insert("stackFrames".to_string(), JsonValue::Array(frames_arr));
-                send_dap_response(
-                    &mut writer,
-                    &mut seq,
+                transport.lock().unwrap().send_response(
                     req_seq,
                     command,
                     true,
+                    None,
                     Some(JsonValue::Object(body)),
                 );
             }
@@ -933,12 +1186,11 @@ pub fn run_dap_server() {
                 }
                 let mut body = HashMap::new();
                 body.insert("scopes".to_string(), JsonValue::Array(scopes));
-                send_dap_response(
-                    &mut writer,
-                    &mut seq,
+                transport.lock().unwrap().send_response(
                     req_seq,
                     command,
                     true,
+                    None,
                     Some(JsonValue::Object(body)),
                 );
             }
@@ -949,9 +1201,9 @@ pub fn run_dap_server() {
                     .and_then(JsonValue::as_i64)
                     .filter(|reference| *reference > 0)
                     .and_then(|reference| usize::try_from(reference - 1).ok());
-                if let (Some(ref handle), Some(frame_id)) = (&debug_handle, frame_id) {
+                if let (Some(ref tx), Some(frame_id)) = (&cmd_tx, frame_id) {
                     let (reply_tx, reply_rx) = mpsc::channel();
-                    let _ = handle.send(DebugCommand::GetVariables {
+                    let _ = tx.send(DebugCommand::GetVariables {
                         frame_id,
                         reply: reply_tx,
                     });
@@ -971,50 +1223,85 @@ pub fn run_dap_server() {
 
                 let mut body = HashMap::new();
                 body.insert("variables".to_string(), JsonValue::Array(vars_arr));
-                send_dap_response(
-                    &mut writer,
-                    &mut seq,
+                transport.lock().unwrap().send_response(
                     req_seq,
                     command,
                     true,
+                    None,
                     Some(JsonValue::Object(body)),
                 );
             }
             "continue" => {
-                if let Some(ref handle) = debug_handle {
-                    let _ = handle.send(DebugCommand::Continue);
+                if let Some(ref tx) = cmd_tx {
                     let mut body = HashMap::new();
                     body.insert("allThreadsContinued".to_string(), JsonValue::Bool(true));
-                    send_dap_response(
-                        &mut writer,
-                        &mut seq,
+                    transport.lock().unwrap().send_response(
                         req_seq,
                         command,
                         true,
+                        None,
                         Some(JsonValue::Object(body)),
                     );
-                    check_dap_event(handle, &mut writer, &mut seq);
+                    let _ = tx.send(DebugCommand::Continue);
+                } else {
+                    transport.lock().unwrap().send_response(
+                        req_seq,
+                        command,
+                        false,
+                        Some("No active debug session"),
+                        None,
+                    );
                 }
             }
             "next" => {
-                if let Some(ref handle) = debug_handle {
-                    let _ = handle.send(DebugCommand::StepOver);
-                    send_dap_response(&mut writer, &mut seq, req_seq, command, true, None);
-                    check_dap_event(handle, &mut writer, &mut seq);
+                if let Some(ref tx) = cmd_tx {
+                    transport
+                        .lock()
+                        .unwrap()
+                        .send_response(req_seq, command, true, None, None);
+                    let _ = tx.send(DebugCommand::StepOver);
+                } else {
+                    transport.lock().unwrap().send_response(
+                        req_seq,
+                        command,
+                        false,
+                        Some("No active debug session"),
+                        None,
+                    );
                 }
             }
             "stepIn" => {
-                if let Some(ref handle) = debug_handle {
-                    let _ = handle.send(DebugCommand::StepInto);
-                    send_dap_response(&mut writer, &mut seq, req_seq, command, true, None);
-                    check_dap_event(handle, &mut writer, &mut seq);
+                if let Some(ref tx) = cmd_tx {
+                    transport
+                        .lock()
+                        .unwrap()
+                        .send_response(req_seq, command, true, None, None);
+                    let _ = tx.send(DebugCommand::StepInto);
+                } else {
+                    transport.lock().unwrap().send_response(
+                        req_seq,
+                        command,
+                        false,
+                        Some("No active debug session"),
+                        None,
+                    );
                 }
             }
             "stepOut" => {
-                if let Some(ref handle) = debug_handle {
-                    let _ = handle.send(DebugCommand::StepOut);
-                    send_dap_response(&mut writer, &mut seq, req_seq, command, true, None);
-                    check_dap_event(handle, &mut writer, &mut seq);
+                if let Some(ref tx) = cmd_tx {
+                    transport
+                        .lock()
+                        .unwrap()
+                        .send_response(req_seq, command, true, None, None);
+                    let _ = tx.send(DebugCommand::StepOut);
+                } else {
+                    transport.lock().unwrap().send_response(
+                        req_seq,
+                        command,
+                        false,
+                        Some("No active debug session"),
+                        None,
+                    );
                 }
             }
             "evaluate" => {
@@ -1030,9 +1317,9 @@ pub fn run_dap_server() {
                     None => 0,
                 };
                 let mut res_str = String::new();
-                if let Some(ref handle) = debug_handle {
+                if let Some(ref tx) = cmd_tx {
                     let (reply_tx, reply_rx) = mpsc::channel();
-                    let _ = handle.send(DebugCommand::Evaluate {
+                    let _ = tx.send(DebugCommand::Evaluate {
                         expr: expr.to_string(),
                         frame_id,
                         reply: reply_tx,
@@ -1048,118 +1335,48 @@ pub fn run_dap_server() {
                 let mut body = HashMap::new();
                 body.insert("result".to_string(), JsonValue::String(res_str));
                 body.insert("variablesReference".to_string(), JsonValue::Number(0.0));
-                send_dap_response(
-                    &mut writer,
-                    &mut seq,
+                transport.lock().unwrap().send_response(
                     req_seq,
                     command,
                     true,
+                    None,
                     Some(JsonValue::Object(body)),
                 );
             }
-            "disconnect" => {
-                if let Some(ref handle) = debug_handle {
-                    let _ = handle.send(DebugCommand::Quit);
+            "terminate" | "disconnect" => {
+                if let Some(ref flag) = quit_flag {
+                    flag.store(true, Ordering::Relaxed);
                 }
-                send_dap_response(&mut writer, &mut seq, req_seq, command, true, None);
-                break;
+                if let Some(ref tx) = cmd_tx {
+                    let _ = tx.send(DebugCommand::Quit);
+                }
+                transport
+                    .lock()
+                    .unwrap()
+                    .send_response(req_seq, command, true, None, None);
+                if command == "disconnect" {
+                    break;
+                }
             }
             _ => {
-                send_dap_response(&mut writer, &mut seq, req_seq, command, true, None);
+                transport
+                    .lock()
+                    .unwrap()
+                    .send_response(req_seq, command, true, None, None);
             }
         }
     }
 
+    if let Some(ref flag) = quit_flag {
+        flag.store(true, Ordering::Relaxed);
+    }
+    if let Some(ref tx) = cmd_tx {
+        let _ = tx.send(DebugCommand::Quit);
+    }
     if let Some(w) = worker_thread {
         let _ = w.join();
     }
-}
-
-fn check_dap_event(handle: &DebugHandle, writer: &mut io::StdoutLock, seq: &mut i64) {
-    if let Ok(ev) = handle.recv_event() {
-        match ev {
-            DebugEvent::Paused { reason, .. } => {
-                let reason_str = match reason {
-                    PauseReason::Breakpoint { .. } => "breakpoint",
-                    PauseReason::Step => "step",
-                    PauseReason::Entry => "entry",
-                    PauseReason::Exception(_) => "exception",
-                };
-                let mut active_tid = 1u64;
-                let (reply_tx, reply_rx) = mpsc::channel();
-                if handle.send(DebugCommand::GetActiveThread(reply_tx)).is_ok() {
-                    if let Ok(tid) = reply_rx.recv() {
-                        active_tid = tid;
-                    }
-                }
-                let mut body = HashMap::new();
-                body.insert(
-                    "reason".to_string(),
-                    JsonValue::String(reason_str.to_string()),
-                );
-                body.insert("threadId".to_string(), JsonValue::Number(active_tid as f64));
-                body.insert("allThreadsStopped".to_string(), JsonValue::Bool(true));
-                send_dap_event(writer, seq, "stopped", Some(JsonValue::Object(body)));
-            }
-            DebugEvent::Terminated { .. } => {
-                send_dap_event(writer, seq, "terminated", None);
-            }
-            _ => {}
-        }
+    if let Some(ev) = event_thread {
+        let _ = ev.join();
     }
-}
-
-fn send_dap_response(
-    writer: &mut io::StdoutLock,
-    seq: &mut i64,
-    request_seq: i64,
-    command: &str,
-    success: bool,
-    body: Option<JsonValue>,
-) {
-    let mut map = HashMap::new();
-    map.insert("seq".to_string(), JsonValue::Number(*seq as f64));
-    map.insert(
-        "type".to_string(),
-        JsonValue::String("response".to_string()),
-    );
-    map.insert(
-        "request_seq".to_string(),
-        JsonValue::Number(request_seq as f64),
-    );
-    map.insert(
-        "command".to_string(),
-        JsonValue::String(command.to_string()),
-    );
-    map.insert("success".to_string(), JsonValue::Bool(success));
-    if let Some(b) = body {
-        map.insert("body".to_string(), b);
-    }
-    *seq += 1;
-
-    let json_text = JsonValue::Object(map).to_json_string();
-    let msg = format!("Content-Length: {}\r\n\r\n{}", json_text.len(), json_text);
-    let _ = writer.write_all(msg.as_bytes());
-    let _ = writer.flush();
-}
-
-fn send_dap_event(
-    writer: &mut io::StdoutLock,
-    seq: &mut i64,
-    event: &str,
-    body: Option<JsonValue>,
-) {
-    let mut map = HashMap::new();
-    map.insert("seq".to_string(), JsonValue::Number(*seq as f64));
-    map.insert("type".to_string(), JsonValue::String("event".to_string()));
-    map.insert("event".to_string(), JsonValue::String(event.to_string()));
-    if let Some(b) = body {
-        map.insert("body".to_string(), b);
-    }
-    *seq += 1;
-
-    let json_text = JsonValue::Object(map).to_json_string();
-    let msg = format!("Content-Length: {}\r\n\r\n{}", json_text.len(), json_text);
-    let _ = writer.write_all(msg.as_bytes());
-    let _ = writer.flush();
 }

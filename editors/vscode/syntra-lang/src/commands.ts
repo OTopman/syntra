@@ -1,137 +1,160 @@
 /**
- * @fileoverview Syntra Command Palette Actions & Terminal Execution.
+ * @fileoverview Syntra Command Palette Actions & Integrated Terminal/Task Execution.
  *
- * Registers interactive commands for running programs, compiling native binaries,
- * triggering SAR adaptation, executing learning and experimentation benchmarks,
- * and formatting source files.
- *
- * @author Syntra Language Engineering Team
- * @version 0.1.0
+ * Uses VS Code's Task execution engine for interactive stdin, ANSI colors, clean Ctrl+C
+ * termination, and `$syntra` problem-matcher integration, while auto-saving dirty files
+ * and guarding untitled buffers.
  */
 
 import * as vscode from 'vscode';
-import { spawn, ChildProcess } from 'child_process';
 import * as path from 'path';
 import { SyntraLspClient } from './client';
 
-/**
- * Registers all Syntra command palette actions and terminal integrations.
- *
- * Available Commands:
- * - `syntra.runFile`: Fast-execute current file with interpreter (`syn run`)
- * - `syntra.runWithSar`: Execute with Self-Adapting Runtime dynamic governor (`syn run --sar`)
- * - `syntra.buildNative`: Compile to standalone native executable binary (`syn build`)
- * - `syntra.checkFile`: Type-check the active file (`syn check`)
- * - `syntra.experiment`: Run autonomous SECE optimization trial (`syn experiment`)
- * - `syntra.format`: Format active file (`syn fmt`)
- * - `syntra.restartLsp`: Restart language server background process
- *
- * @param context - Extension activation context.
- * @param client - LSP client instance.
- * @since v0.1.0
- */
 export function registerCommands(context: vscode.ExtensionContext, client: SyntraLspClient): void {
-    const output = vscode.window.createOutputChannel('Syntra Commands');
-    context.subscriptions.push(output);
-
-    const runSyntra = (file: string, args: string[]): void => {
+    const runTaskCommand = async (label: string, args: string[], cwd: string): Promise<void> => {
         const binary = client.resolveSynBinary();
-        const cwd = path.dirname(file);
-        output.show(true);
-        output.appendLine(`Running Syntra command: ${[binary, ...args].map((arg) => JSON.stringify(arg)).join(' ')}`);
-
-        let child: ChildProcess;
-        try {
-            child = spawn(binary, args, { cwd, shell: false, windowsHide: true });
-        } catch (error: any) {
-            output.appendLine(`Failed to start Syntra: ${error.message}`);
-            return;
-        }
-        child.stdout?.on('data', (chunk: Buffer) => output.append(chunk.toString('utf8')));
-        child.stderr?.on('data', (chunk: Buffer) => output.append(chunk.toString('utf8')));
-        child.on('error', (error: Error) => output.appendLine(`Syntra process error: ${error.message}`));
-        child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
-            output.appendLine(`Syntra process ended (exit ${code === null ? 'unknown' : code}${signal ? `, signal ${signal}` : ''}).`);
-        });
+        const exec = new vscode.ProcessExecution(binary, args, { cwd });
+        const task = new vscode.Task(
+            { type: 'syntra', command: args[0] || 'run' },
+            vscode.TaskScope.Workspace,
+            label,
+            'Syntra',
+            exec,
+            ['$syntra']
+        );
+        task.presentationOptions = {
+            reveal: vscode.TaskRevealKind.Always,
+            panel: vscode.TaskPanelKind.Shared,
+            clear: true,
+        };
+        await vscode.tasks.executeTask(task);
     };
 
-    const getActiveSynFile = (): string | null => {
+    const getSavedActiveSynFile = async (): Promise<string | null> => {
         const editor = vscode.window.activeTextEditor;
-        if (!editor || (editor.document.languageId !== 'syntra' && !editor.document.fileName.endsWith('.syn'))) {
+        if (!editor || editor.document.languageId !== 'syntra') {
             vscode.window.showWarningMessage('Please open a Syntra (.syn) file to execute this command.');
             return null;
+        }
+        if (editor.document.isUntitled) {
+            vscode.window.showWarningMessage('Please save this Syntra file before running Syntra CLI commands.');
+            return null;
+        }
+        if (editor.document.isDirty) {
+            await editor.document.save();
         }
         return editor.document.fileName;
     };
 
-    // 1. Run File
     context.subscriptions.push(
-        vscode.commands.registerCommand('syntra.runFile', () => {
-            const file = getActiveSynFile();
+        vscode.commands.registerCommand('syntra.runFile', async () => {
+            const file = await getSavedActiveSynFile();
             if (!file) return;
+            await runTaskCommand(`Run ${path.basename(file)}`, ['run', file], path.dirname(file));
+        }),
 
-            runSyntra(file, ['run', file]);
-        })
-    );
-
-    // 2. Run with SAR Governor
-    context.subscriptions.push(
-        vscode.commands.registerCommand('syntra.runWithSar', () => {
-            const file = getActiveSynFile();
+        vscode.commands.registerCommand('syntra.debugFile', async () => {
+            const file = await getSavedActiveSynFile();
             if (!file) return;
+            const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file));
+            await vscode.debug.startDebugging(folder, {
+                type: 'syntra',
+                request: 'launch',
+                name: `Debug ${path.basename(file)}`,
+                program: file,
+                stopOnEntry: false,
+            });
+        }),
 
-            const sarEnabled = vscode.workspace
-                .getConfiguration('syntra')
-                .get<boolean>('sar.enabled', true);
+        vscode.commands.registerCommand('syntra.runWithSar', async () => {
+            const file = await getSavedActiveSynFile();
+            if (!file) return;
+            const sarEnabled = vscode.workspace.getConfiguration('syntra').get<boolean>('sar.enabled', true);
             if (!sarEnabled) {
                 vscode.window.showInformationMessage('Syntra SAR is disabled in settings; running without SAR.');
             }
-            runSyntra(file, sarEnabled ? ['run', file, '--sar'] : ['run', file]);
-        })
-    );
+            const args = sarEnabled ? ['run', file, '--sar'] : ['run', file];
+            await runTaskCommand(`Run (SAR) ${path.basename(file)}`, args, path.dirname(file));
+        }),
 
-    // 3. Build Native Standalone Binary
-    context.subscriptions.push(
-        vscode.commands.registerCommand('syntra.buildNative', () => {
-            const file = getActiveSynFile();
+        vscode.commands.registerCommand('syntra.buildNative', async () => {
+            const file = await getSavedActiveSynFile();
             if (!file) return;
+            await runTaskCommand(`Build ${path.basename(file)}`, ['build', file], path.dirname(file));
+        }),
 
-            runSyntra(file, ['build', file]);
-        })
-    );
-
-    // 4. Check File
-    context.subscriptions.push(
-        vscode.commands.registerCommand('syntra.checkFile', () => {
-            const file = getActiveSynFile();
+        vscode.commands.registerCommand('syntra.buildDebug', async () => {
+            const file = await getSavedActiveSynFile();
             if (!file) return;
+            await runTaskCommand(
+                `Build Debug ${path.basename(file)}`,
+                ['build', file, '-g', '--debug-map'],
+                path.dirname(file)
+            );
+        }),
 
-            runSyntra(file, ['check', file]);
-        })
-    );
-
-    // 5. Autonomous Experimentation (SECE)
-    context.subscriptions.push(
-        vscode.commands.registerCommand('syntra.experiment', () => {
-            const file = getActiveSynFile();
+        vscode.commands.registerCommand('syntra.checkFile', async () => {
+            const file = await getSavedActiveSynFile();
             if (!file) return;
+            await runTaskCommand(`Check ${path.basename(file)}`, ['check', file], path.dirname(file));
+        }),
 
-            runSyntra(file, ['experiment', file, '--iterations', '10']);
-        })
-    );
+        vscode.commands.registerCommand('syntra.testFile', async () => {
+            const editor = vscode.window.activeTextEditor;
+            if (editor && editor.document.languageId === 'syntra' && !editor.document.isUntitled) {
+                if (editor.document.isDirty) await editor.document.save();
+                const file = editor.document.fileName;
+                await runTaskCommand(`Test ${path.basename(file)}`, ['test', file], path.dirname(file));
+            } else {
+                const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd();
+                await runTaskCommand('Test Workspace', ['test'], cwd);
+            }
+        }),
 
-    // 6. Format Document
-    context.subscriptions.push(
+        vscode.commands.registerCommand('syntra.testNative', async () => {
+            const editor = vscode.window.activeTextEditor;
+            if (editor && editor.document.languageId === 'syntra' && !editor.document.isUntitled) {
+                if (editor.document.isDirty) await editor.document.save();
+                const file = editor.document.fileName;
+                await runTaskCommand(`Test Native ${path.basename(file)}`, ['test', '--native', file], path.dirname(file));
+            } else {
+                const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd();
+                await runTaskCommand('Test Workspace (Native)', ['test', '--native'], cwd);
+            }
+        }),
+
+        vscode.commands.registerCommand('syntra.experiment', async () => {
+            const file = await getSavedActiveSynFile();
+            if (!file) return;
+            await runTaskCommand(
+                `Experiment ${path.basename(file)}`,
+                ['experiment', file, '--iterations', '10'],
+                path.dirname(file)
+            );
+        }),
+
+        vscode.commands.registerCommand('syntra.generateDocs', async () => {
+            const file = await getSavedActiveSynFile();
+            if (!file) return;
+            await runTaskCommand(`Docs ${path.basename(file)}`, ['doc', file], path.dirname(file));
+        }),
+
+        vscode.commands.registerCommand('syntra.installPackages', async () => {
+            const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd();
+            await runTaskCommand('Install Packages', ['install'], cwd);
+        }),
+
         vscode.commands.registerCommand('syntra.format', () => {
             vscode.commands.executeCommand('editor.action.formatDocument');
-        })
-    );
+        }),
 
-    // 7. Restart LSP Server
-    context.subscriptions.push(
         vscode.commands.registerCommand('syntra.restartLsp', () => {
             client.start();
             vscode.window.showInformationMessage('Syntra Language Server restarted.');
+        }),
+
+        vscode.commands.registerCommand('syntra.showLspOutput', () => {
+            client.getOutputChannel().show(true);
         })
     );
 }

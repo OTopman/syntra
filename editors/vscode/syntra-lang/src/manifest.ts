@@ -524,7 +524,8 @@ export function getManifestSymbols(document: vscode.TextDocument): vscode.Docume
         const pkgMatch = trimmed.match(/^package\s+([a-zA-Z0-9_]+)/);
         if (pkgMatch) {
             const name = `package ${pkgMatch[1]}`;
-            const range = new vscode.Range(l, 0, lines.length - 1, 0);
+            const lastLine = Math.max(l, lines.length - 1);
+            const range = new vscode.Range(l, 0, lastLine, lines[lastLine].length);
             const selRange = new vscode.Range(l, 0, l, line.length);
             packageSymbol = new vscode.DocumentSymbol(name, 'Package Manifest', vscode.SymbolKind.Package, range, selRange);
             symbols.push(packageSymbol);
@@ -536,7 +537,8 @@ export function getManifestSymbols(document: vscode.TextDocument): vscode.Docume
         if (blockMatch) {
             const blockName = blockMatch[1];
             if (['optimization', 'build', 'network', 'dependencies'].includes(blockName)) {
-                const range = new vscode.Range(l, 0, l + 5, 0);
+                const endLine = Math.min(l + 5, Math.max(l, lines.length - 1));
+                const range = new vscode.Range(l, 0, endLine, lines[endLine].length);
                 const selRange = new vscode.Range(l, 0, l, line.length);
                 currentBlock = new vscode.DocumentSymbol(blockName, 'Configuration Block', vscode.SymbolKind.Namespace, range, selRange);
                 if (packageSymbol) {

@@ -100,9 +100,6 @@ jobs:
         working-directory: editors/vscode/syntra-lang
         run: npm ci --offline || npm ci
 
-      - name: Compile & run VS Code offline tests
+      - name: Compile & run VS Code extension test suite
         working-directory: editors/vscode/syntra-lang
-        run: |
-          npm run test:offline-outline
-          npm run test:manifest-activation
-          npm run test:api-catalog
+        run: npm test

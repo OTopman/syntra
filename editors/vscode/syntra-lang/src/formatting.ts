@@ -1,5 +1,8 @@
 /**
  * @fileoverview Buffer-based document formatting provider for Syntra.
+ *
+ * Uses the in-process LSP `textDocument/formatting` handler when connected,
+ * falling back to `syn fmt --stdin` with EPIPE protection and no-op suppression.
  */
 
 import * as vscode from 'vscode';
@@ -10,21 +13,57 @@ import { SyntraLspClient } from './client';
 const MAX_FORMAT_BYTES = 8 * 1024 * 1024;
 const MAX_ERROR_BYTES = 64 * 1024;
 
-/** Formats the current editor buffer without reading or modifying its disk copy. */
 export class SyntraFormattingProvider implements vscode.DocumentFormattingEditProvider {
     constructor(private readonly client: SyntraLspClient) {}
 
-    public provideDocumentFormattingEdits(
+    public async provideDocumentFormattingEdits(
         document: vscode.TextDocument,
-        _options: vscode.FormattingOptions,
+        options: vscode.FormattingOptions,
         token: vscode.CancellationToken
     ): Promise<vscode.TextEdit[]> {
+        if (document.languageId !== 'syntra') {
+            return [];
+        }
+
         const source = document.getText();
         if (Buffer.byteLength(source, 'utf8') > MAX_FORMAT_BYTES) {
             vscode.window.showErrorMessage('Syntra formatter input exceeds the 8 MiB limit.');
-            return Promise.resolve([]);
+            return [];
         }
 
+        // 1. Prefer LSP in-process formatting when available
+        if (this.client.isRunning()) {
+            try {
+                const res = await this.client.sendRequest(
+                    'textDocument/formatting',
+                    {
+                        textDocument: { uri: document.uri.toString() },
+                        options: {
+                            tabSize: options.tabSize,
+                            insertSpaces: options.insertSpaces,
+                        },
+                    },
+                    token
+                );
+                if (Array.isArray(res)) {
+                    return res
+                        .filter((e) => e && e.range && typeof e.newText === 'string')
+                        .map((e) => vscode.TextEdit.replace(
+                            new vscode.Range(
+                                e.range.start.line,
+                                e.range.start.character,
+                                e.range.end.line,
+                                e.range.end.character
+                            ),
+                            e.newText
+                        ));
+                }
+            } catch (_) {
+                if (token.isCancellationRequested) return [];
+            }
+        }
+
+        // 2. Subprocess fallback: `syn fmt --stdin`
         return new Promise((resolve) => {
             const binary = this.client.resolveSynBinary();
             const cwd = document.uri.scheme === 'file'
@@ -58,6 +97,9 @@ export class SyntraFormattingProvider implements vscode.DocumentFormattingEditPr
                 return;
             }
 
+            // Guard against EPIPE if child exits before consuming stdin
+            child.stdin?.on('error', () => {});
+
             child.stdout?.on('data', (chunk: Buffer) => {
                 outputBytes += chunk.length;
                 if (outputBytes > MAX_FORMAT_BYTES) {
@@ -89,6 +131,10 @@ export class SyntraFormattingProvider implements vscode.DocumentFormattingEditPr
                     return;
                 }
                 const formattedText = Buffer.concat(output).toString('utf8');
+                if (formattedText === source) {
+                    finish([]);
+                    return;
+                }
                 const fullRange = new vscode.Range(
                     document.positionAt(0),
                     document.positionAt(source.length)

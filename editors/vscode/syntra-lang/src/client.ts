@@ -2,136 +2,138 @@
  * @fileoverview Syntra Language Server Protocol (LSP) Client.
  *
  * Spawns and manages the lifecycle of the background `syn lsp` JSON-RPC process,
- * framing communication via `Content-Length` headers, synchronizing document states,
+ * framing communication via `Content-Length` headers, draining stderr cleanly,
+ * synchronizing incremental document states, handling request timeouts and cancellation,
  * and dispatching diagnostics to VS Code's editor surface.
  *
  * @author Syntra Language Engineering Team
- * @version 0.1.0
+ * @version 0.2.0
  */
 
 import * as vscode from 'vscode';
 import { spawn, ChildProcess } from 'child_process';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { TextDecoder } from 'util';
 
 const MAX_LSP_HEADER_BYTES = 8192;
 const MAX_LSP_BODY_BYTES = 8 * 1024 * 1024;
+const REQUEST_TIMEOUT_MS = 10_000;
+const MAX_RESTARTS_PER_WINDOW = 3;
+const RESTART_WINDOW_MS = 60_000;
 const LSP_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
-/**
- * Client connection manager interfacing VS Code with the native `syn lsp` process.
- *
- * Implements standard JSON-RPC 2.0 over standard I/O streams with robust error recovery,
- * automatic binary path resolution, and live document state synchronization.
- *
- * @example
- * ```typescript
- * const client = new SyntraLspClient(context, diagnosticCollection);
- * client.start();
- * ```
- * @since v0.1.0
- */
-export class SyntraLspClient {
+interface PendingRequest {
+    resolve: (res: any) => void;
+    reject: (err: any) => void;
+    timer: NodeJS.Timeout;
+    cancelSub?: vscode.Disposable;
+}
+
+export class SyntraLspClient implements vscode.Disposable {
     private clientProcess: ChildProcess | null = null;
     private diagnosticCollection: vscode.DiagnosticCollection;
+    private outputChannel: vscode.OutputChannel;
     private messageId = 1;
-    private pendingRequests = new Map<number, { resolve: (res: any) => void; reject: (err: any) => void }>();
+    private pendingRequests = new Map<number, PendingRequest>();
     private buffer = Buffer.alloc(0);
-    private activeUriVersions = new Map<string, number>();
+    private syncedUris = new Set<string>();
+    private initialized = false;
+    private readyPromise: Promise<void> | null = null;
+    private stoppingIntentionally = false;
+    private restartTimestamps: number[] = [];
+    private restartTimer: NodeJS.Timeout | null = null;
     private onStatusChangeEmitter = new vscode.EventEmitter<boolean>();
 
-    /** Event triggered whenever the LSP server process status transitions between running and stopped. */
+    /** Event triggered whenever the LSP server process status transitions between ready and offline. */
     public readonly onStatusChange = this.onStatusChangeEmitter.event;
 
-    /**
-     * Initializes a new `SyntraLspClient` instance.
-     *
-     * @param _context - The extension context.
-     * @param diagnosticCollection - Collection instance for publishing editor diagnostics.
-     */
     constructor(_context: vscode.ExtensionContext, diagnosticCollection: vscode.DiagnosticCollection) {
         this.diagnosticCollection = diagnosticCollection;
+        this.outputChannel = vscode.window.createOutputChannel('Syntra Language Server');
     }
 
-    /**
-     * Checks whether the underlying LSP server process is currently running and responsive.
-     *
-     * @returns `true` if process exists and has not exited.
-     */
+    public getOutputChannel(): vscode.OutputChannel {
+        return this.outputChannel;
+    }
+
+    /** Returns true only when the LSP server process is alive and has completed initialization. */
     public isRunning(): boolean {
-        return this.clientProcess !== null && !this.clientProcess.killed;
+        return this.clientProcess !== null && !this.clientProcess.killed && this.initialized;
     }
 
-    /**
-     * Resolves the absolute path to the `syn` compiler executable on the host system.
-     *
-     * Resolution order:
-     * 1. User setting `syntra.lsp.path`
-     * 2. Workspace `target/debug/syn` or `target/release/syn`
-     * 3. System `/usr/local/bin/syn`
-     * 4. User cargo binary `~/.cargo/bin/syn`
-     * 5. PATH fallback `"syn"`
-     *
-     * @returns Absolute executable path or command name.
-     */
+    /** Resolves the absolute path to the `syn` compiler executable on the host system. */
     public resolveSynBinary(): string {
         const config = vscode.workspace.getConfiguration('syntra');
-        const configuredPath = config.get<string>('lsp.path');
-        if (configuredPath && configuredPath !== 'syn') {
-            if (fs.existsSync(configuredPath)) return configuredPath;
+        const configuredRaw = config.get<string>('lsp.path')?.trim();
+        const exeName = process.platform === 'win32' ? 'syn.exe' : 'syn';
+
+        if (configuredRaw && configuredRaw !== 'syn' && configuredRaw !== 'syn.exe') {
+            const expanded = configuredRaw.startsWith('~/') || configuredRaw === '~'
+                ? path.join(os.homedir(), configuredRaw.slice(1))
+                : configuredRaw;
+            if (fs.existsSync(expanded)) {
+                return expanded;
+            }
+            this.outputChannel.appendLine(
+                `[warn] Configured syntra.lsp.path '${configuredRaw}' not found; checking standard locations.`
+            );
         }
 
         // 1. Check workspace target/debug/syn or target/release/syn
         if (vscode.workspace.workspaceFolders) {
             for (const folder of vscode.workspace.workspaceFolders) {
-                const debugBin = path.join(
-                    folder.uri.fsPath,
-                    'target',
-                    'debug',
-                    process.platform === 'win32' ? 'syn.exe' : 'syn'
-                );
+                const debugBin = path.join(folder.uri.fsPath, 'target', 'debug', exeName);
                 if (fs.existsSync(debugBin)) return debugBin;
 
-                const releaseBin = path.join(
-                    folder.uri.fsPath,
-                    'target',
-                    'release',
-                    process.platform === 'win32' ? 'syn.exe' : 'syn'
-                );
+                const releaseBin = path.join(folder.uri.fsPath, 'target', 'release', exeName);
                 if (fs.existsSync(releaseBin)) return releaseBin;
             }
         }
 
-        // 2. Check /usr/local/bin/syn
-        if (fs.existsSync('/usr/local/bin/syn')) return '/usr/local/bin/syn';
+        // 2. Check standard macOS / Unix install paths (Apple Silicon + Intel Homebrew)
+        if (process.platform !== 'win32') {
+            for (const candidate of ['/opt/homebrew/bin/syn', '/usr/local/bin/syn']) {
+                if (fs.existsSync(candidate)) return candidate;
+            }
+        }
 
         // 3. Check ~/.cargo/bin/syn
-        const home = process.env.HOME || process.env.USERPROFILE;
+        const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
         if (home) {
-            const cargoBin = path.join(home, '.cargo', 'bin', process.platform === 'win32' ? 'syn.exe' : 'syn');
+            const cargoBin = path.join(home, '.cargo', 'bin', exeName);
             if (fs.existsSync(cargoBin)) return cargoBin;
         }
 
-        // 4. Fallback to configured or 'syn'
-        return configuredPath || 'syn';
+        // 4. Fallback to configured or PATH 'syn'
+        return configuredRaw || 'syn';
     }
 
-    /**
-     * Spawns the `syn lsp` server child process and establishes the JSON-RPC communication loop.
-     */
+    /** Spawns the `syn lsp` server child process and completes the initialize handshake. */
     public start(): void {
         const config = vscode.workspace.getConfiguration('syntra');
         if (!config.get<boolean>('lsp.enabled', true)) {
+            this.stop();
             return;
         }
 
+        if (this.restartTimer) {
+            clearTimeout(this.restartTimer);
+            this.restartTimer = null;
+        }
+
         this.stop();
+        this.stoppingIntentionally = false;
+        this.initialized = false;
+        this.syncedUris.clear();
 
         const binary = this.resolveSynBinary();
         const cwd = vscode.workspace.workspaceFolders
             ? vscode.workspace.workspaceFolders[0].uri.fsPath
             : undefined;
+
+        this.outputChannel.appendLine(`[info] Starting Syntra LSP: ${binary} lsp`);
 
         let child: ChildProcess;
         try {
@@ -139,19 +141,34 @@ export class SyntraLspClient {
                 cwd,
                 shell: false,
                 windowsHide: true,
+                stdio: ['pipe', 'pipe', 'pipe'],
             });
             this.clientProcess = child;
         } catch (err: any) {
+            this.outputChannel.appendLine(`[error] Failed to spawn '${binary} lsp': ${err.message}`);
             vscode.window.showWarningMessage(
                 `Syntra LSP: Failed to start server '${binary} lsp': ${err.message}`
             );
             return;
         }
 
+        // Always drain stderr so the OS pipe buffer can never deadlock the child process
+        child.stderr?.on('data', (chunk: Buffer) => {
+            this.outputChannel.append(chunk.toString('utf8'));
+        });
+
+        child.stdin?.on('error', (err: Error) => {
+            this.outputChannel.appendLine(`[warn] LSP stdin error: ${err.message}`);
+        });
+
         child.on('error', (err: any) => {
+            this.outputChannel.appendLine(`[error] LSP process error: ${err.message}`);
             if (this.clientProcess === child) {
                 this.rejectPendingRequests(new Error(`Syntra LSP process failed: ${err.message}`));
                 this.clientProcess = null;
+                this.initialized = false;
+                this.readyPromise = null;
+                this.syncedUris.clear();
                 this.onStatusChangeEmitter.fire(false);
             }
             vscode.window.showWarningMessage(
@@ -160,109 +177,130 @@ export class SyntraLspClient {
         });
 
         child.on('exit', (code, signal) => {
+            this.outputChannel.appendLine(
+                `[info] Syntra LSP exited (code=${code === null ? 'null' : code}, signal=${signal || 'none'})`
+            );
             if (this.clientProcess === child) {
                 this.rejectPendingRequests(new Error(
                     `Syntra LSP server exited before responding (code ${code === null ? 'unknown' : code}${signal ? `, signal ${signal}` : ''})`
                 ));
                 this.clientProcess = null;
+                this.initialized = false;
+                this.readyPromise = null;
+                this.syncedUris.clear();
                 this.onStatusChangeEmitter.fire(false);
+
+                if (!this.stoppingIntentionally) {
+                    this.scheduleCrashRecovery();
+                }
             }
         });
 
         this.buffer = Buffer.alloc(0);
 
-        if (child.stdout) {
-            child.stdout.on('data', (chunk: Buffer) => {
-                if (this.clientProcess !== child) return;
-                this.buffer = Buffer.concat([this.buffer, chunk]);
-                while (true) {
-                    const headerEnd = this.buffer.indexOf('\r\n\r\n');
-                    if (headerEnd === -1) {
-                        if (this.buffer.length > MAX_LSP_HEADER_BYTES) {
-                            this.failConnection(child, 'LSP response header exceeds the 8 KiB limit');
-                            return;
-                        }
-                        break;
-                    }
-                    if (headerEnd > MAX_LSP_HEADER_BYTES) {
+        child.stdout?.on('data', (chunk: Buffer) => {
+            if (this.clientProcess !== child) return;
+            this.buffer = Buffer.concat([this.buffer, chunk]);
+            while (true) {
+                const headerEnd = this.buffer.indexOf('\r\n\r\n');
+                if (headerEnd === -1) {
+                    if (this.buffer.length > MAX_LSP_HEADER_BYTES) {
                         this.failConnection(child, 'LSP response header exceeds the 8 KiB limit');
                         return;
                     }
+                    break;
+                }
+                if (headerEnd > MAX_LSP_HEADER_BYTES) {
+                    this.failConnection(child, 'LSP response header exceeds the 8 KiB limit');
+                    return;
+                }
 
-                    const headerBytes = this.buffer.subarray(0, headerEnd);
-                    if (headerBytes.some((byte) => byte > 0x7f)) {
-                        this.failConnection(child, 'LSP response header contains non-ASCII bytes');
+                const headerBytes = this.buffer.subarray(0, headerEnd);
+                if (headerBytes.some((byte) => byte > 0x7f)) {
+                    this.failConnection(child, 'LSP response header contains non-ASCII bytes');
+                    return;
+                }
+                const headerStr = headerBytes.toString('ascii');
+                let contentLength: number | undefined;
+                for (const line of headerStr.split('\r\n')) {
+                    const separator = line.indexOf(':');
+                    if (separator <= 0) {
+                        this.failConnection(child, 'LSP response contains a malformed header');
                         return;
                     }
-                    const headerStr = headerBytes.toString('ascii');
-                    let contentLength: number | undefined;
-                    for (const line of headerStr.split('\r\n')) {
-                        const separator = line.indexOf(':');
-                        if (separator <= 0) {
-                            this.failConnection(child, 'LSP response contains a malformed header');
+                    const name = line.slice(0, separator).trim().toLowerCase();
+                    const value = line.slice(separator + 1).trim();
+                    if (name === 'content-length') {
+                        if (contentLength !== undefined || !/^(0|[1-9][0-9]*)$/.test(value)) {
+                            this.failConnection(child, 'LSP response has an invalid Content-Length');
                             return;
                         }
-                        const name = line.slice(0, separator).trim().toLowerCase();
-                        const value = line.slice(separator + 1).trim();
-                        if (name === 'content-length') {
-                            if (contentLength !== undefined || !/^(0|[1-9][0-9]*)$/.test(value)) {
-                                this.failConnection(child, 'LSP response has an invalid Content-Length');
-                                return;
-                            }
-                            const parsedLength = Number(value);
-                            if (!Number.isSafeInteger(parsedLength) || parsedLength > MAX_LSP_BODY_BYTES) {
-                                this.failConnection(child, 'LSP response body exceeds the 8 MiB limit');
-                                return;
-                            }
-                            contentLength = parsedLength;
+                        const parsedLength = Number(value);
+                        if (!Number.isSafeInteger(parsedLength) || parsedLength > MAX_LSP_BODY_BYTES) {
+                            this.failConnection(child, 'LSP response body exceeds the 8 MiB limit');
+                            return;
                         }
-                    }
-                    if (contentLength === undefined) {
-                        this.failConnection(child, 'LSP response is missing Content-Length');
-                        return;
-                    }
-
-                    const bodyStart = headerEnd + 4;
-                    if (this.buffer.length < bodyStart + contentLength) {
-                        break; // Incomplete payload, wait for next chunk
-                    }
-
-                    const bodyBuf = this.buffer.slice(bodyStart, bodyStart + contentLength);
-                    this.buffer = this.buffer.slice(bodyStart + contentLength);
-
-                    try {
-                        const msg = JSON.parse(LSP_UTF8_DECODER.decode(bodyBuf));
-                        this.handleRpcMessage(msg);
-                    } catch (e) {
-                        this.failConnection(child, `Malformed LSP response JSON: ${String(e)}`);
-                        return;
+                        contentLength = parsedLength;
                     }
                 }
-                if (this.buffer.length > MAX_LSP_HEADER_BYTES + 4 + MAX_LSP_BODY_BYTES) {
-                    this.failConnection(child, 'Buffered LSP response exceeds the configured frame limit');
+                if (contentLength === undefined) {
+                    this.failConnection(child, 'LSP response is missing Content-Length');
+                    return;
                 }
-            });
-        }
 
-        // Send initialize request
-        this.sendRequest('initialize', {
+                const bodyStart = headerEnd + 4;
+                if (this.buffer.length < bodyStart + contentLength) {
+                    break;
+                }
+
+                const bodyBuf = this.buffer.subarray(bodyStart, bodyStart + contentLength);
+                this.buffer = this.buffer.subarray(bodyStart + contentLength);
+
+                try {
+                    const msg = JSON.parse(LSP_UTF8_DECODER.decode(bodyBuf));
+                    this.handleRpcMessage(msg);
+                } catch (e) {
+                    this.failConnection(child, `Malformed LSP response JSON: ${String(e)}`);
+                    return;
+                }
+            }
+            if (this.buffer.length > MAX_LSP_HEADER_BYTES + 4 + MAX_LSP_BODY_BYTES) {
+                this.failConnection(child, 'Buffered LSP response exceeds the configured frame limit');
+            }
+        });
+
+        this.readyPromise = this.sendRawRequest(child, 'initialize', {
             processId: process.pid,
             rootUri: vscode.workspace.workspaceFolders
                 ? vscode.workspace.workspaceFolders[0].uri.toString()
                 : null,
             capabilities: {
                 textDocument: {
-                    hover: { dynamicRegistration: true },
-                    completion: { dynamicRegistration: true },
-                    definition: { dynamicRegistration: true },
-                    documentSymbol: { dynamicRegistration: true },
+                    hover: { contentFormat: ['markdown', 'plaintext'] },
+                    completion: {
+                        completionItem: { snippetSupport: true, documentationFormat: ['markdown', 'plaintext'] },
+                    },
+                    definition: { linkSupport: true },
+                    references: {},
+                    rename: { prepareSupport: true },
+                    documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+                    documentHighlight: {},
+                    foldingRange: {},
+                    formatting: {},
+                    signatureHelp: {},
+                    codeAction: {},
+                    semanticTokens: { requests: { full: true } },
+                },
+                workspace: {
+                    symbol: {},
                 },
             },
         })
             .then(() => {
-                this.sendNotification('initialized', {});
+                if (this.clientProcess !== child) return;
+                this.initialized = true;
+                this.sendRawNotification(child, 'initialized', {});
                 this.onStatusChangeEmitter.fire(true);
-                // Synchronize all open Syntra documents
                 vscode.workspace.textDocuments.forEach((doc) => {
                     if (doc.languageId === 'syntra') {
                         this.syncDocumentOpen(doc);
@@ -270,36 +308,115 @@ export class SyntraLspClient {
                 });
             })
             .catch((err) => {
-                console.error('LSP initialization error:', err);
+                this.outputChannel.appendLine(`[error] LSP initialization failed: ${String(err)}`);
             });
     }
 
-    /**
-     * Terminates the background LSP process if currently running.
-     */
+    private scheduleCrashRecovery(): void {
+        const now = Date.now();
+        this.restartTimestamps = this.restartTimestamps.filter((ts) => now - ts < RESTART_WINDOW_MS);
+        if (this.restartTimestamps.length >= MAX_RESTARTS_PER_WINDOW) {
+            this.outputChannel.appendLine(
+                '[error] Syntra LSP crashed repeatedly; staying in offline mode. Use "Syntra: Restart Language Server" to retry.'
+            );
+            vscode.window.showWarningMessage(
+                'Syntra Language Server stopped unexpectedly multiple times. Client-side IntelliSense remains active.',
+                'Restart LSP',
+                'Show Output'
+            ).then((choice) => {
+                if (choice === 'Restart LSP') {
+                    this.restartTimestamps = [];
+                    this.start();
+                } else if (choice === 'Show Output') {
+                    this.outputChannel.show(true);
+                }
+            });
+            return;
+        }
+        const delayMs = 500 * Math.pow(2, this.restartTimestamps.length);
+        this.restartTimestamps.push(now);
+        this.outputChannel.appendLine(`[info] Scheduling LSP restart in ${delayMs}ms...`);
+        this.restartTimer = setTimeout(() => {
+            this.restartTimer = null;
+            if (!this.stoppingIntentionally) {
+                this.start();
+            }
+        }, delayMs);
+    }
+
+    /** Gracefully shuts down the background LSP process and clears diagnostics. */
     public stop(): void {
+        this.stoppingIntentionally = true;
+        if (this.restartTimer) {
+            clearTimeout(this.restartTimer);
+            this.restartTimer = null;
+        }
         this.rejectPendingRequests(new Error('Syntra LSP client stopped before the request completed'));
-        if (this.clientProcess) {
+        this.diagnosticCollection.clear();
+        this.syncedUris.clear();
+        this.initialized = false;
+        this.readyPromise = null;
+
+        const child = this.clientProcess;
+        this.clientProcess = null;
+        if (child) {
             try {
-                this.clientProcess.kill();
+                if (child.stdin?.writable) {
+                    const id = this.messageId++;
+                    const shutdownBody = JSON.stringify({ jsonrpc: '2.0', id, method: 'shutdown', params: null });
+                    const exitBody = JSON.stringify({ jsonrpc: '2.0', method: 'exit', params: null });
+                    child.stdin.write(
+                        `Content-Length: ${Buffer.byteLength(shutdownBody, 'utf8')}\r\n\r\n${shutdownBody}` +
+                        `Content-Length: ${Buffer.byteLength(exitBody, 'utf8')}\r\n\r\n${exitBody}`
+                    );
+                    child.stdin.end();
+                }
             } catch (_) {}
-            this.clientProcess = null;
+            setTimeout(() => {
+                try {
+                    if (!child.killed) {
+                        child.kill();
+                    }
+                } catch (_) {}
+            }, 300);
             this.onStatusChangeEmitter.fire(false);
         }
     }
 
-    /**
-     * Sends a JSON-RPC request to the LSP server and awaits the response.
-     *
-     * @typeParam T - Expected return payload type.
-     * @param method - The LSP method string (e.g. `'textDocument/hover'`).
-     * @param params - The method parameters object.
-     * @returns Promise resolving to the server's response result.
-     */
-    public sendRequest<T = any>(method: string, params: any): Promise<T> {
+    public dispose(): void {
+        this.stop();
+        this.onStatusChangeEmitter.dispose();
+        this.outputChannel.dispose();
+    }
+
+    /** Sends a JSON-RPC request to the LSP server with timeout and cancellation support. */
+    public async sendRequest<T = any>(
+        method: string,
+        params: any,
+        token?: vscode.CancellationToken
+    ): Promise<T> {
+        if (this.readyPromise && !this.initialized) {
+            await this.readyPromise;
+        }
+        const child = this.clientProcess;
+        if (!child || child.killed || !this.initialized) {
+            throw new Error('Syntra LSP server is not ready');
+        }
+        return this.sendRawRequest<T>(child, method, params, token);
+    }
+
+    private sendRawRequest<T = any>(
+        child: ChildProcess,
+        method: string,
+        params: any,
+        token?: vscode.CancellationToken
+    ): Promise<T> {
         return new Promise((resolve, reject) => {
-            if (!this.clientProcess || this.clientProcess.killed || !this.clientProcess.stdin?.writable) {
-                return reject(new Error('Syntra LSP server is not running'));
+            if (token?.isCancellationRequested) {
+                return reject(new Error('Request cancelled'));
+            }
+            if (!child.stdin?.writable || child.killed) {
+                return reject(new Error('Syntra LSP server stdin is not writable'));
             }
 
             const id = this.messageId++;
@@ -309,13 +426,38 @@ export class SyntraLspClient {
                 method,
                 params,
             });
-
             const header = `Content-Length: ${Buffer.byteLength(payload, 'utf8')}\r\n\r\n`;
-            this.pendingRequests.set(id, { resolve, reject });
+
+            const timer = setTimeout(() => {
+                const pending = this.pendingRequests.get(id);
+                if (pending) {
+                    this.pendingRequests.delete(id);
+                    pending.cancelSub?.dispose();
+                    reject(new Error(`Syntra LSP request '${method}' timed out after ${REQUEST_TIMEOUT_MS}ms`));
+                }
+            }, REQUEST_TIMEOUT_MS);
+
+            let cancelSub: vscode.Disposable | undefined;
+            if (token) {
+                cancelSub = token.onCancellationRequested(() => {
+                    const pending = this.pendingRequests.get(id);
+                    if (pending) {
+                        this.pendingRequests.delete(id);
+                        clearTimeout(pending.timer);
+                        cancelSub?.dispose();
+                        this.sendRawNotification(child, '$/cancelRequest', { id });
+                        reject(new Error('Request cancelled'));
+                    }
+                });
+            }
+
+            this.pendingRequests.set(id, { resolve, reject, timer, cancelSub });
 
             try {
-                this.clientProcess.stdin.write(header + payload);
+                child.stdin.write(header + payload);
             } catch (err) {
+                clearTimeout(timer);
+                cancelSub?.dispose();
                 this.pendingRequests.delete(id);
                 reject(err);
             }
@@ -324,6 +466,8 @@ export class SyntraLspClient {
 
     private rejectPendingRequests(error: Error): void {
         for (const pending of this.pendingRequests.values()) {
+            clearTimeout(pending.timer);
+            pending.cancelSub?.dispose();
             pending.reject(error);
         }
         this.pendingRequests.clear();
@@ -331,48 +475,48 @@ export class SyntraLspClient {
 
     private failConnection(child: ChildProcess, reason: string): void {
         if (this.clientProcess !== child) return;
+        this.outputChannel.appendLine(`[error] ${reason}`);
         this.rejectPendingRequests(new Error(reason));
         this.clientProcess = null;
+        this.initialized = false;
+        this.readyPromise = null;
+        this.syncedUris.clear();
         try {
             child.kill();
         } catch (_) {}
         this.onStatusChangeEmitter.fire(false);
-        vscode.window.showWarningMessage(`Syntra LSP connection closed: ${reason}`);
     }
 
-    /**
-     * Sends a one-way notification to the LSP server without awaiting a response.
-     *
-     * @param method - The LSP notification method string.
-     * @param params - Notification parameters object.
-     */
     public sendNotification(method: string, params: any): void {
-        if (!this.clientProcess || this.clientProcess.killed || !this.clientProcess.stdin?.writable) {
+        if (!this.clientProcess || !this.initialized) {
             return;
         }
+        this.sendRawNotification(this.clientProcess, method, params);
+    }
 
+    private sendRawNotification(child: ChildProcess, method: string, params: any): void {
+        if (child.killed || !child.stdin?.writable) {
+            return;
+        }
         const payload = JSON.stringify({
             jsonrpc: '2.0',
             method,
             params,
         });
-
         const header = `Content-Length: ${Buffer.byteLength(payload, 'utf8')}\r\n\r\n`;
         try {
-            this.clientProcess.stdin.write(header + payload);
+            child.stdin.write(header + payload);
         } catch (_) {}
     }
 
-    /**
-     * Synchronizes a newly opened document with the language server via `textDocument/didOpen`.
-     *
-     * @param doc - The VS Code text document.
-     */
     public syncDocumentOpen(doc: vscode.TextDocument): void {
-        this.activeUriVersions.set(doc.uri.toString(), doc.version);
+        if (doc.languageId !== 'syntra' || !this.initialized) return;
+        const uri = doc.uri.toString();
+        if (this.syncedUris.has(uri)) return;
+        this.syncedUris.add(uri);
         this.sendNotification('textDocument/didOpen', {
             textDocument: {
-                uri: doc.uri.toString(),
+                uri,
                 languageId: 'syntra',
                 version: doc.version,
                 text: doc.getText(),
@@ -380,78 +524,98 @@ export class SyntraLspClient {
         });
     }
 
-    /**
-     * Synchronizes live document text edits with the language server via `textDocument/didChange`.
-     *
-     * @param e - Document change event containing updated buffer.
-     */
     public syncDocumentChange(e: vscode.TextDocumentChangeEvent): void {
         const doc = e.document;
-        if (doc.languageId !== 'syntra') return;
+        if (doc.languageId !== 'syntra' || !this.initialized) return;
+        const uri = doc.uri.toString();
+        if (!this.syncedUris.has(uri)) {
+            this.syncDocumentOpen(doc);
+            return;
+        }
+        if (e.contentChanges.length === 0) return;
 
-        this.activeUriVersions.set(doc.uri.toString(), doc.version);
+        const contentChanges = e.contentChanges.map((change) => ({
+            range: {
+                start: { line: change.range.start.line, character: change.range.start.character },
+                end: { line: change.range.end.line, character: change.range.end.character },
+            },
+            rangeLength: change.rangeLength,
+            text: change.text,
+        }));
+
         this.sendNotification('textDocument/didChange', {
             textDocument: {
-                uri: doc.uri.toString(),
+                uri,
                 version: doc.version,
             },
-            contentChanges: [{ text: doc.getText() }],
+            contentChanges,
         });
     }
 
-    /**
-     * Notifies the language server that a document was closed via `textDocument/didClose`
-     * and clears associated diagnostics.
-     *
-     * @param doc - The closed text document.
-     */
+    public syncDocumentSave(doc: vscode.TextDocument): void {
+        if (doc.languageId !== 'syntra' || !this.initialized) return;
+        this.sendNotification('textDocument/didSave', {
+            textDocument: { uri: doc.uri.toString() },
+            text: doc.getText(),
+        });
+    }
+
     public syncDocumentClose(doc: vscode.TextDocument): void {
         if (doc.languageId !== 'syntra') return;
-        this.activeUriVersions.delete(doc.uri.toString());
+        const uri = doc.uri.toString();
+        this.syncedUris.delete(uri);
         this.diagnosticCollection.delete(doc.uri);
+        if (!this.initialized) return;
         this.sendNotification('textDocument/didClose', {
-            textDocument: { uri: doc.uri.toString() },
+            textDocument: { uri },
         });
     }
 
-    /**
-     * Internal handler parsing JSON-RPC messages from the server stdout stream.
-     *
-     * Resolves pending request promises and publishes compiler diagnostics.
-     *
-     * @param msg - Parsed JSON-RPC message object.
-     */
     private handleRpcMessage(msg: any): void {
+        if (!msg || typeof msg !== 'object') return;
+
         if (msg.id !== undefined && this.pendingRequests.has(msg.id)) {
-            const { resolve, reject } = this.pendingRequests.get(msg.id)!;
+            const pending = this.pendingRequests.get(msg.id)!;
             this.pendingRequests.delete(msg.id);
+            clearTimeout(pending.timer);
+            pending.cancelSub?.dispose();
             if (msg.error) {
-                reject(msg.error);
+                pending.reject(msg.error);
             } else {
-                resolve(msg.result);
+                pending.resolve(msg.result);
             }
             return;
         }
 
         if (msg.method === 'textDocument/publishDiagnostics') {
             const params = msg.params;
+            if (!params || typeof params.uri !== 'string' || !Array.isArray(params.diagnostics)) {
+                return;
+            }
             const uri = vscode.Uri.parse(params.uri);
-            const diagnostics: vscode.Diagnostic[] = (params.diagnostics || []).map((d: any) => {
+            const diagnostics: vscode.Diagnostic[] = [];
+            for (const d of params.diagnostics) {
+                if (!d || !d.range || !d.range.start || !d.range.end || typeof d.message !== 'string') {
+                    continue;
+                }
                 const range = new vscode.Range(
-                    d.range.start.line,
-                    d.range.start.character,
-                    d.range.end.line,
-                    d.range.end.character
+                    Math.max(0, Number(d.range.start.line) || 0),
+                    Math.max(0, Number(d.range.start.character) || 0),
+                    Math.max(0, Number(d.range.end.line) || 0),
+                    Math.max(0, Number(d.range.end.character) || 0)
                 );
-                const severity =
-                    d.severity === 1
-                        ? vscode.DiagnosticSeverity.Error
-                        : vscode.DiagnosticSeverity.Warning;
+                let severity = vscode.DiagnosticSeverity.Error;
+                if (d.severity === 2) severity = vscode.DiagnosticSeverity.Warning;
+                else if (d.severity === 3) severity = vscode.DiagnosticSeverity.Information;
+                else if (d.severity === 4) severity = vscode.DiagnosticSeverity.Hint;
+
                 const diag = new vscode.Diagnostic(range, d.message, severity);
-                diag.code = d.code;
+                if (d.code !== undefined && d.code !== null) {
+                    diag.code = d.code;
+                }
                 diag.source = d.source || 'syntra';
-                return diag;
-            });
+                diagnostics.push(diag);
+            }
             this.diagnosticCollection.set(uri, diagnostics);
         }
     }
