@@ -3243,22 +3243,20 @@ fn collect_block_locals(
                 name,
                 init,
                 span,
-            } => {
-                if span.start <= offset {
-                    let (type_name, is_array) = if ty.name == "auto" || ty.name.is_empty() {
-                        infer_type_from_expr(init)
-                    } else {
-                        (ty.name.clone(), ty.is_array)
-                    };
-                    out.push(LocalBinding {
-                        name: name.clone(),
-                        type_name,
-                        is_array,
-                        is_const: *is_const,
-                        is_param: false,
-                        span: *span,
-                    });
-                }
+            } if span.start <= offset => {
+                let (type_name, is_array) = if ty.name == "auto" || ty.name.is_empty() {
+                    infer_type_from_expr(init)
+                } else {
+                    (ty.name.clone(), ty.is_array)
+                };
+                out.push(LocalBinding {
+                    name: name.clone(),
+                    type_name,
+                    is_array,
+                    is_const: *is_const,
+                    is_param: false,
+                    span: *span,
+                });
             }
             syntra_syntax::ast::Stmt::If {
                 then_branch,
@@ -3274,57 +3272,53 @@ fn collect_block_locals(
                     }
                 }
             }
-            syntra_syntax::ast::Stmt::While { body, .. } => {
-                if body.span.start <= offset && offset <= body.span.end {
-                    collect_block_locals(body, offset, out);
-                }
+            syntra_syntax::ast::Stmt::While { body, .. }
+                if body.span.start <= offset && offset <= body.span.end =>
+            {
+                collect_block_locals(body, offset, out);
             }
             syntra_syntax::ast::Stmt::For {
                 init, body, span, ..
-            } => {
-                if span.start <= offset && offset <= span.end {
-                    if let Some(syntra_syntax::ast::Stmt::VarDecl {
-                        is_const,
-                        ty,
-                        name,
-                        init,
-                        span: vspan,
-                    }) = init.as_deref()
-                    {
-                        let (type_name, is_array) = if ty.name == "auto" || ty.name.is_empty() {
-                            infer_type_from_expr(init)
-                        } else {
-                            (ty.name.clone(), ty.is_array)
-                        };
-                        out.push(LocalBinding {
-                            name: name.clone(),
-                            type_name,
-                            is_array,
-                            is_const: *is_const,
-                            is_param: false,
-                            span: *vspan,
-                        });
-                    }
-                    collect_block_locals(body, offset, out);
+            } if span.start <= offset && offset <= span.end => {
+                if let Some(syntra_syntax::ast::Stmt::VarDecl {
+                    is_const,
+                    ty,
+                    name,
+                    init,
+                    span: vspan,
+                }) = init.as_deref()
+                {
+                    let (type_name, is_array) = if ty.name == "auto" || ty.name.is_empty() {
+                        infer_type_from_expr(init)
+                    } else {
+                        (ty.name.clone(), ty.is_array)
+                    };
+                    out.push(LocalBinding {
+                        name: name.clone(),
+                        type_name,
+                        is_array,
+                        is_const: *is_const,
+                        is_param: false,
+                        span: *vspan,
+                    });
                 }
+                collect_block_locals(body, offset, out);
             }
             syntra_syntax::ast::Stmt::ForIn {
                 item_name,
                 body,
                 span,
                 ..
-            } => {
-                if span.start <= offset && offset <= span.end {
-                    out.push(LocalBinding {
-                        name: item_name.clone(),
-                        type_name: "any".to_string(),
-                        is_array: false,
-                        is_const: false,
-                        is_param: false,
-                        span: *span,
-                    });
-                    collect_block_locals(body, offset, out);
-                }
+            } if span.start <= offset && offset <= span.end => {
+                out.push(LocalBinding {
+                    name: item_name.clone(),
+                    type_name: "any".to_string(),
+                    is_array: false,
+                    is_const: false,
+                    is_param: false,
+                    span: *span,
+                });
+                collect_block_locals(body, offset, out);
             }
             syntra_syntax::ast::Stmt::TryCatch {
                 try_block,
@@ -3371,59 +3365,59 @@ fn collect_scope_at_offset(
 
     for item in &prog.items {
         match item {
-            syntra_syntax::ast::Item::Function(f) => {
-                if f.span.start <= offset && offset <= f.span.end {
-                    for p in &f.params {
-                        locals.push(LocalBinding {
-                            name: p.name.clone(),
-                            type_name: p.ty.name.clone(),
-                            is_array: p.ty.is_array,
-                            is_const: false,
-                            is_param: true,
-                            span: p.span,
-                        });
-                    }
-                    collect_block_locals(&f.body, offset, &mut locals);
+            syntra_syntax::ast::Item::Function(f)
+                if f.span.start <= offset && offset <= f.span.end =>
+            {
+                for p in &f.params {
+                    locals.push(LocalBinding {
+                        name: p.name.clone(),
+                        type_name: p.ty.name.clone(),
+                        is_array: p.ty.is_array,
+                        is_const: false,
+                        is_param: true,
+                        span: p.span,
+                    });
                 }
+                collect_block_locals(&f.body, offset, &mut locals);
             }
-            syntra_syntax::ast::Item::Class(cls) => {
-                if cls.span.start <= offset && offset <= cls.span.end {
-                    enclosing_class = Some(cls.name.clone());
-                    for m in &cls.members {
-                        match m {
-                            syntra_syntax::ast::ClassMember::Constructor(ctor)
-                                if ctor.span.start <= offset && offset <= ctor.span.end =>
-                            {
-                                for p in &ctor.params {
-                                    locals.push(LocalBinding {
-                                        name: p.name.clone(),
-                                        type_name: p.ty.name.clone(),
-                                        is_array: p.ty.is_array,
-                                        is_const: false,
-                                        is_param: true,
-                                        span: p.span,
-                                    });
-                                }
-                                collect_block_locals(&ctor.body, offset, &mut locals);
+            syntra_syntax::ast::Item::Class(cls)
+                if cls.span.start <= offset && offset <= cls.span.end =>
+            {
+                enclosing_class = Some(cls.name.clone());
+                for m in &cls.members {
+                    match m {
+                        syntra_syntax::ast::ClassMember::Constructor(ctor)
+                            if ctor.span.start <= offset && offset <= ctor.span.end =>
+                        {
+                            for p in &ctor.params {
+                                locals.push(LocalBinding {
+                                    name: p.name.clone(),
+                                    type_name: p.ty.name.clone(),
+                                    is_array: p.ty.is_array,
+                                    is_const: false,
+                                    is_param: true,
+                                    span: p.span,
+                                });
                             }
-                            syntra_syntax::ast::ClassMember::Method(method)
-                                if method.func.span.start <= offset
-                                    && offset <= method.func.span.end =>
-                            {
-                                for p in &method.func.params {
-                                    locals.push(LocalBinding {
-                                        name: p.name.clone(),
-                                        type_name: p.ty.name.clone(),
-                                        is_array: p.ty.is_array,
-                                        is_const: false,
-                                        is_param: true,
-                                        span: p.span,
-                                    });
-                                }
-                                collect_block_locals(&method.func.body, offset, &mut locals);
-                            }
-                            _ => {}
+                            collect_block_locals(&ctor.body, offset, &mut locals);
                         }
+                        syntra_syntax::ast::ClassMember::Method(method)
+                            if method.func.span.start <= offset
+                                && offset <= method.func.span.end =>
+                        {
+                            for p in &method.func.params {
+                                locals.push(LocalBinding {
+                                    name: p.name.clone(),
+                                    type_name: p.ty.name.clone(),
+                                    is_array: p.ty.is_array,
+                                    is_const: false,
+                                    is_param: true,
+                                    span: p.span,
+                                });
+                            }
+                            collect_block_locals(&method.func.body, offset, &mut locals);
+                        }
+                        _ => {}
                     }
                 }
             }
