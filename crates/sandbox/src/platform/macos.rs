@@ -252,8 +252,20 @@ impl IsolatedChild for MacOsChild {
         let group_signal = unsafe { libc::kill(-(self.pgid as libc::pid_t), libc::SIGKILL) };
         if group_signal < 0 {
             let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                failures.push(format!("kill(-pgid, SIGKILL) failed: {error}"));
+            match error.raw_os_error() {
+                Some(libc::ESRCH) => {}
+                // Darwin returns EPERM when only zombies remain in the group; accept that
+                // only after verifying no live (non-zombie) member survives.
+                Some(libc::EPERM) => match live_process_group_members(self.pgid) {
+                    Ok(live) if live.is_empty() => {}
+                    Ok(live) => failures.push(format!(
+                        "kill(-pgid, SIGKILL) failed: {error}; live members: {live:?}"
+                    )),
+                    Err(probe) => failures.push(format!(
+                        "kill(-pgid, SIGKILL) failed: {error}; membership probe failed: {probe}"
+                    )),
+                },
+                _ => failures.push(format!("kill(-pgid, SIGKILL) failed: {error}")),
             }
         }
 
@@ -359,12 +371,27 @@ impl IsolatedChild for MacOsChild {
                 if error.raw_os_error() == Some(libc::ESRCH) {
                     break;
                 }
+                if error.raw_os_error() == Some(libc::EPERM) {
+                    // Zombie-only group (awaiting launchd reaping) reports EPERM on Darwin.
+                    if live_process_group_members(self.pgid)?.is_empty() {
+                        break;
+                    }
+                    if Instant::now() < group_deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                }
                 return Err(SandboxError::TeardownFailure(format!(
                     "Cannot verify macOS process group {} teardown: {error}",
                     self.pgid
                 )));
             }
             if Instant::now() >= group_deadline {
+                // Group still signalable at the deadline: accept only if every
+                // remaining member is a zombie awaiting reaping by its new parent.
+                if live_process_group_members(self.pgid)?.is_empty() {
+                    break;
+                }
                 return Err(SandboxError::TeardownFailure(format!(
                     "macOS process group {} still exists after bounded cleanup",
                     self.pgid
@@ -379,6 +406,71 @@ impl IsolatedChild for MacOsChild {
             surviving_pids: Vec::new(),
         })
     }
+}
+
+/// Darwin's `kill(-pgid, sig)` reports `EPERM` (not `ESRCH`) when every remaining
+/// member of the process group is an unreaped zombie (e.g. an orphaned descendant
+/// awaiting reaping by launchd). This enumerates the group via `proc_listpgrppids`
+/// and returns the PIDs of members that are still live (non-zombie).
+///
+/// Fails closed: if the member list may be truncated, or a member's state cannot be
+/// read for any reason other than `ESRCH`, that member is reported as live.
+fn live_process_group_members(pgid: u32) -> Result<Vec<u32>, SandboxError> {
+    const MAX_PIDS: usize = 4096;
+    let mut pids: Vec<libc::pid_t> = vec![0; MAX_PIDS];
+    let buf_bytes = (MAX_PIDS * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+    let count = unsafe {
+        libc::proc_listpgrppids(
+            pgid as libc::pid_t,
+            pids.as_mut_ptr() as *mut libc::c_void,
+            buf_bytes,
+        )
+    };
+    if count < 0 {
+        return Err(SandboxError::TeardownFailure(format!(
+            "Cannot enumerate macOS process group {pgid}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let count = count as usize;
+    if count >= MAX_PIDS {
+        return Err(SandboxError::TeardownFailure(format!(
+            "macOS process group {pgid} member list may be truncated ({count} entries)"
+        )));
+    }
+
+    let mut live = Vec::new();
+    for &pid in pids.iter().take(count) {
+        if pid <= 0 {
+            continue;
+        }
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let info_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void,
+                info_size,
+            )
+        };
+        if ret == info_size {
+            // PID reuse guard: only count members that still belong to this group.
+            if info.pbi_pgid == pgid && info.pbi_status != libc::SZOMB {
+                live.push(pid as u32);
+            }
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        if ret <= 0 && error.raw_os_error() == Some(libc::ESRCH) {
+            // Already fully gone between enumeration and inspection.
+            continue;
+        }
+        // Unknown state: fail closed and treat as live.
+        live.push(pid as u32);
+    }
+    Ok(live)
 }
 
 /// Marks all open descriptors >= 3 with `FD_CLOEXEC` using async-signal-safe syscalls.
