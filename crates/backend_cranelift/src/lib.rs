@@ -2099,4 +2099,322 @@ func main(): int {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_native_gc_reclaims_strings_and_maps_without_manual_free() {
+        let test_c_code = r#"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+void* syntra_alloc(int64_t size);
+void syntra_gc_collect(void);
+void syntra_gc_set_threshold(int64_t threshold_bytes);
+int64_t syntra_gc_total_collections(void);
+int64_t syntra_gc_live_strings(void);
+int64_t syntra_gc_live_maps(void);
+int64_t syntra_gc_total_live_bytes(void);
+char* syntra_concat_str_new(const char* a, const char* b);
+char* syntra_int_to_str(int64_t v);
+void* syntra_map_new(void);
+void syntra_map_set_string(void* map_ptr, const char* key, const char* value);
+void syntra_map_set_string_slice(void* map_ptr, const char* key, const char* src, int64_t start, int64_t end);
+char* syntra_map_get_string(void* map_ptr, const char* key);
+
+__attribute__((noinline))
+static void churn_without_free(void) {
+    for (int i = 0; i < 60000; i++) {
+        char* s = syntra_concat_str_new("ephemeral_payload_value_", syntra_int_to_str(i));
+        (void)s;
+        if ((i & 3) == 0) {
+            void* m = syntra_map_new();
+            syntra_map_set_string(m, "k", "some-longer-value-that-overflows-inline-sso-buffer-1234567890");
+            syntra_map_set_string_slice(m, "s", "/api/v1/users/42/profile", 14, 16);
+            char* got = syntra_map_get_string(m, "s");
+            assert(got && strcmp(got, "42") == 0);
+            int64_t* obj = (int64_t*)syntra_alloc(64);
+            assert(obj != NULL);
+            obj[0] = i;
+        }
+    }
+}
+
+int main(void) {
+    syntra_gc_set_threshold(65536);
+
+    // Retain live roots across the entire churn loop
+    char* live_str = syntra_concat_str_new("live_root_", "preserved_ok");
+    void* live_map = syntra_map_new();
+    syntra_map_set_string(live_map, "owner", live_str);
+    int64_t* live_obj = (int64_t*)syntra_alloc(64);
+    live_obj[0] = 0x123456789ABCLL;
+
+    churn_without_free();
+    syntra_gc_collect();
+
+    int64_t collections = syntra_gc_total_collections();
+    int64_t live_strs = syntra_gc_live_strings();
+    int64_t live_maps = syntra_gc_live_maps();
+    int64_t live_bytes = syntra_gc_total_live_bytes();
+
+    if (collections <= 0) {
+        fprintf(stderr, "expected automatic GC collections > 0, got %lld\n", (long long)collections);
+        return 1;
+    }
+    if (live_strs > 500 || live_maps > 500 || live_bytes > 512 * 1024) {
+        fprintf(
+            stderr,
+            "leak detected: live_strs=%lld live_maps=%lld live_bytes=%lld\n",
+            (long long)live_strs,
+            (long long)live_maps,
+            (long long)live_bytes
+        );
+        return 2;
+    }
+
+    // Verify retained roots survived intact
+    if (strcmp(live_str, "live_root_preserved_ok") != 0) return 3;
+    char* fetched = syntra_map_get_string(live_map, "owner");
+    if (!fetched || strcmp(fetched, "live_root_preserved_ok") != 0) return 4;
+    if (live_obj[0] != 0x123456789ABCLL) return 5;
+
+    return 42;
+}
+"#;
+        let dir = temp_test_dir("gc_unified_no_free");
+        let src_c = dir.join("test_gc_no_free.c");
+        let bin = dir.join(if cfg!(windows) {
+            "test_gc_no_free.exe"
+        } else {
+            "test_gc_no_free"
+        });
+        fs::write(&src_c, test_c_code).unwrap();
+
+        let rt_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/native/syntra_rt.c");
+        let status = Command::new("cc")
+            .arg(&src_c)
+            .arg(&rt_path)
+            .arg("-O2")
+            .arg("-o")
+            .arg(&bin)
+            .args(native_rt_link_flags())
+            .status()
+            .expect("compile unified GC C test");
+        assert!(status.success());
+
+        let out = Command::new(&bin).output().expect("run unified GC C test");
+        if out.status.code() != Some(42) {
+            eprintln!("STDOUT: {}", String::from_utf8_lossy(&out.stdout));
+            eprintln!("STDERR: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        assert_eq!(out.status.code(), Some(42));
+
+        // Part B: Idiomatic Syntra program with zero System.free() calls compiled via --release
+        let syn_src = r#"
+class Record {
+    public int id;
+    public string label;
+    new(int id, string label) {
+        this.id = id;
+        this.label = label;
+    }
+}
+
+func main(): int {
+    Map<string, string> keep = new Map<string, string>();
+    keep.set("anchor", "syntra-live");
+    int i = 0;
+    int checksum = 0;
+    while (i < 30000) {
+        string tmp = "req-" + i + "-payload-" + (i * 3);
+        Map<string, string> req = new Map<string, string>();
+        req.set("id", tmp.slice(0, 8));
+        Record r = new Record(i, tmp);
+        checksum = checksum + r.id + req.get("id").length();
+        i = i + 1;
+    }
+    if (keep.get("anchor") != "syntra-live") { return 1; }
+    if (checksum <= 0) { return 2; }
+    return 0;
+}
+"#;
+        let program = syntra_syntax::parse(syn_src).expect("parse idiomatic GC Syntra test");
+        syntra_frontend::check(&program).expect("check idiomatic GC Syntra test");
+        let sir = syntra_sir::lower_and_verify(&program).expect("lower idiomatic GC Syntra test");
+        let syn_bin = dir.join(if cfg!(windows) {
+            "idiomatic_gc.exe"
+        } else {
+            "idiomatic_gc"
+        });
+        compile_and_link_llvm_release(&sir, &syn_bin, None)
+            .expect("build idiomatic GC Syntra binary");
+        let syn_status = Command::new(&syn_bin)
+            .status()
+            .expect("run idiomatic GC Syntra binary");
+        assert_eq!(syn_status.code(), Some(0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_native_multithreaded_stw_gc_stress_and_safety() {
+        let test_c_code = r#"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+void* syntra_alloc(int64_t size);
+void syntra_gc_collect(void);
+void syntra_gc_set_threshold(int64_t threshold_bytes);
+int64_t syntra_gc_total_collections(void);
+int64_t syntra_gc_live_strings(void);
+int64_t syntra_gc_live_maps(void);
+char* syntra_concat_str_new(const char* a, const char* b);
+char* syntra_int_to_str(int64_t v);
+void* syntra_map_new(void);
+void syntra_map_set_string(void* map_ptr, const char* key, const char* value);
+char* syntra_map_get_string(void* map_ptr, const char* key);
+void* syntra_task_spawn_n(void* fn_ptr, int64_t argc, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+int64_t syntra_task_join(void* task_ptr);
+void* syntra_channel_new(int64_t capacity);
+void syntra_channel_send(void* ch_ptr, int64_t val);
+int64_t syntra_channel_recv(void* ch_ptr);
+
+static int64_t alloc_worker(int64_t worker_id) {
+    // Keep live roots across hundreds of concurrent STW collections
+    int64_t* root_obj = (int64_t*)syntra_alloc(64);
+    root_obj[0] = 70000 + worker_id;
+    char* expected = syntra_concat_str_new("worker_root_", syntra_int_to_str(worker_id));
+    void* root_map = syntra_map_new();
+    syntra_map_set_string(root_map, "tag", expected);
+
+    int64_t acc = 0;
+    for (int i = 0; i < 6000; i++) {
+        int64_t* tmp_obj = (int64_t*)syntra_alloc(64);
+        tmp_obj[0] = i + worker_id;
+        char* s = syntra_concat_str_new("mt_str_", syntra_int_to_str(i));
+        void* m = syntra_map_new();
+        syntra_map_set_string(m, "v", s);
+        acc += tmp_obj[0];
+    }
+
+    if (root_obj[0] != 70000 + worker_id) return -1;
+    char* got = syntra_map_get_string(root_map, "tag");
+    if (!got || strcmp(got, expected) != 0) return -2;
+    return acc;
+}
+
+static int64_t pure_compute_worker(int64_t seed) {
+    // Hold live GC object & string while running tight non-allocating compute loop
+    // (exercises OS-assisted suspend + register/stack scanning)
+    int64_t* live = (int64_t*)syntra_alloc(64);
+    live[0] = seed * 1337;
+    char* tag = syntra_concat_str_new("compute_live_", syntra_int_to_str(seed));
+
+    uint64_t x = (uint64_t)seed + 1u;
+    for (int i = 0; i < 6000000; i++) {
+        x = x * 1664525ULL + 1013904223ULL;
+    }
+
+    if (live[0] != seed * 1337) return -10;
+    if (strcmp(tag, "compute_live_99") != 0) return -11;
+    return (int64_t)(x & 0xFFFFULL) + 1;
+}
+
+static int64_t channel_producer(int64_t ch_raw) {
+    void* ch = (void*)ch_raw;
+    for (int i = 0; i < 200; i++) {
+        int64_t* msg = (int64_t*)syntra_alloc(64);
+        msg[0] = 9000 + i;
+        syntra_channel_send(ch, (int64_t)msg);
+    }
+    return 200;
+}
+
+int main(void) {
+    // Aggressive 16 KB threshold to force heavy concurrent STW GC traffic
+    syntra_gc_set_threshold(16384);
+
+    void* ch = syntra_channel_new(16);
+    void* t0 = syntra_task_spawn_n((void*)alloc_worker, 1, 1, 0, 0, 0, 0, 0);
+    void* t1 = syntra_task_spawn_n((void*)alloc_worker, 1, 2, 0, 0, 0, 0, 0);
+    void* t2 = syntra_task_spawn_n((void*)alloc_worker, 1, 3, 0, 0, 0, 0, 0);
+    void* t3 = syntra_task_spawn_n((void*)alloc_worker, 1, 4, 0, 0, 0, 0, 0);
+    void* tc = syntra_task_spawn_n((void*)pure_compute_worker, 1, 99, 0, 0, 0, 0, 0);
+    void* tp = syntra_task_spawn_n((void*)channel_producer, 1, (int64_t)ch, 0, 0, 0, 0, 0);
+
+    // Main thread consumes channel objects while forcing GC mid-flight
+    for (int i = 0; i < 200; i++) {
+        int64_t* msg = (int64_t*)syntra_channel_recv(ch);
+        if (!msg || msg[0] != 9000 + i) {
+            fprintf(stderr, "channel object corrupted at %d\n", i);
+            return 10;
+        }
+        if ((i % 25) == 0) {
+            syntra_gc_collect();
+        }
+    }
+
+    int64_t r0 = syntra_task_join(t0);
+    int64_t r1 = syntra_task_join(t1);
+    int64_t r2 = syntra_task_join(t2);
+    int64_t r3 = syntra_task_join(t3);
+    int64_t rc = syntra_task_join(tc);
+    int64_t rp = syntra_task_join(tp);
+
+    if (r0 <= 0 || r1 <= 0 || r2 <= 0 || r3 <= 0) {
+        fprintf(stderr, "alloc_worker failed: %lld %lld %lld %lld\n",
+                (long long)r0, (long long)r1, (long long)r2, (long long)r3);
+        return 11;
+    }
+    if (rc <= 0 || rp != 200) {
+        fprintf(stderr, "compute/producer failed: rc=%lld rp=%lld\n",
+                (long long)rc, (long long)rp);
+        return 12;
+    }
+
+    syntra_gc_collect();
+    if (syntra_gc_total_collections() <= 0) {
+        fprintf(stderr, "expected STW GC collections > 0\n");
+        return 13;
+    }
+    return 42;
+}
+"#;
+        let dir = temp_test_dir("gc_mt_stw_stress");
+        let src_c = dir.join("test_mt_stw.c");
+        let bin = dir.join(if cfg!(windows) {
+            "test_mt_stw.exe"
+        } else {
+            "test_mt_stw"
+        });
+        fs::write(&src_c, test_c_code).unwrap();
+
+        let rt_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/native/syntra_rt.c");
+        let status = Command::new("cc")
+            .arg(&src_c)
+            .arg(&rt_path)
+            .arg("-O2")
+            .arg("-o")
+            .arg(&bin)
+            .args(native_rt_link_flags())
+            .status()
+            .expect("compile multithreaded STW GC stress test");
+        assert!(status.success());
+
+        let out = Command::new(&bin)
+            .output()
+            .expect("run multithreaded STW GC stress test");
+        if out.status.code() != Some(42) {
+            eprintln!("STDOUT: {}", String::from_utf8_lossy(&out.stdout));
+            eprintln!("STDERR: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        assert_eq!(out.status.code(), Some(42));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

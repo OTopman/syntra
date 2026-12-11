@@ -590,7 +590,7 @@ impl<'a> FnEmitter<'a> {
         let mut header = String::new();
         let _ = writeln!(
             header,
-            "define {linkage}{ret_ir} {sym}({}) nounwind {{",
+            "define {linkage}{ret_ir} {sym}({}) #0 {{",
             params_ir.join(", ")
         );
         let _ = writeln!(header, "llvm_entry:");
@@ -1697,6 +1697,31 @@ impl<'a> FnEmitter<'a> {
 
 /// Emits UB-free, bounds-checked opaque-pointer LLVM IR (`.ll`) from a `SirModule`.
 pub fn emit_module_llvm_ir(sir_module: &SirModule) -> Result<String, BackendError> {
+    emit_module_llvm_ir_for_target(sir_module, None)
+}
+
+fn portable_target_cpu_attrs(target: Option<&str>) -> &'static str {
+    let parsed = target.and_then(|t| t.parse::<target_lexicon::Triple>().ok());
+    let triple = parsed.unwrap_or_else(target_lexicon::Triple::host);
+    match (&triple.architecture, &triple.operating_system) {
+        (target_lexicon::Architecture::X86_64, target_lexicon::OperatingSystem::Darwin(_)) => {
+            "attributes #0 = { nounwind \"target-cpu\"=\"penryn\" \"tune-cpu\"=\"generic\" }"
+        }
+        (target_lexicon::Architecture::Aarch64(_), target_lexicon::OperatingSystem::Darwin(_)) => {
+            "attributes #0 = { nounwind \"target-cpu\"=\"apple-m1\" }"
+        }
+        (target_lexicon::Architecture::X86_64, _) => {
+            "attributes #0 = { nounwind \"target-cpu\"=\"x86-64\" \"tune-cpu\"=\"generic\" }"
+        }
+        _ => "attributes #0 = { nounwind \"tune-cpu\"=\"generic\" }",
+    }
+}
+
+/// Emits UB-free, bounds-checked opaque-pointer LLVM IR (`.ll`) with portable target CPU tuning.
+pub fn emit_module_llvm_ir_for_target(
+    sir_module: &SirModule,
+    target: Option<&str>,
+) -> Result<String, BackendError> {
     reject_unsupported_block_arguments(sir_module)?;
 
     // 1. Collect unique string literals in deterministic order.
@@ -1787,6 +1812,7 @@ pub fn emit_module_llvm_ir(sir_module: &SirModule) -> Result<String, BackendErro
     }
 
     ir.push_str(&functions_ir);
+    let _ = writeln!(ir, "{}", portable_target_cpu_attrs(target));
     Ok(ir)
 }
 
@@ -1796,7 +1822,7 @@ pub fn compile_module_to_object_llvm(
     output_obj: &Path,
     target: Option<&str>,
 ) -> Result<(), BackendError> {
-    let ir_text = emit_module_llvm_ir(sir_module)?;
+    let ir_text = emit_module_llvm_ir_for_target(sir_module, target)?;
     let ll_path = output_obj.with_extension("ll");
     fs::write(&ll_path, &ir_text)?;
 
@@ -1957,7 +1983,7 @@ pub fn compile_and_link_llvm_release(
             .flatten();
 
             if let Some(tls_o) = tls_o {
-                let ir_text = emit_module_llvm_ir(sir_module)?;
+                let ir_text = emit_module_llvm_ir_for_target(sir_module, target)?;
                 let pid = std::process::id();
                 let ll_path = output_binary.with_file_name(format!("syntra_lto_{pid}_{seq}.ll"));
                 let mod_lto_o =
