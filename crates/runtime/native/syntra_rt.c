@@ -75,6 +75,7 @@ void syntra_println_int(int64_t v) {
 
 #define SYNTRA_STR_MAGIC 0x53595354 // "SYST"
 #define SYNTRA_STR_MAGIC_POOLED 0x5359504F // "SYPO"
+#define SYNTRA_STR_FLAG_ASCII 0x01u
 
 typedef struct syntra_str_hdr {
     uint32_t magic;
@@ -85,7 +86,7 @@ typedef struct syntra_str_hdr {
 } syntra_str_hdr_t;
 
 #define SYNTRA_STR_POOL_CAP 16
-#define SYNTRA_STRING_REGISTRY_BUCKETS 16384
+#define SYNTRA_STRING_REGISTRY_BUCKETS 2048
 static __thread syntra_str_hdr_t* tl_str_pool[SYNTRA_STR_POOL_CAP];
 static __thread int tl_str_pool_count = 0;
 static __thread syntra_str_hdr_t* tl_last_str_hdr = NULL;
@@ -110,6 +111,36 @@ typedef struct {
 
 static syntra_string_length_cache_t g_syntra_string_length_cache[SYNTRA_STRING_REGISTRY_BUCKETS];
 
+static int g_syntra_multithreaded = 0;
+
+static inline void syntra_mark_multithreaded(void) {
+    __atomic_store_n(&g_syntra_multithreaded, 1, __ATOMIC_RELEASE);
+}
+
+static inline int syntra_is_multithreaded(void) {
+    return __builtin_expect(__atomic_load_n(&g_syntra_multithreaded, __ATOMIC_RELAXED), 0);
+}
+
+#define SYNTRA_LOCK_IF_MT(mtx) do { if (syntra_is_multithreaded()) pthread_mutex_lock(mtx); } while (0)
+#define SYNTRA_UNLOCK_IF_MT(mtx) do { if (syntra_is_multithreaded()) pthread_mutex_unlock(mtx); } while (0)
+
+static uint64_t g_syntra_str_mutation_epoch = 1;
+
+static inline uint64_t syntra_str_mutation_epoch_load(void) {
+    if (syntra_is_multithreaded()) {
+        return __atomic_load_n(&g_syntra_str_mutation_epoch, __ATOMIC_ACQUIRE);
+    }
+    return g_syntra_str_mutation_epoch;
+}
+
+static inline void syntra_str_mutation_epoch_bump(void) {
+    if (syntra_is_multithreaded()) {
+        __atomic_add_fetch(&g_syntra_str_mutation_epoch, 1, __ATOMIC_RELEASE);
+    } else {
+        g_syntra_str_mutation_epoch++;
+    }
+}
+
 static size_t syntra_string_registry_bucket(const char* value) {
     uintptr_t key = (uintptr_t)value >> 4;
     key ^= key >> 11;
@@ -118,24 +149,40 @@ static size_t syntra_string_registry_bucket(const char* value) {
 }
 
 static void syntra_string_registry_changed_bucket(size_t bucket) {
-    __atomic_add_fetch(
-        &g_syntra_string_length_cache[bucket].generation,
-        1,
-        __ATOMIC_RELEASE
-    );
+    syntra_str_mutation_epoch_bump();
+    if (syntra_is_multithreaded()) {
+        __atomic_add_fetch(
+            &g_syntra_string_length_cache[bucket].generation,
+            1,
+            __ATOMIC_RELEASE
+        );
+    } else {
+        g_syntra_string_length_cache[bucket].generation++;
+    }
 }
 
 static void syntra_string_registry_changed(const char* value) {
     syntra_string_registry_changed_bucket(syntra_string_registry_bucket(value));
 }
 
-static void syntra_string_length_cache_publish_locked(const char* value, size_t length) {
+static void syntra_string_length_cache_publish_locked(
+    const char* value,
+    size_t length,
+    int is_ascii
+) {
     size_t bucket = syntra_string_registry_bucket(value);
     syntra_string_length_cache_t* cache = &g_syntra_string_length_cache[bucket];
-    uint64_t generation = __atomic_load_n(&cache->generation, __ATOMIC_RELAXED);
-    __atomic_store_n(&cache->length, length, __ATOMIC_RELAXED);
-    __atomic_store_n(&cache->value, (uintptr_t)value, __ATOMIC_RELAXED);
-    __atomic_store_n(&cache->cached_generation, generation, __ATOMIC_RELEASE);
+    size_t packed = (length << 1) | (is_ascii ? (size_t)1 : (size_t)0);
+    if (syntra_is_multithreaded()) {
+        uint64_t generation = __atomic_load_n(&cache->generation, __ATOMIC_RELAXED);
+        __atomic_store_n(&cache->length, packed, __ATOMIC_RELAXED);
+        __atomic_store_n(&cache->value, (uintptr_t)value, __ATOMIC_RELAXED);
+        __atomic_store_n(&cache->cached_generation, generation, __ATOMIC_RELEASE);
+    } else {
+        cache->length = packed;
+        cache->value = (uintptr_t)value;
+        cache->cached_generation = cache->generation;
+    }
 }
 
 static syntra_str_hdr_t** syntra_string_registry_link_locked(const char* value) {
@@ -155,24 +202,28 @@ static void syntra_string_registry_insert_locked(syntra_str_hdr_t* hdr) {
 }
 
 static void syntra_string_registry_register(syntra_str_hdr_t* hdr) {
-    pthread_mutex_lock(&g_syntra_string_registry_lock);
+    SYNTRA_LOCK_IF_MT(&g_syntra_string_registry_lock);
     syntra_string_registry_insert_locked(hdr);
     syntra_string_registry_changed((const char*)(hdr + 1));
-    syntra_string_length_cache_publish_locked((const char*)(hdr + 1), hdr->len);
-    pthread_mutex_unlock(&g_syntra_string_registry_lock);
+    syntra_string_length_cache_publish_locked(
+        (const char*)(hdr + 1),
+        hdr->len,
+        (hdr->flags & SYNTRA_STR_FLAG_ASCII) != 0
+    );
+    SYNTRA_UNLOCK_IF_MT(&g_syntra_string_registry_lock);
 }
 
 static syntra_str_hdr_t* syntra_string_registry_find(const char* value) {
     if (!value) return NULL;
-    pthread_mutex_lock(&g_syntra_string_registry_lock);
+    SYNTRA_LOCK_IF_MT(&g_syntra_string_registry_lock);
     syntra_str_hdr_t* hdr = *syntra_string_registry_link_locked(value);
-    pthread_mutex_unlock(&g_syntra_string_registry_lock);
+    SYNTRA_UNLOCK_IF_MT(&g_syntra_string_registry_lock);
     return hdr;
 }
 
 static syntra_str_hdr_t* syntra_string_registry_take(const char* value) {
     if (!value) return NULL;
-    pthread_mutex_lock(&g_syntra_string_registry_lock);
+    SYNTRA_LOCK_IF_MT(&g_syntra_string_registry_lock);
     syntra_str_hdr_t** link = syntra_string_registry_link_locked(value);
     syntra_str_hdr_t* hdr = *link;
     if (hdr) {
@@ -181,7 +232,7 @@ static syntra_str_hdr_t* syntra_string_registry_take(const char* value) {
         if (tl_last_str_hdr == hdr) tl_last_str_hdr = NULL;
         syntra_string_registry_changed(value);
     }
-    pthread_mutex_unlock(&g_syntra_string_registry_lock);
+    SYNTRA_UNLOCK_IF_MT(&g_syntra_string_registry_lock);
     return hdr;
 }
 
@@ -196,10 +247,10 @@ static char* syntra_owned_string_register(char* value) {
     }
 
     size_t bucket = syntra_string_registry_bucket(value);
-    pthread_mutex_lock(&g_syntra_string_registry_lock);
+    SYNTRA_LOCK_IF_MT(&g_syntra_string_registry_lock);
     for (syntra_owned_string_node_t* curr = g_syntra_owned_strings[bucket]; curr; curr = curr->next) {
         if (curr->value == value) {
-            pthread_mutex_unlock(&g_syntra_string_registry_lock);
+            SYNTRA_UNLOCK_IF_MT(&g_syntra_string_registry_lock);
             free(node);
             return value;
         }
@@ -207,14 +258,14 @@ static char* syntra_owned_string_register(char* value) {
     node->value = value;
     node->next = g_syntra_owned_strings[bucket];
     g_syntra_owned_strings[bucket] = node;
-    pthread_mutex_unlock(&g_syntra_string_registry_lock);
+    SYNTRA_UNLOCK_IF_MT(&g_syntra_string_registry_lock);
     return value;
 }
 
 static syntra_owned_string_node_t* syntra_owned_string_take(const void* value) {
     if (!value) return NULL;
     size_t bucket = syntra_string_registry_bucket((const char*)value);
-    pthread_mutex_lock(&g_syntra_string_registry_lock);
+    SYNTRA_LOCK_IF_MT(&g_syntra_string_registry_lock);
     syntra_owned_string_node_t** link = &g_syntra_owned_strings[bucket];
     while (*link && (*link)->value != value) link = &(*link)->next;
     syntra_owned_string_node_t* node = *link;
@@ -222,7 +273,7 @@ static syntra_owned_string_node_t* syntra_owned_string_take(const void* value) {
         *link = node->next;
         node->next = NULL;
     }
-    pthread_mutex_unlock(&g_syntra_string_registry_lock);
+    SYNTRA_UNLOCK_IF_MT(&g_syntra_string_registry_lock);
     return node;
 }
 
@@ -262,23 +313,34 @@ static syntra_str_hdr_t* syntra_string_registry_realloc(
         syntra_string_registry_insert_locked(resized);
         syntra_string_registry_changed_bucket(old_bucket);
         syntra_string_registry_changed((const char*)(resized + 1));
-        syntra_string_length_cache_publish_locked((const char*)(resized + 1), resized->len);
+        syntra_string_length_cache_publish_locked((const char*)(resized + 1), resized->len, 0);
     } else {
         syntra_string_registry_insert_locked(hdr);
         syntra_string_registry_changed_bucket(old_bucket);
-        syntra_string_length_cache_publish_locked(old_value, hdr->len);
+        syntra_string_length_cache_publish_locked(
+            old_value,
+            hdr->len,
+            (hdr->flags & SYNTRA_STR_FLAG_ASCII) != 0
+        );
     }
     pthread_mutex_unlock(&g_syntra_string_registry_lock);
     return resized;
 }
 
 static inline syntra_str_hdr_t* syntra_str_pool_pop(size_t needed) {
+    int best_idx = -1;
+    uint32_t best_cap = UINT32_MAX;
     for (int p = tl_str_pool_count - 1; p >= 0; --p) {
-        if (tl_str_pool[p]->cap >= needed) {
-            syntra_str_hdr_t* hdr = tl_str_pool[p];
-            tl_str_pool[p] = tl_str_pool[--tl_str_pool_count];
-            return hdr;
+        uint32_t c = tl_str_pool[p]->cap;
+        if (c >= needed && c < best_cap) {
+            best_cap = c;
+            best_idx = p;
         }
+    }
+    if (best_idx >= 0) {
+        syntra_str_hdr_t* hdr = tl_str_pool[best_idx];
+        tl_str_pool[best_idx] = tl_str_pool[--tl_str_pool_count];
+        return hdr;
     }
     return NULL;
 }
@@ -301,24 +363,69 @@ static inline int syntra_is_tl_int_buf(const char* ptr) {
     return address >= int_start && address - int_start < sizeof(tl_int_ring);
 }
 
-static inline int syntra_string_length_cache_try_hit(const char* value, size_t* length) {
+static inline int syntra_string_length_cache_try_hit_ex(
+    const char* value,
+    size_t* length,
+    int* is_ascii
+) {
     if (!value || !length) return 0;
     size_t bucket = syntra_string_registry_bucket(value);
     syntra_string_length_cache_t* cache = &g_syntra_string_length_cache[bucket];
-    uint64_t generation = __atomic_load_n(&cache->generation, __ATOMIC_ACQUIRE);
-    uint64_t cached_generation =
-        __atomic_load_n(&cache->cached_generation, __ATOMIC_ACQUIRE);
-    uintptr_t cached_value = __atomic_load_n(&cache->value, __ATOMIC_RELAXED);
-    if (cached_generation == generation && cached_value == (uintptr_t)value) {
-        *length = __atomic_load_n(&cache->length, __ATOMIC_RELAXED);
+    size_t packed = 0;
+    if (syntra_is_multithreaded()) {
+        uint64_t generation = __atomic_load_n(&cache->generation, __ATOMIC_ACQUIRE);
+        uint64_t cached_generation =
+            __atomic_load_n(&cache->cached_generation, __ATOMIC_ACQUIRE);
+        uintptr_t cached_value = __atomic_load_n(&cache->value, __ATOMIC_RELAXED);
+        if (cached_generation == generation && cached_value == (uintptr_t)value) {
+            packed = __atomic_load_n(&cache->length, __ATOMIC_RELAXED);
+            *length = packed >> 1;
+            if (is_ascii) *is_ascii = (int)(packed & 1u);
+            return 1;
+        }
+        return 0;
+    }
+    if (cache->cached_generation == cache->generation && cache->value == (uintptr_t)value) {
+        packed = cache->length;
+        *length = packed >> 1;
+        if (is_ascii) *is_ascii = (int)(packed & 1u);
         return 1;
     }
     return 0;
 }
 
+static inline int syntra_string_length_cache_try_hit(const char* value, size_t* length) {
+    return syntra_string_length_cache_try_hit_ex(value, length, NULL);
+}
+
+static inline int syntra_bytes_are_ascii(const char* data, size_t len) {
+    const unsigned char* p = (const unsigned char*)data;
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, p + i, sizeof(w));
+        if (__builtin_expect((w & UINT64_C(0x8080808080808080)) != 0, 0)) {
+            return 0;
+        }
+        i += 8;
+    }
+    while (i < len) {
+        if (__builtin_expect((p[i] & 0x80u) != 0, 0)) return 0;
+        i++;
+    }
+    return 1;
+}
+
+static int syntra_utf8_probe_ascii(const char* s, size_t* out_byte_len);
+
 static inline size_t syntra_fast_str_len(const char* s) {
     if (__builtin_expect(!s, 0)) return 0;
     if (__builtin_expect(s[0] == '\0', 0)) return 0;
+    if (tl_last_str_hdr
+        && (const char*)(tl_last_str_hdr + 1) == s
+        && tl_last_str_hdr->magic == SYNTRA_STR_MAGIC) {
+        return (size_t)tl_last_str_hdr->len;
+    }
     if (s[1] == '\0') return 1;
     if (s[2] == '\0') return 2;
     if (s[3] == '\0') return 3;
@@ -358,6 +465,7 @@ char* syntra_concat_str_new(const char* a, const char* b) {
     char* data = (char*)(hdr + 1);
     memmove(data, sa, la);
     memcpy(data + la, sb, lb + 1);
+    hdr->flags = syntra_bytes_are_ascii(data, la + lb) ? SYNTRA_STR_FLAG_ASCII : 0;
     syntra_string_registry_register(hdr);
     return data;
 }
@@ -403,6 +511,7 @@ static char* syntra_concat_str_parts(const char* const* parts, size_t count) {
         }
     }
     data[offset] = '\0';
+    hdr->flags = syntra_bytes_are_ascii(data, offset) ? SYNTRA_STR_FLAG_ASCII : 0;
     syntra_string_registry_register(hdr);
     tl_last_str_hdr = hdr;
     return data;
@@ -416,6 +525,106 @@ char* syntra_concat_str3(const char* a, const char* b, const char* c) {
 char* syntra_concat_str4(const char* a, const char* b, const char* c, const char* d) {
     const char* parts[4] = {a, b, c, d};
     return syntra_concat_str_parts(parts, 4);
+}
+
+#define SYNTRA_KNOWN_LEN_ASCII_FLAG ((int64_t)1 << 62)
+#define SYNTRA_KNOWN_LEN_MASK (SYNTRA_KNOWN_LEN_ASCII_FLAG - 1)
+
+char* syntra_concat_str_n(const char* const* parts, const int64_t* known_lens, int64_t count) {
+    if (__builtin_expect(!parts || count <= 0, 0)) return (char*)"";
+    size_t n = (size_t)count;
+    size_t stack_lens[64];
+    size_t* lens = stack_lens;
+    if (__builtin_expect(n > 64, 0)) {
+        if (n > SIZE_MAX / sizeof(size_t)) {
+            syntra_set_error("string concatenation exceeds the supported string size");
+            return (char*)"";
+        }
+        lens = (size_t*)malloc(n * sizeof(size_t));
+        if (!lens) {
+            syntra_set_error("string concatenation allocation failed");
+            return (char*)"";
+        }
+    }
+
+    size_t total = 0;
+    int all_ascii_known = 1;
+    for (size_t i = 0; i < n; i++) {
+        const char* s = parts[i];
+        size_t len = 0;
+        if (known_lens && known_lens[i] >= 0) {
+            int64_t raw = known_lens[i];
+            len = (size_t)(raw & SYNTRA_KNOWN_LEN_MASK);
+            if ((raw & SYNTRA_KNOWN_LEN_ASCII_FLAG) == 0) {
+                all_ascii_known = 0;
+            }
+        } else if (s && s[0] != '\0') {
+            if (tl_last_str_hdr
+                && (const char*)(tl_last_str_hdr + 1) == s
+                && tl_last_str_hdr->magic == SYNTRA_STR_MAGIC) {
+                len = (size_t)tl_last_str_hdr->len;
+                if ((tl_last_str_hdr->flags & SYNTRA_STR_FLAG_ASCII) == 0) {
+                    all_ascii_known = 0;
+                }
+            } else if (syntra_is_tl_int_buf(s)) {
+                len = strlen(s);
+            } else {
+                int part_ascii = 0;
+                if (syntra_string_length_cache_try_hit_ex(s, &len, &part_ascii)) {
+                    if (!part_ascii) all_ascii_known = 0;
+                } else {
+                    len = strlen(s);
+                    all_ascii_known = 0;
+                }
+            }
+        }
+        if (__builtin_expect(len >= UINT32_MAX || total > (size_t)UINT32_MAX - len - 1, 0)) {
+            if (lens != stack_lens) free(lens);
+            syntra_set_error("string concatenation exceeds the supported string size");
+            return (char*)"";
+        }
+        lens[i] = len;
+        total += len;
+    }
+
+    size_t needed = total + 1;
+    size_t init_cap = (needed <= 64) ? 128 : ((needed <= 256) ? 1024 : ((needed <= 2048) ? 2048 : (needed * 2)));
+    if (init_cap < needed || init_cap > UINT32_MAX || init_cap > SIZE_MAX - sizeof(syntra_str_hdr_t)) {
+        init_cap = needed;
+    }
+
+    syntra_str_hdr_t* hdr = syntra_str_pool_pop(needed);
+    if (!hdr) {
+        hdr = (syntra_str_hdr_t*)malloc(sizeof(syntra_str_hdr_t) + init_cap);
+        if (__builtin_expect(!hdr, 0)) {
+            if (lens != stack_lens) free(lens);
+            syntra_set_error("string concatenation allocation failed");
+            return (char*)"";
+        }
+        hdr->cap = (uint32_t)init_cap;
+        hdr->flags = 0;
+    }
+
+    hdr->magic = SYNTRA_STR_MAGIC;
+    hdr->len = (uint32_t)total;
+
+    char* data = (char*)(hdr + 1);
+    size_t offset = 0;
+    for (size_t i = 0; i < n; i++) {
+        size_t len = lens[i];
+        if (len > 0 && parts[i]) {
+            memcpy(data + offset, parts[i], len);
+            offset += len;
+        }
+    }
+    data[offset] = '\0';
+    hdr->flags = (all_ascii_known || syntra_bytes_are_ascii(data, offset))
+        ? SYNTRA_STR_FLAG_ASCII
+        : 0;
+    if (lens != stack_lens) free(lens);
+    syntra_string_registry_register(hdr);
+    tl_last_str_hdr = hdr;
+    return data;
 }
 
 static char* syntra_concat_str_append_parts(const char* a, const char* const* tail, size_t count) {
@@ -486,6 +695,7 @@ static char* syntra_concat_str_append_parts(const char* a, const char* const* ta
             }
             data[offset] = '\0';
             hdr_a->len = (uint32_t)offset;
+            hdr_a->flags &= ~SYNTRA_STR_FLAG_ASCII;
             syntra_string_registry_changed(data);
             return data;
         }
@@ -536,6 +746,7 @@ char* syntra_concat_str(const char* a, const char* b) {
                 memcpy((char*)a + la, sb, lb + 1);
             }
             hdr_a->len = (uint32_t)(la + lb);
+            hdr_a->flags &= ~SYNTRA_STR_FLAG_ASCII;
             syntra_string_registry_changed(a);
             return (char*)a;
         }
@@ -557,6 +768,7 @@ char* syntra_concat_str(const char* a, const char* b) {
                 memcpy(data + la, sb, lb + 1);
             }
             new_hdr->len = (uint32_t)(la + lb);
+            new_hdr->flags &= ~SYNTRA_STR_FLAG_ASCII;
             syntra_string_registry_changed(data);
             return data;
         }
@@ -900,7 +1112,7 @@ typedef struct syntra_gc_header {
 
 static void syntra_gc_mark_map_roots(void);
 
-#define SYNTRA_GC_REGISTRY_BUCKETS 65536
+#define SYNTRA_GC_REGISTRY_BUCKETS 2048
 static pthread_mutex_t g_gc_lock = PTHREAD_MUTEX_INITIALIZER;
 static syntra_gc_header_t* g_gc_head = NULL;
 static syntra_gc_header_t* g_gc_registry[SYNTRA_GC_REGISTRY_BUCKETS];
@@ -1187,6 +1399,7 @@ void* syntra_alloc(int64_t size) {
 }
 
 int syntra_try_free_pooled_map(void* ptr);
+static int syntra_try_free_head_map_fast(void* ptr);
 
 void syntra_free(void* ptr) {
     if (!ptr) return;
@@ -1198,16 +1411,15 @@ void syntra_free(void* ptr) {
         || (address >= ascii_start && address - ascii_start < sizeof(s_ascii_table))) {
         return;
     }
-    if (syntra_try_free_pooled_map(ptr)) return;
-
+    if (!syntra_is_multithreaded() && syntra_try_free_head_map_fast(ptr)) return;
     syntra_str_hdr_t* str_hdr = syntra_string_registry_take((const char*)ptr);
     if (str_hdr) {
-        syntra_string_registry_changed((const char*)ptr);
         if (syntra_str_pool_push(str_hdr)) return;
         str_hdr->magic = 0;
         free(str_hdr);
         return;
     }
+    if (syntra_try_free_pooled_map(ptr)) return;
     if (syntra_owned_string_release(ptr)) return;
 
     pthread_mutex_lock(&g_gc_lock);
@@ -1879,11 +2091,22 @@ static int syntra_utf8_scalar_bounds(const char* text, int64_t index, size_t* st
 }
 
 int64_t syntra_str_len(const char* s) {
+    if (__builtin_expect(!s || s[0] == '\0', 0)) return 0;
+    if (tl_last_str_hdr
+        && (const char*)(tl_last_str_hdr + 1) == s
+        && tl_last_str_hdr->magic == SYNTRA_STR_MAGIC
+        && (tl_last_str_hdr->flags & SYNTRA_STR_FLAG_ASCII)) {
+        return (int64_t)tl_last_str_hdr->len;
+    }
+    size_t byte_len = 0;
+    if (__builtin_expect(syntra_utf8_probe_ascii(s, &byte_len), 1)) {
+        return (int64_t)byte_len;
+    }
     return (int64_t)syntra_utf8_scalar_count(s, NULL);
 }
 
 int64_t syntra_str_scalar_len(const char* s) {
-    return (int64_t)syntra_utf8_scalar_count(s, NULL);
+    return syntra_str_len(s);
 }
 
 int64_t syntra_str_is_empty(const char* s) {
@@ -3143,29 +3366,106 @@ char* syntra_str_trim(const char* s) {
     return syntra_owned_string_register(res);
 }
 
-char* syntra_str_slice(const char* s, int64_t start, int64_t end) {
-    if (!s) return (char*)"";
+typedef struct {
+    const char* ptr;
+    size_t byte_len;
+    int is_ascii;
+    uint64_t epoch;
+} syntra_utf8_cache_entry_t;
+
+static __thread syntra_utf8_cache_entry_t tl_utf8_cache[4];
+static __thread unsigned int tl_utf8_cache_idx = 0;
+
+static inline int syntra_is_ephemeral_str_buf(const char* s) {
+    uintptr_t addr = (uintptr_t)s;
+    uintptr_t sha_start = (uintptr_t)tl_sha_ring;
+    return syntra_is_tl_int_buf(s)
+        || (addr >= sha_start && addr - sha_start < sizeof(tl_sha_ring));
+}
+
+static int syntra_utf8_probe_ascii(const char* s, size_t* out_byte_len) {
+    if (__builtin_expect(!s, 0)) {
+        if (out_byte_len) *out_byte_len = 0;
+        return 1;
+    }
+    if (tl_last_str_hdr
+        && (const char*)(tl_last_str_hdr + 1) == s
+        && tl_last_str_hdr->magic == SYNTRA_STR_MAGIC
+        && (tl_last_str_hdr->flags & SYNTRA_STR_FLAG_ASCII)) {
+        if (out_byte_len) *out_byte_len = (size_t)tl_last_str_hdr->len;
+        return 1;
+    }
+    uint64_t epoch = syntra_str_mutation_epoch_load();
+    int cacheable = !syntra_is_ephemeral_str_buf(s);
+    if (cacheable) {
+        for (int i = 0; i < 4; i++) {
+            if (tl_utf8_cache[i].ptr == s && tl_utf8_cache[i].epoch == epoch) {
+                if (out_byte_len) *out_byte_len = tl_utf8_cache[i].byte_len;
+                return tl_utf8_cache[i].is_ascii;
+            }
+        }
+    }
+    size_t len = syntra_fast_str_len(s);
+    int is_ascii = syntra_bytes_are_ascii(s, len);
+    if (cacheable) {
+        syntra_utf8_cache_entry_t* slot = &tl_utf8_cache[(tl_utf8_cache_idx++) & 3];
+        slot->ptr = s;
+        slot->byte_len = len;
+        slot->is_ascii = is_ascii;
+        slot->epoch = epoch;
+    }
+    if (out_byte_len) *out_byte_len = len;
+    return is_ascii;
+}
+
+static int syntra_str_slice_bounds(
+    const char* s,
+    int64_t start,
+    int64_t end,
+    size_t* out_start_byte,
+    size_t* out_slice_len
+) {
+    if (!s) return 0;
     if (start < 0) start = 0;
     if (end < 0) end = 0;
-    if (start >= end) return (char*)"";
+    if (start >= end) return 0;
 
-    size_t byte_len = syntra_fast_str_len(s);
+    size_t byte_len = 0;
+    if (__builtin_expect(syntra_utf8_probe_ascii(s, &byte_len), 1)) {
+        if ((uint64_t)start >= (uint64_t)byte_len) return 0;
+        size_t s_byte = (size_t)start;
+        size_t e_byte = ((uint64_t)end > (uint64_t)byte_len) ? byte_len : (size_t)end;
+        if (e_byte <= s_byte) return 0;
+        *out_start_byte = s_byte;
+        *out_slice_len = e_byte - s_byte;
+        return 1;
+    }
+
     size_t start_byte = 0;
     size_t first_width = 0;
     if (!syntra_utf8_scalar_bounds(s, start, &start_byte, &first_width)) {
-        return (char*)"";
+        return 0;
     }
     size_t offset = start_byte + first_width;
     int64_t scalar = start + 1;
     while (offset < byte_len && scalar < end) {
         size_t width = syntra_utf8_scalar_width((const unsigned char*)s + offset, byte_len - offset);
-        if (width == 0) return (char*)"";
+        if (width == 0) return 0;
         offset += width;
         scalar++;
     }
-    size_t end_byte = offset;
-    if (end_byte < start_byte) return (char*)"";
-    size_t slice_len = end_byte - start_byte;
+    if (offset < start_byte) return 0;
+    *out_start_byte = start_byte;
+    *out_slice_len = offset - start_byte;
+    return 1;
+}
+
+char* syntra_str_slice(const char* s, int64_t start, int64_t end) {
+    size_t start_byte = 0;
+    size_t slice_len = 0;
+    if (!syntra_str_slice_bounds(s, start, end, &start_byte, &slice_len)) {
+        return (char*)"";
+    }
     if (slice_len > UINT32_MAX || slice_len > SIZE_MAX - sizeof(syntra_str_hdr_t) - 1) {
         syntra_set_error("String slice is too large");
         return (char*)"";
@@ -3246,6 +3546,12 @@ char* syntra_str_index(const char* s, int64_t index) {
 }
 
 int64_t syntra_str_char_code_at(const char* s, int64_t index) {
+    if (__builtin_expect(!s || index < 0, 0)) return -1;
+    size_t byte_len = 0;
+    if (__builtin_expect(syntra_utf8_probe_ascii(s, &byte_len), 1)) {
+        if ((uint64_t)index >= (uint64_t)byte_len) return -1;
+        return (int64_t)(unsigned char)s[(size_t)index];
+    }
     size_t start = 0;
     size_t width = 0;
     if (!syntra_utf8_scalar_bounds(s, index, &start, &width)) return -1;
@@ -3369,36 +3675,82 @@ int64_t syntra_str_to_int(const char* s) {
 }
 
 char* syntra_array_join(void* array_ptr, const char* sep) {
-    if (!array_ptr) return syntra_owned_string_register(strdup(""));
+    if (!array_ptr) return (char*)"";
     syntra_array_t* arr = (syntra_array_t*)array_ptr;
-    if (arr->length <= 0) return syntra_owned_string_register(strdup(""));
+    if (arr->length <= 0 || !arr->elements) return (char*)"";
     const char* s = sep ? sep : "";
-    size_t sep_len = strlen(s);
+    size_t sep_len = syntra_fast_str_len(s);
 
-    size_t total_len = 0;
-    for (int64_t i = 0; i < arr->length; i++) {
-        const char* str_elem = (const char*)arr->elements[i];
-        if (str_elem) total_len += strlen(str_elem);
-        if (i > 0) total_len += sep_len;
+    size_t count = (size_t)arr->length;
+    size_t stack_lens[64];
+    size_t* elem_lens = stack_lens;
+    if (count > 64) {
+        if (count > SIZE_MAX / sizeof(size_t)) {
+            syntra_set_error("array join exceeds the supported string size");
+            return (char*)"";
+        }
+        elem_lens = (size_t*)malloc(count * sizeof(size_t));
+        if (!elem_lens) {
+            syntra_set_error("array join allocation failed");
+            return (char*)"";
+        }
     }
 
-    char* result = (char*)malloc(total_len + 1);
-    if (!result) return syntra_owned_string_register(strdup(""));
+    size_t total_len = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char* str_elem = (const char*)arr->elements[i];
+        size_t el = str_elem ? syntra_fast_str_len(str_elem) : 0;
+        size_t add = el + ((i > 0) ? sep_len : 0);
+        if (el >= UINT32_MAX || add >= UINT32_MAX || total_len > (size_t)UINT32_MAX - add - 1) {
+            if (elem_lens != stack_lens) free(elem_lens);
+            syntra_set_error("array join exceeds the supported string size");
+            return (char*)"";
+        }
+        elem_lens[i] = el;
+        total_len += add;
+    }
+
+    size_t needed = total_len + 1;
+    size_t init_cap = (needed <= 64) ? 128 : ((needed <= 256) ? 1024 : ((needed <= 2048) ? 2048 : (needed * 2)));
+    if (init_cap < needed || init_cap > UINT32_MAX || init_cap > SIZE_MAX - sizeof(syntra_str_hdr_t)) {
+        init_cap = needed;
+    }
+
+    syntra_str_hdr_t* hdr = syntra_str_pool_pop(needed);
+    if (!hdr) {
+        hdr = (syntra_str_hdr_t*)malloc(sizeof(syntra_str_hdr_t) + init_cap);
+        if (!hdr) {
+            if (elem_lens != stack_lens) free(elem_lens);
+            syntra_set_error("array join allocation failed");
+            return (char*)"";
+        }
+        hdr->cap = (uint32_t)init_cap;
+        hdr->flags = 0;
+    }
+
+    hdr->magic = SYNTRA_STR_MAGIC;
+    hdr->len = (uint32_t)total_len;
+
+    char* result = (char*)(hdr + 1);
     char* out = result;
-    for (int64_t i = 0; i < arr->length; i++) {
+    for (size_t i = 0; i < count; i++) {
         if (i > 0 && sep_len > 0) {
             memcpy(out, s, sep_len);
             out += sep_len;
         }
         const char* str_elem = (const char*)arr->elements[i];
-        if (str_elem) {
-            size_t el = strlen(str_elem);
+        size_t el = elem_lens[i];
+        if (str_elem && el > 0) {
             memcpy(out, str_elem, el);
             out += el;
         }
     }
     *out = '\0';
-    return syntra_owned_string_register(result);
+    hdr->flags = syntra_bytes_are_ascii(result, total_len) ? SYNTRA_STR_FLAG_ASCII : 0;
+    if (elem_lens != stack_lens) free(elem_lens);
+    syntra_string_registry_register(hdr);
+    tl_last_str_hdr = hdr;
+    return result;
 }
 
 // ==========================================
@@ -3914,6 +4266,8 @@ void syntra_array_set_len(void* array_ptr, int64_t len) {
 // Map Runtime Subsystem — Resizing Open-Addressed Hash Table with SSO
 #define SYNTRA_MAP_INLINE_CAP 8
 #define SYNTRA_MAP_SSO_LEN 24
+#define SYNTRA_MAP_SSO_VAL_LEN 32
+#define SYNTRA_MAP_POOL_CAP 8
 #define SYNTRA_MAP_SLOT_EMPTY 0
 #define SYNTRA_MAP_SLOT_OCCUPIED 1
 #define SYNTRA_MAP_SLOT_TOMBSTONE 2
@@ -3925,8 +4279,11 @@ typedef struct syntra_map_entry {
     int val_type; // 0 = integer, 1 = string, 2 = owned map, 3 = bool, 4 = null, 5 = float, 6 = borrowed reference
     uint8_t state;
     uint8_t key_heap;
+    uint8_t val_inline;
+    uint8_t val_owned_dup;
     uint16_t key_len; // exact length when < 0xFFFF, else 0xFFFF
     char inline_key[SYNTRA_MAP_SSO_LEN];
+    char inline_val[SYNTRA_MAP_SSO_VAL_LEN];
 } syntra_map_entry_t;
 
 typedef struct syntra_map {
@@ -3934,9 +4291,11 @@ typedef struct syntra_map {
     int64_t capacity;
     int64_t tombstones;
     syntra_map_entry_t* entries;
+    uint64_t mutation_gen;
     uint32_t magic;
     uint8_t json_owned;
     uint8_t uses_heap_entries;
+    struct syntra_map* registry_prev;
     struct syntra_map* registry_next;
     syntra_map_entry_t inline_entries[SYNTRA_MAP_INLINE_CAP];
 } syntra_map_t;
@@ -3953,6 +4312,12 @@ typedef struct syntra_json_array_meta {
 static pthread_mutex_t g_heap_map_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static syntra_map_t* g_heap_map_registry = NULL;
 static syntra_json_array_meta_t* g_json_array_meta_registry = NULL;
+static __thread syntra_map_t* tl_map_pool[SYNTRA_MAP_POOL_CAP];
+static __thread int tl_map_pool_count = 0;
+static __thread const syntra_map_t* tl_last_map = NULL;
+static __thread const char* tl_last_map_key = NULL;
+static __thread int64_t tl_last_map_val = 0;
+static __thread uint64_t tl_last_map_gen = 0;
 
 static inline uint64_t syntra_hash_str_len(const char* str, size_t* out_len) {
     if (!str) {
@@ -4102,39 +4467,93 @@ static void syntra_map_release_owned_value(int64_t value, int val_type) {
 }
 
 void* syntra_map_new(void) {
-    syntra_map_t* map = (syntra_map_t*)calloc(1, sizeof(syntra_map_t));
-    if (!map) {
-        syntra_set_error("map allocation failed");
-        return NULL;
+    syntra_map_t* map = NULL;
+    if (tl_map_pool_count > 0) {
+        map = tl_map_pool[--tl_map_pool_count];
+        map->size = 0;
+        map->tombstones = 0;
+        map->capacity = SYNTRA_MAP_INLINE_CAP;
+        map->entries = map->inline_entries;
+        map->uses_heap_entries = 0;
+        map->json_owned = 0;
+        map->mutation_gen++;
+        map->magic = SYNTRA_MAP_MAGIC;
+    } else {
+        map = (syntra_map_t*)calloc(1, sizeof(syntra_map_t));
+        if (!map) {
+            syntra_set_error("map allocation failed");
+            return NULL;
+        }
+        map->capacity = SYNTRA_MAP_INLINE_CAP;
+        map->entries = map->inline_entries;
+        map->uses_heap_entries = 0;
+        map->mutation_gen = 1;
+        map->magic = SYNTRA_MAP_MAGIC;
     }
-    map->capacity = SYNTRA_MAP_INLINE_CAP;
-    map->entries = map->inline_entries;
-    map->uses_heap_entries = 0;
-    map->magic = SYNTRA_MAP_MAGIC;
-    pthread_mutex_lock(&g_heap_map_registry_lock);
+    SYNTRA_LOCK_IF_MT(&g_heap_map_registry_lock);
+    map->registry_prev = NULL;
     map->registry_next = g_heap_map_registry;
+    if (g_heap_map_registry) {
+        g_heap_map_registry->registry_prev = map;
+    }
     g_heap_map_registry = map;
-    pthread_mutex_unlock(&g_heap_map_registry_lock);
+    SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
     return map;
 }
 
+static int syntra_try_free_head_map_fast(void* ptr) {
+    if (g_heap_map_registry != ptr) return 0;
+    return syntra_try_free_pooled_map(ptr);
+}
+
 int syntra_try_free_pooled_map(void* ptr) {
-    pthread_mutex_lock(&g_heap_map_registry_lock);
-    syntra_map_t** link = &g_heap_map_registry;
-    while (*link && *link != ptr) link = &(*link)->registry_next;
-    syntra_map_t* map = *link;
-    if (map) *link = map->registry_next;
-    pthread_mutex_unlock(&g_heap_map_registry_lock);
+    SYNTRA_LOCK_IF_MT(&g_heap_map_registry_lock);
+    syntra_map_t* map = g_heap_map_registry;
+    while (map && map != ptr) map = map->registry_next;
+    if (map) {
+        if (map->registry_prev) {
+            map->registry_prev->registry_next = map->registry_next;
+        } else {
+            g_heap_map_registry = map->registry_next;
+        }
+        if (map->registry_next) {
+            map->registry_next->registry_prev = map->registry_prev;
+        }
+        map->registry_prev = NULL;
+        map->registry_next = NULL;
+    }
+    SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
     if (!map) return 0;
 
+    if (tl_last_map == map) {
+        tl_last_map = NULL;
+        tl_last_map_key = NULL;
+    }
+    map->mutation_gen++;
     syntra_map_clear(map);
     if (map->uses_heap_entries && map->entries) {
         free(map->entries);
-        map->entries = NULL;
+        map->entries = map->inline_entries;
+        map->uses_heap_entries = 0;
+        map->capacity = SYNTRA_MAP_INLINE_CAP;
+        memset(map->inline_entries, 0, sizeof(map->inline_entries));
     }
     map->magic = 0;
-    free(map);
+    if (tl_map_pool_count < SYNTRA_MAP_POOL_CAP) {
+        tl_map_pool[tl_map_pool_count++] = map;
+    } else {
+        free(map);
+    }
     return 1;
+}
+
+static inline void syntra_map_release_entry_value(const syntra_map_entry_t* e) {
+    if (e->val_inline) return;
+    if (e->val_owned_dup) {
+        free((void*)e->value);
+        return;
+    }
+    syntra_map_release_owned_value(e->value, e->val_type);
 }
 
 static int syntra_map_rehash(syntra_map_t* map, int64_t new_cap) {
@@ -4157,16 +4576,23 @@ static int syntra_map_rehash(syntra_map_t* map, int64_t new_cap) {
         }
         syntra_map_entry_t* dst = &new_entries[idx];
         dst->hash = src->hash;
-        dst->value = src->value;
         dst->val_type = src->val_type;
         dst->state = SYNTRA_MAP_SLOT_OCCUPIED;
         dst->key_heap = src->key_heap;
+        dst->val_inline = src->val_inline;
+        dst->val_owned_dup = src->val_owned_dup;
         dst->key_len = src->key_len;
         if (src->key_heap) {
             dst->key = src->key;
         } else {
             memcpy(dst->inline_key, src->inline_key, (size_t)src->key_len + 1);
             dst->key = dst->inline_key;
+        }
+        if (src->val_inline) {
+            memcpy(dst->inline_val, src->inline_val, SYNTRA_MAP_SSO_VAL_LEN);
+            dst->value = (int64_t)dst->inline_val;
+        } else {
+            dst->value = src->value;
         }
     }
     if (map->uses_heap_entries) {
@@ -4176,16 +4602,19 @@ static int syntra_map_rehash(syntra_map_t* map, int64_t new_cap) {
     map->capacity = new_cap;
     map->tombstones = 0;
     map->uses_heap_entries = 1;
+    map->mutation_gen++;
     return 1;
 }
 
-void syntra_map_set_typed(void* map_ptr, const char* key, int64_t val, int val_type) {
-    if (!map_ptr || !key) return;
-    syntra_map_t* map = (syntra_map_t*)map_ptr;
+static syntra_map_entry_t* syntra_map_upsert_slot(
+    syntra_map_t* map,
+    const char* key,
+    int* out_existed
+) {
     if ((map->size + map->tombstones + 1) * 4 >= map->capacity * 3) {
         int64_t target_cap = (map->size * 2 < map->capacity) ? map->capacity : (map->capacity * 2);
         if (!syntra_map_rehash(map, target_cap)) {
-            return;
+            return NULL;
         }
     }
     size_t klen = 0;
@@ -4209,7 +4638,7 @@ void syntra_map_set_typed(void* map_ptr, const char* key, int64_t val, int val_t
                 char* heap_key = (char*)malloc(klen + 1);
                 if (!heap_key) {
                     syntra_set_error("map key allocation failed");
-                    return;
+                    return NULL;
                 }
                 memcpy(heap_key, key, klen + 1);
                 dst->key = heap_key;
@@ -4217,20 +4646,17 @@ void syntra_map_set_typed(void* map_ptr, const char* key, int64_t val, int val_t
             }
             dst->hash = h;
             dst->key_len = (klen < 0xFFFFu) ? (uint16_t)klen : 0xFFFFu;
-            dst->value = val;
-            dst->val_type = val_type;
             dst->state = SYNTRA_MAP_SLOT_OCCUPIED;
             map->size++;
-            return;
+            map->mutation_gen++;
+            *out_existed = 0;
+            return dst;
         }
         if (e->state == SYNTRA_MAP_SLOT_OCCUPIED) {
             if (syntra_map_key_equals(e, h, key, klen)) {
-                if (e->val_type != val_type || e->value != val) {
-                    syntra_map_release_owned_value(e->value, e->val_type);
-                }
-                e->value = val;
-                e->val_type = val_type;
-                return;
+                map->mutation_gen++;
+                *out_existed = 1;
+                return e;
             }
         } else if (!first_tombstone) {
             first_tombstone = e;
@@ -4239,18 +4665,90 @@ void syntra_map_set_typed(void* map_ptr, const char* key, int64_t val, int val_t
     }
 }
 
+void syntra_map_set_typed(void* map_ptr, const char* key, int64_t val, int val_type) {
+    if (!map_ptr || !key) return;
+    syntra_map_t* map = (syntra_map_t*)map_ptr;
+    int existed = 0;
+    syntra_map_entry_t* e = syntra_map_upsert_slot(map, key, &existed);
+    if (!e) return;
+    if (existed && (e->val_type != val_type || e->value != val || e->val_inline)) {
+        syntra_map_release_entry_value(e);
+    }
+    e->value = val;
+    e->val_type = val_type;
+    e->val_inline = 0;
+    e->val_owned_dup = 0;
+}
+
 void syntra_map_set(void* map_ptr, const char* key, int64_t val) {
     syntra_map_set_typed(map_ptr, key, val, 0);
 }
 
-void syntra_map_set_string(void* map_ptr, const char* key, const char* value) {
+static void syntra_map_set_string_bytes(void* map_ptr, const char* key, const char* src, size_t len) {
     if (!map_ptr || !key) return;
-    char* owned_value = strdup(value ? value : "");
+    syntra_map_t* map = (syntra_map_t*)map_ptr;
+    if (len < SYNTRA_MAP_SSO_VAL_LEN) {
+        int existed = 0;
+        syntra_map_entry_t* e = syntra_map_upsert_slot(map, key, &existed);
+        if (!e) return;
+        if (existed) {
+            syntra_map_release_entry_value(e);
+        }
+        if (len > 0 && src) {
+            memmove(e->inline_val, src, len);
+        }
+        e->inline_val[len] = '\0';
+        e->value = (int64_t)e->inline_val;
+        e->val_type = 1;
+        e->val_inline = 1;
+        e->val_owned_dup = 0;
+        return;
+    }
+    char* owned_value = (char*)malloc(len + 1);
     if (!owned_value) {
         syntra_set_error("map string value allocation failed");
         return;
     }
-    syntra_map_set_typed(map_ptr, key, (int64_t)owned_value, 1);
+    if (len > 0 && src) {
+        memcpy(owned_value, src, len);
+    }
+    owned_value[len] = '\0';
+    int existed = 0;
+    syntra_map_entry_t* e = syntra_map_upsert_slot(map, key, &existed);
+    if (!e) {
+        free(owned_value);
+        return;
+    }
+    if (existed) {
+        syntra_map_release_entry_value(e);
+    }
+    e->value = (int64_t)owned_value;
+    e->val_type = 1;
+    e->val_inline = 0;
+    e->val_owned_dup = 1;
+}
+
+void syntra_map_set_string(void* map_ptr, const char* key, const char* value) {
+    if (!map_ptr || !key) return;
+    const char* s = value ? value : "";
+    syntra_map_set_string_bytes(map_ptr, key, s, syntra_fast_str_len(s));
+}
+
+void syntra_map_set_string_slice(
+    void* map_ptr,
+    const char* key,
+    const char* source,
+    int64_t start,
+    int64_t end
+) {
+    if (!map_ptr || !key) return;
+    size_t start_byte = 0;
+    size_t slice_len = 0;
+    if (!syntra_str_slice_bounds(source, start, end, &start_byte, &slice_len)) {
+        syntra_map_set_string_bytes(map_ptr, key, "", 0);
+        return;
+    }
+    syntra_map_set_string_bytes(map_ptr, key, source + start_byte, slice_len);
 }
 
 void syntra_map_set_float(void* map_ptr, const char* key, double value) {
@@ -4280,6 +4778,11 @@ int64_t syntra_map_get(void* map_ptr, const char* key) {
     if (!map_ptr || !key) return 0;
     syntra_map_t* map = (syntra_map_t*)map_ptr;
     if (map->size == 0) return 0;
+    if (tl_last_map == map
+        && tl_last_map_key == key
+        && tl_last_map_gen == map->mutation_gen) {
+        return tl_last_map_val;
+    }
     size_t klen = 0;
     uint64_t h = syntra_hash_str_len(key, &klen);
     size_t mask = (size_t)(map->capacity - 1);
@@ -4325,6 +4828,10 @@ int64_t syntra_map_has(void* map_ptr, const char* key) {
         const syntra_map_entry_t* e = &map->entries[idx];
         if (e->state == SYNTRA_MAP_SLOT_EMPTY) return 0;
         if (e->state == SYNTRA_MAP_SLOT_OCCUPIED && syntra_map_key_equals(e, h, key, klen)) {
+            tl_last_map = map;
+            tl_last_map_key = key;
+            tl_last_map_val = e->value;
+            tl_last_map_gen = map->mutation_gen;
             return 1;
         }
         idx = (idx + 1) & mask;
@@ -4343,8 +4850,7 @@ int64_t syntra_map_remove(void* map_ptr, const char* key) {
         syntra_map_entry_t* e = &map->entries[idx];
         if (e->state == SYNTRA_MAP_SLOT_EMPTY) return 0;
         if (e->state == SYNTRA_MAP_SLOT_OCCUPIED && syntra_map_key_equals(e, h, key, klen)) {
-            int val_type = e->val_type;
-            int64_t value = e->value;
+            syntra_map_entry_t old_entry = *e;
             if (e->key_heap) {
                 free(e->key);
             }
@@ -4352,11 +4858,14 @@ int64_t syntra_map_remove(void* map_ptr, const char* key) {
             e->value = 0;
             e->val_type = 0;
             e->key_heap = 0;
+            e->val_inline = 0;
+            e->val_owned_dup = 0;
             e->key_len = 0;
             e->state = SYNTRA_MAP_SLOT_TOMBSTONE;
             map->size--;
             map->tombstones++;
-            syntra_map_release_owned_value(value, val_type);
+            map->mutation_gen++;
+            syntra_map_release_entry_value(&old_entry);
             return 1;
         }
         idx = (idx + 1) & mask;
@@ -4418,11 +4927,11 @@ void syntra_map_clear(void* map_ptr) {
     if (map->size == 0 && map->tombstones == 0) {
         return;
     }
+    map->mutation_gen++;
     for (int64_t i = 0; i < map->capacity; i++) {
         syntra_map_entry_t* cur = &map->entries[i];
         if (cur->state == SYNTRA_MAP_SLOT_OCCUPIED) {
-            int val_type = cur->val_type;
-            int64_t value = cur->value;
+            syntra_map_entry_t old_entry = *cur;
             if (cur->key_heap) {
                 free(cur->key);
             }
@@ -4430,9 +4939,11 @@ void syntra_map_clear(void* map_ptr) {
             cur->value = 0;
             cur->val_type = 0;
             cur->key_heap = 0;
+            cur->val_inline = 0;
+            cur->val_owned_dup = 0;
             cur->key_len = 0;
             cur->state = SYNTRA_MAP_SLOT_EMPTY;
-            syntra_map_release_owned_value(value, val_type);
+            syntra_map_release_entry_value(&old_entry);
         } else if (cur->state == SYNTRA_MAP_SLOT_TOMBSTONE) {
             cur->state = SYNTRA_MAP_SLOT_EMPTY;
         }
@@ -5920,6 +6431,7 @@ void* syntra_task_spawn_n(void* fn_ptr, int64_t argc, int64_t a0, int64_t a1, in
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+    syntra_mark_multithreaded();
     pthread_create(&task->thread, &attr, syntra_task_runner, task);
     pthread_attr_destroy(&attr);
     return task;
@@ -5942,6 +6454,7 @@ void* syntra_task_spawn_closure(void* closure_ptr, int64_t has_arg, int64_t user
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+    syntra_mark_multithreaded();
     pthread_create(&task->thread, &attr, syntra_task_runner, task);
     pthread_attr_destroy(&attr);
     return task;
@@ -6052,6 +6565,7 @@ void* syntra_threadpool_new(int64_t workers) {
     pool->job_tail = NULL;
     pool->shutdown = 0;
     pool->workers = (pthread_t*)malloc(sizeof(pthread_t) * (size_t)workers);
+    syntra_mark_multithreaded();
     for (int64_t i = 0; i < workers; i++) {
         pthread_create(&pool->workers[i], NULL, syntra_tp_worker_fn, pool);
     }
@@ -7628,6 +8142,7 @@ int64_t syntra_http_serve_reactor(int64_t port, int64_t workers) {
         return -1;
     }
 
+    syntra_mark_multithreaded();
     int created = 0;
     for (int i = 0; i < num_workers; i++) {
         args[i].port = (int)port;

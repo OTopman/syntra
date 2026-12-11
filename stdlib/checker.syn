@@ -1433,6 +1433,18 @@ class TypeChecker {
                             this.error("Unknown static method 'System." + memberName + "'", expr.span);
                             return Type.Unknown();
                         }
+                        if (prefix == "String") {
+                            int stra = 1;
+                            while (stra < expr.childCount()) {
+                                this.checkExpression(expr.getChild(stra));
+                                stra = stra + 1;
+                            }
+                            if (memberName == "fromCharCode") {
+                                return Type.String();
+                            }
+                            this.error("Unknown static method 'String." + memberName + "'", expr.span);
+                            return Type.Unknown();
+                        }
                         string nsFn = prefix + "_" + memberName;
                         if (this.hasFunction(nsFn)) {
                             FnSymbol m = this.getFunction(nsFn);

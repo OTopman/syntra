@@ -1098,3 +1098,111 @@ func main(): int {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn test_self_hosting_llvm_release_mode_and_string_builder() {
+    let temp_dir = unique_temp_dir("phase2_llvm_sb");
+    let root = repo_root();
+    let syn_self_bin = build_syn_self(&temp_dir);
+
+    let src = format!(
+        r#"
+import "{}/stdlib/string_builder.syn";
+
+func sumRange(int n): int {{
+    int s = 0;
+    int i = 1;
+    while (i <= n) {{
+        s = s + i;
+        i = i + 1;
+    }}
+    return s;
+}}
+
+func main(): int {{
+    StringBuilder sb = new StringBuilder();
+    sb.append("sum=").appendInt(sumRange(100)).append(",ok=").appendBool(true);
+    string built = sb.toString();
+    if (built != "sum=5050,ok=true") {{
+        return 1;
+    }}
+    if (sb.length() != 16) {{
+        return 2;
+    }}
+    sb.clear();
+    sb.appendSlice("hello-syntra-world", 6, 12);
+    if (sb.toString() != "syntra") {{
+        return 3;
+    }}
+    println(built);
+    return 0;
+}}
+"#,
+        root.display()
+    );
+    let src_path = temp_dir.join("sb_llvm_test.syn");
+    fs::write(&src_path, src).unwrap();
+
+    // 1. Run via syn build --release (Rust UB-free LLVM IR backend)
+    let rust_llvm_bin = temp_dir.join("sb_rust_llvm");
+    let rust_build = Command::new(syn_bin())
+        .arg("build")
+        .arg("--release")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&rust_llvm_bin)
+        .current_dir(&temp_dir)
+        .output()
+        .expect("invoke syn build --release");
+    assert!(
+        rust_build.status.success(),
+        "syn build --release failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&rust_build.stdout),
+        String::from_utf8_lossy(&rust_build.stderr)
+    );
+    let rust_run = Command::new(&rust_llvm_bin)
+        .output()
+        .expect("run sb_rust_llvm");
+    assert_eq!(rust_run.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&rust_run.stdout).trim(),
+        "sum=5050,ok=true"
+    );
+
+    // 2. Run via syn_self --release (Self-hosted UB-free LLVM IR backend)
+    let self_llvm_bin = temp_dir.join("sb_self_llvm");
+    let self_build = Command::new(&syn_self_bin)
+        .arg(&src_path)
+        .arg("--release")
+        .arg("--rt")
+        .arg("crates/runtime/native/syntra_rt.c")
+        .arg("-o")
+        .arg(&self_llvm_bin)
+        .current_dir(&root)
+        .output()
+        .expect("invoke syn_self --release");
+    assert!(
+        self_build.status.success(),
+        "syn_self --release failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&self_build.stdout),
+        String::from_utf8_lossy(&self_build.stderr)
+    );
+    let self_ll_path = temp_dir.join("sb_self_llvm.ll");
+    let self_ll_text = fs::read_to_string(&self_ll_path).expect("read emitted self-hosted LLVM IR");
+    assert!(
+        !self_ll_text.contains(" nsw ")
+            && !self_ll_text.contains(" nuw ")
+            && !self_ll_text.contains(" inbounds "),
+        "Self-hosted LLVM IR must remain UB-free (no nsw/nuw/inbounds)"
+    );
+    let self_run = Command::new(&self_llvm_bin)
+        .output()
+        .expect("run sb_self_llvm");
+    assert_eq!(self_run.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&self_run.stdout).trim(),
+        "sum=5050,ok=true"
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

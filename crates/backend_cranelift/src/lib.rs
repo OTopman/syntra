@@ -6,12 +6,16 @@
 
 pub mod compiler;
 pub mod dwarf;
+pub mod llvm_ir;
 
 pub use compiler::{
     compile_module_to_object, compile_module_to_object_target, compile_module_to_object_with_debug,
     link_executable, link_executable_target, BackendError,
 };
 pub use dwarf::DebugSourceInfo;
+pub use llvm_ir::{
+    compile_and_link_llvm_release, compile_module_to_object_llvm, emit_module_llvm_ir,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1971,5 +1975,128 @@ func main(): int {
         );
 
         let _ = fs::remove_file(obj_path);
+    }
+
+    #[test]
+    fn test_llvm_release_backend_parity_and_ub_free_semantics() {
+        let src = r#"
+class Acc {
+    public int total;
+    public float weight;
+    new(int start, float w) {
+        this.total = start;
+        this.weight = w;
+    }
+    func add(int n): int {
+        this.total = this.total + n;
+        return this.total;
+    }
+}
+
+func fib(int n): int {
+    if (n <= 1) { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+func main(): int {
+    // 1. Wrapping signed integer arithmetic + masked shifts (must be UB-free under -O3)
+    int maxv = 9223372036854775807;
+    int wrapped = maxv + 1;
+    int shifted = 1 << 64;
+    if (wrapped >= 0) { return 1; }
+    if (shifted != 1) { return 2; }
+
+    // 2. Float comparisons and arithmetic
+    float a = 1.5;
+    float b = 2.25;
+    if (a + b != 3.75) { return 3; }
+
+    // 3. Classes, arrays, bounds-checked OOB reads, maps, and N-part string concat
+    Acc acc = new Acc(10, 0.5);
+    int[] arr = [1, 2, 3];
+    arr.push(4);
+    int sum = 0;
+    int i = 0;
+    while (i < arr.length()) {
+        sum = sum + arr[i];
+        i = i + 1;
+    }
+    if (acc.add(sum) != 20) { return 4; }
+    if (arr[99] != 0) { return 5; }
+
+    string joined = "a" + "-" + "b" + "-" + "c" + "-" + sum;
+    if (joined != "a-b-c-10") { return 6; }
+
+    Map<string, string> m = new Map<string, string>();
+    string path = "/users/alice/profile";
+    m.set("user", path.slice(7, 12));
+    if (m.has("user") == false || m.get("user") != "alice") { return 7; }
+
+    // 4. Recursion
+    if (fib(10) != 55) { return 8; }
+    return 0;
+}
+"#;
+        let program = syntra_syntax::parse(src).expect("parse LLVM parity program");
+        syntra_frontend::check(&program).expect("typecheck LLVM parity program");
+        let sir = syntra_sir::lower_and_verify(&program).expect("lower and verify SIR");
+
+        let ir_text = emit_module_llvm_ir(&sir).expect("emit LLVM IR");
+        // Verify UB-free IR invariants: no nsw/nuw on add/sub/mul, no inbounds GEP.
+        assert!(
+            !ir_text.contains(" add nsw ") && !ir_text.contains(" add nuw "),
+            "LLVM IR must not emit nsw/nuw on signed integer ops"
+        );
+        assert!(
+            !ir_text.contains("getelementptr inbounds"),
+            "LLVM IR must not emit unchecked inbounds GEPs"
+        );
+
+        let dir = temp_test_dir("llvm_release_parity");
+        let obj_path = dir.join("llvm_parity.o");
+        let bin_path = dir.join(if cfg!(windows) {
+            "llvm_parity.exe"
+        } else {
+            "llvm_parity"
+        });
+        compile_module_to_object_llvm(&sir, &obj_path, None)
+            .expect("compile LLVM IR to object via clang -O3");
+        link_executable(&obj_path, &bin_path).expect("link LLVM object with native runtime");
+
+        let status = Command::new(&bin_path)
+            .status()
+            .expect("execute LLVM --release binary");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "LLVM --release binary exited with unexpected code: {:?}",
+            status.code()
+        );
+
+        // Also test the integrated cross-module ThinLTO release pipeline (+ safe fallback).
+        let lto_bin_path = dir.join(if cfg!(windows) {
+            "llvm_parity_lto.exe"
+        } else {
+            "llvm_parity_lto"
+        });
+        let used_thinlto = compile_and_link_llvm_release(&sir, &lto_bin_path, None)
+            .expect("compile and link via LLVM --release ThinLTO pipeline");
+        if cfg!(target_os = "macos") {
+            assert!(
+                used_thinlto,
+                "expected cross-module ThinLTO runtime inlining to succeed on macOS"
+            );
+        }
+        let lto_status = Command::new(&lto_bin_path)
+            .status()
+            .expect("execute LLVM --release ThinLTO binary");
+        assert_eq!(
+            lto_status.code(),
+            Some(0),
+            "LLVM --release ThinLTO binary exited with unexpected code: {:?}",
+            lto_status.code()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

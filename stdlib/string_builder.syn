@@ -1,0 +1,112 @@
+// Syntra Standard Library: Safe, Bounds-Checked StringBuilder
+// Accumulates string fragments in O(1) amortized time and materializes the final
+// string in a single pooled allocation via `join("")` without O(N^2) copying.
+
+/// Memory-safe, single-allocation incremental string builder.
+///
+/// Accumulates text chunks without repeated reallocations and flattens them into
+/// one string on `toString()` with full UTF-8 and overflow safety.
+///
+/// @since v0.1.0
+class StringBuilder {
+    private string[] chunks;
+    private int totalLength;
+
+    /// Constructs an empty `StringBuilder`.
+    new() {
+        this.chunks = [];
+        this.totalLength = 0;
+    }
+
+    /// Appends a string fragment if non-empty.
+    ///
+    /// @param text String to append.
+    /// @returns `this` for fluent chaining.
+    public func append(string text): StringBuilder {
+        int n = text.length();
+        if (n > 0) {
+            this.chunks.push(text);
+            this.totalLength = this.totalLength + n;
+        }
+        return this;
+    }
+
+    /// Appends a string fragment followed by `\n`.
+    ///
+    /// @param line Line text to append.
+    /// @returns `this` for fluent chaining.
+    public func appendLine(string line): StringBuilder {
+        if (line.length() > 0) {
+            this.chunks.push(line);
+            this.totalLength = this.totalLength + line.length();
+        }
+        this.chunks.push("\n");
+        this.totalLength = this.totalLength + 1;
+        return this;
+    }
+
+    /// Appends a formatted integer value.
+    public func appendInt(int value): StringBuilder {
+        return this.append("" + value);
+    }
+
+    /// Appends a formatted floating-point value.
+    public func appendFloat(float value): StringBuilder {
+        return this.append("" + value);
+    }
+
+    /// Appends `"true"` or `"false"`.
+    public func appendBool(bool value): StringBuilder {
+        if (value) {
+            return this.append("true");
+        }
+        return this.append("false");
+    }
+
+    /// Appends a single Unicode scalar by code point.
+    public func appendChar(int codePoint): StringBuilder {
+        return this.append(String.fromCharCode(codePoint));
+    }
+
+    /// Appends a bounds-checked slice `source.slice(start, end)`.
+    public func appendSlice(string source, int start, int end): StringBuilder {
+        if (start < end) {
+            string part = source.slice(start, end);
+            return this.append(part);
+        }
+        return this;
+    }
+
+    /// Returns the total scalar length accumulated so far in O(1) time.
+    public func length(): int {
+        return this.totalLength;
+    }
+
+    /// Returns the number of queued fragments.
+    public func chunkCount(): int {
+        return this.chunks.length();
+    }
+
+    /// Returns `true` when no characters have been appended.
+    public func isEmpty(): bool {
+        return this.totalLength == 0;
+    }
+
+    /// Resets the builder to empty without leaking memory.
+    public func clear(): StringBuilder {
+        this.chunks = [];
+        this.totalLength = 0;
+        return this;
+    }
+
+    /// Materializes the built string in a single O(N) pass.
+    public func toString(): string {
+        if (this.chunks.length() == 0) {
+            return "";
+        }
+        if (this.chunks.length() == 1) {
+            return this.chunks[0];
+        }
+        return this.chunks.join("");
+    }
+}

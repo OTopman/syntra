@@ -72,6 +72,9 @@ enum Commands {
         /// Emit native DWARF v4 debug sections (-g / --debug-info) into compiled binaries
         #[arg(short = 'g', long)]
         debug_info: bool,
+        /// Compile via UB-free LLVM IR with clang -O3 optimizations for maximum runtime speed
+        #[arg(long)]
+        release: bool,
     },
     /// Check a Syntra source file for syntax and type errors
     Check {
@@ -1021,15 +1024,26 @@ fn emit_native_debug_map(binary_path: &Path, prepared: &PreparedBuild) -> Result
     Ok(map_path)
 }
 
-fn build_native_binary(
-    file: &Path,
+struct NativeBuildOptions {
     output: Option<PathBuf>,
     target: Option<String>,
     pgo: bool,
     profile_override: Option<PathBuf>,
     debug_map: bool,
     debug_info: bool,
-) -> bool {
+    release: bool,
+}
+
+fn build_native_binary(file: &Path, opts: NativeBuildOptions) -> bool {
+    let NativeBuildOptions {
+        output,
+        target,
+        pgo,
+        profile_override,
+        debug_map,
+        debug_info,
+        release,
+    } = opts;
     let filename = file.display().to_string();
     let target_name = output.unwrap_or_else(|| {
         let stem = file
@@ -1079,31 +1093,53 @@ fn build_native_binary(
         None
     };
 
-    // 6. Cranelift Native Machine Code Emission
-    let temp_obj = target_name.with_extension("o");
-    if let Err(err) = syntra_backend_cranelift::compile_module_to_object_with_debug(
-        &prepared.sir_module,
-        &temp_obj,
-        Some(&prepared.effective_target),
-        dwarf_info.as_ref(),
-    ) {
-        eprintln!("❌ Native Compilation Error: {err}");
-        exit(1);
-    }
+    // 6-7. Native Machine Code Emission & Linking
+    // (--release uses UB-free LLVM -O3 with cross-module ThinLTO runtime inlining;
+    //  default and -g builds use Cranelift).
+    if release && !debug_info {
+        println!("🚀 Compiling via UB-free LLVM IR (--release, clang -O3 + ThinLTO)...");
+        match syntra_backend_cranelift::compile_and_link_llvm_release(
+            &prepared.sir_module,
+            &target_name,
+            Some(&prepared.effective_target),
+        ) {
+            Ok(used_thinlto) => {
+                if used_thinlto {
+                    println!("⚡ Cross-module ThinLTO runtime inlining applied.");
+                }
+            }
+            Err(err) => {
+                eprintln!("❌ Native Compilation/Link Error: {err}");
+                exit(1);
+            }
+        }
+    } else {
+        if release && debug_info {
+            println!("ℹ️  -g/--debug-info requested: using Cranelift DWARF emitter.");
+        }
+        let temp_obj = target_name.with_extension("o");
+        if let Err(err) = syntra_backend_cranelift::compile_module_to_object_with_debug(
+            &prepared.sir_module,
+            &temp_obj,
+            Some(&prepared.effective_target),
+            dwarf_info.as_ref(),
+        ) {
+            eprintln!("❌ Native Compilation Error: {err}");
+            exit(1);
+        }
 
-    // 7. Link with system linker
-    if let Err(err) = syntra_backend_cranelift::link_executable_target(
-        &temp_obj,
-        &target_name,
-        Some(&prepared.effective_target),
-    ) {
-        eprintln!("❌ Linker Error: {err}");
+        if let Err(err) = syntra_backend_cranelift::link_executable_target(
+            &temp_obj,
+            &target_name,
+            Some(&prepared.effective_target),
+        ) {
+            eprintln!("❌ Linker Error: {err}");
+            let _ = fs::remove_file(&temp_obj);
+            exit(1);
+        }
+
         let _ = fs::remove_file(&temp_obj);
-        exit(1);
     }
-
-    // Clean up temporary .o
-    let _ = fs::remove_file(&temp_obj);
 
     if debug_map {
         match emit_native_debug_map(&target_name, &prepared) {
@@ -2595,12 +2631,15 @@ fn tune_file(file: &Path, iterations: usize, output: Option<PathBuf>, args: Vec<
     println!("\n--- [Phase 4/4] Compiling Optimized Release Executable (PGO Enforced) ---");
     let pgo_applied = build_native_binary(
         file,
-        output,
-        None,
-        true,
-        Some(PathBuf::from("profile.synlock")),
-        false,
-        false,
+        NativeBuildOptions {
+            output,
+            target: None,
+            pgo: true,
+            profile_override: Some(PathBuf::from("profile.synlock")),
+            debug_map: false,
+            debug_info: false,
+            release: false,
+        },
     );
 
     if !pgo_applied {
@@ -2637,8 +2676,20 @@ pub fn run() {
             profile,
             debug_map,
             debug_info,
+            release,
         }) => {
-            build_native_binary(&file, output, target, pgo, profile, debug_map, debug_info);
+            build_native_binary(
+                &file,
+                NativeBuildOptions {
+                    output,
+                    target,
+                    pgo,
+                    profile_override: profile,
+                    debug_map,
+                    debug_info,
+                    release,
+                },
+            );
         }
         Some(Commands::Check {
             file,
@@ -2887,15 +2938,28 @@ mod tests {
 
     #[test]
     fn test_cli_parse_build_and_sir() {
-        let build_args = ["syn", "build", "main.syn", "-o", "out_bin", "--pgo"];
+        let build_args = [
+            "syn",
+            "build",
+            "main.syn",
+            "-o",
+            "out_bin",
+            "--pgo",
+            "--release",
+        ];
         let cli_b = Cli::try_parse_from(build_args).expect("Parse build command");
         match cli_b.command {
             Some(Commands::Build {
-                file, output, pgo, ..
+                file,
+                output,
+                pgo,
+                release,
+                ..
             }) => {
                 assert_eq!(file, PathBuf::from("main.syn"));
                 assert_eq!(output, Some(PathBuf::from("out_bin")));
                 assert!(pgo);
+                assert!(release);
             }
             _ => panic!("Expected Commands::Build"),
         }

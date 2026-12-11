@@ -1,0 +1,670 @@
+// Syntra Standard Library: Self-Hosted UB-Free LLVM IR Code Generator
+// Lowers verified self-hosted SIR modules to opaque-pointer LLVM IR (.ll)
+// suitable for compilation via `clang -O3`.
+
+import "../stdlib/syntax.syn";
+import "../stdlib/checker.syn";
+import "../stdlib/sir.syn";
+
+/// Self-hosted UB-free LLVM IR code generator for `syn-self --release` / `--emit-llvm`.
+class LlvmCodegen {
+    public SirModule module;
+    public string[] strLiterals;
+    public string[] externNames;
+    public string[] externSigs;
+    public string[] userFnNames;
+    public int[] userFnArgCounts;
+    public string[] errors;
+    public bool usesRuntime;
+    public int tmpCounter;
+
+    new(SirModule mod) {
+        this.module = mod;
+        this.strLiterals = [];
+        this.externNames = [];
+        this.externSigs = [];
+        this.userFnNames = [];
+        this.userFnArgCounts = [];
+        this.errors = [];
+        this.usesRuntime = false;
+        this.tmpCounter = 0;
+    }
+
+    func hasErrors(): bool {
+        return this.errors.length() > 0;
+    }
+
+    func addError(string msg) {
+        this.errors.push(msg);
+    }
+
+    func fresh(string prefix): string {
+        int id = this.tmpCounter;
+        this.tmpCounter = this.tmpCounter + 1;
+        return "%" + prefix + "_" + id;
+    }
+
+    func parseValueId(string operand): int {
+        string trimmed = operand.trim();
+        if (trimmed.startsWith("v")) {
+            return trimmed.substring(1, trimmed.length()).toInt();
+        }
+        return -1;
+    }
+
+    func parseArgList(string raw): int[] {
+        int[] res = [];
+        string trimmed = raw.trim();
+        if (trimmed.length() == 0) {
+            return res;
+        }
+        int start = 0;
+        int i = 0;
+        int len = trimmed.length();
+        while (i <= len) {
+            bool atEnd = i == len;
+            bool isComma = false;
+            if (atEnd == false) {
+                if (trimmed.charCodeAt(i) == 44) {
+                    isComma = true;
+                }
+            }
+            if (atEnd || isComma) {
+                string part = trimmed.substring(start, i).trim();
+                int vid = this.parseValueId(part);
+                if (vid >= 0) {
+                    res.push(vid);
+                }
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+        return res;
+    }
+
+    func hexDigit(int nibble): string {
+        string digits = "0123456789ABCDEF";
+        return digits.substring(nibble, nibble + 1);
+    }
+
+    func escapeLlvmBytes(string s): string {
+        string[] parts = [];
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            int c = s.charCodeAt(i);
+            if (c >= 32 && c <= 126 && c != 34 && c != 92) {
+                parts.push(s.substring(i, i + 1));
+            } else {
+                int b = c;
+                if (b < 0) {
+                    b = 0;
+                }
+                if (b > 255) {
+                    b = 63;
+                }
+                int hi = b / 16;
+                int lo = b - (hi * 16);
+                parts.push("\\" + this.hexDigit(hi) + this.hexDigit(lo));
+            }
+            i = i + 1;
+        }
+        parts.push("\\00");
+        return parts.join("");
+    }
+
+    func internString(string text): int {
+        int i = 0;
+        while (i < this.strLiterals.length()) {
+            if (this.strLiterals[i] == text) {
+                return i;
+            }
+            i = i + 1;
+        }
+        int idx = this.strLiterals.length();
+        this.strLiterals.push(text);
+        return idx;
+    }
+
+    func ensureExtern(string name, string sig) {
+        int i = 0;
+        while (i < this.externNames.length()) {
+            if (this.externNames[i] == name) {
+                return;
+            }
+            i = i + 1;
+        }
+        this.externNames.push(name);
+        this.externSigs.push(sig);
+    }
+
+    func isUserFunction(string name): bool {
+        int i = 0;
+        while (i < this.userFnNames.length()) {
+            if (this.userFnNames[i] == name) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    func isVoidRuntimeFn(string name): bool {
+        if (name == "syntra_println_str" || name == "syntra_print_str" || name == "syntra_println_int") {
+            return true;
+        }
+        if (name == "syntra_free" || name == "syntra_array_set" || name == "syntra_system_exit") {
+            return true;
+        }
+        if (name == "syntra_set_error" || name == "syntra_clear_error" || name == "syntra_map_clear") {
+            return true;
+        }
+        if (name == "syntra_map_set" || name == "syntra_map_set_string" || name == "syntra_map_set_bool") {
+            return true;
+        }
+        if (name == "syntra_map_set_reference" || name == "syntra_map_set_map" || name == "syntra_arena_reset" || name == "syntra_arena_destroy") {
+            return true;
+        }
+        return false;
+    }
+
+    func buildI64ParamsSig(int count): string {
+        string[] parts = [];
+        int i = 0;
+        while (i < count) {
+            parts.push("i64");
+            i = i + 1;
+        }
+        return parts.join(", ");
+    }
+
+    func emitLoadSlot(string[] out, int valId): string {
+        string reg = this.fresh("v");
+        out.push("  " + reg + " = load i64, ptr %s_" + valId + ", align 8\n");
+        return reg;
+    }
+
+    func emitStoreSlot(string[] out, int valId, string reg) {
+        out.push("  store i64 " + reg + ", ptr %s_" + valId + ", align 8\n");
+    }
+
+    func generateFunction(SirFunction sirFn): string {
+        this.tmpCounter = 0;
+        bool isMain = sirFn.name == "main";
+        string fnSym = "@syn_fn_" + sirFn.name;
+        string retIr = "i64";
+        string linkage = "internal ";
+        if (isMain) {
+            fnSym = "@main";
+            retIr = "i32";
+            linkage = "";
+        }
+
+        // Find highest SIR value ID used across parameters and instructions.
+        int maxValId = sirFn.paramNames.length() - 1;
+        int bi = 0;
+        while (bi < sirFn.blocks.length()) {
+            SirBlock blk = sirFn.blocks[bi];
+            int ii = 0;
+            while (ii < blk.instructions.length()) {
+                SirInstruction inst = blk.instructions[ii];
+                if (inst.result.id > maxValId) {
+                    maxValId = inst.result.id;
+                }
+                int op1Id = this.parseValueId(inst.operand1);
+                if (op1Id > maxValId) {
+                    maxValId = op1Id;
+                }
+                int op2Id = this.parseValueId(inst.operand2);
+                if (op2Id > maxValId) {
+                    maxValId = op2Id;
+                }
+                if (inst.op == "call" || inst.op == "call.f1") {
+                    int[] aIds = this.parseArgList(inst.operand1);
+                    int ai = 0;
+                    while (ai < aIds.length()) {
+                        if (aIds[ai] > maxValId) {
+                            maxValId = aIds[ai];
+                        }
+                        ai = ai + 1;
+                    }
+                }
+                ii = ii + 1;
+            }
+            bi = bi + 1;
+        }
+
+        string[] out = [];
+        string[] paramDecl = [];
+        int pi = 0;
+        while (pi < sirFn.paramNames.length()) {
+            paramDecl.push("i64 %p_" + pi);
+            pi = pi + 1;
+        }
+        out.push("define " + linkage + retIr + " " + fnSym + "(" + paramDecl.join(", ") + ") {\n");
+        out.push("llvm_entry:\n");
+
+        int slotId = 0;
+        while (slotId <= maxValId) {
+            out.push("  %s_" + slotId + " = alloca i64, align 8\n");
+            out.push("  store i64 0, ptr %s_" + slotId + ", align 8\n");
+            slotId = slotId + 1;
+        }
+        pi = 0;
+        while (pi < sirFn.paramNames.length()) {
+            out.push("  store i64 %p_" + pi + ", ptr %s_" + pi + ", align 8\n");
+            pi = pi + 1;
+        }
+
+        if (sirFn.blocks.length() == 0) {
+            if (isMain) {
+                out.push("  ret i32 0\n");
+            } else {
+                out.push("  ret i64 0\n");
+            }
+            out.push("}\n\n");
+            return out.join("");
+        }
+
+        out.push("  br label %bb" + sirFn.blocks[0].id + "\n");
+
+        bi = 0;
+        while (bi < sirFn.blocks.length()) {
+            SirBlock blk = sirFn.blocks[bi];
+            out.push("bb" + blk.id + ":\n");
+            int ii = 0;
+            while (ii < blk.instructions.length()) {
+                SirInstruction inst = blk.instructions[ii];
+                int resId = inst.result.id;
+
+                if (inst.op == "const.int") {
+                    this.emitStoreSlot(out, resId, inst.operand1);
+                } else if (inst.op == "const.bool") {
+                    if (inst.operand1 == "true" || inst.operand1 == "1") {
+                        this.emitStoreSlot(out, resId, "1");
+                    } else {
+                        this.emitStoreSlot(out, resId, "0");
+                    }
+                } else if (inst.op == "const.str") {
+                    int sIdx = this.internString(inst.extra);
+                    string r = this.fresh("str");
+                    out.push("  " + r + " = ptrtoint ptr @.str." + sIdx + " to i64\n");
+                    this.emitStoreSlot(out, resId, r);
+                } else if (inst.op == "const.float") {
+                    string flit = inst.operand1;
+                    if (flit.contains(".") == false && flit.contains("e") == false && flit.contains("E") == false) {
+                        flit = flit + ".0";
+                    }
+                    string fr = this.fresh("fbits");
+                    out.push("  " + fr + " = bitcast double " + flit + " to i64\n");
+                    this.emitStoreSlot(out, resId, fr);
+                } else if (inst.op == "itof") {
+                    string iv = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
+                    string fv = this.fresh("fv");
+                    string fb = this.fresh("fb");
+                    out.push("  " + fv + " = sitofp i64 " + iv + " to double\n");
+                    out.push("  " + fb + " = bitcast double " + fv + " to i64\n");
+                    this.emitStoreSlot(out, resId, fb);
+                } else if (inst.op == "fneg") {
+                    string iv = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
+                    string fv = this.fresh("fv");
+                    string nv = this.fresh("fnv");
+                    string fb = this.fresh("fb");
+                    out.push("  " + fv + " = bitcast i64 " + iv + " to double\n");
+                    out.push("  " + nv + " = fneg double " + fv + "\n");
+                    out.push("  " + fb + " = bitcast double " + nv + " to i64\n");
+                    this.emitStoreSlot(out, resId, fb);
+                } else if (inst.op == "fadd" || inst.op == "fsub" || inst.op == "fmul" || inst.op == "fdiv") {
+                    string lv = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
+                    string rv = this.emitLoadSlot(out, this.parseValueId(inst.operand2));
+                    string lf = this.fresh("lf");
+                    string rf = this.fresh("rf");
+                    string df = this.fresh("df");
+                    string db = this.fresh("db");
+                    out.push("  " + lf + " = bitcast i64 " + lv + " to double\n");
+                    out.push("  " + rf + " = bitcast i64 " + rv + " to double\n");
+                    out.push("  " + df + " = " + inst.op + " double " + lf + ", " + rf + "\n");
+                    out.push("  " + db + " = bitcast double " + df + " to i64\n");
+                    this.emitStoreSlot(out, resId, db);
+                } else if (inst.op == "fcmp.eq" || inst.op == "fcmp.ne" || inst.op == "fcmp.gt" || inst.op == "fcmp.ge" || inst.op == "fcmp.lt" || inst.op == "fcmp.le") {
+                    string lv = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
+                    string rv = this.emitLoadSlot(out, this.parseValueId(inst.operand2));
+                    string lf = this.fresh("lf");
+                    string rf = this.fresh("rf");
+                    string pred = "oeq";
+                    if (inst.op == "fcmp.ne") { pred = "une"; }
+                    else if (inst.op == "fcmp.gt") { pred = "ogt"; }
+                    else if (inst.op == "fcmp.ge") { pred = "oge"; }
+                    else if (inst.op == "fcmp.lt") { pred = "olt"; }
+                    else if (inst.op == "fcmp.le") { pred = "ole"; }
+                    string cmp = this.fresh("fc");
+                    string ext = this.fresh("fe");
+                    out.push("  " + lf + " = bitcast i64 " + lv + " to double\n");
+                    out.push("  " + rf + " = bitcast i64 " + rv + " to double\n");
+                    out.push("  " + cmp + " = fcmp " + pred + " double " + lf + ", " + rf + "\n");
+                    out.push("  " + ext + " = zext i1 " + cmp + " to i64\n");
+                    this.emitStoreSlot(out, resId, ext);
+                } else if (inst.op == "call.f1") {
+                    string callee = inst.extra;
+                    if (callee.startsWith("syntra_")) {
+                        this.usesRuntime = true;
+                    }
+                    int[] argIds = this.parseArgList(inst.operand1);
+                    string fv = "0.0";
+                    if (argIds.length() > 0) {
+                        string av = this.emitLoadSlot(out, argIds[0]);
+                        fv = this.fresh("fa");
+                        out.push("  " + fv + " = bitcast i64 " + av + " to double\n");
+                    }
+                    this.ensureExtern(callee, "declare i64 @" + callee + "(double)");
+                    string r = this.fresh("cf");
+                    out.push("  " + r + " = call i64 @" + callee + "(double " + fv + ")\n");
+                    this.emitStoreSlot(out, resId, r);
+                } else if (inst.op == "mov") {
+                    int srcId = this.parseValueId(inst.operand1);
+                    int dstId = this.parseValueId(inst.operand2);
+                    string sv = this.emitLoadSlot(out, srcId);
+                    if (dstId >= 0) {
+                        this.emitStoreSlot(out, dstId, sv);
+                    }
+                    this.emitStoreSlot(out, resId, sv);
+                } else if (inst.op == "add" || inst.op == "sub" || inst.op == "mul" || inst.op == "and" || inst.op == "or") {
+                    string lv = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
+                    string rv = this.emitLoadSlot(out, this.parseValueId(inst.operand2));
+                    string r = this.fresh("bin");
+                    out.push("  " + r + " = " + inst.op + " i64 " + lv + ", " + rv + "\n");
+                    this.emitStoreSlot(out, resId, r);
+                } else if (inst.op == "div" || inst.op == "rem") {
+                    this.usesRuntime = true;
+                    string lv = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
+                    string rv = this.emitLoadSlot(out, this.parseValueId(inst.operand2));
+                    string helper = "syntra_int_div";
+                    if (inst.op == "rem") {
+                        helper = "syntra_int_rem";
+                    }
+                    this.ensureExtern(helper, "declare i64 @" + helper + "(i64, i64)");
+                    string r = this.fresh("divr");
+                    out.push("  " + r + " = call i64 @" + helper + "(i64 " + lv + ", i64 " + rv + ")\n");
+                    this.emitStoreSlot(out, resId, r);
+                } else if (inst.op == "cmp.gt" || inst.op == "cmp.lt" || inst.op == "cmp.eq" || inst.op == "cmp.ne" || inst.op == "cmp.le" || inst.op == "cmp.ge") {
+                    string lv = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
+                    string rv = this.emitLoadSlot(out, this.parseValueId(inst.operand2));
+                    string pred = "eq";
+                    if (inst.op == "cmp.gt") { pred = "sgt"; }
+                    else if (inst.op == "cmp.lt") { pred = "slt"; }
+                    else if (inst.op == "cmp.ne") { pred = "ne"; }
+                    else if (inst.op == "cmp.le") { pred = "sle"; }
+                    else if (inst.op == "cmp.ge") { pred = "sge"; }
+                    string c = this.fresh("ic");
+                    string r = this.fresh("ie");
+                    out.push("  " + c + " = icmp " + pred + " i64 " + lv + ", " + rv + "\n");
+                    out.push("  " + r + " = zext i1 " + c + " to i64\n");
+                    this.emitStoreSlot(out, resId, r);
+                } else if (inst.op == "alloc.obj") {
+                    this.usesRuntime = true;
+                    int sz = inst.operand1.toInt();
+                    if (sz <= 0) {
+                        sz = 8;
+                    }
+                    this.ensureExtern("syntra_alloc", "declare i64 @syntra_alloc(i64)");
+                    this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(i64)");
+                    this.ensureExtern("syntra_system_exit", "declare void @syntra_system_exit(i64)");
+                    string r = this.fresh("obj");
+                    string isNull = this.fresh("oomc");
+                    int oomStrIdx = this.internString("Out of memory");
+                    int lid = this.tmpCounter;
+                    this.tmpCounter = this.tmpCounter + 1;
+                    string failLbl = "oom_fail_" + lid;
+                    string okLbl = "oom_ok_" + lid;
+                    out.push("  " + r + " = call i64 @syntra_alloc(i64 " + sz + ")\n");
+                    out.push("  " + isNull + " = icmp eq i64 " + r + ", 0\n");
+                    out.push("  br i1 " + isNull + ", label %" + failLbl + ", label %" + okLbl + "\n");
+                    out.push(failLbl + ":\n");
+                    string oomPtr = this.fresh("oomp");
+                    out.push("  " + oomPtr + " = ptrtoint ptr @.str." + oomStrIdx + " to i64\n");
+                    out.push("  call void @syntra_println_str(i64 " + oomPtr + ")\n");
+                    out.push("  call void @syntra_system_exit(i64 1)\n");
+                    out.push("  unreachable\n");
+                    out.push(okLbl + ":\n");
+                    this.emitStoreSlot(out, resId, r);
+                } else if (inst.op == "getfield") {
+                    this.usesRuntime = true;
+                    this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(i64)");
+                    this.ensureExtern("syntra_system_exit", "declare void @syntra_system_exit(i64)");
+                    string objV = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
+                    int off = inst.operand2.toInt();
+                    string isNull = this.fresh("gfn");
+                    int nullStrIdx = this.internString("Null pointer dereference");
+                    int lid = this.tmpCounter;
+                    this.tmpCounter = this.tmpCounter + 1;
+                    string failLbl = "gf_null_" + lid;
+                    string okLbl = "gf_ok_" + lid;
+                    out.push("  " + isNull + " = icmp eq i64 " + objV + ", 0\n");
+                    out.push("  br i1 " + isNull + ", label %" + failLbl + ", label %" + okLbl + "\n");
+                    out.push(failLbl + ":\n");
+                    string np = this.fresh("np");
+                    out.push("  " + np + " = ptrtoint ptr @.str." + nullStrIdx + " to i64\n");
+                    out.push("  call void @syntra_println_str(i64 " + np + ")\n");
+                    out.push("  call void @syntra_system_exit(i64 1)\n");
+                    out.push("  unreachable\n");
+                    out.push(okLbl + ":\n");
+                    string p = this.fresh("gfp");
+                    string gp = this.fresh("gfg");
+                    string v = this.fresh("gfv");
+                    out.push("  " + p + " = inttoptr i64 " + objV + " to ptr\n");
+                    out.push("  " + gp + " = getelementptr i8, ptr " + p + ", i64 " + off + "\n");
+                    out.push("  " + v + " = load i64, ptr " + gp + ", align 8\n");
+                    this.emitStoreSlot(out, resId, v);
+                } else if (inst.op == "setfield") {
+                    this.usesRuntime = true;
+                    this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(i64)");
+                    this.ensureExtern("syntra_system_exit", "declare void @syntra_system_exit(i64)");
+                    string objV = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
+                    string valV = this.emitLoadSlot(out, this.parseValueId(inst.operand2));
+                    int off = inst.extra.toInt();
+                    string isNull = this.fresh("sfn");
+                    int nullStrIdx = this.internString("Null pointer dereference");
+                    int lid = this.tmpCounter;
+                    this.tmpCounter = this.tmpCounter + 1;
+                    string failLbl = "sf_null_" + lid;
+                    string okLbl = "sf_ok_" + lid;
+                    out.push("  " + isNull + " = icmp eq i64 " + objV + ", 0\n");
+                    out.push("  br i1 " + isNull + ", label %" + failLbl + ", label %" + okLbl + "\n");
+                    out.push(failLbl + ":\n");
+                    string np = this.fresh("np");
+                    out.push("  " + np + " = ptrtoint ptr @.str." + nullStrIdx + " to i64\n");
+                    out.push("  call void @syntra_println_str(i64 " + np + ")\n");
+                    out.push("  call void @syntra_system_exit(i64 1)\n");
+                    out.push("  unreachable\n");
+                    out.push(okLbl + ":\n");
+                    string p = this.fresh("sfp");
+                    string gp = this.fresh("sfg");
+                    out.push("  " + p + " = inttoptr i64 " + objV + " to ptr\n");
+                    out.push("  " + gp + " = getelementptr i8, ptr " + p + ", i64 " + off + "\n");
+                    out.push("  store i64 " + valV + ", ptr " + gp + ", align 8\n");
+                    this.emitStoreSlot(out, resId, valV);
+                } else if (inst.op == "call") {
+                    string callee = inst.extra;
+                    int[] argIds = this.parseArgList(inst.operand1);
+
+                    if (callee == "__builtin_println_str" || callee == "println") {
+                        this.usesRuntime = true;
+                        this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(i64)");
+                        if (argIds.length() > 0) {
+                            string av = this.emitLoadSlot(out, argIds[0]);
+                            out.push("  call void @syntra_println_str(i64 " + av + ")\n");
+                        }
+                        this.emitStoreSlot(out, resId, "0");
+                    } else if (callee == "__builtin_print_str" || callee == "print") {
+                        this.usesRuntime = true;
+                        this.ensureExtern("syntra_print_str", "declare void @syntra_print_str(i64)");
+                        if (argIds.length() > 0) {
+                            string av = this.emitLoadSlot(out, argIds[0]);
+                            out.push("  call void @syntra_print_str(i64 " + av + ")\n");
+                        }
+                        this.emitStoreSlot(out, resId, "0");
+                    } else if (callee == "__builtin_println_int") {
+                        this.usesRuntime = true;
+                        this.ensureExtern("syntra_println_int", "declare void @syntra_println_int(i64)");
+                        if (argIds.length() > 0) {
+                            string av = this.emitLoadSlot(out, argIds[0]);
+                            out.push("  call void @syntra_println_int(i64 " + av + ")\n");
+                        }
+                        this.emitStoreSlot(out, resId, "0");
+                    } else if (callee == "__builtin_print_int") {
+                        this.usesRuntime = true;
+                        this.ensureExtern("syntra_int_to_str", "declare i64 @syntra_int_to_str(i64)");
+                        this.ensureExtern("syntra_print_str", "declare void @syntra_print_str(i64)");
+                        if (argIds.length() > 0) {
+                            string av = this.emitLoadSlot(out, argIds[0]);
+                            string sv = this.fresh("is");
+                            out.push("  " + sv + " = call i64 @syntra_int_to_str(i64 " + av + ")\n");
+                            out.push("  call void @syntra_print_str(i64 " + sv + ")\n");
+                        }
+                        this.emitStoreSlot(out, resId, "0");
+                    } else if (callee == "__builtin_println_bool" || callee == "__builtin_print_bool") {
+                        this.usesRuntime = true;
+                        this.ensureExtern("syntra_bool_to_str", "declare i64 @syntra_bool_to_str(i64)");
+                        string pfn = "syntra_println_str";
+                        if (callee == "__builtin_print_bool") {
+                            pfn = "syntra_print_str";
+                        }
+                        this.ensureExtern(pfn, "declare void @" + pfn + "(i64)");
+                        if (argIds.length() > 0) {
+                            string av = this.emitLoadSlot(out, argIds[0]);
+                            string sv = this.fresh("bs");
+                            out.push("  " + sv + " = call i64 @syntra_bool_to_str(i64 " + av + ")\n");
+                            out.push("  call void @" + pfn + "(i64 " + sv + ")\n");
+                        }
+                        this.emitStoreSlot(out, resId, "0");
+                    } else {
+                        string[] callArgs = [];
+                        int ai = 0;
+                        while (ai < argIds.length()) {
+                            string av = this.emitLoadSlot(out, argIds[ai]);
+                            callArgs.push("i64 " + av);
+                            ai = ai + 1;
+                        }
+                        if (this.isUserFunction(callee)) {
+                            string targetSym = "@syn_fn_" + callee;
+                            if (callee == "main") {
+                                targetSym = "@main";
+                                string mr = this.fresh("mc");
+                                string mx = this.fresh("mx");
+                                out.push("  " + mr + " = call i32 @main(" + callArgs.join(", ") + ")\n");
+                                out.push("  " + mx + " = sext i32 " + mr + " to i64\n");
+                                this.emitStoreSlot(out, resId, mx);
+                            } else {
+                                string cr = this.fresh("cr");
+                                out.push("  " + cr + " = call i64 " + targetSym + "(" + callArgs.join(", ") + ")\n");
+                                this.emitStoreSlot(out, resId, cr);
+                            }
+                        } else {
+                            if (callee.startsWith("syntra_")) {
+                                this.usesRuntime = true;
+                            }
+                            string sigParams = this.buildI64ParamsSig(argIds.length());
+                            if (this.isVoidRuntimeFn(callee)) {
+                                this.ensureExtern(callee, "declare void @" + callee + "(" + sigParams + ")");
+                                out.push("  call void @" + callee + "(" + callArgs.join(", ") + ")\n");
+                                this.emitStoreSlot(out, resId, "0");
+                            } else {
+                                this.ensureExtern(callee, "declare i64 @" + callee + "(" + sigParams + ")");
+                                string er = this.fresh("ec");
+                                out.push("  " + er + " = call i64 @" + callee + "(" + callArgs.join(", ") + ")\n");
+                                this.emitStoreSlot(out, resId, er);
+                            }
+                        }
+                    }
+                } else {
+                    this.addError("Unsupported SIR opcode in self-hosted LLVM IR backend: '" + inst.op + "'");
+                }
+                ii = ii + 1;
+            }
+
+            SirTerminator term = blk.terminator;
+            if (term.kind == "ret") {
+                if (isMain) {
+                    if (term.value.length() > 0) {
+                        string rv = this.emitLoadSlot(out, this.parseValueId(term.value));
+                        string r32 = this.fresh("mret");
+                        out.push("  " + r32 + " = trunc i64 " + rv + " to i32\n");
+                        out.push("  ret i32 " + r32 + "\n");
+                    } else {
+                        out.push("  ret i32 0\n");
+                    }
+                } else {
+                    if (term.value.length() > 0) {
+                        string rv = this.emitLoadSlot(out, this.parseValueId(term.value));
+                        out.push("  ret i64 " + rv + "\n");
+                    } else {
+                        out.push("  ret i64 0\n");
+                    }
+                }
+            } else if (term.kind == "br") {
+                out.push("  br label %bb" + term.targetBlock1 + "\n");
+            } else if (term.kind == "br_if") {
+                string cv = this.emitLoadSlot(out, this.parseValueId(term.value));
+                string c1 = this.fresh("bc");
+                out.push("  " + c1 + " = icmp ne i64 " + cv + ", 0\n");
+                out.push("  br i1 " + c1 + ", label %bb" + term.targetBlock1 + ", label %bb" + term.targetBlock2 + "\n");
+            } else {
+                if (isMain) {
+                    out.push("  ret i32 0\n");
+                } else {
+                    out.push("  ret i64 0\n");
+                }
+            }
+            bi = bi + 1;
+        }
+
+        out.push("}\n\n");
+        return out.join("");
+    }
+
+    /// Emits complete UB-free LLVM IR text for the entire `SirModule`.
+    func generateModule(): string {
+        int fi = 0;
+        while (fi < this.module.functions.length()) {
+            SirFunction curFn = this.module.functions[fi];
+            this.userFnNames.push(curFn.name);
+            this.userFnArgCounts.push(curFn.paramNames.length());
+            fi = fi + 1;
+        }
+
+        string[] fnBodies = [];
+        fi = 0;
+        while (fi < this.module.functions.length()) {
+            fnBodies.push(this.generateFunction(this.module.functions[fi]));
+            fi = fi + 1;
+        }
+
+        string[] out = [];
+        out.push("; Syntra Self-Hosted UB-Free LLVM IR (syn-self --release)\n");
+        out.push("source_filename = \"" + this.module.name + "\"\n\n");
+
+        int si = 0;
+        while (si < this.strLiterals.length()) {
+            string lit = this.strLiterals[si];
+            int byteLen = lit.length() + 1;
+            string escaped = this.escapeLlvmBytes(lit);
+            out.push("@.str." + si + " = private unnamed_addr constant [" + byteLen + " x i8] c\"" + escaped + "\", align 1\n");
+            si = si + 1;
+        }
+        if (this.strLiterals.length() > 0) {
+            out.push("\n");
+        }
+
+        int ei = 0;
+        while (ei < this.externSigs.length()) {
+            out.push(this.externSigs[ei] + "\n");
+            ei = ei + 1;
+        }
+        if (this.externSigs.length() > 0) {
+            out.push("\n");
+        }
+
+        out.push(fnBodies.join(""));
+        return out.join("");
+    }
+}

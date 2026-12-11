@@ -722,6 +722,15 @@ class Route {
 /// Supports exact path matching, named wildcard parameters (`:id`), and tail wildcards (`*`).
 ///
 /// @since v0.1.0
+/// Fixed-segment-count bucket of dynamic routes for O(1) bucket lookup.
+class RouteBucket {
+    public Route[] items;
+
+    new() {
+        this.items = [];
+    }
+}
+
 class Router {
     /// Array of registered route rules.
     public Route[] routes;
@@ -736,10 +745,18 @@ class Router {
     private Route[] dynamicGet;
     private Route[] dynamicAll;
 
-    /// Reusable scratch buffers for zero-allocation two-phase parameter extraction.
+    /// Segment-count indexed dynamic GET buckets for O(1) bucket dispatch when
+    /// registration order permits (no wildcard/shadowed route precedes fixed-segment routes).
+    private RouteBucket[] dynamicGetBySeg;
+    private Route[] dynamicGetWildcard;
+    private bool useDynamicGetSegIndex;
+
+    /// Reusable scratch buffers for zero-allocation path segment indexing & parameter extraction.
     private int[] tmpParamSeg;
     private int[] tmpParamStart;
     private int[] tmpParamEnd;
+    private int[] tmpSegStart;
+    private int[] tmpSegEnd;
 
     /// Cached negative route match to avoid allocations on 404 queries.
     public Route notFoundRoute;
@@ -758,9 +775,19 @@ class Router {
         this.hasStaticOther = false;
         this.dynamicGet = [];
         this.dynamicAll = [];
+        this.dynamicGetBySeg = [];
+        int bi = 0;
+        while (bi < 16) {
+            this.dynamicGetBySeg.push(new RouteBucket());
+            bi = bi + 1;
+        }
+        this.dynamicGetWildcard = [];
+        this.useDynamicGetSegIndex = true;
         this.tmpParamSeg = [0, 0, 0, 0, 0, 0, 0, 0];
         this.tmpParamStart = [0, 0, 0, 0, 0, 0, 0, 0];
         this.tmpParamEnd = [0, 0, 0, 0, 0, 0, 0, 0];
+        this.tmpSegStart = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        this.tmpSegEnd = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         this.notFoundRoute = new Route();
         this.notFoundRoute.isValid = false;
         this.reqParts = [];
@@ -882,12 +909,22 @@ class Router {
                 this.dynamicAll.push(r);
                 if (r.method == "GET") {
                     this.dynamicGet.push(r);
+                    this.useDynamicGetSegIndex = false;
                 }
             }
         } else {
             this.dynamicAll.push(r);
             if (r.method == "GET" || r.method == "ALL") {
                 this.dynamicGet.push(r);
+                if (r.hasParams == false) {
+                    this.useDynamicGetSegIndex = false;
+                } else if (r.isWildcard) {
+                    this.dynamicGetWildcard.push(r);
+                } else if (segCount < 16 && this.dynamicGetWildcard.length() == 0) {
+                    this.dynamicGetBySeg[segCount].items.push(r);
+                } else {
+                    this.useDynamicGetSegIndex = false;
+                }
             }
         }
 
@@ -911,6 +948,53 @@ class Router {
         if (meth == "GET") {
             if (this.staticGet.has(reqPath)) {
                 return this.staticGet.get(reqPath);
+            }
+            if (this.useDynamicGetSegIndex) {
+                int reqLen = reqPath.length();
+                int segCount = 0;
+                int p = 0;
+                while (p < reqLen) {
+                    while (p < reqLen && reqPath.charCodeAt(p) == 47) {
+                        p = p + 1;
+                    }
+                    if (p < reqLen) {
+                        int segStart = p;
+                        while (p < reqLen && reqPath.charCodeAt(p) != 47) {
+                            p = p + 1;
+                        }
+                        if (segCount < 16) {
+                            this.tmpSegStart[segCount] = segStart;
+                            this.tmpSegEnd[segCount] = p;
+                        }
+                        segCount = segCount + 1;
+                    }
+                }
+                if (segCount < 16) {
+                    Route[] bucket = this.dynamicGetBySeg[segCount].items;
+                    int bLen = bucket.length();
+                    int bi = 0;
+                    while (bi < bLen) {
+                        Route r = bucket[bi];
+                        if (r.staticPrefixLen == 0 || reqPath.startsWith(r.staticPrefix)) {
+                            if (this.matchPreSplitSegments(r, reqPath, segCount, paramsOut)) {
+                                return r;
+                            }
+                        }
+                        bi = bi + 1;
+                    }
+                }
+                int wi = 0;
+                int wLen = this.dynamicGetWildcard.length();
+                while (wi < wLen) {
+                    Route r = this.dynamicGetWildcard[wi];
+                    if (r.staticPrefixLen == 0 || reqPath.startsWith(r.staticPrefix)) {
+                        if (this.matchDirectFromPrefix(r, reqPath, paramsOut)) {
+                            return r;
+                        }
+                    }
+                    wi = wi + 1;
+                }
+                return this.notFoundRoute;
             }
             int i = 0;
             int dynLen = this.dynamicGet.length();
@@ -967,6 +1051,40 @@ class Router {
             paramsOut.remove(addedKeys[i]);
             i = i + 1;
         }
+    }
+
+    /// Matches a fixed-segment route against already-indexed `(tmpSegStart, tmpSegEnd)` bounds.
+    private func matchPreSplitSegments(Route r, string reqPath, int segCount, Map<string, string> paramsOut): bool {
+        int s = r.firstDynamicSeg;
+        while (s < segCount) {
+            string pName = r.paramNames[s];
+            if (pName.length() == 0) {
+                string pSeg = r.segments[s];
+                int q = this.tmpSegStart[s];
+                int qEnd = this.tmpSegEnd[s];
+                int pLen = pSeg.length();
+                if (qEnd - q != pLen) {
+                    return false;
+                }
+                int m = 0;
+                while (m < pLen) {
+                    if (reqPath.charCodeAt(q + m) != pSeg.charCodeAt(m)) {
+                        return false;
+                    }
+                    m = m + 1;
+                }
+            }
+            s = s + 1;
+        }
+        int k = r.firstDynamicSeg;
+        while (k < segCount) {
+            string pName = r.paramNames[k];
+            if (pName.length() > 0) {
+                paramsOut.set(pName, reqPath.slice(this.tmpSegStart[k], this.tmpSegEnd[k]));
+            }
+            k = k + 1;
+        }
+        return true;
     }
 
     /// Zero-allocation two-phase suffix matcher: skips the already-verified `r.staticPrefix`,

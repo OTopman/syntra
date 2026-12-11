@@ -7,6 +7,7 @@ import "../stdlib/syntax.syn";
 import "../stdlib/checker.syn";
 import "../stdlib/sir.syn";
 import "../stdlib/codegen.syn";
+import "../stdlib/llvm_codegen.syn";
 import "../stdlib/system.syn";
 import "../stdlib/loader.syn";
 
@@ -29,6 +30,8 @@ func printUsage() {
     println("Options:");
     println("  -o <path>       Specify the output executable name");
     println("  -S              Generate native assembly only (.s)");
+    println("  --emit-llvm     Emit UB-free LLVM IR only (.ll)");
+    println("  --release       Compile via LLVM IR with clang -O3 optimizations");
     println("  --arch <arch>   Target architecture (x86_64, aarch64; default: host)");
     println("  --rt <path>     Path to syntra_rt.c when linking runtime calls");
     println("  --dump-ast      Print S-expression Abstract Syntax Tree");
@@ -87,6 +90,8 @@ func main(): int {
     string targetArch = System.arch();
     string runtimeCPath = "";
     bool assemblyOnly = false;
+    bool emitLlvmOnly = false;
+    bool releaseMode = false;
     bool dumpAst = false;
     bool dumpAir = false;
 
@@ -98,6 +103,10 @@ func main(): int {
             return 0;
         } else if (arg == "-S") {
             assemblyOnly = true;
+        } else if (arg == "--emit-llvm") {
+            emitLlvmOnly = true;
+        } else if (arg == "--release") {
+            releaseMode = true;
         } else if (arg == "--arch") {
             if (i + 1 >= args.length()) {
                 println("❌ Error: --arch requires a value (x86_64 or aarch64).");
@@ -204,8 +213,63 @@ func main(): int {
     }
 
     // -------------------------------------------------------------
-    // Step 5: Native Machine Code Generation (x86-64 / AArch64)
+    // Step 5: Code Generation (LLVM IR --release / --emit-llvm OR Native ASM)
     // -------------------------------------------------------------
+    if (releaseMode || emitLlvmOnly) {
+        LlvmCodegen llvmCg = new LlvmCodegen(sirMod);
+        string llSource = llvmCg.generateModule();
+        if (llvmCg.hasErrors()) {
+            println("❌ LLVM IR generation failed with " + llvmCg.errors.length() + " error(s).");
+            compArena.reset();
+            return 1;
+        }
+
+        string llPath = outputFile + ".ll";
+        if (emitLlvmOnly && outputFile.endsWith(".ll")) {
+            llPath = outputFile;
+        }
+        if (llPath.startsWith("/") == false) {
+            llPath = "./" + llPath;
+        }
+        bool wroteLl = File.writeText(llPath, llSource);
+        if (wroteLl == false) {
+            println("❌ Error: Failed to write LLVM IR output to: " + llPath);
+            compArena.reset();
+            return 1;
+        }
+        println("📝 Emitted UB-free LLVM IR: " + llPath + " (" + llSource.length() + " bytes)");
+
+        if (emitLlvmOnly == false) {
+            println("🚀 Compiling & linking optimized release executable: " + outputFile);
+            int llStatus = 0;
+            if (llvmCg.usesRuntime) {
+                string rtPath = resolveRuntimeCPath(runtimeCPath);
+                if (rtPath.length() == 0) {
+                    println("❌ Error: Cannot locate crates/runtime/native/syntra_rt.c (pass --rt <path>).");
+                    compArena.reset();
+                    return 1;
+                }
+                llStatus = System.execArgs("clang", ["-O3", "-flto=thin", "-Wno-override-module", "-o", outputFile, llPath, rtPath, "-lm", "-ldl", "-lpthread"]);
+                if (llStatus != 0) {
+                    llStatus = System.execArgs("clang", ["-O3", "-Wno-override-module", "-o", outputFile, llPath, rtPath, "-lm", "-ldl", "-lpthread"]);
+                }
+            } else {
+                llStatus = System.execArgs("clang", ["-O3", "-Wno-override-module", "-o", outputFile, llPath]);
+            }
+            if (llStatus != 0) {
+                println("❌ LLVM release compilation failed with exit code: " + llStatus);
+                compArena.reset();
+                return 1;
+            }
+            println("✅ Successfully built LLVM -O3 native executable: " + outputFile);
+        }
+
+        int recycledBytesLl = compArena.allocatedBytes();
+        compArena.reset();
+        println("♻️  Runtime arena reset: " + recycledBytesLl + " tracked bytes cleared.");
+        return 0;
+    }
+
     NativeCodegen codegen = new NativeCodegen(sirMod);
     codegen.setTargetArch(targetArch);
     if (codegen.hasErrors()) {

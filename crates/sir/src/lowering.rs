@@ -524,6 +524,58 @@ impl Lowerer {
         span: Span,
     ) -> ValueId {
         let value_ty = self.value_types.get(&val).cloned().unwrap_or(Type::Unknown);
+        if value_ty == Type::String {
+            // Look back past pure loads/field-reads (e.g. loading `map_val` after lowering `args`)
+            // to fuse `map.set(k, str.slice(a, b))` into a zero-temp `syntra_map_set_string_slice`.
+            let mut slice_idx: Option<usize> = None;
+            for idx in (0..self.current_instructions.len()).rev() {
+                let inst = &self.current_instructions[idx];
+                if inst.result == val {
+                    if matches!(
+                        &inst.op,
+                        Op::Call { func_name, args }
+                            if func_name == "syntra_str_slice" && args.len() == 3
+                    ) {
+                        slice_idx = Some(idx);
+                    }
+                    break;
+                }
+                let pure_unrelated = match &inst.op {
+                    Op::Load { ptr } => *ptr != val,
+                    Op::GetField { object, .. } => *object != val,
+                    Op::ConstInt(_) | Op::ConstBool(_) | Op::ConstString(_) | Op::ConstNull => true,
+                    _ => false,
+                };
+                if !pure_unrelated {
+                    break;
+                }
+            }
+            if let Some(idx) = slice_idx {
+                if let Op::Call {
+                    args: slice_args, ..
+                } = self.current_instructions.remove(idx).op
+                {
+                    let res = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: res,
+                        ty: Type::Void,
+                        op: Op::Call {
+                            func_name: "syntra_map_set_string_slice".to_string(),
+                            args: vec![
+                                map_val,
+                                key_val,
+                                slice_args[0],
+                                slice_args[1],
+                                slice_args[2],
+                            ],
+                        },
+                        span,
+                    });
+                    self.value_types.insert(res, Type::Void);
+                    return res;
+                }
+            }
+        }
         let (func_name, args) = match &value_ty {
             Type::String => ("syntra_map_set_string", vec![map_val, key_val, val]),
             Type::Float => ("syntra_map_set_float", vec![map_val, key_val, val]),
@@ -5256,8 +5308,8 @@ impl Lowerer {
                     return res;
                 }
 
-                // Coalesce left-associative string `+` chains of length >= 3 (e.g. a + b + c + d)
-                // into single-allocation `syntra_concat_str3` / `syntra_concat_str4` calls.
+                // Coalesce left-associative string `+` chains of length >= 3 (e.g. a + b + c + ...)
+                // into a single-pass `syntra_concat_str_n` call (one length pass, one allocation, one copy).
                 if *op == BinaryOp::Add
                     && matches!(
                         left.as_ref(),
@@ -5325,57 +5377,18 @@ impl Lowerer {
                             str_vals.push(str_val);
                         }
 
-                        let mut acc = str_vals[0];
-                        let mut idx = 1;
-                        while idx < str_vals.len() {
-                            let remaining = str_vals.len() - idx;
-                            let is_first = idx == 1;
-                            let (func_name, args, step) = if remaining >= 3 {
-                                (
-                                    if is_first {
-                                        "syntra_concat_str4"
-                                    } else {
-                                        "syntra_concat_str_append4"
-                                    },
-                                    vec![acc, str_vals[idx], str_vals[idx + 1], str_vals[idx + 2]],
-                                    3,
-                                )
-                            } else if remaining == 2 {
-                                (
-                                    if is_first {
-                                        "syntra_concat_str3"
-                                    } else {
-                                        "syntra_concat_str_append3"
-                                    },
-                                    vec![acc, str_vals[idx], str_vals[idx + 1]],
-                                    2,
-                                )
-                            } else {
-                                (
-                                    if is_first {
-                                        "syntra_concat_str_new"
-                                    } else {
-                                        "syntra_concat_str"
-                                    },
-                                    vec![acc, str_vals[idx]],
-                                    1,
-                                )
-                            };
-                            let res = self.alloc_val();
-                            self.current_instructions.push(Instruction {
-                                result: res,
-                                ty: Type::String,
-                                op: Op::Call {
-                                    func_name: func_name.to_string(),
-                                    args,
-                                },
-                                span: *span,
-                            });
-                            self.value_types.insert(res, Type::String);
-                            acc = res;
-                            idx += step;
-                        }
-                        return acc;
+                        let res = self.alloc_val();
+                        self.current_instructions.push(Instruction {
+                            result: res,
+                            ty: Type::String,
+                            op: Op::Call {
+                                func_name: "syntra_concat_str_n".to_string(),
+                                args: str_vals,
+                            },
+                            span: *span,
+                        });
+                        self.value_types.insert(res, Type::String);
+                        return res;
                     }
                 }
 

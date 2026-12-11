@@ -1117,6 +1117,11 @@ class SirLowering {
                                 return this.emit("call", argsStr, "", "syntra_math_abs_i64", Type.Int(), expr.span);
                             }
                         }
+                        if (prefix == "String") {
+                            if (memberName == "fromCharCode") {
+                                return this.emit("call", argsStr, "", "syntra_string_from_char_code", Type.String(), expr.span);
+                            }
+                        }
                         string qualifiedUnderscore = prefix + "_" + memberName;
                         if (this.checker.hasClass(prefix)) {
                             ClassSymbol stCls = this.checker.getClass(prefix);

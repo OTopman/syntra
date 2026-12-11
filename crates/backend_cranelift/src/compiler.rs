@@ -362,6 +362,18 @@ pub fn compile_module_to_object_with_debug(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_concat_str_append4".to_string(), fid);
 
+    // syntra_concat_str_n(parts: ptr, known_lens: ptr, count: i64) -> ptr
+    let mut sig_cn = cl_module.make_signature();
+    sig_cn.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig_cn.params.push(AbiParam::new(ptr_type));
+    sig_cn.params.push(AbiParam::new(ptr_type));
+    sig_cn.params.push(AbiParam::new(types::I64));
+    sig_cn.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_concat_str_n", Linkage::Import, &sig_cn)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_concat_str_n".to_string(), fid);
+
     // syntra_int_to_str(i64) -> ptr
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -1240,6 +1252,19 @@ pub fn compile_module_to_object_with_debug(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_map_set_string".to_string(), fid);
 
+    // syntra_map_set_string_slice(ptr, ptr, ptr, i64, i64) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_map_set_string_slice", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_map_set_string_slice".to_string(), fid);
+
     // syntra_map_set_reference(ptr, ptr, ptr) -> void
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -2082,6 +2107,7 @@ pub fn compile_module_to_object_with_debug(
         builder.switch_to_block(entry_cl_block);
 
         let mut value_map: HashMap<ValueId, ClValue> = HashMap::new();
+        let mut const_str_lens: HashMap<ValueId, i64> = HashMap::new();
 
         // Map function parameters
         for (i, param) in func.params.iter().enumerate() {
@@ -2316,6 +2342,9 @@ pub fn compile_module_to_object_with_debug(
                     Op::ConstBool(b) => builder.ins().iconst(types::I8, if *b { 1 } else { 0 }),
                     Op::ConstNull => builder.ins().iconst(ptr_type, 0),
                     Op::ConstString(s) => {
+                        let encoded_len =
+                            (s.len() as i64) | if s.is_ascii() { 1i64 << 62 } else { 0 };
+                        const_str_lens.insert(inst.result, encoded_len);
                         let did = string_data_ids[s];
                         let local_data = cl_module.declare_data_in_func(did, builder.func);
                         builder.ins().symbol_value(ptr_type, local_data)
@@ -2406,7 +2435,42 @@ pub fn compile_module_to_object_with_debug(
                         }
                     }
                     Op::Call { func_name, args } => {
-                        if func_name == "syntra_array_push" && args.len() == 2 {
+                        if func_name == "syntra_concat_str_n" && !args.is_empty() {
+                            let count = args.len();
+                            let bytes = (count * 8) as u32;
+                            let parts_slot = builder.create_sized_stack_slot(
+                                cranelift_codegen::ir::StackSlotData::new(
+                                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                                    bytes,
+                                    3,
+                                ),
+                            );
+                            let lens_slot = builder.create_sized_stack_slot(
+                                cranelift_codegen::ir::StackSlotData::new(
+                                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                                    bytes,
+                                    3,
+                                ),
+                            );
+                            for (i, a) in args.iter().enumerate() {
+                                let part_val = value_map[a];
+                                let known_len = const_str_lens.get(a).copied().unwrap_or(-1);
+                                let len_val = builder.ins().iconst(types::I64, known_len);
+                                let offset = (i * 8) as i32;
+                                builder.ins().stack_store(part_val, parts_slot, offset);
+                                builder.ins().stack_store(len_val, lens_slot, offset);
+                            }
+                            let parts_ptr = builder.ins().stack_addr(ptr_type, parts_slot, 0);
+                            let lens_ptr = builder.ins().stack_addr(ptr_type, lens_slot, 0);
+                            let count_val = builder.ins().iconst(types::I64, count as i64);
+                            let concat_fid = func_ids["syntra_concat_str_n"];
+                            let callee_ref =
+                                cl_module.declare_func_in_func(concat_fid, builder.func);
+                            let call_inst = builder
+                                .ins()
+                                .call(callee_ref, &[parts_ptr, lens_ptr, count_val]);
+                            builder.inst_results(call_inst)[0]
+                        } else if func_name == "syntra_array_push" && args.len() == 2 {
                             let arr_val = value_map[&args[0]];
                             let raw_v = value_map[&args[1]];
                             let raw_v_ty = builder.func.dfg.value_type(raw_v);
@@ -3018,7 +3082,7 @@ fn resolve_runtime_cache_dir() -> Option<std::path::PathBuf> {
     None
 }
 
-fn ensure_cached_runtime_object(
+pub(crate) fn ensure_cached_runtime_object(
     name: &str,
     source: &str,
     cross_target: Option<&str>,
@@ -3089,6 +3153,68 @@ fn ensure_cached_runtime_object(
     }
 
     Ok(Some(cached_obj))
+}
+
+pub(crate) fn ensure_cached_runtime_thinlto_object(
+    name: &str,
+    source: &str,
+    linux_target: bool,
+    seq: u64,
+) -> Option<std::path::PathBuf> {
+    let cache_dir = resolve_runtime_cache_dir()?;
+    let section_flags = if linux_target { "sections" } else { "default" };
+    let key = runtime_cache_fingerprint(&[
+        b"syntra_rt_thinlto_v1",
+        name.as_bytes(),
+        section_flags.as_bytes(),
+        source.as_bytes(),
+    ]);
+    let cached_obj = cache_dir.join(format!("{name}_{key}_thinlto.o"));
+    if cached_obj
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    {
+        return Some(cached_obj);
+    }
+
+    let pid = std::process::id();
+    let tmp_c = cache_dir.join(format!("{name}_{key}_{pid}_{seq}.tmp.c"));
+    let tmp_o = cache_dir.join(format!("{name}_{key}_{pid}_{seq}.tmp.lto.o"));
+    if fs::write(&tmp_c, source).is_err() {
+        return None;
+    }
+
+    let mut cmd = Command::new("clang");
+    cmd.arg("-c")
+        .arg("-O3")
+        .arg("-flto=thin")
+        .arg("-fPIC")
+        .arg("-DSYNTRA_ENABLE_TLS")
+        .arg(&tmp_c)
+        .arg("-o")
+        .arg(&tmp_o);
+    if linux_target {
+        cmd.arg("-ffunction-sections").arg("-fdata-sections");
+    }
+
+    let ok = cmd.output().is_ok_and(|out| out.status.success());
+    let _ = fs::remove_file(&tmp_c);
+    if !ok {
+        let _ = fs::remove_file(&tmp_o);
+        return None;
+    }
+
+    if fs::rename(&tmp_o, &cached_obj).is_err() {
+        let _ = fs::remove_file(&tmp_o);
+        if !cached_obj
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        {
+            return None;
+        }
+    }
+
+    Some(cached_obj)
 }
 
 /// Links an object file into a standalone executable using the system C compiler (`cc` or `clang`).
