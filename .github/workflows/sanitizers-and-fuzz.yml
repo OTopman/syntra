@@ -1,0 +1,66 @@
+name: Sanitizers, Fuzzing & Soak Verification
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+  schedule:
+    # Nightly deep fuzzing & sanitizer campaign (03:00 UTC daily)
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: 16777216
+
+jobs:
+  sanitizers-and-fuzz:
+    name: ASan/UBSan, TSan, libFuzzer & Zero-Leak Soak (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Clang & build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm python3
+
+      - name: Run C Runtime Fuzzers (ASan+UBSan), TSan Concurrency/GC, & Zero-Leak Soak
+        run: |
+          FUZZ_ITERS=50000
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            FUZZ_ITERS=200000
+          fi
+          python3 tests/run_soak_and_fuzz.py --fuzz-iters "$FUZZ_ITERS"
+
+      - name: Run libFuzzer + ASan + UBSan Campaigns on All 4 C Runtime Targets
+        run: |
+          MAX_TIME=15
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            MAX_TIME=60
+          fi
+          mkdir -p /tmp/syntra_libfuzzer
+          for target in fuzz_json fuzz_strings fuzz_http_ws fuzz_map_gc; do
+            echo "=== Building & running libFuzzer target: $target (${MAX_TIME}s) ==="
+            clang -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+              "tests/fuzz/${target}.c" crates/runtime/native/syntra_rt.c \
+              -lm -lpthread -ldl -o "/tmp/syntra_libfuzzer/${target}"
+            ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+            UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+              "/tmp/syntra_libfuzzer/${target}" -max_total_time="$MAX_TIME" -rss_limit_mb=2048
+          done
+
+      - name: Run Compiler Pipeline Structure-Aware & Mutated Seed Fuzzer
+        run: |
+          ITERS=10000
+          VALID_ITERS=1000
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            ITERS=50000
+            VALID_ITERS=5000
+          fi
+          SYNTRA_FUZZ_ITERS="$ITERS" SYNTRA_FUZZ_VALID_ITERS="$VALID_ITERS" \
+            cargo test -p syntra_cli --test test_fuzz_compiler -- --nocapture

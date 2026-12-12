@@ -2417,4 +2417,292 @@ int main(void) {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_native_runtime_tsan_concurrency_and_gc() {
+        let clang_check = Command::new("clang").arg("--version").output();
+        if !matches!(clang_check, Ok(ref out) if out.status.success()) {
+            eprintln!("Skipping TSan test: clang not available");
+            return;
+        }
+
+        let test_c_code = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void* syntra_alloc(int64_t size);
+extern void syntra_free(void* ptr);
+extern void* syntra_alloc_array(int64_t cap);
+extern void syntra_array_push(void* arr, int64_t val);
+extern int64_t syntra_array_get(void* arr, int64_t idx);
+extern void* syntra_arena_create(int64_t initial_capacity);
+extern void* syntra_arena_alloc(void* arena, int64_t size);
+extern void syntra_arena_destroy(void* arena);
+extern char* syntra_concat_str_new(const char* a, const char* b);
+extern char* syntra_int_to_str(int64_t val);
+extern int64_t syntra_str_len(const char* s);
+extern void* syntra_map_new(void);
+extern void syntra_map_set_string(void* map, const char* k, const char* v);
+extern char* syntra_map_get_string(void* map, const char* k);
+extern void* syntra_json_parse(const char* s);
+extern char* syntra_json_stringify(void* v);
+extern void syntra_gc_set_threshold(int64_t bytes);
+extern void syntra_gc_collect(void);
+extern int64_t syntra_gc_total_collections(void);
+extern void* syntra_task_spawn(void* fn_ptr, void* arg);
+extern void* syntra_task_spawn_n(void* fn_ptr, int64_t argc, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5);
+extern int64_t syntra_task_join(void* task_ptr);
+extern int64_t syntra_task_is_done(void* task_ptr);
+extern void* syntra_threadpool_new(int64_t workers);
+extern void* syntra_threadpool_submit(void* pool_ptr, void* fn_ptr, void* arg);
+extern void syntra_threadpool_shutdown(void* pool_ptr);
+extern void* syntra_channel_new(int64_t capacity);
+extern void syntra_channel_send(void* ch_ptr, int64_t val);
+extern int64_t syntra_channel_recv(void* ch_ptr);
+extern void syntra_channel_close(void* ch_ptr);
+extern int64_t syntra_channel_len(void* ch_ptr);
+extern int64_t syntra_channel_try_send(void* ch_ptr, int64_t val);
+extern int64_t syntra_channel_try_recv(void* ch_ptr);
+
+static int64_t tsan_alloc_worker(int64_t wid) {
+    int64_t* root = (int64_t*)syntra_alloc(64);
+    root[0] = 50000 + wid;
+    char* tag = syntra_concat_str_new("tsan_worker_", syntra_int_to_str(wid));
+    void* m = syntra_map_new();
+    syntra_map_set_string(m, "tag", tag);
+
+    void* arena = syntra_arena_create(4096);
+    int64_t* arena_slot = (int64_t*)syntra_arena_alloc(arena, 64);
+    if (arena_slot) arena_slot[0] = (int64_t)(intptr_t)root;
+
+    int64_t acc = 0;
+    for (int i = 0; i < 600; i++) {
+        int64_t* obj = (int64_t*)syntra_alloc(48);
+        obj[0] = wid + i;
+        char* s = syntra_concat_str_new("item_", syntra_int_to_str(i));
+        acc += syntra_str_len(s) + obj[0];
+        if ((i % 40) == 0) {
+            void* parsed = syntra_json_parse("{\"a\":[1,2,3],\"b\":\"ok\"}");
+            if (parsed) {
+                char* out = syntra_json_stringify(parsed);
+                if (out) acc += syntra_str_len(out);
+            }
+        }
+        void* tmp_map = syntra_map_new();
+        syntra_map_set_string(tmp_map, "k", s);
+        if ((i % 7) == 0) {
+            syntra_free(obj);
+            syntra_free(tmp_map);
+        }
+    }
+
+    syntra_arena_destroy(arena);
+    if (root[0] != 50000 + wid) return -1;
+    char* got = syntra_map_get_string(m, "tag");
+    if (!got || strcmp(got, tag) != 0) return -2;
+    return acc;
+}
+
+static int64_t tsan_spawn_simple(void* arg) {
+    int64_t seed = (int64_t)(intptr_t)arg;
+    char* s = syntra_concat_str_new("spawn_", syntra_int_to_str(seed));
+    return syntra_str_len(s) + seed;
+}
+
+static int64_t tsan_pool_job(void* arg) {
+    int64_t id = (int64_t)(intptr_t)arg;
+    void* arr = syntra_alloc_array(4);
+    for (int i = 0; i < 12; i++) {
+        syntra_array_push(arr, id * 100 + i);
+    }
+    char* s = syntra_concat_str_new("pool_", syntra_int_to_str(id));
+    return syntra_array_get(arr, 11) + syntra_str_len(s);
+}
+
+static int64_t tsan_channel_producer(int64_t ch_raw) {
+    void* ch = (void*)ch_raw;
+    for (int i = 0; i < 64; i++) {
+        int64_t* msg = (int64_t*)syntra_alloc(64);
+        msg[0] = 8000 + i;
+        syntra_channel_send(ch, (int64_t)msg);
+    }
+    return 64;
+}
+
+int main(void) {
+    syntra_gc_set_threshold(24576);
+
+    void* ch = syntra_channel_new(8);
+    void* t0 = syntra_task_spawn_n((void*)tsan_alloc_worker, 1, 1, 0, 0, 0, 0, 0);
+    void* t1 = syntra_task_spawn_n((void*)tsan_alloc_worker, 1, 2, 0, 0, 0, 0, 0);
+    void* t2 = syntra_task_spawn_n((void*)tsan_alloc_worker, 1, 3, 0, 0, 0, 0, 0);
+    void* ts = syntra_task_spawn((void*)tsan_spawn_simple, (void*)(intptr_t)77);
+    void* tp = syntra_task_spawn_n((void*)tsan_channel_producer, 1, (int64_t)ch, 0, 0, 0, 0, 0);
+
+    void* pool = syntra_threadpool_new(3);
+    void* jobs[16];
+    for (int i = 0; i < 16; i++) {
+        jobs[i] = syntra_threadpool_submit(pool, (void*)tsan_pool_job, (void*)(intptr_t)(i + 1));
+    }
+
+    for (int i = 0; i < 64; i++) {
+        int64_t* msg = (int64_t*)syntra_channel_recv(ch);
+        if (!msg || msg[0] != 8000 + i) {
+            fprintf(stderr, "tsan channel corruption at %d\n", i);
+            return 10;
+        }
+        if ((i % 16) == 0) {
+            (void)syntra_task_is_done(t0);
+            syntra_gc_collect();
+        }
+    }
+    (void)syntra_channel_len(ch);
+    (void)syntra_channel_try_send(ch, 123);
+    (void)syntra_channel_try_recv(ch);
+    syntra_channel_close(ch);
+
+    for (int i = 0; i < 16; i++) {
+        int64_t jr = syntra_task_join(jobs[i]);
+        if (jr <= 0) {
+            fprintf(stderr, "tsan pool job %d failed: %lld\n", i, (long long)jr);
+            return 11;
+        }
+    }
+    syntra_threadpool_shutdown(pool);
+
+    int64_t r0 = syntra_task_join(t0);
+    int64_t r1 = syntra_task_join(t1);
+    int64_t r2 = syntra_task_join(t2);
+    int64_t rs = syntra_task_join(ts);
+    int64_t rp = syntra_task_join(tp);
+    if (r0 <= 0 || r1 <= 0 || r2 <= 0 || rs <= 0 || rp != 64) {
+        fprintf(stderr, "tsan worker failed: %lld %lld %lld %lld %lld\n",
+                (long long)r0, (long long)r1, (long long)r2, (long long)rs, (long long)rp);
+        return 12;
+    }
+
+    syntra_gc_collect();
+    if (syntra_gc_total_collections() <= 0) {
+        fprintf(stderr, "expected collections > 0\n");
+        return 13;
+    }
+    return 42;
+}
+"#;
+        let dir = temp_test_dir("tsan_concurrency_gc");
+        let src_c = dir.join("test_tsan.c");
+        let bin = dir.join("test_tsan");
+        fs::write(&src_c, test_c_code).unwrap();
+
+        let rt_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/native/syntra_rt.c");
+        let compile = Command::new("clang")
+            .arg("-O1")
+            .arg("-g")
+            .arg("-fsanitize=thread")
+            .arg("-fno-omit-frame-pointer")
+            .arg(&src_c)
+            .arg(&rt_path)
+            .arg("-o")
+            .arg(&bin)
+            .args(native_rt_link_flags())
+            .output()
+            .expect("compile TSan concurrency & GC test");
+        if !compile.status.success() {
+            panic!(
+                "TSan compile failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+                String::from_utf8_lossy(&compile.stdout),
+                String::from_utf8_lossy(&compile.stderr)
+            );
+        }
+
+        let out = Command::new(&bin)
+            .env("TSAN_OPTIONS", "halt_on_error=1:second_deadlock_stack=1")
+            .output()
+            .expect("run TSan concurrency & GC test");
+        if out.status.code() != Some(42) {
+            panic!(
+                "TSan test failed (status={:?}):\nSTDOUT:\n{}\nSTDERR:\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_native_runtime_asan_ubsan_fuzz_smoke() {
+        let clang_check = Command::new("clang").arg("--version").output();
+        if !matches!(clang_check, Ok(ref out) if out.status.success()) {
+            eprintln!("Skipping ASan/UBSan fuzz smoke test: clang not available");
+            return;
+        }
+
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let rt_path = workspace_root.join("crates/runtime/native/syntra_rt.c");
+        let fuzz_dir = workspace_root.join("tests/fuzz");
+        let dir = temp_test_dir("asan_ubsan_fuzz_smoke");
+
+        let targets = [
+            "fuzz_json.c",
+            "fuzz_strings.c",
+            "fuzz_http_ws.c",
+            "fuzz_map_gc.c",
+        ];
+
+        for target in &targets {
+            let src = fuzz_dir.join(target);
+            assert!(src.exists(), "missing fuzz harness {}", src.display());
+            let bin = dir.join(target.trim_end_matches(".c"));
+
+            let compile = Command::new("clang")
+                .arg("-O1")
+                .arg("-g")
+                .arg("-DSYNTRA_FUZZ_STANDALONE")
+                .arg("-fsanitize=address,undefined")
+                .arg("-fno-sanitize-recover=all")
+                .arg("-fno-omit-frame-pointer")
+                .arg(&src)
+                .arg(&rt_path)
+                .arg("-o")
+                .arg(&bin)
+                .args(native_rt_link_flags())
+                .output()
+                .unwrap_or_else(|e| panic!("failed to compile {target}: {e}"));
+
+            if !compile.status.success() {
+                panic!(
+                    "ASan/UBSan compile failed for {}:\nSTDOUT:\n{}\nSTDERR:\n{}",
+                    target,
+                    String::from_utf8_lossy(&compile.stdout),
+                    String::from_utf8_lossy(&compile.stderr)
+                );
+            }
+
+            let run = Command::new(&bin)
+                .arg("2000")
+                .env("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=1")
+                .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+                .output()
+                .unwrap_or_else(|e| panic!("failed to run {target}: {e}"));
+
+            if !run.status.success() {
+                panic!(
+                    "ASan/UBSan fuzz smoke failed for {} (status={:?}):\nSTDOUT:\n{}\nSTDERR:\n{}",
+                    target,
+                    run.status,
+                    String::from_utf8_lossy(&run.stdout),
+                    String::from_utf8_lossy(&run.stderr)
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

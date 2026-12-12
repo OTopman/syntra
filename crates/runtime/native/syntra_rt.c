@@ -604,17 +604,18 @@ static inline int syntra_string_length_cache_try_hit_ex(
     syntra_string_length_cache_t* cache = &g_syntra_string_length_cache[bucket];
     size_t packed = 0;
     if (syntra_is_multithreaded()) {
-        uint64_t generation = __atomic_load_n(&cache->generation, __ATOMIC_ACQUIRE);
         uint64_t cached_generation =
             __atomic_load_n(&cache->cached_generation, __ATOMIC_ACQUIRE);
+        uint64_t generation = __atomic_load_n(&cache->generation, __ATOMIC_ACQUIRE);
+        if (cached_generation != generation) return 0;
         uintptr_t cached_value = __atomic_load_n(&cache->value, __ATOMIC_RELAXED);
-        if (cached_generation == generation && cached_value == (uintptr_t)value) {
-            packed = __atomic_load_n(&cache->length, __ATOMIC_RELAXED);
-            *length = packed >> 1;
-            if (is_ascii) *is_ascii = (int)(packed & 1u);
-            return 1;
-        }
-        return 0;
+        if (cached_value != (uintptr_t)value) return 0;
+        packed = __atomic_load_n(&cache->length, __ATOMIC_RELAXED);
+        uint64_t generation_after = __atomic_load_n(&cache->generation, __ATOMIC_ACQUIRE);
+        if (generation_after != generation) return 0;
+        *length = packed >> 1;
+        if (is_ascii) *is_ascii = (int)(packed & 1u);
+        return 1;
     }
     if (cache->cached_generation == cache->generation && cache->value == (uintptr_t)value) {
         packed = cache->length;
@@ -1354,6 +1355,8 @@ static void syntra_map_sweep_release_deferred(struct syntra_map* dead_list);
 static void syntra_gc_mark_active_tasks_locked(void);
 static void syntra_gc_mark_active_channels_locked(void);
 static void syntra_gc_mark_arenas_locked(void);
+static void syntra_gc_map_registry_lock_if_mt(void);
+static void syntra_gc_map_registry_unlock_if_mt(void);
 
 #define SYNTRA_GC_REGISTRY_BUCKETS 2048
 #define SYNTRA_GC_DEFAULT_THRESHOLD (2u * 1024u * 1024u)
@@ -1372,6 +1375,40 @@ static size_t g_gc_total_freed = 0;
 static size_t g_gc_collection_count = 0;
 static size_t g_gc_threshold = SYNTRA_GC_DEFAULT_THRESHOLD;
 static size_t g_gc_min_threshold = SYNTRA_GC_DEFAULT_THRESHOLD;
+
+static inline size_t syntra_gc_allocated_bytes_load(void) {
+    return syntra_is_multithreaded()
+        ? __atomic_load_n(&g_gc_allocated_bytes, __ATOMIC_RELAXED)
+        : g_gc_allocated_bytes;
+}
+
+static inline size_t syntra_gc_allocated_bytes_add_locked(size_t delta) {
+    if (syntra_is_multithreaded()) {
+        return __atomic_add_fetch(&g_gc_allocated_bytes, delta, __ATOMIC_RELAXED);
+    }
+    g_gc_allocated_bytes += delta;
+    return g_gc_allocated_bytes;
+}
+
+static inline void syntra_gc_allocated_bytes_sub_locked(size_t delta) {
+    if (syntra_is_multithreaded()) {
+        size_t cur = __atomic_load_n(&g_gc_allocated_bytes, __ATOMIC_RELAXED);
+        size_t next = (cur >= delta) ? (cur - delta) : 0;
+        __atomic_store_n(&g_gc_allocated_bytes, next, __ATOMIC_RELAXED);
+    } else {
+        g_gc_allocated_bytes = (g_gc_allocated_bytes >= delta)
+            ? (g_gc_allocated_bytes - delta)
+            : 0;
+    }
+}
+
+static inline void syntra_gc_threshold_store_locked(size_t val) {
+    if (syntra_is_multithreaded()) {
+        __atomic_store_n(&g_gc_threshold, val, __ATOMIC_RELAXED);
+    } else {
+        g_gc_threshold = val;
+    }
+}
 static void* g_stack_base = NULL;
 static pthread_t g_main_thread;
 static int g_main_thread_init = 0;
@@ -1528,6 +1565,10 @@ static void syntra_gc_unregister_current_thread(void) {
 static void syntra_gc_rt_lock_enter(void) {
     syntra_gc_thread_t* t = tl_gc_thread;
     if (t) {
+        if (__atomic_load_n(&t->in_rt_lock, __ATOMIC_RELAXED) == 0
+            && __builtin_expect(__atomic_load_n(&g_gc_stw_requested, __ATOMIC_ACQUIRE) != 0, 0)) {
+            syntra_gc_safepoint_park();
+        }
         __atomic_add_fetch(&t->in_rt_lock, 1, __ATOMIC_ACQ_REL);
     }
 }
@@ -1833,17 +1874,17 @@ static void syntra_gc_stw_pause_all(void) {
 
 static void syntra_gc_stw_resume_all(void) {
     if (!syntra_is_multithreaded()) return;
+    pthread_mutex_lock(&g_gc_stw_lock);
+    __atomic_store_n(&g_gc_stw_requested, 0, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&g_gc_stw_cond);
+    pthread_mutex_unlock(&g_gc_stw_lock);
+
     for (syntra_gc_thread_t* t = g_gc_threads; t; t = t->next) {
         if (t->os_suspended) {
             syntra_gc_os_resume_thread(t);
         }
     }
     pthread_mutex_unlock(&g_gc_thread_lock);
-
-    pthread_mutex_lock(&g_gc_stw_lock);
-    __atomic_store_n(&g_gc_stw_requested, 0, __ATOMIC_RELEASE);
-    pthread_cond_broadcast(&g_gc_stw_cond);
-    pthread_mutex_unlock(&g_gc_stw_lock);
 }
 
 static inline size_t syntra_gc_registry_bucket(const void* value) {
@@ -2091,6 +2132,11 @@ static void syntra_gc_collect_with_regs(const volatile uintptr_t* reg_words, siz
     // Acquire GC lock & pause all sibling threads (zero-cost no-op when single-threaded).
     syntra_gc_lock_acquire(NULL);
     syntra_gc_stw_pause_all();
+    int mt_stw = syntra_is_multithreaded();
+    if (mt_stw) {
+        pthread_mutex_lock(&g_syntra_string_registry_lock);
+        syntra_gc_map_registry_lock_if_mt();
+    }
 
     g_gc_mark_q_len = 0;
     g_gc_mark_overflow = 0;
@@ -2158,9 +2204,7 @@ static void syntra_gc_collect_with_regs(const volatile uintptr_t* reg_words, siz
             }
             syntra_gc_registry_remove_locked(h);
             size_t total_freed = h->size + h->external_size;
-            g_gc_allocated_bytes = (g_gc_allocated_bytes >= total_freed)
-                ? (g_gc_allocated_bytes - total_freed)
-                : 0;
+            syntra_gc_allocated_bytes_sub_locked(total_freed);
             g_gc_total_freed += total_freed;
             h->prev = NULL;
             h->next = dead_objs;
@@ -2262,12 +2306,18 @@ static void syntra_gc_collect_with_regs(const volatile uintptr_t* reg_words, siz
     g_gc_collection_count++;
 
     // Adjust threshold proportionally to total surviving heap (objects + strings + maps)
-    size_t total_live = g_gc_allocated_bytes + g_gc_string_bytes + g_gc_map_bytes;
+    size_t total_live = syntra_gc_allocated_bytes_load()
+        + (syntra_is_multithreaded() ? __atomic_load_n(&g_gc_string_bytes, __ATOMIC_RELAXED) : g_gc_string_bytes)
+        + (syntra_is_multithreaded() ? __atomic_load_n(&g_gc_map_bytes, __ATOMIC_RELAXED) : g_gc_map_bytes);
     size_t new_thresh = (total_live <= SIZE_MAX / 2) ? (total_live * 2) : SIZE_MAX;
     if (new_thresh < g_gc_min_threshold) new_thresh = g_gc_min_threshold;
-    g_gc_threshold = new_thresh;
+    syntra_gc_threshold_store_locked(new_thresh);
 
-    // 7. Resume all threads and release g_gc_lock BEFORE calling free()!
+    // 7. Release registry locks, resume all threads, and release g_gc_lock BEFORE calling free()!
+    if (mt_stw) {
+        syntra_gc_map_registry_unlock_if_mt();
+        pthread_mutex_unlock(&g_syntra_string_registry_lock);
+    }
     syntra_gc_stw_resume_all();
     syntra_gc_lock_release();
 
@@ -2396,10 +2446,10 @@ void* syntra_alloc(int64_t size) {
     g_gc_head = hdr;
     syntra_gc_registry_insert_locked(hdr);
 
-    g_gc_allocated_bytes += alloc_sz;
+    size_t cur_alloc = syntra_gc_allocated_bytes_add_locked(alloc_sz);
     g_gc_total_allocations++;
-    if (g_gc_allocated_bytes > g_gc_peak_bytes) {
-        g_gc_peak_bytes = g_gc_allocated_bytes;
+    if (cur_alloc > g_gc_peak_bytes) {
+        g_gc_peak_bytes = cur_alloc;
     }
 
     syntra_gc_lock_release();
@@ -2463,7 +2513,7 @@ void syntra_free(void* ptr) {
     }
 
     size_t total_freed = hdr->size + hdr->external_size;
-    g_gc_allocated_bytes -= total_freed;
+    syntra_gc_allocated_bytes_sub_locked(total_freed);
     g_gc_total_freed += total_freed;
     hdr->magic = 0;
     free(hdr);
@@ -2472,7 +2522,7 @@ void syntra_free(void* ptr) {
 
 int64_t syntra_memory_allocated_bytes(void) {
     syntra_gc_lock_acquire(NULL);
-    int64_t bytes = (int64_t)g_gc_allocated_bytes;
+    int64_t bytes = (int64_t)syntra_gc_allocated_bytes_load();
     syntra_gc_lock_release();
     return bytes;
 }
@@ -2491,7 +2541,9 @@ int64_t syntra_gc_live_maps(void) {
 
 int64_t syntra_gc_total_live_bytes(void) {
     syntra_gc_lock_acquire(NULL);
-    size_t total = g_gc_allocated_bytes + g_gc_string_bytes + g_gc_map_bytes;
+    size_t total = syntra_gc_allocated_bytes_load()
+        + (syntra_is_multithreaded() ? __atomic_load_n(&g_gc_string_bytes, __ATOMIC_RELAXED) : g_gc_string_bytes)
+        + (syntra_is_multithreaded() ? __atomic_load_n(&g_gc_map_bytes, __ATOMIC_RELAXED) : g_gc_map_bytes);
     syntra_gc_lock_release();
     return (int64_t)total;
 }
@@ -2523,7 +2575,7 @@ void syntra_gc_pop_root(void) {
 void syntra_gc_set_threshold(int64_t threshold_bytes) {
     if (threshold_bytes <= 1024) threshold_bytes = 1024;
     syntra_gc_lock_acquire(NULL);
-    g_gc_threshold = (size_t)threshold_bytes;
+    syntra_gc_threshold_store_locked((size_t)threshold_bytes);
     g_gc_min_threshold = (size_t)threshold_bytes;
     syntra_gc_lock_release();
 }
@@ -2550,6 +2602,8 @@ static pthread_mutex_t g_arena_lock = PTHREAD_MUTEX_INITIALIZER;
 static syntra_arena_t* g_arena_registry = NULL;
 
 static void syntra_gc_mark_arenas_locked(void) {
+    int mt = syntra_is_multithreaded();
+    if (mt) pthread_mutex_lock(&g_arena_lock);
     for (syntra_arena_t* arena = g_arena_registry; arena; arena = arena->registry_next) {
         if (arena->is_destroyed || !arena->head || arena->head->offset < sizeof(uintptr_t)) {
             continue;
@@ -2560,6 +2614,7 @@ static void syntra_gc_mark_arenas_locked(void) {
             syntra_gc_mark_one_ptr_locked(p[i]);
         }
     }
+    if (mt) pthread_mutex_unlock(&g_arena_lock);
 }
 
 void* syntra_arena_create(int64_t initial_capacity) {
@@ -2641,12 +2696,24 @@ void syntra_arena_reset(void* arena_ptr) {
 void syntra_arena_destroy(void* arena_ptr) {
     if (!arena_ptr) return;
     syntra_arena_t* arena = (syntra_arena_t*)arena_ptr;
-    if (arena->head) {
-        free(arena->head);
-        arena->head = NULL;
+    syntra_arena_slab_t* slab = NULL;
+    SYNTRA_LOCK_IF_MT(&g_arena_lock);
+    syntra_arena_t** link = &g_arena_registry;
+    while (*link && *link != arena) {
+        link = &(*link)->registry_next;
     }
+    if (*link == arena) {
+        *link = arena->registry_next;
+        arena->registry_next = NULL;
+    }
+    slab = arena->head;
+    arena->head = NULL;
     arena->total_allocated = 0;
     arena->is_destroyed = 1;
+    SYNTRA_UNLOCK_IF_MT(&g_arena_lock);
+    if (slab) {
+        free(slab);
+    }
 }
 
 int64_t syntra_arena_bytes_allocated(void* arena_ptr) {
@@ -2676,12 +2743,12 @@ void syntra_test_force_array_realloc_fail(int enable) {
 static void syntra_gc_account_external_growth(void* gc_obj, size_t delta_bytes) {
     if (!gc_obj || delta_bytes == 0) return;
     syntra_gc_header_t* hdr = ((syntra_gc_header_t*)gc_obj) - 1;
-    pthread_mutex_lock(&g_gc_lock);
+    syntra_gc_lock_acquire(NULL);
     if (hdr->magic == SYNTRA_GC_MAGIC) {
         hdr->external_size += delta_bytes;
-        g_gc_allocated_bytes += delta_bytes;
+        syntra_gc_allocated_bytes_add_locked(delta_bytes);
     }
-    pthread_mutex_unlock(&g_gc_lock);
+    syntra_gc_lock_release();
 }
 
 static int syntra_array_reserve(syntra_array_t* arr, int64_t required) {
@@ -2741,12 +2808,12 @@ static int syntra_array_reserve(syntra_array_t* arr, int64_t required) {
     arr->capacity = new_capacity;
     if (delta_bytes > 0) {
         syntra_gc_header_t* hdr = ((syntra_gc_header_t*)arr) - 1;
-        pthread_mutex_lock(&g_gc_lock);
+        syntra_gc_lock_acquire(NULL);
         if (hdr->magic == SYNTRA_GC_MAGIC) {
             hdr->external_size += delta_bytes;
-            g_gc_allocated_bytes += delta_bytes;
+            syntra_gc_allocated_bytes_add_locked(delta_bytes);
         }
-        pthread_mutex_unlock(&g_gc_lock);
+        syntra_gc_lock_release();
     }
     return 1;
 }
@@ -5419,9 +5486,17 @@ static void syntra_json_array_meta_register(
     meta->arr = arr;
     meta->elem_types = elem_types;
     meta->count = count;
-    pthread_mutex_lock(&g_heap_map_registry_lock);
+    SYNTRA_LOCK_IF_MT(&g_heap_map_registry_lock);
     meta->next = g_json_array_meta_registry;
     g_json_array_meta_registry = meta;
+    SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
+}
+
+static void syntra_gc_map_registry_lock_if_mt(void) {
+    pthread_mutex_lock(&g_heap_map_registry_lock);
+}
+
+static void syntra_gc_map_registry_unlock_if_mt(void) {
     pthread_mutex_unlock(&g_heap_map_registry_lock);
 }
 
@@ -5436,12 +5511,12 @@ static const syntra_json_array_meta_t* syntra_json_array_meta_find_locked(
 
 static syntra_json_array_meta_t* syntra_json_array_meta_take(const syntra_array_t* arr) {
     if (!arr) return NULL;
-    pthread_mutex_lock(&g_heap_map_registry_lock);
+    SYNTRA_LOCK_IF_MT(&g_heap_map_registry_lock);
     syntra_json_array_meta_t** link = &g_json_array_meta_registry;
     while (*link && (*link)->arr != arr) link = &(*link)->next;
     syntra_json_array_meta_t* found = *link;
     if (found) *link = found->next;
-    pthread_mutex_unlock(&g_heap_map_registry_lock);
+    SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
     return found;
 }
 
@@ -6798,20 +6873,20 @@ static int syntra_json_append_typed_value(
             if (ancestors[i] == (const void*)arr) return 0;
         }
         ancestors[depth] = (const void*)arr;
-        pthread_mutex_lock(&g_heap_map_registry_lock);
+        SYNTRA_LOCK_IF_MT(&g_heap_map_registry_lock);
         const syntra_json_array_meta_t* meta = syntra_json_array_meta_find_locked(arr);
         if (!meta || !meta->elem_types || arr->length < 0 || (size_t)arr->length > meta->count) {
-            pthread_mutex_unlock(&g_heap_map_registry_lock);
+            SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
             return 0;
         }
         size_t len = (size_t)arr->length;
         uint8_t* elem_types_copy = len > 0 ? (uint8_t*)malloc(len) : NULL;
         if (len > 0 && !elem_types_copy) {
-            pthread_mutex_unlock(&g_heap_map_registry_lock);
+            SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
             return 0;
         }
         if (len > 0) memcpy(elem_types_copy, meta->elem_types, len);
-        pthread_mutex_unlock(&g_heap_map_registry_lock);
+        SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
 
         int ok = syntra_json_builder_char(builder, '[');
         for (size_t i = 0; ok && i < len; i++) {
@@ -6925,17 +7000,17 @@ static int syntra_gc_lookup_meta(
     size_t* out_size
 ) {
     if (!obj) return 0;
-    pthread_mutex_lock(&g_gc_lock);
+    syntra_gc_lock_acquire(NULL);
     syntra_gc_header_t** link = syntra_gc_registry_link_locked(obj);
     syntra_gc_header_t* hdr = *link;
     if (!hdr || hdr->magic != SYNTRA_GC_MAGIC) {
-        pthread_mutex_unlock(&g_gc_lock);
+        syntra_gc_lock_release();
         return 0;
     }
     if (out_type_id) *out_type_id = hdr->type_id;
     if (out_flags) *out_flags = hdr->flags;
     if (out_size) *out_size = hdr->size;
-    pthread_mutex_unlock(&g_gc_lock);
+    syntra_gc_lock_release();
     return 1;
 }
 
@@ -7024,13 +7099,13 @@ void syntra_obj_set_type(void* obj, const char* class_name) {
     pthread_mutex_unlock(&g_class_layout_lock);
     if (tid == 0) return;
 
-    pthread_mutex_lock(&g_gc_lock);
+    syntra_gc_lock_acquire(NULL);
     syntra_gc_header_t** link = syntra_gc_registry_link_locked(obj);
     syntra_gc_header_t* hdr = *link;
     if (hdr && hdr->magic == SYNTRA_GC_MAGIC) {
         hdr->type_id = tid;
     }
-    pthread_mutex_unlock(&g_gc_lock);
+    syntra_gc_lock_release();
 }
 
 static int syntra_json_append_array_with_kind(
@@ -7088,9 +7163,9 @@ static int syntra_json_append_object_ref(
         return 0;
     }
     if (flags & SYNTRA_GC_FLAG_ARRAY) {
-        pthread_mutex_lock(&g_heap_map_registry_lock);
+        SYNTRA_LOCK_IF_MT(&g_heap_map_registry_lock);
         int has_meta = syntra_json_array_meta_find_locked((const syntra_array_t*)obj) != NULL;
-        pthread_mutex_unlock(&g_heap_map_registry_lock);
+        SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
         if (has_meta) {
             return syntra_json_append_typed_value(builder, 7, (int64_t)obj, ancestors, depth);
         }
@@ -7223,9 +7298,9 @@ char* syntra_json_stringify_object(void* obj_ptr) {
 
 char* syntra_json_stringify(void* map_ptr) {
     if (!map_ptr) return syntra_owned_string_register(strdup("{}"));
-    pthread_mutex_lock(&g_heap_map_registry_lock);
+    SYNTRA_LOCK_IF_MT(&g_heap_map_registry_lock);
     int is_json_arr = syntra_json_array_meta_find_locked((const syntra_array_t*)map_ptr) != NULL;
-    pthread_mutex_unlock(&g_heap_map_registry_lock);
+    SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
     if (is_json_arr) {
         extern char* syntra_json_stringify_array(void* array_ptr, int64_t elem_kind);
         return syntra_json_stringify_array(map_ptr, -1);
@@ -7317,10 +7392,10 @@ char* syntra_json_stringify_array(void* array_ptr, int64_t elem_kind) {
     builder.data[0] = '\0';
     const void* ancestors[SYNTRA_JSON_MAX_DEPTH];
 
-    pthread_mutex_lock(&g_heap_map_registry_lock);
+    SYNTRA_LOCK_IF_MT(&g_heap_map_registry_lock);
     const syntra_json_array_meta_t* meta = syntra_json_array_meta_find_locked(arr);
     int has_meta = (meta != NULL);
-    pthread_mutex_unlock(&g_heap_map_registry_lock);
+    SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
 
     if (has_meta) {
         if (!syntra_json_append_typed_value(&builder, 7, (int64_t)arr, ancestors, 0)) {
@@ -7467,6 +7542,8 @@ static void syntra_task_gc_unregister(syntra_task_t* task) {
 }
 
 static void syntra_gc_mark_active_tasks_locked(void) {
+    int mt = syntra_is_multithreaded();
+    if (mt) pthread_mutex_lock(&g_active_task_lock);
     for (syntra_task_t* t = g_active_task_list; t; t = t->gc_next) {
         if (t->env) syntra_gc_enqueue_ptr((uintptr_t)t->env);
         if (t->arg) syntra_gc_enqueue_ptr((uintptr_t)t->arg);
@@ -7478,6 +7555,7 @@ static void syntra_gc_mark_active_tasks_locked(void) {
         }
         syntra_gc_enqueue_ptr((uintptr_t)t->result);
     }
+    if (mt) pthread_mutex_unlock(&g_active_task_lock);
 }
 
 static char* syntra_dup_cstr_local(const char* s) {
@@ -7675,6 +7753,7 @@ void* syntra_task_spawn_n(void* fn_ptr, int64_t argc, int64_t a0, int64_t a1, in
     task->args[3] = a3;
     task->args[4] = a4;
     task->args[5] = a5;
+    task->arg = (argc > 0) ? (void*)(intptr_t)a0 : NULL;
     task->result = 0;
     task->joined = 0;
     task->completed = 0;
@@ -7713,11 +7792,7 @@ void* syntra_task_spawn_closure(void* closure_ptr, int64_t has_arg, int64_t user
 }
 
 void* syntra_task_spawn(void* fn_ptr, void* arg) {
-    void* t = syntra_task_spawn_n(fn_ptr, 1, (int64_t)arg, 0, 0, 0, 0, 0);
-    if (t) {
-        ((syntra_task_t*)t)->arg = arg;
-    }
-    return t;
+    return syntra_task_spawn_n(fn_ptr, 1, (int64_t)(intptr_t)arg, 0, 0, 0, 0, 0);
 }
 
 int64_t syntra_task_join(void* task_ptr) {
@@ -7751,9 +7826,11 @@ int64_t syntra_task_join(void* task_ptr) {
 int64_t syntra_task_is_done(void* task_ptr) {
     if (!task_ptr) return 1;
     syntra_task_t* task = (syntra_task_t*)task_ptr;
+    syntra_gc_rt_lock_enter();
     pthread_mutex_lock(&task->completion_lock);
     int64_t d = task->completed;
     pthread_mutex_unlock(&task->completion_lock);
+    syntra_gc_rt_lock_exit();
     return d;
 }
 
@@ -7964,11 +8041,16 @@ static pthread_mutex_t g_active_channel_lock = PTHREAD_MUTEX_INITIALIZER;
 static syntra_channel_t* g_active_channel_list = NULL;
 
 static void syntra_gc_mark_active_channels_locked(void) {
+    int mt = syntra_is_multithreaded();
+    if (mt) pthread_mutex_lock(&g_active_channel_lock);
     for (syntra_channel_t* ch = g_active_channel_list; ch; ch = ch->gc_next) {
+        if (mt) pthread_mutex_lock(&ch->lock);
         for (syntra_chan_node_t* n = ch->head; n; n = n->next) {
             syntra_gc_enqueue_ptr((uintptr_t)n->val);
         }
+        if (mt) pthread_mutex_unlock(&ch->lock);
     }
+    if (mt) pthread_mutex_unlock(&g_active_channel_lock);
 }
 
 void* syntra_channel_new(int64_t capacity) {
