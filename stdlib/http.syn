@@ -2,6 +2,219 @@
 // Provides HttpRequest, HttpResponse, HttpServer, and HttpClient
 // Supports HTTP methods: GET, POST, PUT, PATCH, DELETE, OPTIONS
 
+/// Outcome of RFC 9112 Transfer-Encoding: chunked decoding.
+class ChunkedDecodeResult {
+    public bool ok;
+    public bool complete;
+    public string body;
+    public int consumedChars;
+    public int decodedBytes;
+}
+
+/// RFC 9112 HTTP/1.1 framing codec for exact UTF-8 byte slicing and bounded chunked decoding.
+class HttpCodec {
+    public static func hexValue(int ch): int {
+        if (ch >= 48 && ch <= 57) {
+            return ch - 48;
+        }
+        if (ch >= 65 && ch <= 70) {
+            return ch - 55;
+        }
+        if (ch >= 97 && ch <= 102) {
+            return ch - 87;
+        }
+        return -1;
+    }
+
+    public static func utf8CharBytes(int cp): int {
+        if (cp <= 127) {
+            return 1;
+        }
+        if (cp <= 2047) {
+            return 2;
+        }
+        if (cp <= 65535) {
+            return 3;
+        }
+        return 4;
+    }
+
+    /// Finds the ending character index in `s` starting at `startChar` that covers
+    /// exactly `targetBytes` UTF-8 bytes.
+    /// Returns >= 0 for exact match, -1 if more bytes are needed, or -2 on invalid byte boundary.
+    public static func advanceUtf8Bytes(string s, int startChar, int targetBytes): int {
+        if (targetBytes == 0) {
+            return startChar;
+        }
+        int totalChars = s.length();
+        // O(1) ASCII fast path
+        if (totalChars == s.byteLength()) {
+            if (startChar + targetBytes > totalChars) {
+                return -1;
+            }
+            return startChar + targetBytes;
+        }
+        int idx = startChar;
+        int acc = 0;
+        while (idx < totalChars && acc < targetBytes) {
+            acc = acc + HttpCodec.utf8CharBytes(s.charCodeAt(idx));
+            idx = idx + 1;
+        }
+        if (acc < targetBytes) {
+            return -1;
+        }
+        if (acc > targetBytes) {
+            return -2;
+        }
+        return idx;
+    }
+
+    /// Consumes optional RFC 9112 chunked trailers starting at `startPos` until the
+    /// terminating empty CRLF line.
+    /// Returns ending char offset (>= 0) when complete, -1 if incomplete, or -2 on invalid syntax.
+    public static func consumeChunkedTrailers(string raw, int startPos): int {
+        int rawLen = raw.length();
+        int trailerPos = startPos;
+        int trailerBytes = 0;
+        while (trailerPos < rawLen) {
+            string tRem = raw.slice(trailerPos, rawLen);
+            int tEndRel = tRem.indexOf("\r\n");
+            if (tEndRel < 0) {
+                if (rawLen - trailerPos > 16384) {
+                    return -2;
+                }
+                return -1;
+            }
+            if (tEndRel == 0) {
+                return trailerPos + 2;
+            }
+            trailerBytes = trailerBytes + tEndRel + 2;
+            if (trailerBytes > 16384) {
+                return -2;
+            }
+            int tIdx = 0;
+            while (tIdx < tEndRel) {
+                int tch = tRem.charCodeAt(tIdx);
+                if (tch > 126 || (tch < 32 && tch != 9)) {
+                    return -2;
+                }
+                tIdx = tIdx + 1;
+            }
+            trailerPos = trailerPos + tEndRel + 2;
+        }
+        return -1;
+    }
+
+    /// Strictly decodes an RFC 9112 §7.1 Transfer-Encoding: chunked body with O(N) assembly.
+    /// Rejects malformed hex lengths, CTL characters in chunk extensions/trailers, missing CRLFs,
+    /// mid-scalar byte splits, and decoded payloads exceeding `maxBytes`.
+    public static func decodeChunked(string raw, int maxBytes): ChunkedDecodeResult {
+        ChunkedDecodeResult res = new ChunkedDecodeResult();
+        res.ok = true;
+        res.complete = false;
+        res.body = "";
+        res.consumedChars = 0;
+        res.decodedBytes = 0;
+
+        int rawLen = raw.length();
+        int pos = 0;
+        int totalBytes = 0;
+        string[] parts = [];
+
+        while (pos < rawLen) {
+            string rem = raw.slice(pos, rawLen);
+            int lineEndRel = rem.indexOf("\r\n");
+            if (lineEndRel < 0) {
+                if (rawLen - pos > 1024) {
+                    res.ok = false;
+                }
+                return res;
+            }
+            if (lineEndRel == 0 || lineEndRel > 1024) {
+                res.ok = false;
+                return res;
+            }
+            string sizeLine = rem.slice(0, lineEndRel);
+            int semi = sizeLine.indexOf(";");
+            string sizePart = sizeLine;
+            if (semi >= 0) {
+                sizePart = sizeLine.slice(0, semi);
+                int extIdx = semi + 1;
+                while (extIdx < sizeLine.length()) {
+                    int extCh = sizeLine.charCodeAt(extIdx);
+                    if (extCh > 126 || (extCh < 32 && extCh != 9)) {
+                        res.ok = false;
+                        return res;
+                    }
+                    extIdx = extIdx + 1;
+                }
+            }
+            if (sizePart.length() == 0 || sizePart.length() > 8) {
+                res.ok = false;
+                return res;
+            }
+            int chunkSize = 0;
+            int dIdx = 0;
+            while (dIdx < sizePart.length()) {
+                int hv = HttpCodec.hexValue(sizePart.charCodeAt(dIdx));
+                if (hv < 0) {
+                    res.ok = false;
+                    return res;
+                }
+                chunkSize = chunkSize * 16 + hv;
+                if (chunkSize > maxBytes) {
+                    res.ok = false;
+                    return res;
+                }
+                dIdx = dIdx + 1;
+            }
+
+            int dataStart = pos + lineEndRel + 2;
+            if (chunkSize == 0) {
+                int trailerEnd = HttpCodec.consumeChunkedTrailers(raw, dataStart);
+                if (trailerEnd == -2) {
+                    res.ok = false;
+                    return res;
+                }
+                if (trailerEnd >= 0) {
+                    res.ok = true;
+                    res.complete = true;
+                    res.body = parts.join("");
+                    res.consumedChars = trailerEnd;
+                    res.decodedBytes = totalBytes;
+                }
+                return res;
+            }
+
+            if (totalBytes + chunkSize > maxBytes) {
+                res.ok = false;
+                return res;
+            }
+
+            int dataEnd = HttpCodec.advanceUtf8Bytes(raw, dataStart, chunkSize);
+            if (dataEnd == -1) {
+                return res;
+            }
+            if (dataEnd == -2) {
+                res.ok = false;
+                return res;
+            }
+            if (dataEnd + 2 > rawLen) {
+                return res;
+            }
+            if (raw.charCodeAt(dataEnd) != 13 || raw.charCodeAt(dataEnd + 1) != 10) {
+                res.ok = false;
+                return res;
+            }
+
+            parts.push(raw.slice(dataStart, dataEnd));
+            totalBytes = totalBytes + chunkSize;
+            pos = dataEnd + 2;
+        }
+        return res;
+    }
+}
+
 /// Represents an incoming or outgoing HTTP/1.1 request message.
 ///
 /// Encapsulates the HTTP verb (method), request target URI path, HTTP version,
@@ -40,6 +253,15 @@ class HttpRequest {
 
     /// Declared Content-Length in bytes when present and valid (0 otherwise).
     public int expectedBodyLength;
+
+    /// True when the request uses RFC 9112 `Transfer-Encoding: chunked`.
+    public bool isChunked;
+
+    /// Total number of characters consumed from the raw buffer when `isComplete == true`.
+    public int consumedChars;
+
+    /// Character offset in raw buffer where body bytes begin (valid once headers are complete).
+    public int bodyStartOffset;
 
     /// Retrieves the value of an HTTP header by name.
     ///
@@ -164,12 +386,15 @@ class HttpRequest {
         req.isValid = true;
         req.isComplete = false;
         req.expectedBodyLength = 0;
+        req.isChunked = false;
+        req.consumedChars = 0;
+        req.bodyStartOffset = 0;
 
         if (raw.length() == 0) {
             return req;
         }
 
-        if (raw.length() > 8388608) {
+        if (raw.byteLength() > 8388608) {
             req.isValid = false;
             return req;
         }
@@ -251,6 +476,7 @@ class HttpRequest {
         string[] headerLines = headerSection.split("\n");
         int contentLength = -1;
         int transferEncodingCount = 0;
+        bool hasChunkedTe = false;
         int i = 0;
         while (i < headerLines.length()) {
             string line = headerLines[i];
@@ -329,13 +555,21 @@ class HttpRequest {
                 }
                 if (lowerKey == "transfer-encoding") {
                     transferEncodingCount = transferEncodingCount + 1;
+                    if (hVal.toLower().trim() == "chunked") {
+                        hasChunkedTe = true;
+                    } else {
+                        // Reject non-chunked or stacked/obfuscated Transfer-Encoding values.
+                        req.isValid = false;
+                        return req;
+                    }
                 }
                 req.headers.set(hKey, hVal);
             }
             i = i + 1;
         }
 
-        if (transferEncodingCount > 0) {
+        // RFC 9112 §6.3 anti-smuggling: reject Transfer-Encoding combined with Content-Length.
+        if (transferEncodingCount > 0 && contentLength >= 0) {
             req.isValid = false;
             return req;
         }
@@ -344,36 +578,60 @@ class HttpRequest {
             return req;
         }
 
+        req.bodyStartOffset = bodyStart;
+
+        if (hasChunkedTe) {
+            req.isChunked = true;
+            string rawChunked = "";
+            if (bodyStart < raw.length()) {
+                rawChunked = raw.slice(bodyStart, raw.length());
+            }
+            ChunkedDecodeResult cd = HttpCodec.decodeChunked(rawChunked, 8388608);
+            if (cd.ok == false) {
+                req.isValid = false;
+                return req;
+            }
+            if (cd.complete) {
+                req.body = cd.body;
+                req.isComplete = true;
+                req.consumedChars = bodyStart + cd.consumedChars;
+            } else {
+                req.body = rawChunked;
+                req.isComplete = false;
+            }
+            return req;
+        }
+
+        if (contentLength < 0) {
+            if (bodyStart < raw.length()) {
+                // Allow leftover bytes only for pipelined Keep-Alive consumers via consumedChars;
+                // direct single-request parse keeps req.body empty and reports consumedChars.
+                req.body = raw.slice(bodyStart, raw.length());
+                if (req.body.byteLength() > 0) {
+                    req.isValid = false;
+                    return req;
+                }
+            }
+            req.isComplete = true;
+            req.consumedChars = bodyStart;
+            return req;
+        }
+
+        req.expectedBodyLength = contentLength;
         if (bodyStart < raw.length()) {
             req.body = raw.slice(bodyStart, raw.length());
         }
 
-        if (contentLength < 0) {
-            if (req.body.length() > 0) {
-                req.isValid = false;
-                return req;
-            }
-            req.isComplete = true;
-            return req;
-        }
-        req.expectedBodyLength = contentLength;
-
-        // This string API represents request bodies as UTF-8 text. Until the
-        // byte-preserving body API is available, accept ASCII bodies only so
-        // Content-Length can be checked without under-counting Unicode bytes.
-        int bodyIndex = 0;
-        while (bodyIndex < req.body.length()) {
-            if (req.body.charCodeAt(bodyIndex) > 127) {
-                req.isValid = false;
-                return req;
-            }
-            bodyIndex = bodyIndex + 1;
-        }
-        if (req.body.length() > contentLength) {
+        // Exact UTF-8 byte length validation (supports full multi-byte Unicode bodies).
+        int bodyByteLen = req.body.byteLength();
+        if (bodyByteLen > contentLength) {
             req.isValid = false;
             return req;
         }
-        req.isComplete = req.body.length() == contentLength;
+        req.isComplete = bodyByteLen == contentLength;
+        if (req.isComplete) {
+            req.consumedChars = raw.length();
+        }
 
         return req;
     }
@@ -479,7 +737,7 @@ class HttpResponse {
         res.statusText = "OK";
         res.headers = new Map<string, string>();
         res.headers.set("Content-Type", contentType);
-        res.headers.set("Content-Length", "" + content.length());
+        res.headers.set("Content-Length", "" + content.byteLength());
         res.headers.set("Connection", "keep-alive");
         res.body = content;
         return res;
@@ -497,7 +755,7 @@ class HttpResponse {
         res.statusText = "Created";
         res.headers = new Map<string, string>();
         res.headers.set("Content-Type", contentType);
-        res.headers.set("Content-Length", "" + content.length());
+        res.headers.set("Content-Length", "" + content.byteLength());
         res.headers.set("Connection", "keep-alive");
         res.body = content;
         return res;
@@ -546,7 +804,7 @@ class HttpResponse {
         res.statusText = "Bad Request";
         res.headers = new Map<string, string>();
         res.headers.set("Content-Type", "text/plain");
-        res.headers.set("Content-Length", "" + message.length());
+        res.headers.set("Content-Length", "" + message.byteLength());
         res.headers.set("Connection", "close");
         res.body = message;
         return res;
@@ -563,7 +821,7 @@ class HttpResponse {
         res.statusText = "Not Found";
         res.headers = new Map<string, string>();
         res.headers.set("Content-Type", "text/plain");
-        res.headers.set("Content-Length", "" + message.length());
+        res.headers.set("Content-Length", "" + message.byteLength());
         res.headers.set("Connection", "close");
         res.body = message;
         return res;
@@ -580,6 +838,7 @@ class HttpResponse {
         res.statusText = "Method Not Allowed";
         res.headers = new Map<string, string>();
         res.headers.set("Allow", allowedMethods);
+        res.headers.set("Content-Length", "18");
         res.headers.set("Connection", "close");
         res.body = "Method Not Allowed";
         return res;
@@ -596,7 +855,7 @@ class HttpResponse {
         res.statusText = "Internal Server Error";
         res.headers = new Map<string, string>();
         res.headers.set("Content-Type", "text/plain");
-        res.headers.set("Content-Length", "" + message.length());
+        res.headers.set("Content-Length", "" + message.byteLength());
         res.headers.set("Connection", "close");
         res.body = message;
         return res;
@@ -618,13 +877,11 @@ class HttpResponse {
             return res;
         }
 
-        string[] lines = raw.split("\n");
-        if (lines.length() == 0) {
-            return res;
+        int firstNewline = raw.indexOf("\n");
+        string statusLine = raw.trim();
+        if (firstNewline >= 0) {
+            statusLine = raw.slice(0, firstNewline).trim();
         }
-
-        // Parse Status Line: HTTP/1.1 200 OK
-        string statusLine = lines[0].trim();
         if (statusLine.startsWith("HTTP/") == false) {
             return res;
         }
@@ -658,16 +915,32 @@ class HttpResponse {
             }
         }
 
-        bool inBody = false;
-        string bodyAcc = "";
-        int i = 1;
-        while (i < lines.length()) {
-            string line = lines[i];
-            string trimmed = line.trim();
-            if (inBody == false) {
-                if (trimmed.length() == 0) {
-                    inBody = true;
-                } else {
+        if (firstNewline < 0) {
+            return res;
+        }
+
+        int bodySep = raw.indexOf("\r\n\r\n");
+        int headerEnd = bodySep;
+        int bodyStart = raw.length();
+        if (bodySep >= 0) {
+            bodyStart = bodySep + 4;
+        } else {
+            int bodySepLf = raw.indexOf("\n\n");
+            if (bodySepLf >= 0) {
+                headerEnd = bodySepLf;
+                bodyStart = bodySepLf + 2;
+            } else {
+                headerEnd = raw.length();
+            }
+        }
+
+        if (headerEnd > firstNewline + 1) {
+            string headerBlock = raw.slice(firstNewline + 1, headerEnd);
+            string[] headerLines = headerBlock.split("\n");
+            int i = 0;
+            while (i < headerLines.length()) {
+                string line = headerLines[i].trim();
+                if (line.length() > 0) {
                     int colonIdx = line.indexOf(":");
                     if (colonIdx > 0) {
                         string key = line.slice(0, colonIdx).trim();
@@ -675,16 +948,26 @@ class HttpResponse {
                         res.headers.set(key, val);
                     }
                 }
-            } else {
-                if (bodyAcc.length() > 0) {
-                    bodyAcc = bodyAcc + "\n" + line;
-                } else {
-                    bodyAcc = line;
-                }
+                i = i + 1;
             }
-            i = i + 1;
         }
-        res.body = bodyAcc;
+
+        string rawBody = "";
+        if (bodyStart < raw.length()) {
+            rawBody = raw.slice(bodyStart, raw.length());
+        }
+
+        string te = res.getHeader("Transfer-Encoding").toLower().trim();
+        if (te == "chunked") {
+            ChunkedDecodeResult cd = HttpCodec.decodeChunked(rawBody, 8388608);
+            if (cd.ok && cd.complete) {
+                res.body = cd.body;
+            } else {
+                res.body = "";
+            }
+        } else {
+            res.body = rawBody;
+        }
         return res;
     }
 }
@@ -723,6 +1006,21 @@ class HttpServer {
     public func listen(int port): void {
         this.port = port;
         this.listener = TcpListener.listen(port);
+        this.port = this.listener.port();
+    }
+
+    /// Binds the server to `port` with native inbound TLS 1.2+ (`SSL_accept`).
+    ///
+    /// @param port Local port number (0 for ephemeral, or 1-65535).
+    /// @param certPemPath Path to the server X.509 certificate chain PEM file.
+    /// @param keyPemPath Path to the matching private key PEM file.
+    /// @return void
+    /// @throws NetworkException If PEM files are invalid/mismatched or binding fails.
+    /// @since v0.2.0
+    public func listenTls(int port, string certPemPath, string keyPemPath): void {
+        this.port = port;
+        this.listener = TcpListener.listenTls(port, certPemPath, keyPemPath);
+        this.port = this.listener.port();
     }
 
     /// Accepts the next incoming client TCP connection.
@@ -842,26 +1140,28 @@ class HttpClient {
             }
             hi = hi + 1;
         }
-        if (body.length() > 0) {
-            req = req + "Content-Length: " + body.length() + "\r\n";
+        if (body.byteLength() > 0) {
+            req = req + "Content-Length: " + body.byteLength() + "\r\n";
         }
         req = req + "Connection: close\r\n\r\n";
-        if (body.length() > 0) {
+        if (body.byteLength() > 0) {
             req = req + body;
         }
         stream.write(req);
-        string raw = "";
+        string[] chunks = [];
+        int totalBytes = 0;
         bool reading = true;
-        while (reading && raw.length() < 8388608) {
+        while (reading && totalBytes < 8388608) {
             string chunk = stream.read();
-            if (chunk.length() == 0) {
+            if (chunk.byteLength() == 0) {
                 reading = false;
             } else {
-                raw = raw + chunk;
+                chunks.push(chunk);
+                totalBytes = totalBytes + chunk.byteLength();
             }
         }
         stream.close();
-        return HttpResponse.parse(raw);
+        return HttpResponse.parse(chunks.join(""));
     }
 
     private static func executeOnStream(TcpStream stream, string method, string host, string path, string body, string contentType): HttpResponse {

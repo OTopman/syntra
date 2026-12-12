@@ -688,6 +688,16 @@ pub fn compile_module_to_object_with_debug(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_str_scalar_len".to_string(), fid);
 
+    // syntra_str_byte_len(ptr) -> i64 (exact UTF-8 byte length)
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_str_byte_len", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_str_byte_len".to_string(), fid);
+
     // syntra_str_is_empty(ptr) -> i64
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -1819,6 +1829,29 @@ pub fn compile_module_to_object_with_debug(
         .declare_function("syntra_tcp_listen", Linkage::Import, &sig)
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_tcp_listen".to_string(), fid);
+
+    // syntra_tcp_listen_tls(i64, ptr, ptr) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_tcp_listen_tls", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_tcp_listen_tls".to_string(), fid);
+
+    // syntra_tcp_accept_tls(ptr, ptr, ptr) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_tcp_accept_tls", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_tcp_accept_tls".to_string(), fid);
 
     // syntra_tcp_accept(ptr) -> ptr
     let mut sig = cl_module.make_signature();
@@ -3292,9 +3325,9 @@ pub fn link_executable_target(
         || (target.is_none() && cfg!(target_os = "windows"));
     if windows_target {
         if target.is_some_and(|triple| triple.contains("msvc")) {
-            cmd.arg("bcrypt.lib");
+            cmd.arg("bcrypt.lib").arg("ws2_32.lib");
         } else {
-            cmd.arg("-lbcrypt");
+            cmd.arg("-lbcrypt").arg("-lws2_32");
         }
     }
 

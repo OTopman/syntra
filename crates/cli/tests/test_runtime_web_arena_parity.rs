@@ -331,9 +331,14 @@ func main(): int {
     HttpRequest p4 = HttpRequest.parse("POST /upload/alpha HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\nhello world");
     if (p4.isValid == false || p4.isComplete == false || p4.body != "hello world") { return 13; }
 
-    // 5. Transfer-Encoding: chunked and >8 MiB Content-Length must fail closed.
-    HttpRequest badChunk = HttpRequest.parse("POST /x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n");
-    if (badChunk.isValid) { return 14; }
+    // 5. Anti-smuggling (TE + CL, non-chunked TE) and >8 MiB Content-Length must fail closed,
+    //    while valid RFC 9112 Transfer-Encoding: chunked decodes cleanly.
+    HttpRequest badSmuggle = HttpRequest.parse("POST /x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n");
+    if (badSmuggle.isValid) { return 14; }
+    HttpRequest badTe = HttpRequest.parse("POST /x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n");
+    if (badTe.isValid) { return 14; }
+    HttpRequest okChunk = HttpRequest.parse("POST /x HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+    if (okChunk.isValid == false || okChunk.isComplete == false || okChunk.body != "hello world") { return 14; }
     HttpRequest badBig = HttpRequest.parse("POST /x HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9000000\r\n\r\n");
     if (badBig.isValid) { return 15; }
 
@@ -491,10 +496,10 @@ func main(): int {
         );
     }
 
-    // 2. Unsupported Transfer-Encoding: chunked must be rejected with 400 Bad Request (TOOL-031).
+    // 2. Anti-smuggling: Transfer-Encoding + Content-Length combined must be rejected with 400 Bad Request (RFC 9112 §6.3).
     {
         c2.write_all(
-            b"POST /upload/box HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"POST /upload/box HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
         )
         .unwrap();
         c2.flush().unwrap();
@@ -502,7 +507,7 @@ func main(): int {
         c2.read_to_string(&mut resp).unwrap();
         assert!(
             resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
-            "chunked transfer-encoding must be rejected fail-closed: {resp}"
+            "TE+CL smuggling must be rejected fail-closed: {resp}"
         );
     }
 
@@ -836,4 +841,297 @@ func main(): int {
     let exit_val = server_thread.join().expect("server thread completed");
     assert_eq!(exit_val, syntra_runtime::Value::Int(0));
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_phase3_http11_utf8_chunked_antismuggling_and_keepalive_parity() {
+    let syn = syn_bin();
+    let tmp = unique_temp_dir("syntra_p3_http11_parity");
+    copy_stdlib_into(&tmp);
+
+    // Part A: Interpreter + Native parity for UTF-8 byteLength(), chunked request/response decoding,
+    // and RFC 9112 anti-smuggling rejections.
+    let codec_src = tmp.join("http11_codec_parity.syn");
+    fs::write(
+        &codec_src,
+        r#"import "http";
+
+func main(): int {
+    // 1. Multi-byte UTF-8 byteLength() vs Unicode scalar length()
+    string utf8Msg = "héllo 🌍";
+    if (utf8Msg.length() != 7) { return 10; }
+    if (utf8Msg.byteLength() != 11) { return 11; }
+
+    // 2. Exact UTF-8 Content-Length framing in HttpRequest.parse & HttpResponse.ok
+    HttpRequest utf8Req = HttpRequest.parse(
+        "POST /utf8 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\n" + utf8Msg
+    );
+    if (utf8Req.isValid == false || utf8Req.isComplete == false || utf8Req.body != utf8Msg) {
+        return 12;
+    }
+    HttpResponse utf8Res = HttpResponse.ok(utf8Msg, "text/plain; charset=utf-8");
+    if (utf8Res.getHeader("Content-Length") != "11") {
+        return 13;
+    }
+
+    // 3. Multi-chunk UTF-8 Transfer-Encoding: chunked request decoding (with chunk extension + trailer)
+    string chunkedReqWire = "POST /chunked HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+        + "6;ext=1\r\nhéllo\r\n"
+        + "5\r\n 🌍\r\n"
+        + "0\r\nX-Trailer: ok\r\n\r\n";
+    HttpRequest chunkReq = HttpRequest.parse(chunkedReqWire);
+    if (chunkReq.isValid == false || chunkReq.isComplete == false || chunkReq.isChunked == false) {
+        return 14;
+    }
+    if (chunkReq.body != utf8Msg) {
+        return 15;
+    }
+
+    // 4. Chunked HttpResponse.parse decoding
+    string chunkedResWire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        + "5\r\nalpha\r\n4\r\nbeta\r\n0\r\n\r\n";
+    HttpResponse chunkRes = HttpResponse.parse(chunkedResWire);
+    if (chunkRes.statusCode != 200 || chunkRes.body != "alphabeta") {
+        return 16;
+    }
+
+    // 5. Anti-smuggling rejections: CL+TE, stacked TE, bad hex chunk length, bad CRLF
+    HttpRequest sm1 = HttpRequest.parse("POST /s HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    if (sm1.isValid) { return 17; }
+    HttpRequest sm2 = HttpRequest.parse("POST /s HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: identity, chunked\r\n\r\n0\r\n\r\n");
+    if (sm2.isValid) { return 18; }
+    HttpRequest sm3 = HttpRequest.parse("POST /s HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nab\r\n0\r\n\r\n");
+    if (sm3.isValid) { return 19; }
+    HttpRequest sm4 = HttpRequest.parse("POST /s HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n");
+    if (sm4.isValid) { return 20; }
+
+    println("PHASE3_HTTP11_CODEC_OK");
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let interp = Command::new(&syn)
+        .arg("run")
+        .arg(&codec_src)
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    assert!(
+        interp.status.success()
+            && String::from_utf8_lossy(&interp.stdout).contains("PHASE3_HTTP11_CODEC_OK"),
+        "HTTP/1.1 codec interp failed (status={:?}):\nstdout={}\nstderr={}",
+        interp.status,
+        String::from_utf8_lossy(&interp.stdout),
+        String::from_utf8_lossy(&interp.stderr)
+    );
+
+    let codec_bin = tmp.join("http11_codec_bin");
+    let build = Command::new(&syn)
+        .arg("build")
+        .arg(&codec_src)
+        .arg("-o")
+        .arg(&codec_bin)
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "HTTP/1.1 codec native build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let native = Command::new(&codec_bin).current_dir(&tmp).output().unwrap();
+    assert!(
+        native.status.success()
+            && String::from_utf8_lossy(&native.stdout).contains("PHASE3_HTTP11_CODEC_OK"),
+        "HTTP/1.1 codec native run failed (status={:?}):\nstdout={}\nstderr={}",
+        native.status,
+        String::from_utf8_lossy(&native.stdout),
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    // Part B: Live Keep-Alive + streaming chunked + UTF-8 POST over ONE persistent stream
+    // (works via connected_stream_pair in both restricted sandboxes and full TCP hosts, plus
+    // verifies native compilation & linkage of serveClientKeepAlive + listenConcurrent).
+    // Verify native build & linkage of keepalive + concurrent web server APIs
+    let srv_src = tmp.join("keepalive_srv_native.syn");
+    fs::write(
+        &srv_src,
+        r#"import "http";
+import "web";
+
+func handleEcho(Context ctx): void {
+    ctx.text("echo:" + ctx.body());
+}
+
+func main(): int {
+    App app = new App();
+    app.post("/echo", handleEcho);
+    app.get("/ping", (Context ctx) => {
+        ctx.text("pong");
+    });
+    if (System.args().length() > 999) {
+        app.listenConcurrent(0, 2);
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let srv_bin = tmp.join("keepalive_srv_bin");
+    let srv_build = Command::new(&syn)
+        .arg("build")
+        .arg(&srv_src)
+        .arg("-o")
+        .arg(&srv_bin)
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    assert!(
+        srv_build.status.success(),
+        "keepalive server native build failed:\n{}",
+        String::from_utf8_lossy(&srv_build.stderr)
+    );
+    let srv_smoke = Command::new(&srv_bin).current_dir(&tmp).output().unwrap();
+    assert!(srv_smoke.status.success());
+
+    let injected_src = tmp.join("keepalive_srv_injected.syn");
+    fs::write(
+        &injected_src,
+        r#"import "http";
+import "web";
+
+func handleEcho(Context ctx): void {
+    ctx.text("echo:" + ctx.body());
+}
+
+func main(): int {
+    App app = new App();
+    app.post("/echo", handleEcho);
+    app.get("/ping", (Context ctx) => {
+        ctx.text("pong");
+    });
+
+    HttpServer server = new HttpServer();
+    app.serveClientKeepAlive(server, injected_ka_stream, 5);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let mut loader =
+        syntra_frontend::ModuleLoader::new().with_search_paths(vec![repo_root().join("stdlib")]);
+    let program = loader
+        .load_program(&injected_src)
+        .expect("load keepalive_srv_injected.syn");
+    let (mut conn, srv_stream) = connected_stream_pair();
+
+    let server_thread = thread::Builder::new()
+        .name("keepalive-parity-server".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let mut interp = syntra_runtime::Interpreter::new();
+            interp.bind_global(
+                "injected_ka_stream",
+                syntra_runtime::Value::TcpStream(syntra_runtime::value::TcpStreamHandle::new(
+                    srv_stream,
+                )),
+            );
+            interp
+                .run_program(&program)
+                .expect("run keepalive_srv_injected")
+        })
+        .expect("spawn keepalive server thread");
+
+    // Request 1 (Keep-Alive): GET /ping
+    conn.write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+        .unwrap();
+    conn.flush().unwrap();
+    let r1 = read_http_response_with_body(&mut conn);
+    assert!(
+        r1.starts_with("HTTP/1.1 200 OK\r\n") && r1.ends_with("\r\n\r\npong"),
+        "keep-alive req 1 failed: {r1}"
+    );
+    assert!(
+        r1.to_ascii_lowercase()
+            .contains("connection: keep-alive\r\n"),
+        "req 1 must keep connection alive: {r1}"
+    );
+
+    // Request 2 (Same socket, Keep-Alive): UTF-8 POST /echo
+    let utf8_body = "héllo 🌍";
+    let req2 = format!(
+        "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+        utf8_body.len(),
+        utf8_body
+    );
+    conn.write_all(req2.as_bytes()).unwrap();
+    conn.flush().unwrap();
+    let r2 = read_http_response_with_body(&mut conn);
+    assert!(
+        r2.starts_with("HTTP/1.1 200 OK\r\n") && r2.ends_with("\r\n\r\necho:héllo 🌍"),
+        "keep-alive req 2 (UTF-8) failed: {r2}"
+    );
+
+    // Request 3 (Same socket, Connection: close): fragmented chunked POST /echo
+    conn.write_all(
+        b"POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello",
+    )
+    .unwrap();
+    conn.flush().unwrap();
+    thread::sleep(Duration::from_millis(15));
+    conn.write_all(b"\r\n6\r\n world\r\n0\r\n\r\n").unwrap();
+    conn.flush().unwrap();
+    let mut r3 = String::new();
+    conn.read_to_string(&mut r3).unwrap();
+    assert!(
+        r3.starts_with("HTTP/1.1 200 OK\r\n") && r3.ends_with("\r\n\r\necho:hello world"),
+        "keep-alive req 3 (chunked) failed: {r3}"
+    );
+    assert!(
+        r3.to_ascii_lowercase().contains("connection: close\r\n"),
+        "req 3 must close cleanly: {r3}"
+    );
+
+    let exit_val = server_thread.join().expect("keepalive server thread");
+    assert_eq!(exit_val, syntra_runtime::Value::Int(0));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn read_http_response_with_body(stream: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut header_end = None;
+    while buf.len() < 65536 {
+        let n = stream.read(&mut byte).expect("read response header byte");
+        assert!(n > 0, "unexpected EOF while reading response headers");
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            header_end = Some(buf.len());
+            break;
+        }
+    }
+    let header_end = header_end.expect("response header delimiter not found");
+    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let content_length: usize = header_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    if content_length > 0 {
+        let mut body = vec![0u8; content_length];
+        stream
+            .read_exact(&mut body)
+            .expect("read exact response body");
+        buf.extend_from_slice(&body);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }

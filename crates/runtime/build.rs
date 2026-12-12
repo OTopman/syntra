@@ -65,9 +65,7 @@ fn main() {
     let target = env::var("TARGET").unwrap_or_default();
     println!("cargo:rustc-link-search=native={}", out_dir.display());
 
-    if !target.contains("windows") {
-        compile_c_archive(&out_dir, "native/syntra_tls.c", "syntra_tls", &target);
-    }
+    compile_c_archive(&out_dir, "native/syntra_tls.c", "syntra_tls", &target);
     compile_c_archive(&out_dir, "native/syntra_jit.c", "syntra_jit", &target);
 
     if target.contains("linux") {

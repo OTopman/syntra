@@ -1,23 +1,42 @@
-//! Verified TLS client transport backed by platform system trust stores and hostname checks.
+//! Verified TLS client and server transport backed by OpenSSL/LibreSSL dynamic libraries.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::ffi::{c_char, c_int, CString};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[repr(C)]
 struct SyntraTlsConn {
     _private: [u8; 0],
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+#[repr(C)]
+struct SyntraTlsServerCtx {
+    _private: [u8; 0],
+}
+
+#[cfg(any(unix, windows))]
 extern "C" {
     fn syntra_tls_connect_fd(
-        fd: c_int,
+        fd: isize,
         host: *const c_char,
         ca_pem_path: *const c_char,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut SyntraTlsConn;
+    fn syntra_tls_server_ctx_new(
+        cert_pem_path: *const c_char,
+        key_pem_path: *const c_char,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut SyntraTlsServerCtx;
+    fn syntra_tls_server_ctx_free(server_ctx: *mut SyntraTlsServerCtx);
+    fn syntra_tls_accept_fd(
+        server_ctx: *mut SyntraTlsServerCtx,
+        fd: isize,
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> *mut SyntraTlsConn;
@@ -38,38 +57,122 @@ extern "C" {
     fn syntra_tls_close(conn: *mut SyntraTlsConn);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn c_err_to_string(buf: &[u8]) -> String {
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).trim().to_string()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+fn raw_socket_handle(socket: &TcpStream) -> isize {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        socket.as_raw_fd() as isize
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        socket.as_raw_socket() as isize
+    }
+}
+
+/// Reusable TLS 1.2+ server context owning loaded certificate chain and private key.
+pub struct TlsServerContext {
+    #[cfg(any(unix, windows))]
+    ctx: *mut SyntraTlsServerCtx,
+    #[cfg(not(any(unix, windows)))]
+    _unsupported: (),
+}
+
+// SAFETY: OpenSSL SSL_CTX is immutable after configuration (cert/key/min-proto loaded once in
+// `TlsServerContext::new`) and safe to share across threads for `SSL_new` / `SSL_accept`.
+unsafe impl Send for TlsServerContext {}
+unsafe impl Sync for TlsServerContext {}
+
+impl TlsServerContext {
+    pub fn new(cert_pem_path: &Path, key_pem_path: &Path) -> Result<Self, String> {
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (cert_pem_path, key_pem_path);
+            Err("TLS server is unsupported on this target OS".to_string())
+        }
+
+        #[cfg(any(unix, windows))]
+        {
+            let cert_str = cert_pem_path
+                .to_str()
+                .ok_or_else(|| "TLS certificate path is not valid UTF-8".to_string())?;
+            let key_str = key_pem_path
+                .to_str()
+                .ok_or_else(|| "TLS private key path is not valid UTF-8".to_string())?;
+            let cert_c = CString::new(cert_str)
+                .map_err(|_| "TLS certificate path contains interior NUL byte".to_string())?;
+            let key_c = CString::new(key_str)
+                .map_err(|_| "TLS private key path contains interior NUL byte".to_string())?;
+            let mut err_buf = [0u8; 512];
+            let ctx = unsafe {
+                syntra_tls_server_ctx_new(
+                    cert_c.as_ptr(),
+                    key_c.as_ptr(),
+                    err_buf.as_mut_ptr().cast::<c_char>(),
+                    err_buf.len(),
+                )
+            };
+            if ctx.is_null() {
+                let msg = c_err_to_string(&err_buf);
+                return Err(if msg.is_empty() {
+                    "failed to initialize TLS server context".to_string()
+                } else {
+                    msg
+                });
+            }
+            Ok(Self { ctx })
+        }
+    }
+}
+
+impl Drop for TlsServerContext {
+    fn drop(&mut self) {
+        #[cfg(any(unix, windows))]
+        {
+            if !self.ctx.is_null() {
+                unsafe {
+                    syntra_tls_server_ctx_free(self.ctx);
+                }
+                self.ctx = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
 enum TlsSocketBacking {
     Tcp(TcpStream),
+    #[cfg(unix)]
     #[allow(dead_code)]
     Owned(std::os::fd::OwnedFd),
 }
 
 /// Verified TLS stream owning its underlying socket.
 pub struct TlsTcpStream {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     backing: TlsSocketBacking,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     conn: *mut SyntraTlsConn,
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     _unsupported: (),
 }
 
 // SAFETY: Ownership of `conn` is uniquely held inside `TlsTcpStream` (guarded by `&mut self` or
-// `Mutex` in callers like `TcpStreamHandle`), and Security.framework / OpenSSL sessions tolerate
-// synchronized cross-thread transfer cleanly.
+// `Mutex` in callers like `TcpStreamHandle`), and OpenSSL sessions tolerate synchronized
+// cross-thread transfer cleanly.
 unsafe impl Send for TlsTcpStream {}
 
 impl TlsTcpStream {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn upgrade_backing(
-        raw_fd: std::os::fd::RawFd,
+        raw_fd: isize,
         backing: TlsSocketBacking,
         host: &str,
         ca_pem_path: Option<&Path>,
@@ -109,23 +212,57 @@ impl TlsTcpStream {
         Ok(Self { backing, conn })
     }
 
-    /// Upgrades an already-connected `TcpStream` to verified TLS with hostname and X.509 trust validation.
+    /// Upgrades an already-connected `TcpStream` to verified client TLS with hostname and X.509 trust validation.
     pub fn upgrade(
         socket: TcpStream,
         host: &str,
         ca_pem_path: Option<&Path>,
     ) -> Result<Self, String> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (socket, host, ca_pem_path);
             Err("verified TLS is unsupported on this target OS".to_string())
         }
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            use std::os::fd::AsRawFd;
-            let raw_fd = socket.as_raw_fd();
+            let raw_fd = raw_socket_handle(&socket);
             Self::upgrade_backing(raw_fd, TlsSocketBacking::Tcp(socket), host, ca_pem_path)
+        }
+    }
+
+    /// Performs an inbound TLS 1.2+ server handshake (`SSL_accept`) on an accepted `TcpStream`.
+    pub fn accept(socket: TcpStream, server_ctx: &TlsServerContext) -> Result<Self, String> {
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (socket, server_ctx);
+            Err("TLS server is unsupported on this target OS".to_string())
+        }
+
+        #[cfg(any(unix, windows))]
+        {
+            let raw_fd = raw_socket_handle(&socket);
+            let mut err_buf = [0u8; 512];
+            let conn = unsafe {
+                syntra_tls_accept_fd(
+                    server_ctx.ctx,
+                    raw_fd,
+                    err_buf.as_mut_ptr().cast::<c_char>(),
+                    err_buf.len(),
+                )
+            };
+            if conn.is_null() {
+                let msg = c_err_to_string(&err_buf);
+                return Err(if msg.is_empty() {
+                    "TLS server handshake failed".to_string()
+                } else {
+                    msg
+                });
+            }
+            Ok(Self {
+                backing: TlsSocketBacking::Tcp(socket),
+                conn,
+            })
         }
     }
 
@@ -137,8 +274,39 @@ impl TlsTcpStream {
         ca_pem_path: Option<&Path>,
     ) -> Result<Self, String> {
         use std::os::fd::AsRawFd;
-        let raw_fd = fd.as_raw_fd();
+        let raw_fd = fd.as_raw_fd() as isize;
         Self::upgrade_backing(raw_fd, TlsSocketBacking::Owned(fd), host, ca_pem_path)
+    }
+
+    /// Performs an inbound TLS 1.2+ server handshake (`SSL_accept`) on an owned descriptor (`TcpStream` or `UnixStream`).
+    #[cfg(unix)]
+    pub fn accept_fd(
+        fd: std::os::fd::OwnedFd,
+        server_ctx: &TlsServerContext,
+    ) -> Result<Self, String> {
+        use std::os::fd::AsRawFd;
+        let raw_fd = fd.as_raw_fd() as isize;
+        let mut err_buf = [0u8; 512];
+        let conn = unsafe {
+            syntra_tls_accept_fd(
+                server_ctx.ctx,
+                raw_fd,
+                err_buf.as_mut_ptr().cast::<c_char>(),
+                err_buf.len(),
+            )
+        };
+        if conn.is_null() {
+            let msg = c_err_to_string(&err_buf);
+            return Err(if msg.is_empty() {
+                "TLS server handshake failed".to_string()
+            } else {
+                msg
+            });
+        }
+        Ok(Self {
+            backing: TlsSocketBacking::Owned(fd),
+            conn,
+        })
     }
 
     pub fn connect(host: &str, port: u16, ca_pem_path: Option<&Path>) -> Result<Self, String> {
@@ -176,7 +344,7 @@ impl TlsTcpStream {
     }
 
     pub fn shutdown(&mut self) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             if !self.conn.is_null() {
                 unsafe {
@@ -193,7 +361,7 @@ impl TlsTcpStream {
 
 impl Read for TlsTcpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = buf;
             Err(io::Error::new(
@@ -202,12 +370,9 @@ impl Read for TlsTcpStream {
             ))
         }
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            if self.conn.is_null() {
-                return Ok(0);
-            }
-            if buf.is_empty() {
+            if self.conn.is_null() || buf.is_empty() {
                 return Ok(0);
             }
             let mut err_buf = [0u8; 512];
@@ -241,7 +406,7 @@ impl Read for TlsTcpStream {
 
 impl Write for TlsTcpStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = buf;
             Err(io::Error::new(
@@ -250,7 +415,7 @@ impl Write for TlsTcpStream {
             ))
         }
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             if self.conn.is_null() {
                 return Err(io::Error::new(
@@ -287,14 +452,15 @@ impl Write for TlsTcpStream {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             match &mut self.backing {
                 TlsSocketBacking::Tcp(tcp) => tcp.flush(),
+                #[cfg(unix)]
                 TlsSocketBacking::Owned(_) => Ok(()),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Ok(())
         }

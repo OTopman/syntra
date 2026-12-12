@@ -2261,7 +2261,9 @@ impl Lowerer {
                                 | "connectTlsWithCa"
                                 | "startTls"
                                 | "startTlsWithCa"
+                                | "acceptTls"
                                 | "listen"
+                                | "listenTls"
                                 | "accept"
                                 | "read"
                                 | "write"
@@ -7343,6 +7345,23 @@ impl Lowerer {
                                     self.propagate_native_error(*span);
                                     return res;
                                 }
+                                if member == "listenTls" {
+                                    self.clear_native_error(*span);
+                                    let res = self.alloc_val();
+                                    let ret_ty = Type::Class("TcpListener".to_string());
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: ret_ty.clone(),
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_listen_tls".to_string(),
+                                            args: vec![arg_vals[0], arg_vals[1], arg_vals[2]],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, ret_ty);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
                             }
 
                             if obj_name == "TcpStream" {
@@ -7541,6 +7560,20 @@ impl Lowerer {
                                         ty: Type::Int,
                                         op: Op::Call {
                                             func_name: "syntra_str_len".to_string(),
+                                            args: vec![obj_val],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Int);
+                                    return res;
+                                }
+                                "byteLength" => {
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Int,
+                                        op: Op::Call {
+                                            func_name: "syntra_str_byte_len".to_string(),
                                             args: vec![obj_val],
                                         },
                                         span: *span,
@@ -8356,6 +8389,22 @@ impl Lowerer {
                                         ty: Type::Void,
                                         op: Op::Call {
                                             func_name: "syntra_tcp_start_tls_ca".to_string(),
+                                            args: vec![obj_val, arg_vals[0], arg_vals[1]],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Void);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
+                                "acceptTls" => {
+                                    self.clear_native_error(*span);
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Void,
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_accept_tls".to_string(),
                                             args: vec![obj_val, arg_vals[0], arg_vals[1]],
                                         },
                                         span: *span,

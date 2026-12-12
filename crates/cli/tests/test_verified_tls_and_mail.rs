@@ -74,11 +74,18 @@ fn generate_ca_and_server_certs(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathB
     let srv_key = dir.join("server.key");
     let srv_csr = dir.join("server.csr");
     let srv_pem = dir.join("server.pem");
+    let ca_cfg = dir.join("ca.cnf");
     let ext_cfg = dir.join("san.cnf");
 
     fs::write(
+        &ca_cfg,
+        "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n[dn]\nCN=Syntra Test CA\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\n",
+    )
+    .unwrap();
+
+    fs::write(
         &ext_cfg,
-        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n",
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
     )
     .unwrap();
 
@@ -87,7 +94,8 @@ fn generate_ca_and_server_certs(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathB
         .arg(&ca_key)
         .arg("-out")
         .arg(&ca_pem)
-        .args(["-days", "2", "-subj", "/CN=Syntra Test CA"])
+        .args(["-days", "2", "-config"])
+        .arg(&ca_cfg)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -825,6 +833,540 @@ func main(): int {
     assert!(
         stdout.contains("SpecialisationActivated"),
         "expected live Cranelift SpecialisationActivated in stdout:\n{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_phase3_inbound_https_tls_server_and_client_parity() {
+    let syn = syn_bin();
+    let tmp = unique_temp_dir("syntra_p3_https_server");
+    copy_stdlib_into(&tmp);
+
+    let (ca_pem, rogue_pem, srv_pem, srv_key) = generate_ca_and_server_certs(&tmp);
+    let ca_str = ca_pem.to_str().unwrap().replace('\\', "/");
+    let rogue_str = rogue_pem.to_str().unwrap().replace('\\', "/");
+    let srv_pem_str = srv_pem.to_str().unwrap().replace('\\', "/");
+    let srv_key_str = srv_key.to_str().unwrap().replace('\\', "/");
+
+    // 1. Negative fail-closed test: missing PEM & mismatched cert/key must throw immediately
+    //    in BOTH interpreter and native binary.
+    let neg_src = tmp.join("tls_server_neg.syn");
+    fs::write(
+        &neg_src,
+        format!(
+            r#"import "net";
+
+func main(): int {{
+    bool missingFailed = false;
+    try {{
+        TcpListener bad1 = TcpListener.listenTls(0, "{tmp}/does_not_exist.pem", "{srv_key_str}");
+        bad1.close();
+    }} catch (e) {{
+        missingFailed = true;
+    }}
+    if (missingFailed == false) {{ return 10; }}
+
+    bool mismatchFailed = false;
+    try {{
+        TcpListener bad2 = TcpListener.listenTls(0, "{rogue_str}", "{srv_key_str}");
+        bad2.close();
+    }} catch (e) {{
+        mismatchFailed = true;
+    }}
+    if (mismatchFailed == false) {{ return 11; }}
+
+    println("TLS_SERVER_FAIL_CLOSED_OK");
+    return 0;
+}}
+"#,
+            tmp = tmp.to_str().unwrap().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+
+    let neg_interp = Command::new(&syn)
+        .arg("run")
+        .arg(&neg_src)
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    assert!(
+        neg_interp.status.success()
+            && String::from_utf8_lossy(&neg_interp.stdout).contains("TLS_SERVER_FAIL_CLOSED_OK"),
+        "TLS server fail-closed interp failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&neg_interp.stdout),
+        String::from_utf8_lossy(&neg_interp.stderr)
+    );
+
+    let neg_bin = tmp.join("tls_server_neg_bin");
+    let neg_build = Command::new(&syn)
+        .arg("build")
+        .arg(&neg_src)
+        .arg("-o")
+        .arg(&neg_bin)
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    assert!(
+        neg_build.status.success(),
+        "TLS server fail-closed build failed:\n{}",
+        String::from_utf8_lossy(&neg_build.stderr)
+    );
+    let neg_native = Command::new(&neg_bin).current_dir(&tmp).output().unwrap();
+    assert!(
+        neg_native.status.success()
+            && String::from_utf8_lossy(&neg_native.stdout).contains("TLS_SERVER_FAIL_CLOSED_OK"),
+        "TLS server fail-closed native failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&neg_native.stdout),
+        String::from_utf8_lossy(&neg_native.stderr)
+    );
+
+    // 2. Always-run sandbox-safe TLS 1.2+ server (`SSL_accept`) vs client (`SSL_connect` + Python ssl)
+    //    over UnixStream::pair(), exercising syntra_tls_server_ctx_new + syntra_tls_accept_fd directly!
+    {
+        let server_ctx = syntra_runtime::tls::TlsServerContext::new(&srv_pem, &srv_key)
+            .expect("create TlsServerContext");
+
+        // (a) Syntra TlsServerContext::accept_fd <-> Syntra TlsTcpStream::upgrade_fd (full TLS 1.2+ roundtrip)
+        let (client_sock, server_sock) = UnixStream::pair().expect("unix socketpair");
+        let _ = client_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = server_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let server_fd: OwnedFd = server_sock.into();
+        let client_fd: OwnedFd = client_sock.into();
+        let srv_ctx_arc = std::sync::Arc::new(server_ctx);
+        let srv_ctx_clone = std::sync::Arc::clone(&srv_ctx_arc);
+
+        let srv_handle = thread::spawn(move || {
+            let mut tls_srv =
+                TlsTcpStream::accept_fd(server_fd, &srv_ctx_clone).expect("TLS SSL_accept");
+            let mut buf = [0u8; 256];
+            let n = tls_srv.read(&mut buf).expect("TLS server read");
+            let got = std::str::from_utf8(&buf[..n]).expect("utf8");
+            assert_eq!(got, "hello-tls-🌍");
+            tls_srv
+                .write_all("reply-tls-🌍".as_bytes())
+                .expect("TLS server write");
+            tls_srv.shutdown();
+        });
+
+        let mut tls_cli = TlsTcpStream::upgrade_fd(client_fd, "localhost", Some(&ca_pem))
+            .expect("TLS client verified handshake against Syntra SSL_accept");
+        tls_cli
+            .write_all("hello-tls-🌍".as_bytes())
+            .expect("TLS client write");
+        let mut resp = [0u8; 256];
+        let rn = tls_cli.read(&mut resp).expect("TLS client read");
+        assert_eq!(std::str::from_utf8(&resp[..rn]).unwrap(), "reply-tls-🌍");
+        tls_cli.shutdown();
+        srv_handle.join().expect("TLS server thread");
+
+        // (b) Untrusted rogue CA client must be rejected by Syntra TLS server roundtrip
+        let (bad_client_sock, bad_server_sock) = UnixStream::pair().expect("unix socketpair");
+        let _ = bad_client_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = bad_server_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let bad_server_fd: OwnedFd = bad_server_sock.into();
+        let bad_client_fd: OwnedFd = bad_client_sock.into();
+        let srv_ctx_bad = std::sync::Arc::clone(&srv_ctx_arc);
+        let bad_srv_handle = thread::spawn(move || {
+            let _ = TlsTcpStream::accept_fd(bad_server_fd, &srv_ctx_bad);
+        });
+        let rogue_res = TlsTcpStream::upgrade_fd(bad_client_fd, "localhost", Some(&rogue_pem));
+        assert!(
+            rogue_res.is_err(),
+            "client with untrusted rogue CA must reject Syntra TLS server"
+        );
+        let _ = bad_srv_handle.join();
+
+        // (c) Plaintext bytes sent to Syntra SSL_accept must fail closed cleanly
+        let (mut plain_client, plain_server) = UnixStream::pair().expect("unix socketpair");
+        let _ = plain_server.set_read_timeout(Some(Duration::from_secs(2)));
+        let plain_server_fd: OwnedFd = plain_server.into();
+        let srv_ctx_plain = std::sync::Arc::clone(&srv_ctx_arc);
+        let plain_srv_handle =
+            thread::spawn(move || TlsTcpStream::accept_fd(plain_server_fd, &srv_ctx_plain));
+        let _ = plain_client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let _ = plain_client.flush();
+        let _ = plain_client.shutdown(std::net::Shutdown::Write);
+        assert!(
+            plain_srv_handle.join().unwrap().is_err(),
+            "Syntra SSL_accept must reject plaintext HTTP fail-closed"
+        );
+
+        // (d) Independent Python ssl TLS 1.2+ client -> Syntra SSL_accept over UnixStream::pair()
+        let (py_client_sock, py_server_sock) = UnixStream::pair().expect("unix socketpair");
+        let _ = py_server_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let py_server_fd: OwnedFd = py_server_sock.into();
+        let py_client_fd: OwnedFd = py_client_sock.into();
+        let srv_ctx_py = std::sync::Arc::clone(&srv_ctx_arc);
+        let py_srv_handle = thread::spawn(move || {
+            let mut tls_srv =
+                TlsTcpStream::accept_fd(py_server_fd, &srv_ctx_py).expect("SSL_accept vs Python");
+            let mut buf = [0u8; 512];
+            let n = tls_srv.read(&mut buf).expect("read from python ssl");
+            assert!(String::from_utf8_lossy(&buf[..n]).contains("GET /health"));
+            tls_srv
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nhttps-ok:\xF0\x9F\x8C\x8D")
+                .expect("write to python ssl");
+            tls_srv.shutdown();
+        });
+        let py_pair_check = Command::new("python3")
+            .arg("-c")
+            .arg(format!(
+                r#"
+import os, socket, ssl
+ctx = ssl.create_default_context(cafile={ca_str:?})
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+raw = socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM)
+raw.settimeout(5.0)
+os.close(0)
+with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+    ver = tls.version()
+    assert ver in ("TLSv1.2", "TLSv1.3"), f"unexpected TLS version: {{ver}}"
+    tls.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    chunks = []
+    while True:
+        d = tls.recv(4096)
+        if not d:
+            break
+        chunks.append(d)
+    body = b"".join(chunks).decode("utf-8")
+    assert "HTTP/1.1 200 OK" in body and "https-ok:\U0001f30d" in body, f"unexpected: {{body!r}}"
+    print("PY_SSL_PAIR_OK:" + ver)
+"#
+            ))
+            .stdin(Stdio::from(py_client_fd))
+            .output()
+            .expect("run python3 ssl pair check");
+        assert!(
+            py_pair_check.status.success()
+                && String::from_utf8_lossy(&py_pair_check.stdout).contains("PY_SSL_PAIR_OK:"),
+            "Python TLS pair interop failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&py_pair_check.stdout),
+            String::from_utf8_lossy(&py_pair_check.stderr)
+        );
+        py_srv_handle.join().expect("python ssl server thread");
+    }
+
+    // 3. End-to-End Native HTTPS Server compilation + live loopback test (when OS allows loopback bind)
+    let srv_src = tmp.join("https_server.syn");
+    fs::write(
+        &srv_src,
+        format!(
+            r#"import "http";
+import "web";
+
+func handleHello(Context ctx): void {{
+    ctx.json("{{\"ok\":true,\"echo\":\"" + ctx.body() + "\"}}");
+}}
+
+func main(): int {{
+    App app = new App();
+    app.get("/health", (Context ctx) => {{
+        ctx.text("https-ok:🌍");
+    }});
+    app.post("/echo", handleHello);
+
+    HttpServer server = new HttpServer();
+    server.listenTls(0, "{srv_pem_str}", "{srv_key_str}");
+    println("HTTPS_PORT=" + server.port);
+
+    int served = 0;
+    int attempts = 0;
+    while (served < 3 && attempts < 12) {{
+        attempts = attempts + 1;
+        try {{
+            TcpStream client = server.accept();
+            app.serveClientKeepAlive(server, client, 4);
+            served = served + 1;
+        }} catch (e) {{
+            // Expected on plaintext or untrusted handshake probes; server must keep running.
+        }}
+    }}
+    server.close();
+    println("HTTPS_SERVED=" + served);
+    return 0;
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let srv_bin = tmp.join("https_server_bin");
+    let srv_build = Command::new(&syn)
+        .arg("build")
+        .arg(&srv_src)
+        .arg("-o")
+        .arg(&srv_bin)
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    assert!(
+        srv_build.status.success(),
+        "HTTPS server native build failed:\n{}",
+        String::from_utf8_lossy(&srv_build.stderr)
+    );
+
+    // If loopback TCP connect is blocked by a strict local sandbox, stop here after passing
+    // native compilation + full TLS 1.2+ socketpair interop above.
+    let loopback_allowed = TcpListener::bind("127.0.0.1:0")
+        .and_then(|probe| std::net::TcpStream::connect(probe.local_addr()?))
+        .is_ok();
+    if !loopback_allowed {
+        let _ = fs::remove_dir_all(&tmp);
+        return;
+    }
+
+    let mut srv_child = Command::new(&srv_bin)
+        .current_dir(&tmp)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn native HTTPS server");
+    let srv_stdout = srv_child.stdout.take().unwrap();
+    let mut srv_reader = BufReader::new(srv_stdout);
+    let mut port_line = String::new();
+    srv_reader.read_line(&mut port_line).unwrap();
+    let https_port: u16 = port_line
+        .trim()
+        .strip_prefix("HTTPS_PORT=")
+        .unwrap_or_else(|| panic!("expected HTTPS_PORT= line, got: {port_line:?}"))
+        .parse()
+        .unwrap();
+    let mut guard = ChildGuard(srv_child);
+
+    // (a) Send raw plaintext HTTP to HTTPS port -> must fail closed and NOT crash server
+    {
+        let mut plain = std::net::TcpStream::connect(("127.0.0.1", https_port)).unwrap();
+        let _ = plain.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = plain.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let _ = plain.flush();
+        let mut resp = Vec::new();
+        let _ = plain.read_to_end(&mut resp);
+        assert!(
+            !String::from_utf8_lossy(&resp).contains("https-ok"),
+            "HTTPS server must never respond to plaintext HTTP"
+        );
+    }
+
+    // (b) Syntra Native Client -> Syntra Native HTTPS Server (verified against custom CA + rogue CA rejection)
+    let client_src = tmp.join("https_client.syn");
+    fs::write(
+        &client_src,
+        format!(
+            r#"import "http";
+
+func main(): int {{
+    // 1. Valid CA must succeed with UTF-8 response
+    HttpResponse r1 = HttpClient.requestTlsWithCa("GET", "localhost", {https_port}, "/health", "", "", "{ca_str}");
+    if (r1.statusCode != 200 || r1.body != "https-ok:🌍") {{
+        println("BAD_R1:" + r1.statusCode + ":" + r1.body);
+        return 20;
+    }}
+
+    // 2. Untrusted rogue CA must fail closed
+    bool rogueRejected = false;
+    try {{
+        HttpResponse rBad = HttpClient.requestTlsWithCa("GET", "localhost", {https_port}, "/health", "", "", "{rogue_str}");
+        if (rBad.statusCode == 200) {{
+            return 21;
+        }}
+    }} catch (e) {{
+        rogueRejected = true;
+    }}
+    if (rogueRejected == false) {{
+        return 22;
+    }}
+
+    println("HTTPS_CLIENT_OK");
+    return 0;
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let client_bin = tmp.join("https_client_bin");
+    let client_build = Command::new(&syn)
+        .arg("build")
+        .arg(&client_src)
+        .arg("-o")
+        .arg(&client_bin)
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    assert!(
+        client_build.status.success(),
+        "HTTPS client build failed:\n{}",
+        String::from_utf8_lossy(&client_build.stderr)
+    );
+    let client_native = Command::new(&client_bin)
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    assert!(
+        client_native.status.success()
+            && String::from_utf8_lossy(&client_native.stdout).contains("HTTPS_CLIENT_OK"),
+        "Native HTTPS client failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&client_native.stdout),
+        String::from_utf8_lossy(&client_native.stderr)
+    );
+
+    // (c) Syntra Interpreter Client -> Syntra Native HTTPS Server (POST with UTF-8 body)
+    let interp_client_src = tmp.join("https_client_interp.syn");
+    fs::write(
+        &interp_client_src,
+        format!(
+            r#"import "http";
+
+func main(): int {{
+    HttpResponse r = HttpClient.requestTlsWithCa("POST", "localhost", {https_port}, "/echo", "café", "text/plain", "{ca_str}");
+    if (r.statusCode != 200 || r.body.indexOf("café") < 0) {{
+        println("BAD_INTERP:" + r.statusCode + ":" + r.body);
+        return 30;
+    }}
+    println("HTTPS_INTERP_CLIENT_OK");
+    return 0;
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let client_interp = Command::new(&syn)
+        .arg("run")
+        .arg(&interp_client_src)
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    assert!(
+        client_interp.status.success()
+            && String::from_utf8_lossy(&client_interp.stdout).contains("HTTPS_INTERP_CLIENT_OK"),
+        "Interpreter HTTPS client failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&client_interp.stdout),
+        String::from_utf8_lossy(&client_interp.stderr)
+    );
+
+    // (d) Independent Python ssl TLS 1.2+ client interop (with HTTP/1.1 over TLS!)
+    let py_check = Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            r#"
+import socket, ssl
+ctx = ssl.create_default_context(cafile={ca_str:?})
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+with socket.create_connection(("127.0.0.1", {https_port}), timeout=5) as raw:
+    with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+        ver = tls.version()
+        assert ver in ("TLSv1.2", "TLSv1.3"), f"unexpected TLS version: {{ver}}"
+        tls.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        chunks = []
+        while True:
+            d = tls.recv(4096)
+            if not d:
+                break
+            chunks.append(d)
+        body = b"".join(chunks).decode("utf-8")
+        assert "HTTP/1.1 200 OK" in body and "https-ok:\U0001f30d" in body, f"unexpected body: {{body!r}}"
+        print("PY_SSL_OK:" + ver)
+"#
+        ))
+        .output()
+        .expect("run python3 ssl interop check");
+    assert!(
+        py_check.status.success()
+            && String::from_utf8_lossy(&py_check.stdout).contains("PY_SSL_OK:"),
+        "Python TLS interop failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&py_check.stdout),
+        String::from_utf8_lossy(&py_check.stderr)
+    );
+
+    let srv_status = guard.0.wait().expect("wait native HTTPS server");
+    assert!(
+        srv_status.success(),
+        "native HTTPS server exited with {srv_status:?}"
+    );
+
+    // 3. Verify interpreter-mode TcpListener.listenTls server accepts TLS client cleanly too!
+    let interp_srv_src = tmp.join("https_server_interp.syn");
+    fs::write(
+        &interp_srv_src,
+        format!(
+            r#"import "http";
+import "web";
+
+func main(): int {{
+    App app = new App();
+    app.get("/interp", (Context ctx) => {{
+        ctx.text("interp-tls-ok");
+    }});
+    HttpServer server = new HttpServer();
+    server.listenTls(0, "{srv_pem_str}", "{srv_key_str}");
+    println("INTERP_HTTPS_PORT=" + server.port);
+    TcpStream client = server.accept();
+    app.serveClient(server, client);
+    server.close();
+    return 0;
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let mut isrv = Command::new(&syn)
+        .arg("run")
+        .arg(&interp_srv_src)
+        .current_dir(&tmp)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn interpreter HTTPS server");
+    let isrv_stdout = isrv.stdout.take().unwrap();
+    let mut isrv_reader = BufReader::new(isrv_stdout);
+    let mut iport_line = String::new();
+    isrv_reader.read_line(&mut iport_line).unwrap();
+    let iport: u16 = iport_line
+        .trim()
+        .strip_prefix("INTERP_HTTPS_PORT=")
+        .unwrap_or_else(|| panic!("expected INTERP_HTTPS_PORT= line, got: {iport_line:?}"))
+        .parse()
+        .unwrap();
+    let mut iguard = ChildGuard(isrv);
+
+    let py_interp_check = Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            r#"
+import socket, ssl
+ctx = ssl.create_default_context(cafile={ca_str:?})
+ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+with socket.create_connection(("127.0.0.1", {iport}), timeout=5) as raw:
+    with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+        tls.sendall(b"GET /interp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        data = b""
+        while True:
+            d = tls.recv(4096)
+            if not d:
+                break
+            data += d
+        text = data.decode("utf-8")
+        assert "HTTP/1.1 200 OK" in text and "interp-tls-ok" in text, f"unexpected: {{text!r}}"
+        print("INTERP_SRV_SSL_OK")
+"#
+        ))
+        .output()
+        .expect("run python3 ssl check against interpreter server");
+    assert!(
+        py_interp_check.status.success()
+            && String::from_utf8_lossy(&py_interp_check.stdout).contains("INTERP_SRV_SSL_OK"),
+        "Python TLS check against interpreter server failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&py_interp_check.stdout),
+        String::from_utf8_lossy(&py_interp_check.stderr)
+    );
+    let isrv_status = iguard.0.wait().expect("wait interpreter HTTPS server");
+    assert!(
+        isrv_status.success(),
+        "interpreter HTTPS server exited with {isrv_status:?}"
     );
 
     let _ = fs::remove_dir_all(&tmp);

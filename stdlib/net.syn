@@ -19,6 +19,22 @@ func listen(int port): TcpListener {
     return TcpListener.listen(port);
 }
 
+/// Binds a native TLS 1.2+ server listener socket on `port` using the given PEM
+/// certificate chain and private key files.
+///
+/// Fails closed immediately if the certificate or private key cannot be loaded
+/// or do not match. Each `accept()` call completes an inbound `SSL_accept` handshake.
+///
+/// @param port Local TCP port number to bind (0 for ephemeral, or 1-65535).
+/// @param certPemPath Path to the server X.509 certificate chain PEM file.
+/// @param keyPemPath Path to the matching private key PEM file.
+/// @return A TLS-enabled `TcpListener` handle.
+/// @throws NetworkException If the PEM files are invalid/mismatched or binding fails.
+/// @since v0.2.0
+func listenTls(int port, string certPemPath, string keyPemPath): TcpListener {
+    return TcpListener.listenTls(port, certPemPath, keyPemPath);
+}
+
 /// Establishes an active outgoing TCP stream connection to `host:port`.
 ///
 /// Performs DNS resolution and initiates the TCP three-way handshake.

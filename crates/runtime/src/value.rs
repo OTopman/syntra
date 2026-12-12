@@ -892,6 +892,7 @@ pub struct TcpListenerHandle {
     pub id: usize,
     pub port: u16,
     pub listener: Arc<Mutex<Option<std::net::TcpListener>>>,
+    pub tls_server_ctx: Option<Arc<crate::tls::TlsServerContext>>,
     pub closed: Arc<AtomicBool>,
 }
 
@@ -901,6 +902,21 @@ impl TcpListenerHandle {
             id: NEXT_NET_ID.fetch_add(1, Ordering::Relaxed),
             port,
             listener: Arc::new(Mutex::new(Some(listener))),
+            tls_server_ctx: None,
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn new_tls(
+        port: u16,
+        listener: std::net::TcpListener,
+        tls_server_ctx: Arc<crate::tls::TlsServerContext>,
+    ) -> Self {
+        Self {
+            id: NEXT_NET_ID.fetch_add(1, Ordering::Relaxed),
+            port,
+            listener: Arc::new(Mutex::new(Some(listener))),
+            tls_server_ctx: Some(tls_server_ctx),
             closed: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1002,6 +1018,31 @@ impl TcpStreamHandle {
                 let _ = stream.set_read_timeout(Some(timeout));
                 let _ = stream.set_write_timeout(Some(timeout));
                 let tls = crate::tls::TlsTcpStream::upgrade(stream, host, ca_pem_path)?;
+                *lock = Some(TcpTransport::Tls(Arc::new(Mutex::new(tls))));
+                Ok(())
+            }
+            Some(TcpTransport::Tls(existing)) => {
+                *lock = Some(TcpTransport::Tls(existing));
+                Err("TcpStream is already upgraded to TLS".to_string())
+            }
+            None => Err("TcpStream is closed".to_string()),
+        }
+    }
+
+    pub fn accept_tls(
+        &self,
+        cert_pem_path: &std::path::Path,
+        key_pem_path: &std::path::Path,
+    ) -> Result<(), String> {
+        let mut lock = self.stream.lock().unwrap();
+        let current = lock.take();
+        match current {
+            Some(TcpTransport::Plain(stream)) => {
+                let server_ctx = crate::tls::TlsServerContext::new(cert_pem_path, key_pem_path)?;
+                let timeout = std::time::Duration::from_secs(10);
+                let _ = stream.set_read_timeout(Some(timeout));
+                let _ = stream.set_write_timeout(Some(timeout));
+                let tls = crate::tls::TlsTcpStream::accept(stream, &server_ctx)?;
                 *lock = Some(TcpTransport::Tls(Arc::new(Mutex::new(tls))));
                 Ok(())
             }

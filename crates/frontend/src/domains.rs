@@ -548,7 +548,8 @@ impl DomainVerifier {
                             }
                             return ValueOrigin::OwnedHandle("TcpStream");
                         }
-                        if cls == "TcpListener" && member == "listen" {
+                        if cls == "TcpListener" && matches!(member.as_str(), "listen" | "listenTls")
+                        {
                             for a in args {
                                 let _ = self.verify_expr(a, env);
                             }

@@ -107,7 +107,9 @@ fn runtime_fn_signature(name: &str, arg_count: usize) -> RuntimeFnSig {
         | "syntra_schema_register"
         | "syntra_channel_send"
         | "syntra_tcp_start_tls" => (vec![I64, I64], Void),
-        "syntra_array_set" | "syntra_tcp_start_tls_ca" => (vec![I64, I64, I64], Void),
+        "syntra_array_set" | "syntra_tcp_start_tls_ca" | "syntra_tcp_accept_tls" => {
+            (vec![I64, I64, I64], Void)
+        }
         "syntra_map_set" | "syntra_map_set_bool" => (vec![Ptr, Ptr, I64], Void),
         "syntra_map_set_string" | "syntra_map_set_reference" | "syntra_map_set_map" => {
             (vec![Ptr, Ptr, Ptr], Void)
@@ -123,6 +125,7 @@ fn runtime_fn_signature(name: &str, arg_count: usize) -> RuntimeFnSig {
         "syntra_map_len"
         | "syntra_array_len"
         | "syntra_str_len"
+        | "syntra_str_byte_len"
         | "syntra_str_is_empty"
         | "syntra_str_to_int" => (vec![Ptr], I64),
         "syntra_map_keys" | "syntra_str_trim" | "syntra_crypto_sha256" => (vec![Ptr], Ptr),
@@ -2036,6 +2039,8 @@ pub fn compile_and_link_llvm_release(
                                 .arg("-Wl,--gc-sections");
                         } else if macos_target {
                             link_cmd.arg("-dead_strip");
+                        } else if windows_target {
+                            link_cmd.arg("-lbcrypt").arg("-lws2_32");
                         }
 
                         let linked_ok = link_cmd.output().is_ok_and(|o| o.status.success());

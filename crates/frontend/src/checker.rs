@@ -640,6 +640,22 @@ impl TypeChecker {
             },
         );
         listener_methods.insert(
+            "listenTls".to_string(),
+            MethodSymbol {
+                name: "listenTls".to_string(),
+                params: vec![
+                    ("port".to_string(), Type::Int),
+                    ("certPemPath".to_string(), Type::String),
+                    ("keyPemPath".to_string(), Type::String),
+                ],
+                return_type: Type::Class("TcpListener".to_string()),
+                is_public: true,
+                is_static: true,
+                is_override: false,
+                span: Span::default(),
+            },
+        );
+        listener_methods.insert(
             "accept".to_string(),
             MethodSymbol {
                 name: "accept".to_string(),
@@ -840,6 +856,21 @@ impl TypeChecker {
                 params: vec![
                     ("host".to_string(), Type::String),
                     ("caPemPath".to_string(), Type::String),
+                ],
+                return_type: Type::Void,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "acceptTls".to_string(),
+            MethodSymbol {
+                name: "acceptTls".to_string(),
+                params: vec![
+                    ("certPemPath".to_string(), Type::String),
+                    ("keyPemPath".to_string(), Type::String),
                 ],
                 return_type: Type::Void,
                 is_public: true,
@@ -2951,6 +2982,12 @@ impl TypeChecker {
                                         if a_ty != Type::Int {
                                             self.error(format!("String.charCodeAt expects an int index, found '{a_ty}'"), args[0].span());
                                         }
+                                    }
+                                    return Type::Int;
+                                }
+                                "byteLength" => {
+                                    if !args.is_empty() {
+                                        self.error("String.byteLength() takes no arguments", *span);
                                     }
                                     return Type::Int;
                                 }

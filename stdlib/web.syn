@@ -302,7 +302,7 @@ class Context {
     /// @since v0.1.0
     public func text(string content): Context {
         this.res.headers.set("Content-Type", "text/plain");
-        this.res.headers.set("Content-Length", "" + content.length());
+        this.res.headers.set("Content-Length", "" + content.byteLength());
         this.res.body = content;
         this.isHandled = true;
         return this;
@@ -319,7 +319,7 @@ class Context {
     /// @since v0.1.0
     public func json(string jsonContent): Context {
         this.res.headers.set("Content-Type", "application/json");
-        this.res.headers.set("Content-Length", "" + jsonContent.length());
+        this.res.headers.set("Content-Length", "" + jsonContent.byteLength());
         this.res.body = jsonContent;
         this.isHandled = true;
         return this;
@@ -332,7 +332,7 @@ class Context {
     /// @since v0.1.0
     public func html(string htmlContent): Context {
         this.res.headers.set("Content-Type", "text/html; charset=utf-8");
-        this.res.headers.set("Content-Length", "" + htmlContent.length());
+        this.res.headers.set("Content-Length", "" + htmlContent.byteLength());
         this.res.body = htmlContent;
         this.isHandled = true;
         return this;
@@ -1858,22 +1858,32 @@ class App {
     }
 
     /// Reads and dispatches a single HTTP/1.x or WebSocket client stream with bounded
-    /// O(N) header and Content-Length body framing.
+    /// O(N) header, exact UTF-8 Content-Length, and RFC 9112 chunked body framing.
     ///
     /// @param server The owning `HttpServer` used to send responses and close the connection.
     /// @param client The accepted `TcpStream` client connection.
     /// @since v0.1.0
     public func serveClient(HttpServer server, TcpStream client): void {
+        this.serveClientKeepAlive(server, client, 1);
+    }
+
+    /// Serves one HTTP/1.1 request on `client` (starting with any pipelined `initialBuf`).
+    /// Returns `"CLOSE"` when the connection is closed or upgraded to WebSocket, or
+    /// `"KEEP:" + carry` when Keep-Alive should continue with any leftover pipelined bytes.
+    private func serveOneKeepAliveTurn(HttpServer server, TcpStream client, string initialBuf, bool allowKeepAlive): string {
         int requestStartedAt = System.monotonicMs();
-        string headerBuf = client.read();
+        string headerBuf = initialBuf;
+        if (headerBuf.length() == 0) {
+            headerBuf = client.read();
+        }
         if (headerBuf.length() == 0) {
             client.close();
-            return;
+            return "CLOSE";
         }
 
         bool hasHeaderEnd = headerBuf.indexOf("\r\n\r\n") >= 0 || headerBuf.indexOf("\n\n") >= 0;
         bool clientClosed = false;
-        while (hasHeaderEnd == false && headerBuf.length() <= 65536 &&
+        while (hasHeaderEnd == false && headerBuf.byteLength() <= 65536 &&
             System.monotonicMs() - requestStartedAt < 10000 && clientClosed == false) {
             string moreHeader = client.read();
             clientClosed = moreHeader.length() == 0;
@@ -1883,61 +1893,192 @@ class App {
             }
         }
 
-        if (hasHeaderEnd == false || headerBuf.length() > 8388608) {
+        if (hasHeaderEnd == false || headerBuf.byteLength() > 8388608) {
             server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
-            return;
+            return "CLOSE";
         }
 
-        HttpRequest req = HttpRequest.parse(headerBuf);
+        int bodySep = headerBuf.indexOf("\r\n\r\n");
+        int bodyStart = 0;
+        if (bodySep >= 0) {
+            bodyStart = bodySep + 4;
+        } else {
+            bodyStart = headerBuf.indexOf("\n\n") + 2;
+        }
+
+        string headerOnly = headerBuf.slice(0, bodyStart);
+        string initialTail = "";
+        if (bodyStart < headerBuf.length()) {
+            initialTail = headerBuf.slice(bodyStart, headerBuf.length());
+        }
+
+        HttpRequest req = HttpRequest.parse(headerOnly);
         if (req.isValid == false) {
             server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
-            return;
+            return "CLOSE";
         }
 
-        if (req.isComplete == false) {
-            string[] bodyParts = [req.body];
-            int receivedBodyLen = req.body.length();
+        string nextCarry = "";
+
+        if (req.isChunked) {
+            string[] chunkBufParts = [initialTail];
+            string combined = initialTail;
+            ChunkedDecodeResult cd = HttpCodec.decodeChunked(combined, 8388608);
+            while (cd.ok && cd.complete == false &&
+                System.monotonicMs() - requestStartedAt < 10000 && clientClosed == false) {
+                string moreChunk = client.read();
+                clientClosed = moreChunk.length() == 0;
+                if (clientClosed == false) {
+                    chunkBufParts.push(moreChunk);
+                    combined = chunkBufParts.join("");
+                    if (combined.byteLength() > 8519680) {
+                        cd.ok = false;
+                    } else {
+                        cd = HttpCodec.decodeChunked(combined, 8388608);
+                    }
+                }
+            }
+            if (cd.ok == false || cd.complete == false) {
+                server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
+                return "CLOSE";
+            }
+            req.body = cd.body;
+            req.isComplete = true;
+            if (cd.consumedChars < combined.length()) {
+                nextCarry = combined.slice(cd.consumedChars, combined.length());
+            }
+        } else if (req.expectedBodyLength > 0) {
+            string[] bodyParts = [initialTail];
+            int receivedBodyBytes = initialTail.byteLength();
             bool bodyValid = true;
-            while (bodyValid && receivedBodyLen < req.expectedBodyLength &&
+            while (bodyValid && receivedBodyBytes < req.expectedBodyLength &&
                 System.monotonicMs() - requestStartedAt < 10000 && clientClosed == false) {
                 string moreBody = client.read();
                 clientClosed = moreBody.length() == 0;
                 if (clientClosed == false) {
-                    int bIdx = 0;
-                    while (bIdx < moreBody.length()) {
-                        if (moreBody.charCodeAt(bIdx) > 127) {
-                            bodyValid = false;
-                        }
-                        bIdx = bIdx + 1;
-                    }
-                    receivedBodyLen = receivedBodyLen + moreBody.length();
-                    if (receivedBodyLen > req.expectedBodyLength) {
+                    bodyParts.push(moreBody);
+                    receivedBodyBytes = receivedBodyBytes + moreBody.byteLength();
+                    if (receivedBodyBytes > 8388608) {
                         bodyValid = false;
-                    } else if (bodyValid) {
-                        bodyParts.push(moreBody);
                     }
                 }
             }
-            if (bodyValid == false || receivedBodyLen != req.expectedBodyLength) {
+            if (bodyValid == false || receivedBodyBytes < req.expectedBodyLength) {
                 server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
-                return;
+                return "CLOSE";
             }
-            req.body = bodyParts.join("");
+            string fullTail = bodyParts.join("");
+            int bodyEndChar = HttpCodec.advanceUtf8Bytes(fullTail, 0, req.expectedBodyLength);
+            if (bodyEndChar < 0) {
+                server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
+                return "CLOSE";
+            }
+            req.body = fullTail.slice(0, bodyEndChar);
+            req.isComplete = true;
+            if (bodyEndChar < fullTail.length()) {
+                if (allowKeepAlive && req.isKeepAlive()) {
+                    nextCarry = fullTail.slice(bodyEndChar, fullTail.length());
+                } else {
+                    server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
+                    return "CLOSE";
+                }
+            }
+        } else {
+            if (initialTail.byteLength() > 0) {
+                if (allowKeepAlive && req.isKeepAlive()) {
+                    nextCarry = initialTail;
+                } else {
+                    server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
+                    return "CLOSE";
+                }
+            }
+            req.body = "";
             req.isComplete = true;
         }
 
-        if (this.handleWebSocketUpgrade(req, client) == false) {
-            bool isWsPath = this.wsRoutes.has(req.path);
-            bool hasWsUpgradeHeaders = req.getHeader("Upgrade").toLower().trim() == "websocket"
-                || req.getHeader("Sec-WebSocket-Key").trim() != ""
-                || req.getHeader("Sec-WebSocket-Version").trim() != "";
-            if (isWsPath && hasWsUpgradeHeaders) {
-                server.sendResponse(client, HttpResponse.badRequest("Invalid WebSocket upgrade handshake"));
-                return;
-            }
-            HttpResponse res = this.handleRequest(req);
-            server.sendResponse(client, res);
+        if (this.handleWebSocketUpgrade(req, client)) {
+            return "CLOSE";
         }
+
+        bool isWsPath = this.wsRoutes.has(req.path);
+        bool hasWsUpgradeHeaders = req.getHeader("Upgrade").toLower().trim() == "websocket"
+            || req.getHeader("Sec-WebSocket-Key").trim() != ""
+            || req.getHeader("Sec-WebSocket-Version").trim() != "";
+        if (isWsPath && hasWsUpgradeHeaders) {
+            server.sendResponse(client, HttpResponse.badRequest("Invalid WebSocket upgrade handshake"));
+            return "CLOSE";
+        }
+
+        HttpResponse res = this.handleRequest(req);
+        bool keepAlive = allowKeepAlive && req.isKeepAlive()
+            && res.getHeader("Connection").toLower().trim() != "close";
+        if (keepAlive) {
+            res.setKeepAlive(true);
+            server.send(client, res);
+            return "KEEP:" + nextCarry;
+        }
+        server.sendResponse(client, res);
+        return "CLOSE";
+    }
+
+    /// Serves up to `maxRequests` HTTP/1.1 requests over a single TCP/TLS connection with
+    /// bounded Keep-Alive reuse, exact UTF-8 byte framing, RFC 9112 chunked decoding,
+    /// and anti-smuggling validation.
+    ///
+    /// When `maxRequests <= 1`, behaves as single-request `Connection: close`.
+    ///
+    /// @param server The owning `HttpServer`.
+    /// @param client The accepted `TcpStream` (plain TCP or TLS).
+    /// @param maxRequests Maximum requests permitted on this persistent connection.
+    /// @since v0.2.0
+    public func serveClientKeepAlive(HttpServer server, TcpStream client, int maxRequests): void {
+        int maxReqs = maxRequests;
+        if (maxReqs < 1) {
+            maxReqs = 1;
+        }
+        int reqCount = 0;
+        string carry = "";
+        bool active = true;
+
+        while (active && reqCount < maxReqs) {
+            bool allowKeep = reqCount + 1 < maxReqs;
+            string outcome = this.serveOneKeepAliveTurn(server, client, carry, allowKeep);
+            reqCount = reqCount + 1;
+            if (outcome.startsWith("KEEP:")) {
+                carry = outcome.slice(5, outcome.length());
+            } else {
+                active = false;
+            }
+        }
+    }
+
+    private func acceptAndServeOnce(HttpServer server): void {
+        try {
+            TcpStream client = server.accept();
+            this.serveClientKeepAlive(server, client, 100);
+        } catch (e) {
+            // Keep listening after transient client disconnect or handshake error.
+        }
+    }
+
+    private func acceptAndDispatchOnce(HttpServer server, ThreadPool pool): void {
+        try {
+            TcpStream client = server.accept();
+            this.submitClientTask(pool, server, client);
+        } catch (e) {
+            // Keep listening after transient accept or TLS handshake error.
+        }
+    }
+
+    private func submitClientTask(ThreadPool pool, HttpServer server, TcpStream client): void {
+        pool.submit(() => {
+            try {
+                this.serveClientKeepAlive(server, client, 100);
+            } catch (err) {
+                client.close();
+            }
+            return 0;
+        });
     }
 
     /// Binds the HTTP server to a TCP port and enters the request listener loop.
@@ -1951,18 +2092,81 @@ class App {
     public func listen(int port): void {
         HttpServer server = new HttpServer();
         server.listen(port);
-        println("Syntra Web Framework listening on http://localhost:" + port);
+        println("Syntra Web Framework listening on http://localhost:" + server.port);
         if (this.swaggerEnabled) {
-            println("Swagger UI active: http://localhost:" + port + this.swaggerPath);
+            println("Swagger UI active: http://localhost:" + server.port + this.swaggerPath);
         }
         if (this.openApiEnabled) {
-            println("OpenAPI Specification: http://localhost:" + port + this.openApiPath);
+            println("OpenAPI Specification: http://localhost:" + server.port + this.openApiPath);
         }
 
         bool running = true;
         while (running) {
-            TcpStream client = server.accept();
-            this.serveClient(server, client);
+            this.acceptAndServeOnce(server);
+        }
+    }
+
+    /// Binds a native HTTPS/TLS 1.2+ server on `port` using the given PEM certificate
+    /// chain and private key files, and enters the request listener loop.
+    ///
+    /// @param port The TCP port to listen on (e.g. 8443, 443).
+    /// @param certPemPath Path to the server X.509 certificate chain PEM file.
+    /// @param keyPemPath Path to the matching private key PEM file.
+    /// @since v0.2.0
+    public func listenTls(int port, string certPemPath, string keyPemPath): void {
+        HttpServer server = new HttpServer();
+        server.listenTls(port, certPemPath, keyPemPath);
+        println("Syntra Web Framework listening on https://localhost:" + server.port);
+
+        bool running = true;
+        while (running) {
+            this.acceptAndServeOnce(server);
+        }
+    }
+
+    /// Binds an HTTP server and dispatches incoming persistent connections concurrently
+    /// across a bounded worker ThreadPool.
+    ///
+    /// @param port The TCP port to listen on.
+    /// @param workers Number of concurrent worker threads (clamped to >= 1).
+    /// @since v0.2.0
+    public func listenConcurrent(int port, int workers): void {
+        int workerCount = workers;
+        if (workerCount < 1) {
+            workerCount = 1;
+        }
+        HttpServer server = new HttpServer();
+        server.listen(port);
+        ThreadPool pool = new ThreadPool(workerCount);
+        println("Syntra Web Framework listening concurrently on http://localhost:" + server.port);
+
+        bool running = true;
+        while (running) {
+            this.acceptAndDispatchOnce(server, pool);
+        }
+    }
+
+    /// Binds a native HTTPS/TLS 1.2+ server and dispatches incoming persistent TLS
+    /// connections concurrently across a bounded worker ThreadPool.
+    ///
+    /// @param port The TCP port to listen on.
+    /// @param certPemPath Path to the server X.509 certificate chain PEM file.
+    /// @param keyPemPath Path to the matching private key PEM file.
+    /// @param workers Number of concurrent worker threads (clamped to >= 1).
+    /// @since v0.2.0
+    public func listenTlsConcurrent(int port, string certPemPath, string keyPemPath, int workers): void {
+        int workerCount = workers;
+        if (workerCount < 1) {
+            workerCount = 1;
+        }
+        HttpServer server = new HttpServer();
+        server.listenTls(port, certPemPath, keyPemPath);
+        ThreadPool pool = new ThreadPool(workerCount);
+        println("Syntra Web Framework listening concurrently on https://localhost:" + server.port);
+
+        bool running = true;
+        while (running) {
+            this.acceptAndDispatchOnce(server, pool);
         }
     }
 }

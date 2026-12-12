@@ -34,7 +34,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             &["-lm", "-ldl", "-lpthread"]
         } else if cfg!(target_os = "windows") {
-            &["-lbcrypt"]
+            &["-lbcrypt", "-lws2_32"]
         } else {
             &[]
         }

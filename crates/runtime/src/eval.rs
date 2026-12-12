@@ -2350,6 +2350,70 @@ impl Interpreter {
                                             ),
                                         ));
                                     }
+                                    "listenTls" => {
+                                        let port = match evaluated_args.first() {
+                                            Some(Value::Int(p)) if *p >= 0 && *p <= 65535 => {
+                                                *p as u16
+                                            }
+                                            _ => {
+                                                return Err(RuntimeError::General {
+                                                    message: "TLS listener port must be between 0 and 65535".to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                        };
+                                        let cert_path = evaluated_args
+                                            .get(1)
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_default();
+                                        let key_path = evaluated_args
+                                            .get(2)
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_default();
+                                        let tls_ctx =
+                                            std::sync::Arc::new(
+                                                crate::tls::TlsServerContext::new(
+                                                    std::path::Path::new(&cert_path),
+                                                    std::path::Path::new(&key_path),
+                                                )
+                                                .map_err(|message| RuntimeError::General {
+                                                    message: format!(
+                                                        "TcpListener.listenTls failed: {message}"
+                                                    ),
+                                                    span: *span,
+                                                })?,
+                                            );
+                                        let std_listener =
+                                            std::net::TcpListener::bind(("127.0.0.1", port))
+                                                .or_else(|_| {
+                                                    std::net::TcpListener::bind(("0.0.0.0", port))
+                                                })
+                                                .map_err(|e| RuntimeError::General {
+                                                    message: format!(
+                                                        "TcpListener.listenTls failed to bind port {port}: {e}"
+                                                    ),
+                                                    span: *span,
+                                                })?;
+                                        let actual_port = std_listener
+                                            .local_addr()
+                                            .map(|a| a.port())
+                                            .unwrap_or(port);
+                                        std_listener.set_nonblocking(true).map_err(|e| {
+                                            RuntimeError::General {
+                                                message: format!(
+                                                    "TcpListener could not enable interruptible accept: {e}"
+                                                ),
+                                                span: *span,
+                                            }
+                                        })?;
+                                        return Ok(Value::TcpListener(
+                                            crate::value::TcpListenerHandle::new_tls(
+                                                actual_port,
+                                                std_listener,
+                                                tls_ctx,
+                                            ),
+                                        ));
+                                    }
                                     _ => {
                                         return Err(RuntimeError::General {
                                             message: format!(
@@ -2597,7 +2661,9 @@ impl Interpreter {
 
                         if let Value::String(s) = &obj_val {
                             match member.as_str() {
-                                "length" | "len" => return Ok(Value::Int(s.len() as i64)),
+                                "length" | "len" => {
+                                    return Ok(Value::Int(s.chars().count() as i64))
+                                }
                                 "isEmpty" => return Ok(Value::Bool(s.is_empty())),
                                 "contains" => {
                                     let sub = evaluated_args
@@ -2686,6 +2752,9 @@ impl Interpreter {
                                         }
                                     }
                                     return Ok(Value::Int(-1));
+                                }
+                                "byteLength" => {
+                                    return Ok(Value::Int(s.len() as i64));
                                 }
                                 "replace" => {
                                     let target = evaluated_args
@@ -3088,6 +3157,31 @@ impl Interpreter {
                                                 // read/write timeouts govern stream I/O accurately.
                                                 let _ = stream.set_nonblocking(false);
                                                 let _ = stream.set_nodelay(true);
+                                                if let Some(ref tls_ctx) = lh.tls_server_ctx {
+                                                    let _ = stream.set_read_timeout(Some(
+                                                        std::time::Duration::from_secs(10),
+                                                    ));
+                                                    let _ = stream.set_write_timeout(Some(
+                                                        std::time::Duration::from_secs(10),
+                                                    ));
+                                                    let tls_stream =
+                                                        crate::tls::TlsTcpStream::accept(
+                                                            stream, tls_ctx,
+                                                        )
+                                                        .map_err(|message| {
+                                                            RuntimeError::General {
+                                                                message: format!(
+                                                                    "TcpListener.accept TLS handshake failed: {message}"
+                                                                ),
+                                                                span: *span,
+                                                            }
+                                                        })?;
+                                                    return Ok(Value::TcpStream(
+                                                        crate::value::TcpStreamHandle::new_tls(
+                                                            tls_stream,
+                                                        ),
+                                                    ));
+                                                }
                                                 let _ = stream.set_read_timeout(Some(
                                                     std::time::Duration::from_secs(2),
                                                 ));
@@ -3234,6 +3328,26 @@ impl Interpreter {
                                     if let Err(msg) = sh.upgrade_to_tls(&host, ca_opt) {
                                         return Err(RuntimeError::General {
                                             message: format!("TcpStream.{member} failed: {msg}"),
+                                            span: *span,
+                                        });
+                                    }
+                                    return Ok(Value::Void);
+                                }
+                                "acceptTls" => {
+                                    let cert_path = evaluated_args
+                                        .first()
+                                        .map(|a| a.to_string())
+                                        .unwrap_or_default();
+                                    let key_path = evaluated_args
+                                        .get(1)
+                                        .map(|a| a.to_string())
+                                        .unwrap_or_default();
+                                    if let Err(msg) = sh.accept_tls(
+                                        std::path::Path::new(&cert_path),
+                                        std::path::Path::new(&key_path),
+                                    ) {
+                                        return Err(RuntimeError::General {
+                                            message: format!("TcpStream.acceptTls failed: {msg}"),
                                             span: *span,
                                         });
                                     }

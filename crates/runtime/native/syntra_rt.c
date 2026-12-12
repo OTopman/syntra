@@ -18,7 +18,12 @@ void syntra_set_error(const char* msg);
 #ifdef _WIN32
 #include <io.h>
 #include <process.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
 #define syntra_access _access
@@ -3202,6 +3207,22 @@ int64_t syntra_str_len(const char* s) {
 
 int64_t syntra_str_scalar_len(const char* s) {
     return syntra_str_len(s);
+}
+
+int64_t syntra_str_byte_len(const char* s) {
+    if (__builtin_expect(!s || s[0] == '\0', 0)) return 0;
+    syntra_str_hdr_t* last = syntra_tl_last_str_get(s);
+    if (last) {
+        return (int64_t)last->len;
+    }
+    if (syntra_is_tl_int_buf(s)) {
+        return (int64_t)syntra_tl_int_buf_len(s);
+    }
+    size_t cached = 0;
+    if (syntra_string_length_cache_try_hit(s, &cached)) {
+        return (int64_t)cached;
+    }
+    return (int64_t)strlen(s);
 }
 
 int64_t syntra_str_is_empty(const char* s) {
@@ -8216,23 +8237,88 @@ int64_t syntra_channel_select(void* array_ptr) {
     return -1;
 }
 
-// Networking Subsystem: Sockets
+// Networking Subsystem: Cross-Platform Sockets (POSIX + Windows Winsock2) & Verified TLS
+#ifdef _WIN32
+typedef SOCKET syntra_sock_t;
+#define SYNTRA_INVALID_SOCK INVALID_SOCKET
+static inline int syntra_sock_valid(syntra_sock_t s) { return s != INVALID_SOCKET; }
+static inline void syntra_sock_close(syntra_sock_t s) {
+    if (s != INVALID_SOCKET) closesocket(s);
+}
+static inline int syntra_sock_is_eintr(void) { return WSAGetLastError() == WSAEINTR; }
+static inline int syntra_sock_is_wouldblock(void) {
+    int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAETIMEDOUT;
+}
+static void syntra_sock_set_timeout_ms(syntra_sock_t s, int opt, int ms) {
+    DWORD tv = (ms > 0) ? (DWORD)ms : 0;
+    (void)setsockopt(s, SOL_SOCKET, opt, (const char*)&tv, sizeof(tv));
+}
+static INIT_ONCE g_syntra_wsa_once = INIT_ONCE_STATIC_INIT;
+static int g_syntra_wsa_ok = 0;
+static BOOL CALLBACK syntra_wsa_init_cb(PINIT_ONCE once, PVOID param, PVOID* ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    WSADATA wsa;
+    g_syntra_wsa_ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) ? 1 : 0;
+    return TRUE;
+}
+static int syntra_net_ensure_init(void) {
+    InitOnceExecuteOnce(&g_syntra_wsa_once, syntra_wsa_init_cb, NULL, NULL);
+    return g_syntra_wsa_ok;
+}
+#else
+typedef int syntra_sock_t;
+#define SYNTRA_INVALID_SOCK (-1)
+static inline int syntra_sock_valid(syntra_sock_t s) { return s >= 0; }
+static inline void syntra_sock_close(syntra_sock_t s) {
+    if (s >= 0) close(s);
+}
+static inline int syntra_sock_is_eintr(void) { return errno == EINTR; }
+static inline int syntra_sock_is_wouldblock(void) {
+    return errno == EAGAIN || errno == EWOULDBLOCK;
+}
+static void syntra_sock_set_timeout_ms(syntra_sock_t s, int opt, int ms) {
+    struct timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    (void)setsockopt(s, SOL_SOCKET, opt, (const char*)&tv, sizeof(tv));
+}
+static inline int syntra_net_ensure_init(void) { return 1; }
+#endif
+
 typedef struct {
-    int fd;
+    syntra_sock_t fd;
     int port;
+    void* tls_server_ctx;
 } syntra_tcp_listener_t;
 
 typedef struct {
-    int fd;
+    syntra_sock_t fd;
     void* tls;
 } syntra_tcp_stream_t;
 
 #ifdef SYNTRA_ENABLE_TLS
 typedef struct syntra_tls_conn syntra_tls_conn_t;
+typedef struct syntra_tls_server_ctx syntra_tls_server_ctx_t;
 syntra_tls_conn_t* syntra_tls_connect_fd(
-    int fd,
+    intptr_t fd,
     const char* host,
     const char* ca_pem_path,
+    char* err_buf,
+    size_t err_cap
+);
+syntra_tls_server_ctx_t* syntra_tls_server_ctx_new(
+    const char* cert_pem_path,
+    const char* key_pem_path,
+    char* err_buf,
+    size_t err_cap
+);
+void syntra_tls_server_ctx_free(syntra_tls_server_ctx_t* server_ctx);
+syntra_tls_conn_t* syntra_tls_accept_fd(
+    syntra_tls_server_ctx_t* server_ctx,
+    intptr_t fd,
     char* err_buf,
     size_t err_cap
 );
@@ -8253,8 +8339,8 @@ int syntra_tls_write(
 void syntra_tls_close(syntra_tls_conn_t* conn);
 #endif
 
-static void syntra_tcp_configure_no_sigpipe(int fd) {
-#ifdef SO_NOSIGPIPE
+static void syntra_tcp_configure_no_sigpipe(syntra_sock_t fd) {
+#if !defined(_WIN32) && defined(SO_NOSIGPIPE)
     int enabled = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
 #else
@@ -8262,26 +8348,29 @@ static void syntra_tcp_configure_no_sigpipe(int fd) {
 #endif
 }
 
-void* syntra_tcp_listen(int64_t port) {
-#ifndef _WIN32
-    if (port < 1 || port > 65535) {
-        syntra_set_error("TCP listener port must be between 1 and 65535");
+static void* syntra_tcp_listen_internal(int64_t port, void* tls_server_ctx) {
+    if (!syntra_net_ensure_init()) {
+        syntra_set_error("network subsystem initialization failed");
         return NULL;
     }
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
+    if (port < 0 || port > 65535) {
+        syntra_set_error("TCP listener port must be between 0 and 65535");
+        return NULL;
+    }
+    syntra_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (!syntra_sock_valid(fd)) {
         syntra_set_error("TCP listener socket creation failed");
         return NULL;
     }
     int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-#ifdef SO_REUSEPORT
-    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+#if !defined(_WIN32) && defined(SO_REUSEPORT)
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (const char*)&opt, sizeof(opt));
 #endif
 
     int buf_size = 131072;
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
-    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size));
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char*)&buf_size, sizeof(buf_size));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char*)&buf_size, sizeof(buf_size));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -8289,88 +8378,137 @@ void* syntra_tcp_listen(int64_t port) {
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons((uint16_t)port);
 
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        close(fd);
+    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        syntra_sock_close(fd);
         syntra_set_error("TCP listener bind failed");
         return NULL;
     }
-    if (listen(fd, 4096) < 0) {
-        close(fd);
+    if (listen(fd, 4096) != 0) {
+        syntra_sock_close(fd);
         syntra_set_error("TCP listen failed");
         return NULL;
     }
 
-    socklen_t len = sizeof(addr);
+    socklen_t len = (socklen_t)sizeof(addr);
     if (getsockname(fd, (struct sockaddr*)&addr, &len) == 0) {
         port = ntohs(addr.sin_port);
     }
 
     syntra_tcp_listener_t* listener = (syntra_tcp_listener_t*)malloc(sizeof(syntra_tcp_listener_t));
     if (!listener) {
-        close(fd);
+        syntra_sock_close(fd);
         syntra_set_error("TCP listener allocation failed");
         return NULL;
     }
     listener->fd = fd;
     listener->port = (int)port;
+    listener->tls_server_ctx = tls_server_ctx;
+    return listener;
+}
+
+void* syntra_tcp_listen(int64_t port) {
+    return syntra_tcp_listen_internal(port, NULL);
+}
+
+void* syntra_tcp_listen_tls(int64_t port, const char* cert_pem_path, const char* key_pem_path) {
+#ifdef SYNTRA_ENABLE_TLS
+    if (!cert_pem_path || cert_pem_path[0] == '\0' || !key_pem_path || key_pem_path[0] == '\0') {
+        syntra_set_error("TLS listener requires non-empty certificate and private key PEM paths");
+        return NULL;
+    }
+    char tls_err[512] = {0};
+    syntra_tls_server_ctx_t* sctx =
+        syntra_tls_server_ctx_new(cert_pem_path, key_pem_path, tls_err, sizeof(tls_err));
+    if (!sctx) {
+        syntra_set_error(tls_err[0] ? tls_err : "failed to initialize TLS server context");
+        return NULL;
+    }
+    void* listener = syntra_tcp_listen_internal(port, sctx);
+    if (!listener) {
+        syntra_tls_server_ctx_free(sctx);
+        return NULL;
+    }
     return listener;
 #else
-    syntra_set_error("native TCP listeners are unsupported on this target");
+    (void)port;
+    (void)cert_pem_path;
+    (void)key_pem_path;
+    syntra_set_error("TLS server transport is unavailable in this build configuration");
     return NULL;
 #endif
 }
 
 void* syntra_tcp_accept(void* listener_ptr) {
-#ifndef _WIN32
     if (!listener_ptr) {
         syntra_set_error("cannot accept from a null TCP listener");
         return NULL;
     }
     syntra_tcp_listener_t* listener = (syntra_tcp_listener_t*)listener_ptr;
     struct sockaddr_in client_addr;
-    socklen_t client_len = sizeof(client_addr);
+    socklen_t client_len = (socklen_t)sizeof(client_addr);
     syntra_gc_safe_region_enter();
-    int client_fd = accept(listener->fd, (struct sockaddr*)&client_addr, &client_len);
+    syntra_sock_t client_fd = accept(listener->fd, (struct sockaddr*)&client_addr, &client_len);
     syntra_gc_safe_region_exit();
-    if (client_fd < 0) {
+    if (!syntra_sock_valid(client_fd)) {
         syntra_set_error("TCP accept failed");
         return NULL;
     }
     syntra_tcp_configure_no_sigpipe(client_fd);
 
     int nodelay = 1;
-    setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    (void)setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
 
     int buf_size = 131072;
-    setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
-    setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size));
+    (void)setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, (const char*)&buf_size, sizeof(buf_size));
+    (void)setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, (const char*)&buf_size, sizeof(buf_size));
 
-    struct timeval tv;
-    tv.tv_sec = 2;
-    tv.tv_usec = 0;
-    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+    void* tls_conn = NULL;
+#ifdef SYNTRA_ENABLE_TLS
+    if (listener->tls_server_ctx) {
+        syntra_sock_set_timeout_ms(client_fd, SO_RCVTIMEO, 10000);
+        syntra_sock_set_timeout_ms(client_fd, SO_SNDTIMEO, 10000);
+        char tls_err[512] = {0};
+        syntra_gc_safe_region_enter();
+        tls_conn = syntra_tls_accept_fd(
+            (syntra_tls_server_ctx_t*)listener->tls_server_ctx,
+            (intptr_t)client_fd,
+            tls_err,
+            sizeof(tls_err)
+        );
+        syntra_gc_safe_region_exit();
+        if (!tls_conn) {
+            syntra_sock_close(client_fd);
+            syntra_set_error(tls_err[0] ? tls_err : "TLS server handshake failed");
+            return NULL;
+        }
+    }
+#endif
+
+    syntra_sock_set_timeout_ms(client_fd, SO_RCVTIMEO, 2000);
 
     syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)calloc(1, sizeof(syntra_tcp_stream_t));
     if (!stream) {
-        close(client_fd);
+#ifdef SYNTRA_ENABLE_TLS
+        if (tls_conn) syntra_tls_close((syntra_tls_conn_t*)tls_conn);
+#endif
+        syntra_sock_close(client_fd);
         syntra_set_error("TCP stream allocation failed");
         return NULL;
     }
     stream->fd = client_fd;
+    stream->tls = tls_conn;
     return stream;
-#else
-    syntra_set_error("native TCP accept is unsupported on this target");
-    return NULL;
-#endif
 }
 
 char* syntra_tcp_read(void* stream_ptr, int64_t max_len) {
-#ifndef _WIN32
     if (!stream_ptr) {
         syntra_set_error("cannot read from a null TCP stream");
         return syntra_owned_string_register(strdup(""));
     }
     syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)stream_ptr;
+    if (!syntra_sock_valid(stream->fd)) {
+        return syntra_owned_string_register(strdup(""));
+    }
     if (max_len <= 0) max_len = 65536;
     if (max_len > INT64_C(16777216)) max_len = INT64_C(16777216);
     char* buf = (char*)malloc((size_t)max_len + 1);
@@ -8378,10 +8516,10 @@ char* syntra_tcp_read(void* stream_ptr, int64_t max_len) {
         syntra_set_error("TCP read buffer allocation failed");
         return syntra_owned_string_register(strdup(""));
     }
-    ssize_t n;
 #ifdef SYNTRA_ENABLE_TLS
     if (stream->tls) {
         char tls_err[256] = {0};
+        syntra_gc_safe_region_enter();
         int tn = syntra_tls_read(
             (syntra_tls_conn_t*)stream->tls,
             buf,
@@ -8389,6 +8527,7 @@ char* syntra_tcp_read(void* stream_ptr, int64_t max_len) {
             tls_err,
             sizeof(tls_err)
         );
+        syntra_gc_safe_region_exit();
         if (tn == -2) {
             free(buf);
             return syntra_owned_string_register(strdup(""));
@@ -8402,10 +8541,19 @@ char* syntra_tcp_read(void* stream_ptr, int64_t max_len) {
         return syntra_owned_string_register(buf);
     }
 #endif
+    int64_t n = 0;
+    syntra_gc_safe_region_enter();
     do {
-        n = recv(stream->fd, buf, (size_t)max_len, 0);
-    } while (n < 0 && errno == EINTR);
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+#ifdef _WIN32
+        int req = (max_len > INT_MAX) ? INT_MAX : (int)max_len;
+        n = (int64_t)recv(stream->fd, buf, req, 0);
+#else
+        n = (int64_t)recv(stream->fd, buf, (size_t)max_len, 0);
+#endif
+    } while (n < 0 && syntra_sock_is_eintr());
+    int is_timeout = (n < 0 && syntra_sock_is_wouldblock());
+    syntra_gc_safe_region_exit();
+    if (n < 0 && !is_timeout) {
         free(buf);
         syntra_set_error("TCP read failed");
         return syntra_owned_string_register(strdup(""));
@@ -8413,19 +8561,18 @@ char* syntra_tcp_read(void* stream_ptr, int64_t max_len) {
     if (n < 0) n = 0;
     buf[n] = '\0';
     return syntra_owned_string_register(buf);
-#else
-    syntra_set_error("native TCP reads are unsupported on this target");
-    return syntra_owned_string_register(strdup(""));
-#endif
 }
 
 int64_t syntra_tcp_write(void* stream_ptr, const char* data) {
-#ifndef _WIN32
     if (!stream_ptr || !data) {
         syntra_set_error("cannot write through a null TCP stream or data pointer");
         return 0;
     }
     syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)stream_ptr;
+    if (!syntra_sock_valid(stream->fd)) {
+        syntra_set_error("cannot write to a closed TCP stream");
+        return 0;
+    }
     size_t len = strlen(data);
     if (len > (size_t)INT64_C(16777216)) {
         syntra_set_error("TCP write exceeds the 16 MiB per-call limit");
@@ -8434,6 +8581,7 @@ int64_t syntra_tcp_write(void* stream_ptr, const char* data) {
 #ifdef SYNTRA_ENABLE_TLS
     if (stream->tls) {
         char tls_err[256] = {0};
+        syntra_gc_safe_region_enter();
         int written = syntra_tls_write(
             (syntra_tls_conn_t*)stream->tls,
             data,
@@ -8441,6 +8589,7 @@ int64_t syntra_tcp_write(void* stream_ptr, const char* data) {
             tls_err,
             sizeof(tls_err)
         );
+        syntra_gc_safe_region_exit();
         if (written == -2) {
             syntra_set_error(tls_err[0] ? tls_err : "TLS write timed out");
             return 0;
@@ -8454,23 +8603,28 @@ int64_t syntra_tcp_write(void* stream_ptr, const char* data) {
 #endif
     size_t sent = 0;
     int flags = 0;
-#ifdef MSG_NOSIGNAL
+#if !defined(_WIN32) && defined(MSG_NOSIGNAL)
     flags |= MSG_NOSIGNAL;
 #endif
+    syntra_gc_safe_region_enter();
     while (sent < len) {
-        ssize_t n = send(stream->fd, data + sent, len - sent, flags);
-        if (n < 0 && errno == EINTR) continue;
+#ifdef _WIN32
+        size_t rem = len - sent;
+        int chunk = (rem > (size_t)INT_MAX) ? INT_MAX : (int)rem;
+        int64_t n = (int64_t)send(stream->fd, data + sent, chunk, flags);
+#else
+        int64_t n = (int64_t)send(stream->fd, data + sent, len - sent, flags);
+#endif
+        if (n < 0 && syntra_sock_is_eintr()) continue;
         if (n <= 0) {
+            syntra_gc_safe_region_exit();
             syntra_set_error("TCP write failed");
             return 0;
         }
         sent += (size_t)n;
     }
+    syntra_gc_safe_region_exit();
     return (int64_t)sent;
-#else
-    syntra_set_error("native TCP writes are unsupported on this target");
-    return 0;
-#endif
 }
 
 int64_t syntra_tcp_listener_port(void* listener_ptr) {
@@ -8480,7 +8634,6 @@ int64_t syntra_tcp_listener_port(void* listener_ptr) {
 }
 
 void syntra_tcp_close(void* ptr) {
-#ifndef _WIN32
     if (!ptr) return;
     syntra_tcp_stream_t* s = (syntra_tcp_stream_t*)ptr;
 #ifdef SYNTRA_ENABLE_TLS
@@ -8489,41 +8642,41 @@ void syntra_tcp_close(void* ptr) {
         s->tls = NULL;
     }
 #endif
-    if (s->fd >= 0) {
-        close(s->fd);
-        s->fd = -1;
+    if (syntra_sock_valid(s->fd)) {
+        syntra_sock_close(s->fd);
+        s->fd = SYNTRA_INVALID_SOCK;
     }
     free(ptr);
-#else
-    (void)ptr;
-    syntra_set_error("native TCP close is unsupported on this target");
-#endif
 }
 
 void syntra_tcp_listener_close(void* ptr) {
-#ifndef _WIN32
     if (!ptr) return;
     syntra_tcp_listener_t* listener = (syntra_tcp_listener_t*)ptr;
-    if (listener->fd >= 0) {
-        close(listener->fd);
-        listener->fd = -1;
+#ifdef SYNTRA_ENABLE_TLS
+    if (listener->tls_server_ctx) {
+        syntra_tls_server_ctx_free((syntra_tls_server_ctx_t*)listener->tls_server_ctx);
+        listener->tls_server_ctx = NULL;
+    }
+#endif
+    if (syntra_sock_valid(listener->fd)) {
+        syntra_sock_close(listener->fd);
+        listener->fd = SYNTRA_INVALID_SOCK;
     }
     free(ptr);
-#else
-    (void)ptr;
-    syntra_set_error("native TCP listener close is unsupported on this target");
-#endif
 }
 
-static int syntra_tcp_open_connected_fd(const char* host, int64_t port) {
-#ifndef _WIN32
+static syntra_sock_t syntra_tcp_open_connected_fd(const char* host, int64_t port) {
+    if (!syntra_net_ensure_init()) {
+        syntra_set_error("network subsystem initialization failed");
+        return SYNTRA_INVALID_SOCK;
+    }
     if (port < 1 || port > 65535) {
         syntra_set_error("TCP destination port must be between 1 and 65535");
-        return -1;
+        return SYNTRA_INVALID_SOCK;
     }
     if (!host || host[0] == '\0') {
         syntra_set_error("TCP destination host cannot be empty");
-        return -1;
+        return SYNTRA_INVALID_SOCK;
     }
 
     char port_str[16];
@@ -8533,79 +8686,72 @@ static int syntra_tcp_open_connected_fd(const char* host, int64_t port) {
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo* res = NULL;
-    if (getaddrinfo(host, port_str, &hints, &res) != 0 || !res) {
+    syntra_gc_safe_region_enter();
+    int gai_rc = getaddrinfo(host, port_str, &hints, &res);
+    syntra_gc_safe_region_exit();
+    if (gai_rc != 0 || !res) {
         syntra_set_error("TCP host name lookup failed");
-        return -1;
+        return SYNTRA_INVALID_SOCK;
     }
 
-    int fd = -1;
+    syntra_sock_t fd = SYNTRA_INVALID_SOCK;
     for (struct addrinfo* it = res; it; it = it->ai_next) {
-        int candidate = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
-        if (candidate < 0) continue;
+        syntra_sock_t candidate = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        if (!syntra_sock_valid(candidate)) continue;
         syntra_tcp_configure_no_sigpipe(candidate);
-        if (connect(candidate, it->ai_addr, it->ai_addrlen) == 0) {
+        syntra_gc_safe_region_enter();
+        int conn_rc = connect(candidate, it->ai_addr, (int)it->ai_addrlen);
+        syntra_gc_safe_region_exit();
+        if (conn_rc == 0) {
             fd = candidate;
             break;
         }
-        close(candidate);
+        syntra_sock_close(candidate);
     }
     freeaddrinfo(res);
 
-    if (fd < 0) {
+    if (!syntra_sock_valid(fd)) {
         syntra_set_error("TCP connection failed");
-        return -1;
+        return SYNTRA_INVALID_SOCK;
     }
     int nodelay = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
     return fd;
-#else
-    (void)host;
-    (void)port;
-    syntra_set_error("native TCP connections are unsupported on this target");
-    return -1;
-#endif
 }
 
 void* syntra_tcp_connect(const char* host, int64_t port) {
-#ifndef _WIN32
-    int fd = syntra_tcp_open_connected_fd(host ? host : "127.0.0.1", port);
-    if (fd < 0) return NULL;
+    syntra_sock_t fd = syntra_tcp_open_connected_fd(host ? host : "127.0.0.1", port);
+    if (!syntra_sock_valid(fd)) return NULL;
     syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)calloc(1, sizeof(syntra_tcp_stream_t));
     if (!stream) {
-        close(fd);
+        syntra_sock_close(fd);
         syntra_set_error("TCP stream allocation failed");
         return NULL;
     }
     stream->fd = fd;
     return stream;
-#else
-    (void)host;
-    (void)port;
-    syntra_set_error("native TCP connections are unsupported on this target");
-    return NULL;
-#endif
 }
 
 void* syntra_tcp_connect_tls_ca(const char* host, int64_t port, const char* ca_pem_path) {
-#if !defined(_WIN32) && defined(SYNTRA_ENABLE_TLS)
+#ifdef SYNTRA_ENABLE_TLS
     if (!host || host[0] == '\0') {
         syntra_set_error("verified TLS requires a non-empty hostname");
         return NULL;
     }
-    int fd = syntra_tcp_open_connected_fd(host, port);
-    if (fd < 0) return NULL;
+    syntra_sock_t fd = syntra_tcp_open_connected_fd(host, port);
+    if (!syntra_sock_valid(fd)) return NULL;
 
-    struct timeval tv;
-    tv.tv_sec = 15;
-    tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+    syntra_sock_set_timeout_ms(fd, SO_RCVTIMEO, 15000);
+    syntra_sock_set_timeout_ms(fd, SO_SNDTIMEO, 15000);
 
     char tls_err[512] = {0};
     const char* ca_opt = (ca_pem_path && ca_pem_path[0] != '\0') ? ca_pem_path : NULL;
-    syntra_tls_conn_t* tls = syntra_tls_connect_fd(fd, host, ca_opt, tls_err, sizeof(tls_err));
+    syntra_gc_safe_region_enter();
+    syntra_tls_conn_t* tls =
+        syntra_tls_connect_fd((intptr_t)fd, host, ca_opt, tls_err, sizeof(tls_err));
+    syntra_gc_safe_region_exit();
     if (!tls) {
-        close(fd);
+        syntra_sock_close(fd);
         syntra_set_error(tls_err[0] ? tls_err : "TLS certificate or hostname verification failed");
         return NULL;
     }
@@ -8613,7 +8759,7 @@ void* syntra_tcp_connect_tls_ca(const char* host, int64_t port, const char* ca_p
     syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)calloc(1, sizeof(syntra_tcp_stream_t));
     if (!stream) {
         syntra_tls_close(tls);
-        close(fd);
+        syntra_sock_close(fd);
         syntra_set_error("TLS stream allocation failed");
         return NULL;
     }
@@ -8634,13 +8780,13 @@ void* syntra_tcp_connect_tls(const char* host, int64_t port) {
 }
 
 void syntra_tcp_start_tls_ca(void* stream_ptr, const char* host, const char* ca_pem_path) {
-#if !defined(_WIN32) && defined(SYNTRA_ENABLE_TLS)
+#ifdef SYNTRA_ENABLE_TLS
     if (!stream_ptr) {
         syntra_set_error("TcpStream.startTls called on closed stream");
         return;
     }
     syntra_tcp_stream_t* s = (syntra_tcp_stream_t*)stream_ptr;
-    if (s->fd < 0) {
+    if (!syntra_sock_valid(s->fd)) {
         syntra_set_error("TcpStream.startTls called on closed socket");
         return;
     }
@@ -8649,25 +8795,25 @@ void syntra_tcp_start_tls_ca(void* stream_ptr, const char* host, const char* ca_
         return;
     }
     if (!host || host[0] == '\0') {
-        close(s->fd);
-        s->fd = -1;
+        syntra_sock_close(s->fd);
+        s->fd = SYNTRA_INVALID_SOCK;
         syntra_set_error("verified TLS requires a non-empty hostname");
         return;
     }
 
-    struct timeval tv;
-    tv.tv_sec = 15;
-    tv.tv_usec = 0;
-    setsockopt(s->fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
-    setsockopt(s->fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+    syntra_sock_set_timeout_ms(s->fd, SO_RCVTIMEO, 15000);
+    syntra_sock_set_timeout_ms(s->fd, SO_SNDTIMEO, 15000);
 
     char tls_err[512] = {0};
     const char* ca_opt = (ca_pem_path && ca_pem_path[0] != '\0') ? ca_pem_path : NULL;
-    syntra_tls_conn_t* tls = syntra_tls_connect_fd(s->fd, host, ca_opt, tls_err, sizeof(tls_err));
+    syntra_gc_safe_region_enter();
+    syntra_tls_conn_t* tls =
+        syntra_tls_connect_fd((intptr_t)s->fd, host, ca_opt, tls_err, sizeof(tls_err));
+    syntra_gc_safe_region_exit();
     if (!tls) {
         /* Fail closed: invalidate underlying fd so callers cannot fall back to plaintext. */
-        close(s->fd);
-        s->fd = -1;
+        syntra_sock_close(s->fd);
+        s->fd = SYNTRA_INVALID_SOCK;
         syntra_set_error(tls_err[0] ? tls_err : "TLS certificate or hostname verification failed");
         return;
     }
@@ -8684,16 +8830,64 @@ void syntra_tcp_start_tls(void* stream_ptr, const char* host) {
     syntra_tcp_start_tls_ca(stream_ptr, host, NULL);
 }
 
+void syntra_tcp_accept_tls(void* stream_ptr, const char* cert_pem_path, const char* key_pem_path) {
+#ifdef SYNTRA_ENABLE_TLS
+    if (!stream_ptr) {
+        syntra_set_error("TcpStream.acceptTls called on closed stream");
+        return;
+    }
+    syntra_tcp_stream_t* s = (syntra_tcp_stream_t*)stream_ptr;
+    if (!syntra_sock_valid(s->fd)) {
+        syntra_set_error("TcpStream.acceptTls called on closed socket");
+        return;
+    }
+    if (s->tls) {
+        syntra_set_error("TcpStream is already upgraded to TLS");
+        return;
+    }
+    char tls_err[512] = {0};
+    syntra_tls_server_ctx_t* sctx =
+        syntra_tls_server_ctx_new(cert_pem_path, key_pem_path, tls_err, sizeof(tls_err));
+    if (!sctx) {
+        syntra_sock_close(s->fd);
+        s->fd = SYNTRA_INVALID_SOCK;
+        syntra_set_error(tls_err[0] ? tls_err : "failed to initialize TLS server context");
+        return;
+    }
+    syntra_sock_set_timeout_ms(s->fd, SO_RCVTIMEO, 10000);
+    syntra_sock_set_timeout_ms(s->fd, SO_SNDTIMEO, 10000);
+    syntra_gc_safe_region_enter();
+    syntra_tls_conn_t* tls =
+        syntra_tls_accept_fd(sctx, (intptr_t)s->fd, tls_err, sizeof(tls_err));
+    syntra_gc_safe_region_exit();
+    syntra_tls_server_ctx_free(sctx);
+    if (!tls) {
+        syntra_sock_close(s->fd);
+        s->fd = SYNTRA_INVALID_SOCK;
+        syntra_set_error(tls_err[0] ? tls_err : "TLS server handshake failed");
+        return;
+    }
+    syntra_sock_set_timeout_ms(s->fd, SO_RCVTIMEO, 2000);
+    s->tls = tls;
+#else
+    (void)stream_ptr;
+    (void)cert_pem_path;
+    (void)key_pem_path;
+    syntra_set_error("TLS server transport is unavailable in this build configuration");
+#endif
+}
+
 // ─── RFC 6455 WebSocket Native Protocols & Cryptography ───────────────────────
 
 static int syntra_stream_recv_exact(syntra_tcp_stream_t* stream, uint8_t* buf, size_t len) {
-    if (!stream || stream->fd < 0) return 0;
+    if (!stream || !syntra_sock_valid(stream->fd)) return 0;
     size_t total = 0;
 #ifdef SYNTRA_ENABLE_TLS
     if (stream->tls) {
         char tls_err[256];
         while (total < len) {
             tls_err[0] = '\0';
+            syntra_gc_safe_region_enter();
             int n = syntra_tls_read(
                 (syntra_tls_conn_t*)stream->tls,
                 (char*)(buf + total),
@@ -8701,6 +8895,7 @@ static int syntra_stream_recv_exact(syntra_tcp_stream_t* stream, uint8_t* buf, s
                 tls_err,
                 sizeof(tls_err)
             );
+            syntra_gc_safe_region_exit();
             if (n <= 0) {
                 if (n == -2) {
                     syntra_set_error("TLS WebSocket read timed out");
@@ -8714,23 +8909,35 @@ static int syntra_stream_recv_exact(syntra_tcp_stream_t* stream, uint8_t* buf, s
         return 1;
     }
 #endif
+    syntra_gc_safe_region_enter();
     while (total < len) {
-        ssize_t n = recv(stream->fd, buf + total, len - total, 0);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return 0;
+#ifdef _WIN32
+        size_t rem = len - total;
+        int chunk = (rem > (size_t)INT_MAX) ? INT_MAX : (int)rem;
+        int64_t n = (int64_t)recv(stream->fd, (char*)(buf + total), chunk, 0);
+#else
+        int64_t n = (int64_t)recv(stream->fd, buf + total, len - total, 0);
+#endif
+        if (n < 0 && syntra_sock_is_eintr()) continue;
+        if (n <= 0) {
+            syntra_gc_safe_region_exit();
+            return 0;
+        }
         total += (size_t)n;
     }
+    syntra_gc_safe_region_exit();
     return 1;
 }
 
 static int syntra_stream_send_exact(syntra_tcp_stream_t* stream, const uint8_t* buf, size_t len) {
-    if (!stream || stream->fd < 0) return 0;
+    if (!stream || !syntra_sock_valid(stream->fd)) return 0;
     size_t total = 0;
 #ifdef SYNTRA_ENABLE_TLS
     if (stream->tls) {
         char tls_err[256];
         while (total < len) {
             tls_err[0] = '\0';
+            syntra_gc_safe_region_enter();
             int n = syntra_tls_write(
                 (syntra_tls_conn_t*)stream->tls,
                 (const char*)(buf + total),
@@ -8738,6 +8945,7 @@ static int syntra_stream_send_exact(syntra_tcp_stream_t* stream, const uint8_t* 
                 tls_err,
                 sizeof(tls_err)
             );
+            syntra_gc_safe_region_exit();
             if (n <= 0) {
                 syntra_set_error(tls_err[0] ? tls_err : "TLS WebSocket write failed");
                 return 0;
@@ -8748,15 +8956,26 @@ static int syntra_stream_send_exact(syntra_tcp_stream_t* stream, const uint8_t* 
     }
 #endif
     int flags = 0;
-#ifdef MSG_NOSIGNAL
+#if !defined(_WIN32) && defined(MSG_NOSIGNAL)
     flags |= MSG_NOSIGNAL;
 #endif
+    syntra_gc_safe_region_enter();
     while (total < len) {
-        ssize_t n = send(stream->fd, buf + total, len - total, flags);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return 0;
+#ifdef _WIN32
+        size_t rem = len - total;
+        int chunk = (rem > (size_t)INT_MAX) ? INT_MAX : (int)rem;
+        int64_t n = (int64_t)send(stream->fd, (const char*)(buf + total), chunk, flags);
+#else
+        int64_t n = (int64_t)send(stream->fd, buf + total, len - total, flags);
+#endif
+        if (n < 0 && syntra_sock_is_eintr()) continue;
+        if (n <= 0) {
+            syntra_gc_safe_region_exit();
+            return 0;
+        }
         total += (size_t)n;
     }
+    syntra_gc_safe_region_exit();
     return 1;
 }
 
@@ -9020,10 +9239,9 @@ void* syntra_crypto_secure_random(int64_t count) {
 }
 
 char* syntra_tcp_read_ws_frame(void* stream_ptr) {
-#ifndef _WIN32
     if (!stream_ptr) return syntra_owned_string_register(strdup(""));
     syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)stream_ptr;
-    if (stream->fd < 0) return syntra_owned_string_register(strdup(""));
+    if (!syntra_sock_valid(stream->fd)) return syntra_owned_string_register(strdup(""));
 
     while (1) {
         uint8_t header[2];
@@ -9128,16 +9346,12 @@ char* syntra_tcp_read_ws_frame(void* stream_ptr) {
             return syntra_owned_string_register((char*)payload);
         }
     }
-#else
-    return syntra_owned_string_register(strdup(""));
-#endif
 }
 
 int64_t syntra_tcp_write_ws_frame(void* stream_ptr, const char* data) {
-#ifndef _WIN32
     if (!stream_ptr || !data) return 0;
     syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)stream_ptr;
-    if (stream->fd < 0) return 0;
+    if (!syntra_sock_valid(stream->fd)) return 0;
 
     size_t len = strlen(data);
     if (len > SYNTRA_WS_MAX_MESSAGE_SIZE) return 0;
@@ -9170,16 +9384,12 @@ int64_t syntra_tcp_write_ws_frame(void* stream_ptr, const char* data) {
         offset += chunk_len;
     }
     return (int64_t)(hdr_len + len);
-#else
-    return 0;
-#endif
 }
 
 int64_t syntra_tcp_write_ws_client_frame(void* stream_ptr, const char* data) {
-#ifndef _WIN32
     if (!stream_ptr || !data) return 0;
     syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)stream_ptr;
-    if (stream->fd < 0) return 0;
+    if (!syntra_sock_valid(stream->fd)) return 0;
 
     size_t len = strlen(data);
     if (len > SYNTRA_WS_MAX_MESSAGE_SIZE) return 0;
@@ -9225,9 +9435,6 @@ int64_t syntra_tcp_write_ws_client_frame(void* stream_ptr, const char* data) {
         offset += chunk_len;
     }
     return (int64_t)(hdr_len + len);
-#else
-    return 0;
-#endif
 }
 
 // ─── Native High-Performance Multi-Core HTTP Reactor ─────────────────────────
