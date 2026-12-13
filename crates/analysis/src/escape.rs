@@ -159,6 +159,14 @@ impl EscapeAnalyzer {
                     Op::Alloc { domain, ty } if *domain != MemoryDomain::Stack => {
                         allocations.insert(inst.result, (ty.clone(), *domain, block.id));
                     }
+                    Op::NewObject {
+                        class_name, domain, ..
+                    } if *domain != MemoryDomain::Stack => {
+                        allocations.insert(
+                            inst.result,
+                            (Type::Class(class_name.clone()), *domain, block.id),
+                        );
+                    }
                     Op::Call { func_name, .. } if func_name == "syntra_arena_alloc" => {
                         allocations.insert(
                             inst.result,
@@ -295,6 +303,15 @@ impl EscapeAnalyzer {
                                         Some(EscapeReason::PassedToCall(func_name.clone()));
                                     break;
                                 }
+                            }
+                        }
+                        Op::NewObject {
+                            class_name, args, ..
+                        } => {
+                            if args.iter().any(|arg| aliases.contains(arg)) {
+                                escape_reason =
+                                    Some(EscapeReason::PassedToCall(format!("{class_name}_new")));
+                                break;
                             }
                         }
                         _ => {}

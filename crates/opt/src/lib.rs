@@ -464,4 +464,87 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn test_escape_promotion_inlines_loop_local_ctor_and_rejects_loop_carried_alias() {
+        let code = r#"
+class Point {
+    int x;
+    int y;
+    int extra;
+    constructor(int x, int y) {
+        this.x = x;
+        this.y = y;
+    }
+}
+
+func local_loop(int n): int {
+    int sum = 0;
+    for (int i = 0; i < n; i = i + 1) {
+        Point p = new Point(i, i + 1);
+        sum = sum + p.x + p.y + p.extra;
+    }
+    return sum;
+}
+
+func carried_loop(int n): int {
+    Point prev = new Point(0, 0);
+    int diff = 0;
+    for (int i = 0; i < n; i = i + 1) {
+        Point p = new Point(i, i + 1);
+        if (i > 0) {
+            diff = diff + (p.x - prev.x);
+        }
+        prev = p;
+    }
+    return diff;
+}
+
+func main(): int {
+    return local_loop(10) + carried_loop(10);
+}
+"#;
+        let prog = syntra_syntax::parse(code).expect("parse failed");
+        let mut module = syntra_sir::lower_and_verify(&prog).expect("sir failed");
+        let promoted = EscapePromotionPass::new().run_on_module(&mut module);
+        assert!(
+            promoted >= 1,
+            "Expected loop-local Point constructor to be stack-inlined"
+        );
+        for func in &module.functions {
+            SirVerifier::new(func)
+                .verify()
+                .expect("promoted SIR must pass verifier");
+        }
+
+        let local_fn = module
+            .functions
+            .iter()
+            .find(|f| f.name == "local_loop")
+            .expect("local_loop missing");
+        let local_calls_ctor = local_fn.blocks.iter().any(|b| {
+            b.instructions
+                .iter()
+                .any(|i| matches!(&i.op, Op::Call { func_name, .. } if func_name == "Point_new"))
+        });
+        assert!(
+            !local_calls_ctor,
+            "local_loop should have stack-inlined Point_new"
+        );
+
+        let carried_fn = module
+            .functions
+            .iter()
+            .find(|f| f.name == "carried_loop")
+            .expect("carried_loop missing");
+        let carried_calls_ctor = carried_fn.blocks.iter().any(|b| {
+            b.instructions
+                .iter()
+                .any(|i| matches!(&i.op, Op::Call { func_name, .. } if func_name == "Point_new"))
+        });
+        assert!(
+            carried_calls_ctor,
+            "carried_loop must NOT stack-inline Point_new because prev carries previous iteration's alias"
+        );
+    }
 }

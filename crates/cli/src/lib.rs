@@ -75,6 +75,9 @@ enum Commands {
         /// Compile via UB-free LLVM IR with clang -O3 optimizations for maximum runtime speed
         #[arg(long)]
         release: bool,
+        /// Target CPU feature mode for --release builds: 'portable' (default) or 'native' (host SIMD/AVX2/NEON)
+        #[arg(long, default_value = "portable", value_parser = ["portable", "native"])]
+        cpu: String,
     },
     /// Check a Syntra source file for syntax and type errors
     Check {
@@ -1032,6 +1035,7 @@ struct NativeBuildOptions {
     debug_map: bool,
     debug_info: bool,
     release: bool,
+    native_cpu: bool,
 }
 
 fn build_native_binary(file: &Path, opts: NativeBuildOptions) -> bool {
@@ -1043,6 +1047,7 @@ fn build_native_binary(file: &Path, opts: NativeBuildOptions) -> bool {
         debug_map,
         debug_info,
         release,
+        native_cpu,
     } = opts;
     let filename = file.display().to_string();
     let target_name = output.unwrap_or_else(|| {
@@ -1097,11 +1102,18 @@ fn build_native_binary(file: &Path, opts: NativeBuildOptions) -> bool {
     // (--release uses UB-free LLVM -O3 with cross-module ThinLTO runtime inlining;
     //  default and -g builds use Cranelift).
     if release && !debug_info {
-        println!("🚀 Compiling via UB-free LLVM IR (--release, clang -O3 + ThinLTO)...");
-        match syntra_backend_cranelift::compile_and_link_llvm_release(
+        if native_cpu {
+            println!(
+                "🚀 Compiling via UB-free LLVM IR (--release, --cpu=native, clang -O3 + ThinLTO)..."
+            );
+        } else {
+            println!("🚀 Compiling via UB-free LLVM IR (--release, clang -O3 + ThinLTO)...");
+        }
+        match syntra_backend_cranelift::compile_and_link_llvm_release_with_options(
             &prepared.sir_module,
             &target_name,
             Some(&prepared.effective_target),
+            native_cpu,
         ) {
             Ok(used_thinlto) => {
                 if used_thinlto {
@@ -2639,6 +2651,7 @@ fn tune_file(file: &Path, iterations: usize, output: Option<PathBuf>, args: Vec<
             debug_map: false,
             debug_info: false,
             release: false,
+            native_cpu: false,
         },
     );
 
@@ -2677,6 +2690,7 @@ pub fn run() {
             debug_map,
             debug_info,
             release,
+            cpu,
         }) => {
             build_native_binary(
                 &file,
@@ -2688,6 +2702,7 @@ pub fn run() {
                     debug_map,
                     debug_info,
                     release,
+                    native_cpu: cpu == "native",
                 },
             );
         }
@@ -2946,6 +2961,7 @@ mod tests {
             "out_bin",
             "--pgo",
             "--release",
+            "--cpu=native",
         ];
         let cli_b = Cli::try_parse_from(build_args).expect("Parse build command");
         match cli_b.command {
@@ -2954,12 +2970,14 @@ mod tests {
                 output,
                 pgo,
                 release,
+                cpu,
                 ..
             }) => {
                 assert_eq!(file, PathBuf::from("main.syn"));
                 assert_eq!(output, Some(PathBuf::from("out_bin")));
                 assert!(pgo);
                 assert!(release);
+                assert_eq!(cpu, "native");
             }
             _ => panic!("Expected Commands::Build"),
         }

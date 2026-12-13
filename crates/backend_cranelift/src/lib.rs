@@ -14,7 +14,9 @@ pub use compiler::{
 };
 pub use dwarf::DebugSourceInfo;
 pub use llvm_ir::{
-    compile_and_link_llvm_release, compile_module_to_object_llvm, emit_module_llvm_ir,
+    compile_and_link_llvm_release, compile_and_link_llvm_release_with_options,
+    compile_module_to_object_llvm, compile_module_to_object_llvm_with_options, emit_module_llvm_ir,
+    emit_module_llvm_ir_with_options,
 };
 
 #[cfg(test)]
@@ -2702,6 +2704,121 @@ int main(void) {
                 );
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_llvm_ptr_provenance_noalias_intrinsics_and_native_cpu_parity() {
+        let clang_check = Command::new("clang").arg("--version").output();
+        if !matches!(clang_check, Ok(ref out) if out.status.success()) {
+            eprintln!("Skipping LLVM native CPU parity test: clang not available");
+            return;
+        }
+
+        let code = r#"
+class Pair {
+    int a;
+    int b;
+    int uninit_check;
+    constructor(int a, int b) {
+        this.a = a;
+        this.b = b;
+    }
+}
+
+func main(): int {
+    int[] arr = [];
+    for (int i = 0; i < 128; i = i + 1) {
+        arr.push(0);
+    }
+    for (int i = 0; i < 128; i = i + 1) {
+        arr[i] = i + 1;
+    }
+    int sum = 0;
+    for (int i = 0; i < 128; i = i + 1) {
+        Pair p = new Pair(arr[i], i);
+        sum = sum + p.a + p.b + p.uninit_check;
+        p.uninit_check = 999;
+    }
+    Pair prev = new Pair(0, 0);
+    int diffs = 0;
+    for (int i = 0; i < 10; i = i + 1) {
+        Pair cur = new Pair(i * 10, i);
+        if (i > 0) {
+            diffs = diffs + (cur.a - prev.a);
+        }
+        prev = cur;
+    }
+    int m = Math.abs(-42) + Math.min(10, 3) + Math.max(4, 9);
+    float f = Math.sqrt(81.0) + Math.abs(-3.0) + Math.min(5.0, 2.0) + Math.max(1.0, 6.0);
+    println(sum);
+    println(diffs);
+    println(m);
+    println(f);
+    return 0;
+}
+"#;
+        let prog = syntra_syntax::parse(code).expect("parse failed");
+        let mut module = syntra_sir::lower_and_verify(&prog).expect("sir failed");
+        syntra_opt::EscapePromotionPass::new().run_on_module(&mut module);
+        for func in &module.functions {
+            syntra_sir::SirVerifier::new(func)
+                .verify()
+                .expect("promoted SIR invalid");
+        }
+
+        let ir = emit_module_llvm_ir_with_options(&module, None, false).expect("IR emit failed");
+        assert!(
+            ir.contains("declare noalias ptr @syntra_alloc_array"),
+            "Expected noalias ptr allocator declaration in LLVM IR"
+        );
+        assert!(
+            ir.contains("load ptr, ptr"),
+            "Expected native ptr load for array elements in LLVM IR"
+        );
+        assert!(
+            ir.contains("!prof !0") && ir.contains("!prof !1"),
+            "Expected branch weight metadata in LLVM IR"
+        );
+        assert!(
+            ir.contains("@llvm.sqrt.f64") && ir.contains("@llvm.abs.i64"),
+            "Expected LLVM math intrinsics in LLVM IR"
+        );
+        assert!(
+            !ir.contains(" nsw ") && !ir.contains(" nuw ") && !ir.contains(" inbounds "),
+            "LLVM IR must remain strictly UB-free (no nsw/nuw/inbounds)"
+        );
+
+        let dir = temp_test_dir("llvm_perf_push_parity");
+        let bin_portable = dir.join("perf_portable");
+        let bin_native = dir.join("perf_native");
+
+        compile_and_link_llvm_release_with_options(&module, &bin_portable, None, false)
+            .expect("portable release build failed");
+        compile_and_link_llvm_release_with_options(&module, &bin_native, None, true)
+            .expect("native release build failed");
+
+        let out_p = Command::new(&bin_portable)
+            .output()
+            .expect("run portable failed");
+        let out_n = Command::new(&bin_native)
+            .output()
+            .expect("run native failed");
+        assert!(out_p.status.success(), "portable binary failed");
+        assert!(out_n.status.success(), "native binary failed");
+
+        let stdout_p = String::from_utf8_lossy(&out_p.stdout).to_string();
+        let stdout_n = String::from_utf8_lossy(&out_n.stdout).to_string();
+        assert_eq!(stdout_p, stdout_n, "portable vs native stdout mismatch");
+        // sum = sum(1..=128) + sum(0..128) = 8256 + 8128 = 16384 (uninit_check must stay 0 each iter!)
+        // diffs = 9 * 10 = 90 (prev must NOT alias cur!)
+        // m = 42 + 3 + 9 = 54
+        // f = 9 + 3 + 2 + 6 = 20
+        assert!(
+            stdout_p.contains("16384\n90\n54\n20"),
+            "Unexpected output:\n{stdout_p}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

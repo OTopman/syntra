@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use syntra_frontend::Type;
 use syntra_sir::ir::{BlockId, MemoryDomain, Op, SirFunction, SirModule, Terminator, ValueId};
@@ -107,9 +108,8 @@ fn runtime_fn_signature(name: &str, arg_count: usize) -> RuntimeFnSig {
         | "syntra_schema_register"
         | "syntra_channel_send"
         | "syntra_tcp_start_tls" => (vec![I64, I64], Void),
-        "syntra_array_set" | "syntra_tcp_start_tls_ca" | "syntra_tcp_accept_tls" => {
-            (vec![I64, I64, I64], Void)
-        }
+        "syntra_array_set" => (vec![Ptr, I64, I64], Void),
+        "syntra_tcp_start_tls_ca" | "syntra_tcp_accept_tls" => (vec![I64, I64, I64], Void),
         "syntra_map_set" | "syntra_map_set_bool" => (vec![Ptr, Ptr, I64], Void),
         "syntra_map_set_string" | "syntra_map_set_reference" | "syntra_map_set_map" => {
             (vec![Ptr, Ptr, Ptr], Void)
@@ -118,7 +118,8 @@ fn runtime_fn_signature(name: &str, arg_count: usize) -> RuntimeFnSig {
         "syntra_map_set_array" => (vec![Ptr, Ptr, Ptr, I64], Void),
         "syntra_map_set_string_slice" => (vec![Ptr, Ptr, Ptr, I64, I64], Void),
 
-        // Hot Map / String / Array / Crypto C ABI signatures (exact ptr/i64 match for ThinLTO)
+        // Hot Allocator / Map / String / Array / Crypto C ABI signatures (exact ptr/i64 match for ThinLTO)
+        "syntra_alloc" | "syntra_alloc_array" => (vec![I64], Ptr),
         "syntra_map_new" => (vec![], Ptr),
         "syntra_map_has" | "syntra_map_get" | "syntra_map_remove" => (vec![Ptr, Ptr], I64),
         "syntra_map_get_string" => (vec![Ptr, Ptr], Ptr),
@@ -128,13 +129,19 @@ fn runtime_fn_signature(name: &str, arg_count: usize) -> RuntimeFnSig {
         | "syntra_str_byte_len"
         | "syntra_str_is_empty"
         | "syntra_str_to_int" => (vec![Ptr], I64),
-        "syntra_map_keys" | "syntra_str_trim" | "syntra_crypto_sha256" => (vec![Ptr], Ptr),
+        "syntra_map_keys"
+        | "syntra_str_trim"
+        | "syntra_str_to_lower"
+        | "syntra_str_to_upper"
+        | "syntra_crypto_sha256" => (vec![Ptr], Ptr),
         "syntra_str_eq"
         | "syntra_str_starts_with"
         | "syntra_str_ends_with"
         | "syntra_str_contains"
         | "syntra_str_index_of" => (vec![Ptr, Ptr], I64),
-        "syntra_str_char_code_at" | "syntra_array_get_checked" => (vec![Ptr, I64], I64),
+        "syntra_str_char_code_at" | "syntra_array_get_checked" | "syntra_array_push" => {
+            (vec![Ptr, I64], I64)
+        }
         "syntra_str_char_at" => (vec![Ptr, I64], Ptr),
         "syntra_str_slice" => (vec![Ptr, I64, I64], Ptr),
         "syntra_int_to_str" | "syntra_bool_to_str" => (vec![I64], Ptr),
@@ -142,10 +149,10 @@ fn runtime_fn_signature(name: &str, arg_count: usize) -> RuntimeFnSig {
         "syntra_concat_str_n" => (vec![Ptr, Ptr, I64], Ptr),
 
         // Float-typed runtime calls
-        "syntra_array_get_float" | "syntra_array_get_checked_float" | "syntra_map_get_float" => {
-            (vec![I64, I64], F64)
-        }
-        "syntra_array_min_f64" | "syntra_array_max_f64" | "syntra_bits_to_f64" => (vec![I64], F64),
+        "syntra_array_get_float" | "syntra_array_get_checked_float" => (vec![Ptr, I64], F64),
+        "syntra_map_get_float" => (vec![Ptr, Ptr], F64),
+        "syntra_array_min_f64" | "syntra_array_max_f64" => (vec![Ptr], F64),
+        "syntra_bits_to_f64" => (vec![I64], F64),
         "syntra_math_abs_f64" | "syntra_math_sqrt_f64" => (vec![F64], F64),
         "syntra_math_min_f64" | "syntra_math_max_f64" | "syntra_math_pow_f64" => {
             (vec![F64, F64], F64)
@@ -262,6 +269,7 @@ fn reject_unsupported_block_arguments(sir_module: &SirModule) -> Result<(), Back
 struct StackSlotPlan {
     llvm_name: String,
     scalar_ty: Option<LlvmValTy>,
+    byte_size: usize,
 }
 
 struct FnEmitter<'a> {
@@ -269,9 +277,11 @@ struct FnEmitter<'a> {
     user_sigs: &'a HashMap<String, (Vec<LlvmValTy>, LlvmValTy)>,
     string_globals: &'a HashMap<String, (String, usize)>,
     declared_externs: &'a mut BTreeMap<String, RuntimeFnSig>,
+    declared_intrinsics: &'a mut BTreeSet<&'static str>,
     body: String,
     tmp_counter: usize,
     val_regs: HashMap<ValueId, (String, LlvmValTy)>,
+    ptr_regs: HashMap<ValueId, String>,
     const_str_lens: HashMap<ValueId, i64>,
     stack_slots: HashMap<ValueId, StackSlotPlan>,
     concat_slots: HashMap<(BlockId, usize), (String, String, usize)>,
@@ -369,6 +379,9 @@ impl<'a> FnEmitter<'a> {
         if let Some(slot) = self.stack_slots.get(&id) {
             return slot.llvm_name.clone();
         }
+        if let Some(p) = self.ptr_regs.get(&id) {
+            return p.clone();
+        }
         let (reg, ty) = self.get_val(id);
         let i64_reg = self.coerce_to_i64_bits(reg, ty);
         let ptr_reg = self.fresh("ptr");
@@ -392,11 +405,12 @@ impl<'a> FnEmitter<'a> {
                 } = &inst.op
                 {
                     let class_name = extract_class_name(&inst.ty, ty);
-                    let alloc_size = class_name
+                    let raw_size = class_name
                         .and_then(|n| self.sir_module.class_sizes.get(n))
                         .copied()
                         .unwrap_or(8)
                         .max(8);
+                    let alloc_size = (raw_size + 7) & !7;
                     let default_ty = match LlvmValTy::from_sir(ty) {
                         LlvmValTy::Void => LlvmValTy::I64,
                         other => other,
@@ -548,6 +562,7 @@ impl<'a> FnEmitter<'a> {
                 StackSlotPlan {
                     llvm_name: name,
                     scalar_ty,
+                    byte_size,
                 },
             );
         }
@@ -639,8 +654,7 @@ impl<'a> FnEmitter<'a> {
 
                     match &mid_inst.op {
                         Op::SetIndex { array, index, val } => {
-                            let (arr_r, arr_t) = self.get_val(*array);
-                            let arr_i64 = self.coerce_to_i64_bits(arr_r, arr_t);
+                            let arr_ptr = self.as_ptr(*array);
                             let (idx_r, idx_t) = self.get_val(*index);
                             let idx_i64 = self.coerce_to_i64_bits(idx_r, idx_t);
                             let (val_r, val_t) = self.get_val(*val);
@@ -653,18 +667,16 @@ impl<'a> FnEmitter<'a> {
                             let merge_lbl = self.fresh_label("setidx_merge");
 
                             let is_null = self.fresh("isnull");
-                            let _ = writeln!(self.body, "  {is_null} = icmp eq i64 {arr_i64}, 0");
+                            let _ =
+                                writeln!(self.body, "  {is_null} = icmp eq ptr {arr_ptr}, null");
                             let _ = writeln!(
                                 self.body,
-                                "  br i1 {is_null}, label %{slow_lbl}, label %{len_lbl}"
+                                "  br i1 {is_null}, label %{slow_lbl}, label %{len_lbl}, !prof !0"
                             );
 
                             let _ = writeln!(self.body, "{len_lbl}:");
-                            let arr_ptr = self.fresh("arrp");
                             let len_val = self.fresh("len");
                             let in_b = self.fresh("inb");
-                            let _ =
-                                writeln!(self.body, "  {arr_ptr} = inttoptr i64 {arr_i64} to ptr");
                             let _ = writeln!(
                                 self.body,
                                 "  {len_val} = load i64, ptr {arr_ptr}, align 8"
@@ -673,12 +685,12 @@ impl<'a> FnEmitter<'a> {
                                 writeln!(self.body, "  {in_b} = icmp ult i64 {idx_i64}, {len_val}");
                             let _ = writeln!(
                                 self.body,
-                                "  br i1 {in_b}, label %{fast_lbl}, label %{slow_lbl}"
+                                "  br i1 {in_b}, label %{fast_lbl}, label %{slow_lbl}, !prof !1"
                             );
 
                             let _ = writeln!(self.body, "{fast_lbl}:");
                             let elems_slot = self.fresh("elemsp");
-                            let elems_i64 = self.fresh("elemsi");
+                            let elems_ptr = self.fresh("eptr");
                             let elems_null = self.fresh("enull");
                             let _ = writeln!(
                                 self.body,
@@ -686,22 +698,19 @@ impl<'a> FnEmitter<'a> {
                             );
                             let _ = writeln!(
                                 self.body,
-                                "  {elems_i64} = load i64, ptr {elems_slot}, align 8"
+                                "  {elems_ptr} = load ptr, ptr {elems_slot}, align 8"
                             );
-                            let _ =
-                                writeln!(self.body, "  {elems_null} = icmp eq i64 {elems_i64}, 0");
                             let _ = writeln!(
                                 self.body,
-                                "  br i1 {elems_null}, label %{slow_lbl}, label %{store_lbl}"
+                                "  {elems_null} = icmp eq ptr {elems_ptr}, null"
+                            );
+                            let _ = writeln!(
+                                self.body,
+                                "  br i1 {elems_null}, label %{slow_lbl}, label %{store_lbl}, !prof !0"
                             );
 
                             let _ = writeln!(self.body, "{store_lbl}:");
-                            let elems_ptr = self.fresh("eptr");
                             let target_ptr = self.fresh("tptr");
-                            let _ = writeln!(
-                                self.body,
-                                "  {elems_ptr} = inttoptr i64 {elems_i64} to ptr"
-                            );
                             let _ = writeln!(
                                 self.body,
                                 "  {target_ptr} = getelementptr i64, ptr {elems_ptr}, i64 {idx_i64}"
@@ -722,7 +731,7 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(self.body, "  call void {clr}()");
                             let _ = writeln!(
                                 self.body,
-                                "  call void {set}(i64 {arr_i64}, i64 {idx_i64}, i64 {val_i64})"
+                                "  call void {set}(ptr {arr_ptr}, i64 {idx_i64}, i64 {val_i64})"
                             );
                             let raw_err = self.fresh("serr");
                             let _ = writeln!(self.body, "  {raw_err} = call i64 {herr}()");
@@ -747,8 +756,7 @@ impl<'a> FnEmitter<'a> {
                         Op::Call { func_name, args }
                             if func_name == "syntra_array_push" && args.len() == 2 =>
                         {
-                            let (arr_r, arr_t) = self.get_val(args[0]);
-                            let arr_i64 = self.coerce_to_i64_bits(arr_r, arr_t);
+                            let arr_ptr = self.as_ptr(args[0]);
                             let (val_r, val_t) = self.get_val(args[1]);
                             let val_i64 = self.coerce_to_i64_bits(val_r, val_t);
 
@@ -759,20 +767,18 @@ impl<'a> FnEmitter<'a> {
                             let merge_lbl = self.fresh_label("push_merge");
 
                             let is_null = self.fresh("isnull");
-                            let _ = writeln!(self.body, "  {is_null} = icmp eq i64 {arr_i64}, 0");
+                            let _ =
+                                writeln!(self.body, "  {is_null} = icmp eq ptr {arr_ptr}, null");
                             let _ = writeln!(
                                 self.body,
-                                "  br i1 {is_null}, label %{slow_lbl}, label %{cap_lbl}"
+                                "  br i1 {is_null}, label %{slow_lbl}, label %{cap_lbl}, !prof !0"
                             );
 
                             let _ = writeln!(self.body, "{cap_lbl}:");
-                            let arr_ptr = self.fresh("arrp");
                             let len_val = self.fresh("len");
                             let cap_slot = self.fresh("capp");
                             let cap_val = self.fresh("cap");
                             let has_room = self.fresh("room");
-                            let _ =
-                                writeln!(self.body, "  {arr_ptr} = inttoptr i64 {arr_i64} to ptr");
                             let _ = writeln!(
                                 self.body,
                                 "  {len_val} = load i64, ptr {arr_ptr}, align 8"
@@ -791,12 +797,12 @@ impl<'a> FnEmitter<'a> {
                             );
                             let _ = writeln!(
                                 self.body,
-                                "  br i1 {has_room}, label %{elems_lbl}, label %{slow_lbl}"
+                                "  br i1 {has_room}, label %{elems_lbl}, label %{slow_lbl}, !prof !1"
                             );
 
                             let _ = writeln!(self.body, "{elems_lbl}:");
                             let elems_slot = self.fresh("elemsp");
-                            let elems_i64 = self.fresh("elemsi");
+                            let elems_ptr = self.fresh("eptr");
                             let elems_null = self.fresh("enull");
                             let _ = writeln!(
                                 self.body,
@@ -804,23 +810,20 @@ impl<'a> FnEmitter<'a> {
                             );
                             let _ = writeln!(
                                 self.body,
-                                "  {elems_i64} = load i64, ptr {elems_slot}, align 8"
+                                "  {elems_ptr} = load ptr, ptr {elems_slot}, align 8"
                             );
-                            let _ =
-                                writeln!(self.body, "  {elems_null} = icmp eq i64 {elems_i64}, 0");
                             let _ = writeln!(
                                 self.body,
-                                "  br i1 {elems_null}, label %{slow_lbl}, label %{fast_lbl}"
+                                "  {elems_null} = icmp eq ptr {elems_ptr}, null"
+                            );
+                            let _ = writeln!(
+                                self.body,
+                                "  br i1 {elems_null}, label %{slow_lbl}, label %{fast_lbl}, !prof !0"
                             );
 
                             let _ = writeln!(self.body, "{fast_lbl}:");
-                            let elems_ptr = self.fresh("eptr");
                             let dst_ptr = self.fresh("dptr");
                             let new_len = self.fresh("nlen");
-                            let _ = writeln!(
-                                self.body,
-                                "  {elems_ptr} = inttoptr i64 {elems_i64} to ptr"
-                            );
                             let _ = writeln!(
                                 self.body,
                                 "  {dst_ptr} = getelementptr i64, ptr {elems_ptr}, i64 {len_val}"
@@ -847,7 +850,7 @@ impl<'a> FnEmitter<'a> {
                             let slow_len = self.fresh("slen");
                             let _ = writeln!(
                                 self.body,
-                                "  {slow_len} = call i64 {push}(i64 {arr_i64}, i64 {val_i64})"
+                                "  {slow_len} = call i64 {push}(ptr {arr_ptr}, i64 {val_i64})"
                             );
                             let raw_err = self.fresh("serr");
                             let _ = writeln!(self.body, "  {raw_err} = call i64 {herr}()");
@@ -952,6 +955,7 @@ impl<'a> FnEmitter<'a> {
                 let encoded_len = (s.len() as i64) | if s.is_ascii() { 1i64 << 62 } else { 0 };
                 self.const_str_lens.insert(inst.result, encoded_len);
                 let (sym, _) = &self.string_globals[s];
+                self.ptr_regs.insert(inst.result, sym.clone());
                 let dst = self.fresh("str");
                 let _ = writeln!(self.body, "  {dst} = ptrtoint ptr {sym} to i64");
                 (dst, LlvmValTy::I64)
@@ -1119,6 +1123,28 @@ impl<'a> FnEmitter<'a> {
                             );
                             return ("0".to_string(), LlvmValTy::I64);
                         }
+                        // Zero-initialize full stack object on every execution so loop-reused
+                        // stack-promoted instances never observe stale fields; LLVM DSE elides
+                        // any zero store overwritten by constructor field stores.
+                        let words = plan.byte_size / 8;
+                        for w in 0..words {
+                            let off = w * 8;
+                            if off == 0 {
+                                let _ = writeln!(
+                                    self.body,
+                                    "  store i64 0, ptr {}, align 8",
+                                    plan.llvm_name
+                                );
+                            } else {
+                                let gep = self.fresh("sz");
+                                let _ = writeln!(
+                                    self.body,
+                                    "  {gep} = getelementptr i8, ptr {}, i64 {off}",
+                                    plan.llvm_name
+                                );
+                                let _ = writeln!(self.body, "  store i64 0, ptr {gep}, align 8");
+                            }
+                        }
                         let dst = self.fresh("saddr");
                         let _ = writeln!(
                             self.body,
@@ -1135,8 +1161,11 @@ impl<'a> FnEmitter<'a> {
                     .unwrap_or(8)
                     .max(64) as i64;
                 let f = self.ensure_extern(runtime_fn_signature("syntra_alloc", 1));
+                let dp = self.fresh("allocp");
                 let d = self.fresh("alloc");
-                let _ = writeln!(self.body, "  {d} = call i64 {f}(i64 {alloc_size})");
+                let _ = writeln!(self.body, "  {dp} = call ptr {f}(i64 {alloc_size})");
+                let _ = writeln!(self.body, "  {d} = ptrtoint ptr {dp} to i64");
+                self.ptr_regs.insert(inst.result, dp);
                 (d, LlvmValTy::I64)
             }
             Op::NewObject { class_name, .. } => {
@@ -1148,8 +1177,11 @@ impl<'a> FnEmitter<'a> {
                     .unwrap_or(64)
                     .max(64) as i64;
                 let f = self.ensure_extern(runtime_fn_signature("syntra_alloc", 1));
+                let dp = self.fresh("newobjp");
                 let d = self.fresh("newobj");
-                let _ = writeln!(self.body, "  {d} = call i64 {f}(i64 {alloc_size})");
+                let _ = writeln!(self.body, "  {dp} = call ptr {f}(i64 {alloc_size})");
+                let _ = writeln!(self.body, "  {d} = ptrtoint ptr {dp} to i64");
+                self.ptr_regs.insert(inst.result, dp);
                 (d, LlvmValTy::I64)
             }
             Op::Load { ptr } => {
@@ -1270,26 +1302,26 @@ impl<'a> FnEmitter<'a> {
                 let (lr, lt) = self.get_val(*len);
                 let len_i64 = self.coerce_to_i64_bits(lr, lt);
                 let f = self.ensure_extern(runtime_fn_signature("syntra_alloc_array", 1));
+                let dp = self.fresh("arrp");
                 let d = self.fresh("arr");
-                let _ = writeln!(self.body, "  {d} = call i64 {f}(i64 {len_i64})");
+                let _ = writeln!(self.body, "  {dp} = call ptr {f}(i64 {len_i64})");
+                let _ = writeln!(self.body, "  {d} = ptrtoint ptr {dp} to i64");
+                self.ptr_regs.insert(inst.result, dp);
                 (d, LlvmValTy::I64)
             }
             Op::ArrayLength { array } => {
-                let (ar, at) = self.get_val(*array);
-                let arr_i64 = self.coerce_to_i64_bits(ar, at);
+                let ap = self.as_ptr(*array);
                 let non_null = self.fresh_label("alen_ok");
                 let null_lbl = self.fresh_label("alen_null");
                 let merge_lbl = self.fresh_label("alen_m");
                 let is_null = self.fresh("anull");
-                let _ = writeln!(self.body, "  {is_null} = icmp eq i64 {arr_i64}, 0");
+                let _ = writeln!(self.body, "  {is_null} = icmp eq ptr {ap}, null");
                 let _ = writeln!(
                     self.body,
-                    "  br i1 {is_null}, label %{null_lbl}, label %{non_null}"
+                    "  br i1 {is_null}, label %{null_lbl}, label %{non_null}, !prof !0"
                 );
                 let _ = writeln!(self.body, "{non_null}:");
-                let ap = self.fresh("ap");
                 let lv = self.fresh("lv");
-                let _ = writeln!(self.body, "  {ap} = inttoptr i64 {arr_i64} to ptr");
                 let _ = writeln!(self.body, "  {lv} = load i64, ptr {ap}, align 8");
                 let _ = writeln!(self.body, "  br label %{merge_lbl}");
                 let _ = writeln!(self.body, "{null_lbl}:");
@@ -1303,8 +1335,7 @@ impl<'a> FnEmitter<'a> {
                 (phi, LlvmValTy::I64)
             }
             Op::GetIndex { array, index } => {
-                let (ar, at) = self.get_val(*array);
-                let arr_i64 = self.coerce_to_i64_bits(ar, at);
+                let ap = self.as_ptr(*array);
                 let (ir, it) = self.get_val(*index);
                 let idx_i64 = self.coerce_to_i64_bits(ir, it);
                 let res_ty = match LlvmValTy::from_sir(&inst.ty) {
@@ -1319,40 +1350,36 @@ impl<'a> FnEmitter<'a> {
                 let merge_lbl = self.fresh_label("gidx_m");
 
                 let is_null = self.fresh("anull");
-                let _ = writeln!(self.body, "  {is_null} = icmp eq i64 {arr_i64}, 0");
+                let _ = writeln!(self.body, "  {is_null} = icmp eq ptr {ap}, null");
                 let _ = writeln!(
                     self.body,
-                    "  br i1 {is_null}, label %{oob_lbl}, label %{len_lbl}"
+                    "  br i1 {is_null}, label %{oob_lbl}, label %{len_lbl}, !prof !0"
                 );
 
                 let _ = writeln!(self.body, "{len_lbl}:");
-                let ap = self.fresh("ap");
                 let len_v = self.fresh("len");
                 let in_b = self.fresh("inb");
-                let _ = writeln!(self.body, "  {ap} = inttoptr i64 {arr_i64} to ptr");
                 let _ = writeln!(self.body, "  {len_v} = load i64, ptr {ap}, align 8");
                 let _ = writeln!(self.body, "  {in_b} = icmp ult i64 {idx_i64}, {len_v}");
                 let _ = writeln!(
                     self.body,
-                    "  br i1 {in_b}, label %{elems_lbl}, label %{oob_lbl}"
+                    "  br i1 {in_b}, label %{elems_lbl}, label %{oob_lbl}, !prof !1"
                 );
 
                 let _ = writeln!(self.body, "{elems_lbl}:");
                 let eslot = self.fresh("eslot");
-                let ei64 = self.fresh("ei64");
+                let eptr = self.fresh("eptr");
                 let enull = self.fresh("enull");
                 let _ = writeln!(self.body, "  {eslot} = getelementptr i8, ptr {ap}, i64 16");
-                let _ = writeln!(self.body, "  {ei64} = load i64, ptr {eslot}, align 8");
-                let _ = writeln!(self.body, "  {enull} = icmp eq i64 {ei64}, 0");
+                let _ = writeln!(self.body, "  {eptr} = load ptr, ptr {eslot}, align 8");
+                let _ = writeln!(self.body, "  {enull} = icmp eq ptr {eptr}, null");
                 let _ = writeln!(
                     self.body,
-                    "  br i1 {enull}, label %{oob_lbl}, label %{load_lbl}"
+                    "  br i1 {enull}, label %{oob_lbl}, label %{load_lbl}, !prof !0"
                 );
 
                 let _ = writeln!(self.body, "{load_lbl}:");
-                let eptr = self.fresh("eptr");
                 let cell = self.fresh("cell");
-                let _ = writeln!(self.body, "  {eptr} = inttoptr i64 {ei64} to ptr");
                 let _ = writeln!(
                     self.body,
                     "  {cell} = getelementptr i64, ptr {eptr}, i64 {idx_i64}"
@@ -1392,8 +1419,7 @@ impl<'a> FnEmitter<'a> {
                 (phi, res_ty)
             }
             Op::SetIndex { array, index, val } => {
-                let (ar, at) = self.get_val(*array);
-                let arr_i64 = self.coerce_to_i64_bits(ar, at);
+                let ap = self.as_ptr(*array);
                 let (ir, it) = self.get_val(*index);
                 let idx_i64 = self.coerce_to_i64_bits(ir, it);
                 let (vr, vt) = self.get_val(*val);
@@ -1406,40 +1432,36 @@ impl<'a> FnEmitter<'a> {
                 let merge_lbl = self.fresh_label("sidx_m");
 
                 let is_null = self.fresh("anull");
-                let _ = writeln!(self.body, "  {is_null} = icmp eq i64 {arr_i64}, 0");
+                let _ = writeln!(self.body, "  {is_null} = icmp eq ptr {ap}, null");
                 let _ = writeln!(
                     self.body,
-                    "  br i1 {is_null}, label %{slow_lbl}, label %{len_lbl}"
+                    "  br i1 {is_null}, label %{slow_lbl}, label %{len_lbl}, !prof !0"
                 );
 
                 let _ = writeln!(self.body, "{len_lbl}:");
-                let ap = self.fresh("ap");
                 let len_v = self.fresh("len");
                 let in_b = self.fresh("inb");
-                let _ = writeln!(self.body, "  {ap} = inttoptr i64 {arr_i64} to ptr");
                 let _ = writeln!(self.body, "  {len_v} = load i64, ptr {ap}, align 8");
                 let _ = writeln!(self.body, "  {in_b} = icmp ult i64 {idx_i64}, {len_v}");
                 let _ = writeln!(
                     self.body,
-                    "  br i1 {in_b}, label %{fast_lbl}, label %{slow_lbl}"
+                    "  br i1 {in_b}, label %{fast_lbl}, label %{slow_lbl}, !prof !1"
                 );
 
                 let _ = writeln!(self.body, "{fast_lbl}:");
                 let eslot = self.fresh("eslot");
-                let ei64 = self.fresh("ei64");
+                let eptr = self.fresh("eptr");
                 let enull = self.fresh("enull");
                 let _ = writeln!(self.body, "  {eslot} = getelementptr i8, ptr {ap}, i64 16");
-                let _ = writeln!(self.body, "  {ei64} = load i64, ptr {eslot}, align 8");
-                let _ = writeln!(self.body, "  {enull} = icmp eq i64 {ei64}, 0");
+                let _ = writeln!(self.body, "  {eptr} = load ptr, ptr {eslot}, align 8");
+                let _ = writeln!(self.body, "  {enull} = icmp eq ptr {eptr}, null");
                 let _ = writeln!(
                     self.body,
-                    "  br i1 {enull}, label %{slow_lbl}, label %{store_lbl}"
+                    "  br i1 {enull}, label %{slow_lbl}, label %{store_lbl}, !prof !0"
                 );
 
                 let _ = writeln!(self.body, "{store_lbl}:");
-                let eptr = self.fresh("eptr");
                 let cell = self.fresh("cell");
-                let _ = writeln!(self.body, "  {eptr} = inttoptr i64 {ei64} to ptr");
                 let _ = writeln!(
                     self.body,
                     "  {cell} = getelementptr i64, ptr {eptr}, i64 {idx_i64}"
@@ -1451,7 +1473,7 @@ impl<'a> FnEmitter<'a> {
                 let set = self.ensure_extern(runtime_fn_signature("syntra_array_set", 3));
                 let _ = writeln!(
                     self.body,
-                    "  call void {set}(i64 {arr_i64}, i64 {idx_i64}, i64 {val_i64})"
+                    "  call void {set}(ptr {ap}, i64 {idx_i64}, i64 {val_i64})"
                 );
                 let _ = writeln!(self.body, "  br label %{merge_lbl}");
 
@@ -1477,7 +1499,7 @@ impl<'a> FnEmitter<'a> {
                 let _ = writeln!(self.body, "  {c} = icmp ne {} {cr}, 0", ct.as_ir());
                 let _ = writeln!(
                     self.body,
-                    "  br i1 {c}, label %{cont}, label %bb{}",
+                    "  br i1 {c}, label %{cont}, label %bb{}, !prof !1",
                     deopt_target.0
                 );
                 let _ = writeln!(self.body, "{cont}:");
@@ -1514,13 +1536,108 @@ impl<'a> FnEmitter<'a> {
                         "  {dp} = call ptr {f}(ptr {parts_name}, ptr {lens_name}, i64 {count})"
                     );
                     let _ = writeln!(self.body, "  {d} = ptrtoint ptr {dp} to i64");
+                    self.ptr_regs.insert(inst.result, dp);
+                    return (d, LlvmValTy::I64);
+                }
+
+                // Single-instruction UB-free LLVM math intrinsics (exact IEEE-754 & INT64_MIN parity)
+                if func_name == "syntra_math_sqrt_f64" && args.len() == 1 {
+                    let (ar, at) = self.get_val(args[0]);
+                    let af = self.coerce_val(ar, at, LlvmValTy::F64);
+                    self.declared_intrinsics.insert(
+                        "declare double @llvm.sqrt.f64(double) nounwind willreturn memory(none)",
+                    );
+                    let d = self.fresh("sqrt");
+                    let _ = writeln!(self.body, "  {d} = call double @llvm.sqrt.f64(double {af})");
+                    return (d, LlvmValTy::F64);
+                }
+                if func_name == "syntra_math_abs_f64" && args.len() == 1 {
+                    let (ar, at) = self.get_val(args[0]);
+                    let af = self.coerce_val(ar, at, LlvmValTy::F64);
+                    self.declared_intrinsics.insert(
+                        "declare double @llvm.fabs.f64(double) nounwind willreturn memory(none)",
+                    );
+                    let d = self.fresh("fabs");
+                    let _ = writeln!(self.body, "  {d} = call double @llvm.fabs.f64(double {af})");
+                    return (d, LlvmValTy::F64);
+                }
+                if func_name == "syntra_math_min_f64" && args.len() == 2 {
+                    let (a0r, a0t) = self.get_val(args[0]);
+                    let a0f = self.coerce_val(a0r, a0t, LlvmValTy::F64);
+                    let (a1r, a1t) = self.get_val(args[1]);
+                    let a1f = self.coerce_val(a1r, a1t, LlvmValTy::F64);
+                    self.declared_intrinsics.insert(
+                        "declare double @llvm.minimum.f64(double, double) nounwind willreturn memory(none)",
+                    );
+                    let d = self.fresh("fmin");
+                    let _ = writeln!(
+                        self.body,
+                        "  {d} = call double @llvm.minimum.f64(double {a0f}, double {a1f})"
+                    );
+                    return (d, LlvmValTy::F64);
+                }
+                if func_name == "syntra_math_max_f64" && args.len() == 2 {
+                    let (a0r, a0t) = self.get_val(args[0]);
+                    let a0f = self.coerce_val(a0r, a0t, LlvmValTy::F64);
+                    let (a1r, a1t) = self.get_val(args[1]);
+                    let a1f = self.coerce_val(a1r, a1t, LlvmValTy::F64);
+                    self.declared_intrinsics.insert(
+                        "declare double @llvm.maximum.f64(double, double) nounwind willreturn memory(none)",
+                    );
+                    let d = self.fresh("fmax");
+                    let _ = writeln!(
+                        self.body,
+                        "  {d} = call double @llvm.maximum.f64(double {a0f}, double {a1f})"
+                    );
+                    return (d, LlvmValTy::F64);
+                }
+                if func_name == "syntra_math_abs" && args.len() == 1 {
+                    let (ar, at) = self.get_val(args[0]);
+                    let ai = self.coerce_to_i64_bits(ar, at);
+                    self.declared_intrinsics.insert(
+                        "declare i64 @llvm.abs.i64(i64, i1 immarg) nounwind willreturn memory(none)",
+                    );
+                    let d = self.fresh("iabs");
+                    let _ = writeln!(
+                        self.body,
+                        "  {d} = call i64 @llvm.abs.i64(i64 {ai}, i1 false)"
+                    );
+                    return (d, LlvmValTy::I64);
+                }
+                if func_name == "syntra_math_min" && args.len() == 2 {
+                    let (a0r, a0t) = self.get_val(args[0]);
+                    let a0i = self.coerce_to_i64_bits(a0r, a0t);
+                    let (a1r, a1t) = self.get_val(args[1]);
+                    let a1i = self.coerce_to_i64_bits(a1r, a1t);
+                    self.declared_intrinsics.insert(
+                        "declare i64 @llvm.smin.i64(i64, i64) nounwind willreturn memory(none)",
+                    );
+                    let d = self.fresh("imin");
+                    let _ = writeln!(
+                        self.body,
+                        "  {d} = call i64 @llvm.smin.i64(i64 {a0i}, i64 {a1i})"
+                    );
+                    return (d, LlvmValTy::I64);
+                }
+                if func_name == "syntra_math_max" && args.len() == 2 {
+                    let (a0r, a0t) = self.get_val(args[0]);
+                    let a0i = self.coerce_to_i64_bits(a0r, a0t);
+                    let (a1r, a1t) = self.get_val(args[1]);
+                    let a1i = self.coerce_to_i64_bits(a1r, a1t);
+                    self.declared_intrinsics.insert(
+                        "declare i64 @llvm.smax.i64(i64, i64) nounwind willreturn memory(none)",
+                    );
+                    let d = self.fresh("imax");
+                    let _ = writeln!(
+                        self.body,
+                        "  {d} = call i64 @llvm.smax.i64(i64 {a0i}, i64 {a1i})"
+                    );
                     return (d, LlvmValTy::I64);
                 }
 
                 // Standalone `syntra_array_push` fast path
                 if func_name == "syntra_array_push" && args.len() == 2 {
-                    let (arr_r, arr_t) = self.get_val(args[0]);
-                    let arr_i64 = self.coerce_to_i64_bits(arr_r, arr_t);
+                    let ap = self.as_ptr(args[0]);
                     let (val_r, val_t) = self.get_val(args[1]);
                     let val_i64 = self.coerce_to_i64_bits(val_r, val_t);
 
@@ -1531,45 +1648,41 @@ impl<'a> FnEmitter<'a> {
                     let merge_lbl = self.fresh_label("apush_m");
 
                     let is_null = self.fresh("isnull");
-                    let _ = writeln!(self.body, "  {is_null} = icmp eq i64 {arr_i64}, 0");
+                    let _ = writeln!(self.body, "  {is_null} = icmp eq ptr {ap}, null");
                     let _ = writeln!(
                         self.body,
-                        "  br i1 {is_null}, label %{slow_lbl}, label %{cap_lbl}"
+                        "  br i1 {is_null}, label %{slow_lbl}, label %{cap_lbl}, !prof !0"
                     );
 
                     let _ = writeln!(self.body, "{cap_lbl}:");
-                    let ap = self.fresh("ap");
                     let len_v = self.fresh("len");
                     let cap_p = self.fresh("capp");
                     let cap_v = self.fresh("cap");
                     let room = self.fresh("room");
-                    let _ = writeln!(self.body, "  {ap} = inttoptr i64 {arr_i64} to ptr");
                     let _ = writeln!(self.body, "  {len_v} = load i64, ptr {ap}, align 8");
                     let _ = writeln!(self.body, "  {cap_p} = getelementptr i8, ptr {ap}, i64 8");
                     let _ = writeln!(self.body, "  {cap_v} = load i64, ptr {cap_p}, align 8");
                     let _ = writeln!(self.body, "  {room} = icmp ult i64 {len_v}, {cap_v}");
                     let _ = writeln!(
                         self.body,
-                        "  br i1 {room}, label %{elems_lbl}, label %{slow_lbl}"
+                        "  br i1 {room}, label %{elems_lbl}, label %{slow_lbl}, !prof !1"
                     );
 
                     let _ = writeln!(self.body, "{elems_lbl}:");
                     let eslot = self.fresh("eslot");
-                    let ei64 = self.fresh("ei64");
+                    let eptr = self.fresh("eptr");
                     let enull = self.fresh("enull");
                     let _ = writeln!(self.body, "  {eslot} = getelementptr i8, ptr {ap}, i64 16");
-                    let _ = writeln!(self.body, "  {ei64} = load i64, ptr {eslot}, align 8");
-                    let _ = writeln!(self.body, "  {enull} = icmp eq i64 {ei64}, 0");
+                    let _ = writeln!(self.body, "  {eptr} = load ptr, ptr {eslot}, align 8");
+                    let _ = writeln!(self.body, "  {enull} = icmp eq ptr {eptr}, null");
                     let _ = writeln!(
                         self.body,
-                        "  br i1 {enull}, label %{slow_lbl}, label %{fast_lbl}"
+                        "  br i1 {enull}, label %{slow_lbl}, label %{fast_lbl}, !prof !0"
                     );
 
                     let _ = writeln!(self.body, "{fast_lbl}:");
-                    let eptr = self.fresh("eptr");
                     let cell = self.fresh("cell");
                     let new_len = self.fresh("nlen");
-                    let _ = writeln!(self.body, "  {eptr} = inttoptr i64 {ei64} to ptr");
                     let _ = writeln!(
                         self.body,
                         "  {cell} = getelementptr i64, ptr {eptr}, i64 {len_v}"
@@ -1584,7 +1697,7 @@ impl<'a> FnEmitter<'a> {
                     let slen = self.fresh("slen");
                     let _ = writeln!(
                         self.body,
-                        "  {slen} = call i64 {push}(i64 {arr_i64}, i64 {val_i64})"
+                        "  {slen} = call i64 {push}(ptr {ap}, i64 {val_i64})"
                     );
                     let _ = writeln!(self.body, "  br label %{merge_lbl}");
 
@@ -1676,6 +1789,7 @@ impl<'a> FnEmitter<'a> {
                             arg_strs.join(", ")
                         );
                         let _ = writeln!(self.body, "  {as_i64} = ptrtoint ptr {raw} to i64");
+                        self.ptr_regs.insert(inst.result, raw);
                         (as_i64, LlvmValTy::I64)
                     }
                     CAbiTy::I64 => {
@@ -1700,23 +1814,72 @@ impl<'a> FnEmitter<'a> {
 
 /// Emits UB-free, bounds-checked opaque-pointer LLVM IR (`.ll`) from a `SirModule`.
 pub fn emit_module_llvm_ir(sir_module: &SirModule) -> Result<String, BackendError> {
-    emit_module_llvm_ir_for_target(sir_module, None)
+    emit_module_llvm_ir_with_options(sir_module, None, false)
 }
 
-fn portable_target_cpu_attrs(target: Option<&str>) -> &'static str {
+pub(crate) fn native_clang_cpu_flag() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "-mcpu=native"
+    } else {
+        "-march=native"
+    }
+}
+
+fn detect_native_target_cpu() -> Option<&'static str> {
+    static NATIVE_CPU: OnceLock<Option<String>> = OnceLock::new();
+    NATIVE_CPU
+        .get_or_init(|| {
+            let out = Command::new("clang")
+                .arg("-###")
+                .arg(native_clang_cpu_flag())
+                .arg("-c")
+                .arg("-x")
+                .arg("c")
+                .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
+                .output()
+                .ok()?;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let mut tokens = stderr.split_whitespace();
+            while let Some(tok) = tokens.next() {
+                if tok.trim_matches('"') == "-target-cpu" {
+                    if let Some(next_tok) = tokens.next() {
+                        let cpu = next_tok.trim_matches('"');
+                        if !cpu.is_empty()
+                            && cpu.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'
+                            })
+                        {
+                            return Some(cpu.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
+fn target_cpu_attrs(target: Option<&str>, native_cpu: bool) -> String {
+    if native_cpu && resolve_cross_target(target).is_none() {
+        if let Some(cpu) = detect_native_target_cpu() {
+            return format!("attributes #0 = {{ nounwind \"target-cpu\"=\"{cpu}\" }}");
+        }
+    }
     let parsed = target.and_then(|t| t.parse::<target_lexicon::Triple>().ok());
     let triple = parsed.unwrap_or_else(target_lexicon::Triple::host);
     match (&triple.architecture, &triple.operating_system) {
         (target_lexicon::Architecture::X86_64, target_lexicon::OperatingSystem::Darwin(_)) => {
             "attributes #0 = { nounwind \"target-cpu\"=\"penryn\" \"tune-cpu\"=\"generic\" }"
+                .to_string()
         }
         (target_lexicon::Architecture::Aarch64(_), target_lexicon::OperatingSystem::Darwin(_)) => {
-            "attributes #0 = { nounwind \"target-cpu\"=\"apple-m1\" }"
+            "attributes #0 = { nounwind \"target-cpu\"=\"apple-m1\" }".to_string()
         }
         (target_lexicon::Architecture::X86_64, _) => {
             "attributes #0 = { nounwind \"target-cpu\"=\"x86-64\" \"tune-cpu\"=\"generic\" }"
+                .to_string()
         }
-        _ => "attributes #0 = { nounwind \"tune-cpu\"=\"generic\" }",
+        _ => "attributes #0 = { nounwind \"tune-cpu\"=\"generic\" }".to_string(),
     }
 }
 
@@ -1724,6 +1887,15 @@ fn portable_target_cpu_attrs(target: Option<&str>) -> &'static str {
 pub fn emit_module_llvm_ir_for_target(
     sir_module: &SirModule,
     target: Option<&str>,
+) -> Result<String, BackendError> {
+    emit_module_llvm_ir_with_options(sir_module, target, false)
+}
+
+/// Emits UB-free, bounds-checked opaque-pointer LLVM IR (`.ll`) with optional host-native CPU tuning.
+pub fn emit_module_llvm_ir_with_options(
+    sir_module: &SirModule,
+    target: Option<&str>,
+    native_cpu: bool,
 ) -> Result<String, BackendError> {
     reject_unsupported_block_arguments(sir_module)?;
 
@@ -1761,8 +1933,9 @@ pub fn emit_module_llvm_ir_for_target(
         user_sigs.insert(func.name.clone(), (params, ret));
     }
 
-    // 3. Emit all functions and gather referenced C runtime declarations.
+    // 3. Emit all functions and gather referenced C runtime declarations & intrinsics.
     let mut declared_externs: BTreeMap<String, RuntimeFnSig> = BTreeMap::new();
+    let mut declared_intrinsics: BTreeSet<&'static str> = BTreeSet::new();
     let mut functions_ir = String::new();
     for func in &sir_module.functions {
         let emitter = FnEmitter {
@@ -1770,9 +1943,11 @@ pub fn emit_module_llvm_ir_for_target(
             user_sigs: &user_sigs,
             string_globals: &string_globals,
             declared_externs: &mut declared_externs,
+            declared_intrinsics: &mut declared_intrinsics,
             body: String::new(),
             tmp_counter: 0,
             val_regs: HashMap::new(),
+            ptr_regs: HashMap::new(),
             const_str_lens: HashMap::new(),
             stack_slots: HashMap::new(),
             concat_slots: HashMap::new(),
@@ -1800,22 +1975,34 @@ pub fn emit_module_llvm_ir_for_target(
         ir.push('\n');
     }
 
+    for decl in &declared_intrinsics {
+        let _ = writeln!(ir, "{decl}");
+    }
     for (c_name, sig) in &declared_externs {
         let params: Vec<&str> = sig.params.iter().map(|p| p.as_ir()).collect();
         let attrs = runtime_fn_attrs(c_name);
+        let ret_prefix = if sig.ret == CAbiTy::Ptr && is_fresh_allocator_fn(c_name) {
+            "noalias "
+        } else {
+            ""
+        };
         let _ = writeln!(
             ir,
-            "declare {} @{c_name}({}){attrs}",
+            "declare {ret_prefix}{} @{c_name}({}){attrs}",
             sig.ret.as_ir(),
             params.join(", ")
         );
     }
-    if !declared_externs.is_empty() {
+    if !declared_externs.is_empty() || !declared_intrinsics.is_empty() {
         ir.push('\n');
     }
 
     ir.push_str(&functions_ir);
-    let _ = writeln!(ir, "{}", portable_target_cpu_attrs(target));
+    let _ = writeln!(ir, "{}", target_cpu_attrs(target, native_cpu));
+    if functions_ir.contains("!prof !") {
+        let _ = writeln!(ir, "!0 = !{{!\"branch_weights\", i32 1, i32 100000}}");
+        let _ = writeln!(ir, "!1 = !{{!\"branch_weights\", i32 100000, i32 1}}");
+    }
     Ok(ir)
 }
 
@@ -1825,35 +2012,21 @@ pub fn compile_module_to_object_llvm(
     output_obj: &Path,
     target: Option<&str>,
 ) -> Result<(), BackendError> {
-    let ir_text = emit_module_llvm_ir_for_target(sir_module, target)?;
+    compile_module_to_object_llvm_with_options(sir_module, output_obj, target, false)
+}
+
+/// Compiles a `SirModule` to a native object file via LLVM `-O3` with optional host-native CPU tuning.
+pub fn compile_module_to_object_llvm_with_options(
+    sir_module: &SirModule,
+    output_obj: &Path,
+    target: Option<&str>,
+    native_cpu: bool,
+) -> Result<(), BackendError> {
+    let ir_text = emit_module_llvm_ir_with_options(sir_module, target, native_cpu)?;
     let ll_path = output_obj.with_extension("ll");
     fs::write(&ll_path, &ir_text)?;
 
-    let host = target_lexicon::Triple::host();
-    let cross_target = target.and_then(|t| {
-        let matches_host = t.parse::<target_lexicon::Triple>().is_ok_and(|parsed| {
-            parsed.architecture == host.architecture
-                && matches!(
-                    (&parsed.operating_system, &host.operating_system),
-                    (
-                        target_lexicon::OperatingSystem::Darwin(_),
-                        target_lexicon::OperatingSystem::Darwin(_)
-                    ) | (
-                        target_lexicon::OperatingSystem::Linux,
-                        target_lexicon::OperatingSystem::Linux
-                    ) | (
-                        target_lexicon::OperatingSystem::Windows,
-                        target_lexicon::OperatingSystem::Windows
-                    )
-                )
-        });
-        if matches_host {
-            None
-        } else {
-            Some(t)
-        }
-    });
-
+    let cross_target = resolve_cross_target(target);
     let linux_target = target.is_some_and(|t| t.contains("linux"))
         || (target.is_none() && cfg!(target_os = "linux"));
     let windows_target = target.is_some_and(|t| t.contains("windows"))
@@ -1873,6 +2046,8 @@ pub fn compile_module_to_object_llvm(
     }
     if let Some(t) = cross_target {
         cmd.arg(format!("--target={t}"));
+    } else if native_cpu {
+        cmd.arg(native_clang_cpu_flag());
     }
     if linux_target {
         cmd.arg("-ffunction-sections").arg("-fdata-sections");
@@ -1896,9 +2071,32 @@ pub fn compile_module_to_object_llvm(
     Ok(())
 }
 
+fn is_fresh_allocator_fn(c_name: &str) -> bool {
+    matches!(
+        c_name,
+        "syntra_alloc" | "syntra_alloc_array" | "syntra_map_new"
+    )
+}
+
 fn runtime_fn_attrs(c_name: &str) -> &'static str {
     match c_name {
-        // Verified strictly read-only, non-mutating, non-aborting C helpers in syntra_rt.c.
+        // Verified strictly pure (no memory reads or writes) C helpers in syntra_rt.c.
+        "syntra_f64_to_bits"
+        | "syntra_bits_to_f64"
+        | "syntra_bool_to_i64"
+        | "syntra_math_abs"
+        | "syntra_math_min"
+        | "syntra_math_max"
+        | "syntra_math_clamp"
+        | "syntra_math_pow"
+        | "syntra_math_sqrt"
+        | "syntra_math_abs_f64"
+        | "syntra_math_min_f64"
+        | "syntra_math_max_f64"
+        | "syntra_math_clamp_f64"
+        | "syntra_math_pow_f64"
+        | "syntra_math_sqrt_f64" => " nounwind willreturn memory(none)",
+        // Verified strictly read-only, non-mutating (no TLS/global writes), non-aborting C helpers.
         "syntra_array_len"
         | "syntra_map_len"
         | "syntra_str_eq"
@@ -1907,7 +2105,8 @@ fn runtime_fn_attrs(c_name: &str) -> &'static str {
         | "syntra_str_index_of"
         | "syntra_str_starts_with"
         | "syntra_str_ends_with"
-        | "syntra_math_abs_i64" => " nounwind willreturn memory(read)",
+        | "syntra_array_min_f64"
+        | "syntra_array_max_f64" => " nounwind willreturn memory(read)",
         name if name.starts_with("syntra_") => " nounwind",
         _ => "",
     }
@@ -1954,12 +2153,23 @@ pub fn compile_and_link_llvm_release(
     output_binary: &Path,
     target: Option<&str>,
 ) -> Result<bool, BackendError> {
+    compile_and_link_llvm_release_with_options(sir_module, output_binary, target, false)
+}
+
+/// Compiles and links a `SirModule` via UB-free LLVM IR with optional host-native CPU tuning.
+pub fn compile_and_link_llvm_release_with_options(
+    sir_module: &SirModule,
+    output_binary: &Path,
+    target: Option<&str>,
+    native_cpu: bool,
+) -> Result<bool, BackendError> {
     const RT_SOURCE: &str = include_str!("../../runtime/native/syntra_rt.c");
     const TLS_SOURCE: &str = include_str!("../../runtime/native/syntra_tls.c");
     static RELEASE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = RELEASE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let cross_target = resolve_cross_target(target);
+    let use_native_cpu = native_cpu && cross_target.is_none();
     let linux_target = target.is_some_and(|t| t.contains("linux"))
         || (target.is_none() && cfg!(target_os = "linux"));
     let macos_target = target.is_some_and(|t| t.contains("apple-darwin") || t.contains("macos"))
@@ -1973,6 +2183,7 @@ pub fn compile_and_link_llvm_release(
             "syntra_rt",
             RT_SOURCE,
             linux_target,
+            use_native_cpu,
             seq,
         ) {
             let tls_o = crate::compiler::ensure_cached_runtime_object(
@@ -1986,7 +2197,7 @@ pub fn compile_and_link_llvm_release(
             .flatten();
 
             if let Some(tls_o) = tls_o {
-                let ir_text = emit_module_llvm_ir_for_target(sir_module, target)?;
+                let ir_text = emit_module_llvm_ir_with_options(sir_module, target, use_native_cpu)?;
                 let pid = std::process::id();
                 let ll_path = output_binary.with_file_name(format!("syntra_lto_{pid}_{seq}.ll"));
                 let mod_lto_o =
@@ -2005,6 +2216,9 @@ pub fn compile_and_link_llvm_release(
                         .arg(&ll_path)
                         .arg("-o")
                         .arg(&mod_lto_o);
+                    if use_native_cpu {
+                        compile_cmd.arg(native_clang_cpu_flag());
+                    }
                     if linux_target {
                         compile_cmd
                             .arg("-ffunction-sections")
@@ -2024,6 +2238,9 @@ pub fn compile_and_link_llvm_release(
                             .arg(&tls_o)
                             .arg("-o")
                             .arg(output_binary);
+                        if use_native_cpu {
+                            link_cmd.arg(native_clang_cpu_flag());
+                        }
                         if linux_target {
                             if Command::new("ld.lld")
                                 .arg("--version")
@@ -2058,7 +2275,7 @@ pub fn compile_and_link_llvm_release(
 
     // Standard non-LTO LLVM -O3 fallback path.
     let temp_obj = output_binary.with_extension("o");
-    compile_module_to_object_llvm(sir_module, &temp_obj, target)?;
+    compile_module_to_object_llvm_with_options(sir_module, &temp_obj, target, use_native_cpu)?;
     let link_res = crate::compiler::link_executable_target(&temp_obj, output_binary, target);
     let _ = fs::remove_file(&temp_obj);
     link_res?;

@@ -1602,6 +1602,18 @@ static void syntra_gc_rt_lock_exit(void) {
 #define SYNTRA_NO_SANITIZE_ADDR
 #endif
 
+#if defined(__clang__)
+#if __has_feature(thread_sanitizer)
+#define SYNTRA_NO_SANITIZE_THREAD __attribute__((noinline, no_sanitize("thread")))
+#else
+#define SYNTRA_NO_SANITIZE_THREAD
+#endif
+#elif defined(__SANITIZE_THREAD__)
+#define SYNTRA_NO_SANITIZE_THREAD __attribute__((noinline, no_sanitize("thread")))
+#else
+#define SYNTRA_NO_SANITIZE_THREAD
+#endif
+
 SYNTRA_NOINLINE
 SYNTRA_NO_SANITIZE_ADDR
 static void syntra_gc_safepoint_park(void) {
@@ -1791,8 +1803,7 @@ static void syntra_gc_os_resume_thread(syntra_gc_thread_t* t) {
 
 static int syntra_gc_lock_acquire(int* out_parked_for_gc) {
     if (out_parked_for_gc) *out_parked_for_gc = 0;
-    if (!syntra_is_multithreaded()) {
-        pthread_mutex_lock(&g_gc_lock);
+    if (__builtin_expect(!syntra_is_multithreaded(), 1)) {
         return 1;
     }
     syntra_gc_register_current_thread();
@@ -1828,8 +1839,8 @@ static int syntra_gc_lock_acquire(int* out_parked_for_gc) {
 }
 
 static void syntra_gc_lock_release(void) {
-    pthread_mutex_unlock(&g_gc_lock);
-    if (syntra_is_multithreaded()) {
+    if (__builtin_expect(syntra_is_multithreaded(), 0)) {
+        pthread_mutex_unlock(&g_gc_lock);
         syntra_gc_rt_lock_exit();
     }
 }
@@ -2098,6 +2109,7 @@ static void syntra_gc_drain_worklist_locked(void) {
 }
 
 SYNTRA_NO_SANITIZE_ADDR
+SYNTRA_NO_SANITIZE_THREAD
 static uintptr_t syntra_gc_read_stack_word(const uintptr_t* p) {
     return *(const volatile uintptr_t*)p;
 }
@@ -2121,6 +2133,40 @@ static void syntra_gc_scan_stack_range_locked(uintptr_t low, uintptr_t high) {
         syntra_gc_mark_one_ptr_locked(syntra_gc_read_stack_word(p));
         p++;
     }
+}
+
+// Thread-local size-classed free-list pool for small GC objects (64B / 128B / 256B).
+// Strictly thread-local: zero locks, zero cross-thread races, zeroed before reuse.
+#define SYNTRA_OBJ_POOL_CLASSES 3
+#define SYNTRA_OBJ_POOL_CAP 64
+static __thread syntra_gc_header_t* tl_gc_obj_pool[SYNTRA_OBJ_POOL_CLASSES][SYNTRA_OBJ_POOL_CAP];
+static __thread uint32_t tl_gc_obj_pool_len[SYNTRA_OBJ_POOL_CLASSES];
+
+static inline int syntra_gc_obj_pool_class(size_t alloc_sz) {
+    if (alloc_sz == 64u) return 0;
+    if (alloc_sz == 128u) return 1;
+    if (alloc_sz == 256u) return 2;
+    return -1;
+}
+
+static inline syntra_gc_header_t* syntra_gc_obj_pool_pop(size_t alloc_sz) {
+    int cls = syntra_gc_obj_pool_class(alloc_sz);
+    if (cls < 0) return NULL;
+    uint32_t n = tl_gc_obj_pool_len[cls];
+    if (n == 0) return NULL;
+    tl_gc_obj_pool_len[cls] = n - 1;
+    return tl_gc_obj_pool[cls][n - 1];
+}
+
+static inline int syntra_gc_obj_pool_push(syntra_gc_header_t* hdr, size_t alloc_sz) {
+    int cls = syntra_gc_obj_pool_class(alloc_sz);
+    if (cls < 0) return 0;
+    uint32_t n = tl_gc_obj_pool_len[cls];
+    if (n >= SYNTRA_OBJ_POOL_CAP) return 0;
+    hdr->magic = 0;
+    tl_gc_obj_pool[cls][n] = hdr;
+    tl_gc_obj_pool_len[cls] = n + 1;
+    return 1;
 }
 
 SYNTRA_NOINLINE
@@ -2342,8 +2388,11 @@ static void syntra_gc_collect_with_regs(const volatile uintptr_t* reg_words, siz
                 arr->elements = NULL;
             }
         }
+        size_t obj_sz = h->size;
         h->magic = 0;
-        free(h);
+        if (!syntra_gc_obj_pool_push(h, obj_sz)) {
+            free(h);
+        }
     }
     while (dead_strs) {
         syntra_str_hdr_t* sh = dead_strs;
@@ -2428,17 +2477,24 @@ void* syntra_alloc(int64_t size) {
     syntra_gc_maybe_collect_for_pressure();
 
     size_t total_size = sizeof(syntra_gc_header_t) + alloc_sz;
-    syntra_gc_header_t* hdr = (syntra_gc_header_t*)calloc(1, total_size);
-    if (!hdr) {
-        syntra_gc_collect();
+    syntra_gc_header_t* hdr = syntra_gc_obj_pool_pop(alloc_sz);
+    if (hdr) {
+        memset(hdr, 0, total_size);
+    } else {
         hdr = (syntra_gc_header_t*)calloc(1, total_size);
-        if (!hdr) {
-            return NULL;
+        if (__builtin_expect(!hdr, 0)) {
+            syntra_gc_collect();
+            hdr = (syntra_gc_header_t*)calloc(1, total_size);
+            if (!hdr) {
+                return NULL;
+            }
         }
     }
 
     syntra_gc_lock_acquire(NULL);
-    syntra_gc_init_stack_base();
+    if (__builtin_expect(!g_stack_base, 0)) {
+        syntra_gc_init_stack_base();
+    }
 
     hdr->magic = SYNTRA_GC_MAGIC;
     hdr->size = alloc_sz;
@@ -2518,11 +2574,14 @@ void syntra_free(void* ptr) {
     }
 
     size_t total_freed = hdr->size + hdr->external_size;
+    size_t obj_sz = hdr->size;
     syntra_gc_allocated_bytes_sub_locked(total_freed);
     g_gc_total_freed += total_freed;
     hdr->magic = 0;
-    free(hdr);
     syntra_gc_lock_release();
+    if (!syntra_gc_obj_pool_push(hdr, obj_sz)) {
+        free(hdr);
+    }
 }
 
 int64_t syntra_memory_allocated_bytes(void) {
@@ -4331,40 +4390,83 @@ static const syntra_case_map_t* syntra_case_lookup(
 }
 
 static char* syntra_str_convert_case(const char* s, int to_upper) {
-    if (!s) return (char*)"";
-    size_t len = strlen(s);
+    if (__builtin_expect(!s || s[0] == '\0', 0)) return (char*)(s ? s : "");
+    size_t len = syntra_fast_str_len(s);
     if (len == 0) return (char*)s;
 
     int has_non_ascii = 0;
     int has_ascii_change = 0;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c >= 0x80u) {
+    const unsigned char* p = (const unsigned char*)s;
+    size_t i = 0;
+    // 8-byte SWAR fast scan for pure ASCII + case-change detection
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, p + i, sizeof(w));
+        if (__builtin_expect((w & UINT64_C(0x8080808080808080)) != 0, 0)) {
             has_non_ascii = 1;
             break;
         }
-        if (to_upper ? (c >= 'a' && c <= 'z') : (c >= 'A' && c <= 'Z')) {
-            has_ascii_change = 1;
+        if (!has_ascii_change) {
+            // Detect bytes in ['a'..'z'] (0x61..0x7A) or ['A'..'Z'] (0x41..0x5A)
+            uint64_t lo = to_upper ? UINT64_C(0x6161616161616161) : UINT64_C(0x4141414141414141);
+            uint64_t hi = to_upper ? UINT64_C(0x7B7B7B7B7B7B7B7B) : UINT64_C(0x5B5B5B5B5B5B5B5B);
+            uint64_t ge_lo = (w + (UINT64_C(0x8080808080808080) - lo));
+            uint64_t lt_hi = (w + (UINT64_C(0x8080808080808080) - hi));
+            if (((ge_lo & ~lt_hi) & UINT64_C(0x8080808080808080)) != 0) {
+                has_ascii_change = 1;
+            }
+        }
+        i += 8;
+    }
+    if (!has_non_ascii) {
+        while (i < len) {
+            unsigned char c = p[i];
+            if (__builtin_expect(c >= 0x80u, 0)) {
+                has_non_ascii = 1;
+                break;
+            }
+            if (to_upper ? (c >= 'a' && c <= 'z') : (c >= 'A' && c <= 'Z')) {
+                has_ascii_change = 1;
+            }
+            i++;
         }
     }
 
-    if (!has_non_ascii) {
+    if (__builtin_expect(!has_non_ascii, 1)) {
         if (!has_ascii_change) return (char*)s;
-        char* res = (char*)malloc(len + 1);
-        if (!res) {
-            syntra_set_error("string case conversion allocation failed");
-            return (char*)"";
-        }
-        for (size_t i = 0; i < len; i++) {
-            unsigned char c = (unsigned char)s[i];
-            if (to_upper) {
-                res[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32u) : (char)c;
-            } else {
-                res[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32u) : (char)c;
+        if (len < UINT32_MAX - 1) {
+            syntra_gc_maybe_collect_for_pressure();
+            size_t needed = len + 1;
+            size_t init_cap = (needed <= 64) ? 128 : ((needed <= 256) ? 1024 : needed);
+            syntra_str_hdr_t* hdr = syntra_str_pool_pop(needed);
+            if (!hdr) {
+                hdr = (syntra_str_hdr_t*)malloc(sizeof(syntra_str_hdr_t) + init_cap);
+                if (!hdr) {
+                    syntra_set_error("string case conversion allocation failed");
+                    return (char*)"";
+                }
+                hdr->cap = (uint32_t)init_cap;
             }
+            hdr->magic = SYNTRA_STR_MAGIC;
+            hdr->len = (uint32_t)len;
+            hdr->flags = SYNTRA_STR_FLAG_ASCII;
+            char* res = (char*)(hdr + 1);
+            if (to_upper) {
+                for (size_t k = 0; k < len; k++) {
+                    unsigned char c = p[k];
+                    res[k] = (char)(c - ((unsigned char)(c >= 'a' && c <= 'z') << 5));
+                }
+            } else {
+                for (size_t k = 0; k < len; k++) {
+                    unsigned char c = p[k];
+                    res[k] = (char)(c + ((unsigned char)(c >= 'A' && c <= 'Z') << 5));
+                }
+            }
+            res[len] = '\0';
+            syntra_string_registry_register(hdr);
+            syntra_tl_last_str_set(hdr);
+            return res;
         }
-        res[len] = '\0';
-        return syntra_owned_string_register(res);
     }
 
     if (len > SIZE_MAX / 4 - 16) {
@@ -4466,18 +4568,46 @@ char* syntra_str_to_lower(const char* s) {
 }
 
 char* syntra_str_trim(const char* s) {
-    if (!s) return syntra_owned_string_register(strdup(""));
-    while (*s && isspace((unsigned char)*s)) s++;
-    if (*s == 0) return syntra_owned_string_register(strdup(""));
-    const char* end = s + strlen(s) - 1;
-    while (end > s && isspace((unsigned char)*end)) end--;
-    size_t len = (size_t)(end - s + 1);
+    if (__builtin_expect(!s || s[0] == '\0', 0)) return (char*)"";
+    size_t orig_len = syntra_fast_str_len(s);
+    const char* start = s;
+    const char* end = s + orig_len;
+    while (start < end && isspace((unsigned char)*start)) start++;
+    if (start == end) return (char*)"";
+    while (end > start && isspace((unsigned char)*(end - 1))) end--;
+    size_t len = (size_t)(end - start);
+    if (start == s && len == orig_len) {
+        return (char*)s;
+    }
+    if (len < UINT32_MAX - 1) {
+        syntra_gc_maybe_collect_for_pressure();
+        size_t needed = len + 1;
+        size_t init_cap = (needed <= 64) ? 128 : ((needed <= 256) ? 1024 : needed);
+        syntra_str_hdr_t* hdr = syntra_str_pool_pop(needed);
+        if (!hdr) {
+            hdr = (syntra_str_hdr_t*)malloc(sizeof(syntra_str_hdr_t) + init_cap);
+            if (!hdr) {
+                syntra_set_error("string trim allocation failed");
+                return (char*)"";
+            }
+            hdr->cap = (uint32_t)init_cap;
+        }
+        hdr->magic = SYNTRA_STR_MAGIC;
+        hdr->len = (uint32_t)len;
+        char* res = (char*)(hdr + 1);
+        memcpy(res, start, len);
+        res[len] = '\0';
+        hdr->flags = syntra_bytes_are_ascii(res, len) ? SYNTRA_STR_FLAG_ASCII : 0;
+        syntra_string_registry_register(hdr);
+        syntra_tl_last_str_set(hdr);
+        return res;
+    }
     char* res = (char*)malloc(len + 1);
     if (!res) {
         syntra_set_error("string trim allocation failed");
         return (char*)"";
     }
-    memcpy(res, s, len);
+    memcpy(res, start, len);
     res[len] = '\0';
     return syntra_owned_string_register(res);
 }
@@ -7113,18 +7243,43 @@ void syntra_class_layout_register(const char* name, const char* spec) {
     pthread_mutex_unlock(&g_class_layout_lock);
 }
 
+// Thread-local cache mapping immutable class-name literal pointers to their append-only type_id.
+// Eliminates g_class_layout_lock contention and linear strcmp scans on every object construction.
+#define SYNTRA_TYPE_ID_CACHE_SIZE 16
+typedef struct {
+    const char* name_ptr;
+    uint32_t type_id;
+} syntra_type_id_cache_entry_t;
+static __thread syntra_type_id_cache_entry_t tl_type_id_cache[SYNTRA_TYPE_ID_CACHE_SIZE];
+static __thread uint32_t tl_type_id_cache_next = 0;
+
 void syntra_obj_set_type(void* obj, const char* class_name) {
     if (!obj || !class_name || class_name[0] == '\0') return;
-    pthread_mutex_lock(&g_class_layout_lock);
-    uint32_t tid = syntra_class_layout_find_or_create_id_locked(class_name);
-    pthread_mutex_unlock(&g_class_layout_lock);
-    if (tid == 0) return;
+    uint32_t tid = 0;
+    for (int i = 0; i < SYNTRA_TYPE_ID_CACHE_SIZE; i++) {
+        if (tl_type_id_cache[i].name_ptr == class_name && tl_type_id_cache[i].type_id != 0) {
+            tid = tl_type_id_cache[i].type_id;
+            break;
+        }
+    }
+    if (tid == 0) {
+        pthread_mutex_lock(&g_class_layout_lock);
+        tid = syntra_class_layout_find_or_create_id_locked(class_name);
+        pthread_mutex_unlock(&g_class_layout_lock);
+        if (tid == 0) return;
+        uint32_t slot = tl_type_id_cache_next++ & (SYNTRA_TYPE_ID_CACHE_SIZE - 1u);
+        tl_type_id_cache[slot].name_ptr = class_name;
+        tl_type_id_cache[slot].type_id = tid;
+    }
 
     syntra_gc_lock_acquire(NULL);
-    syntra_gc_header_t** link = syntra_gc_registry_link_locked(obj);
-    syntra_gc_header_t* hdr = *link;
-    if (hdr && hdr->magic == SYNTRA_GC_MAGIC) {
-        hdr->type_id = tid;
+    uintptr_t addr = (uintptr_t)obj;
+    if (g_gc_live_obj_count > 0 && addr >= g_gc_obj_min_addr && addr <= g_gc_obj_max_addr) {
+        syntra_gc_header_t** link = syntra_gc_registry_link_locked(obj);
+        syntra_gc_header_t* hdr = *link;
+        if (hdr && hdr->magic == SYNTRA_GC_MAGIC) {
+            hdr->type_id = tid;
+        }
     }
     syntra_gc_lock_release();
 }

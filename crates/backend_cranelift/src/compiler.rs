@@ -2653,13 +2653,20 @@ pub fn compile_module_to_object_with_debug(
 
                             match domain {
                                 MemoryDomain::Stack => {
+                                    let padded_size = ((alloc_size.max(8) + 7) & !7) as u32;
                                     let slot = builder.create_sized_stack_slot(
                                         cranelift_codegen::ir::StackSlotData::new(
                                             cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
-                                            alloc_size.max(8) as u32,
+                                            padded_size,
                                             3, // 2^3 = 8-byte alignment
                                         ),
                                     );
+                                    let zero = builder.ins().iconst(types::I64, 0);
+                                    let mut off = 0i32;
+                                    while (off as u32) < padded_size {
+                                        builder.ins().stack_store(zero, slot, off);
+                                        off += 8;
+                                    }
                                     builder.ins().stack_addr(ptr_type, slot, 0)
                                 }
                                 _ => {
@@ -3192,14 +3199,17 @@ pub(crate) fn ensure_cached_runtime_thinlto_object(
     name: &str,
     source: &str,
     linux_target: bool,
+    native_cpu: bool,
     seq: u64,
 ) -> Option<std::path::PathBuf> {
     let cache_dir = resolve_runtime_cache_dir()?;
     let section_flags = if linux_target { "sections" } else { "default" };
+    let cpu_mode = if native_cpu { "native" } else { "portable" };
     let key = runtime_cache_fingerprint(&[
-        b"syntra_rt_thinlto_v1",
+        b"syntra_rt_thinlto_v2",
         name.as_bytes(),
         section_flags.as_bytes(),
+        cpu_mode.as_bytes(),
         source.as_bytes(),
     ]);
     let cached_obj = cache_dir.join(format!("{name}_{key}_thinlto.o"));
@@ -3226,6 +3236,9 @@ pub(crate) fn ensure_cached_runtime_thinlto_object(
         .arg(&tmp_c)
         .arg("-o")
         .arg(&tmp_o);
+    if native_cpu {
+        cmd.arg(crate::llvm_ir::native_clang_cpu_flag());
+    }
     if linux_target {
         cmd.arg("-ffunction-sections").arg("-fdata-sections");
     }

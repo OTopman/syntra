@@ -675,6 +675,7 @@ dependencies = [
  "gimli",
  "object",
  "syntra_frontend",
+ "syntra_opt",
  "syntra_runtime",
  "syntra_sir",
  "syntra_syntax",
