@@ -43,70 +43,51 @@ class CliArgs {
     /// @returns A parsed `CliArgs` instance.
     /// @since v0.1.0
     public static func parse(string[] rawArgs): CliArgs {
-        CliArgs parsed = new CliArgs();
-        bool onlyPositional = false;
-        int i = 0;
-
-        while (i < rawArgs.length()) {
-            string tok = rawArgs[i];
-
-            if (onlyPositional) {
-                parsed.positionalArgs.push(tok);
-                i = i + 1;
-            } else if (tok == "--") {
-                onlyPositional = true;
-                i = i + 1;
-            } else if (tok.startsWith("--") && tok.length() > 2) {
-                string body = tok.substring(2, tok.length());
-                int eqIdx = body.indexOf("=");
-                if (eqIdx >= 0) {
-                    string key = body.substring(0, eqIdx);
-                    string val = body.substring(eqIdx + 1, body.length());
-                    if (key.length() == 0) {
-                        throw "Invalid CLI option syntax '" + tok + "'";
-                    }
-                    parsed.options.set(key, val);
-                    i = i + 1;
-                } else if (i + 1 < rawArgs.length() && CliArgs.isValueToken(rawArgs[i + 1])) {
-                    parsed.options.set(body, rawArgs[i + 1]);
-                    i = i + 2;
-                } else {
-                    parsed.flags.set(body, true);
-                    i = i + 1;
-                }
-            } else if (tok.startsWith("-") && tok.length() > 1) {
-                string shortBody = tok.substring(1, tok.length());
-                if (shortBody.length() == 1) {
-                    if (i + 1 < rawArgs.length() && CliArgs.isValueToken(rawArgs[i + 1])) {
-                        parsed.options.set(shortBody, rawArgs[i + 1]);
-                        i = i + 2;
-                    } else {
-                        parsed.flags.set(shortBody, true);
-                        i = i + 1;
-                    }
-                } else {
-                    int s = 0;
-                    while (s < shortBody.length()) {
-                        string ch = shortBody.charAt(s);
-                        parsed.flags.set(ch, true);
-                        s = s + 1;
-                    }
-                    i = i + 1;
-                }
-            } else {
-                parsed.positionalArgs.push(tok);
-                i = i + 1;
-            }
-        }
-
-        return parsed;
+        CliParser parser = new CliParser();
+        return parser.parse(rawArgs);
     }
 
-    private static func isValueToken(string tok): bool {
-        if (tok == "--" || tok == "-") {
+    public static func isNegativeNumericToken(string tok): bool {
+        if (tok.length() < 2) {
             return false;
         }
+        if (tok.charAt(0) != "-") {
+            return false;
+        }
+        int c1 = tok.charCodeAt(1);
+        if (c1 >= 48 && c1 <= 57) {
+            return true;
+        }
+        if (c1 == 46 && tok.length() >= 3) {
+            int c2 = tok.charCodeAt(2);
+            return c2 >= 48 && c2 <= 57;
+        }
+        return false;
+    }
+
+    public static func isValueToken(string tok): bool {
+        if (tok == "--") {
+            return false;
+        }
+        if (tok == "-") {
+            return true;
+        }
+        if (CliArgs.isNegativeNumericToken(tok)) {
+            return true;
+        }
         return tok.startsWith("-") == false;
+    }
+
+    public func _setFlag(string name): void {
+        this.flags.set(name, true);
+    }
+
+    public func _setOption(string name, string val): void {
+        this.options.set(name, val);
+    }
+
+    public func _pushPositional(string val): void {
+        this.positionalArgs.push(val);
     }
 
     /// Returns `true` if boolean flag `name` (long or short) was provided.
@@ -178,5 +159,176 @@ class CliArgs {
             throw "Positional argument index " + index + " is out of bounds";
         }
         return this.positionalArgs[index];
+    }
+}
+
+/// Schema-aware CLI parser supporting explicit boolean flags (`addFlag`) and value options (`addOption`).
+///
+/// Explicitly registered boolean flags never greedily consume subsequent positional arguments
+/// (e.g., `--verbose input.txt` sets flag `verbose` and keeps `input.txt` as a positional).
+/// Registered options always require and consume their following value token (including `-` and `-5`).
+///
+/// @since v1.0.0
+class CliParser {
+    private Map<string, bool> knownFlags;
+    private Map<string, bool> knownOptions;
+    private Map<string, string> shortToLong;
+    private Map<string, string> longToShort;
+
+    new() {
+        this.knownFlags = new Map<string, bool>();
+        this.knownOptions = new Map<string, bool>();
+        this.shortToLong = new Map<string, string>();
+        this.longToShort = new Map<string, string>();
+    }
+
+    /// Registers a boolean flag with optional long and single-char short names.
+    public func addFlag(string longName, string shortName): CliParser {
+        if (longName.length() > 0) {
+            this.knownFlags.set(longName, true);
+        }
+        if (shortName.length() > 0) {
+            this.knownFlags.set(shortName, true);
+        }
+        if (longName.length() > 0 && shortName.length() > 0) {
+            this.shortToLong.set(shortName, longName);
+            this.longToShort.set(longName, shortName);
+        }
+        return this;
+    }
+
+    /// Registers a value-taking option with optional long and single-char short names.
+    public func addOption(string longName, string shortName): CliParser {
+        if (longName.length() > 0) {
+            this.knownOptions.set(longName, true);
+        }
+        if (shortName.length() > 0) {
+            this.knownOptions.set(shortName, true);
+        }
+        if (longName.length() > 0 && shortName.length() > 0) {
+            this.shortToLong.set(shortName, longName);
+            this.longToShort.set(longName, shortName);
+        }
+        return this;
+    }
+
+    private func recordFlag(CliArgs parsed, string name): void {
+        parsed._setFlag(name);
+        if (this.shortToLong.has(name)) {
+            parsed._setFlag(this.shortToLong.get(name));
+        }
+        if (this.longToShort.has(name)) {
+            parsed._setFlag(this.longToShort.get(name));
+        }
+    }
+
+    private func recordOption(CliArgs parsed, string name, string val): void {
+        parsed._setOption(name, val);
+        if (this.shortToLong.has(name)) {
+            parsed._setOption(this.shortToLong.get(name), val);
+        }
+        if (this.longToShort.has(name)) {
+            parsed._setOption(this.longToShort.get(name), val);
+        }
+    }
+
+    /// Parses `rawArgs` according to registered flags/options (with backward-compatible fallback for unregistered tokens).
+    public func parse(string[] rawArgs): CliArgs {
+        CliArgs parsed = new CliArgs();
+        bool onlyPositional = false;
+        int i = 0;
+
+        while (i < rawArgs.length()) {
+            string tok = rawArgs[i];
+
+            if (onlyPositional) {
+                parsed._pushPositional(tok);
+                i = i + 1;
+            } else if (tok == "--") {
+                onlyPositional = true;
+                i = i + 1;
+            } else if (tok.startsWith("---")) {
+                throw "Invalid CLI option syntax '" + tok + "'";
+            } else if (tok.startsWith("--") && tok.length() > 2) {
+                string body = tok.substring(2, tok.length());
+                int eqIdx = body.indexOf("=");
+                if (eqIdx >= 0) {
+                    string key = body.substring(0, eqIdx);
+                    string val = body.substring(eqIdx + 1, body.length());
+                    if (key.length() == 0) {
+                        throw "Invalid CLI option syntax '" + tok + "'";
+                    }
+                    if (this.knownFlags.has(key)) {
+                        throw "CLI boolean flag '--" + key + "' does not accept a value";
+                    }
+                    this.recordOption(parsed, key, val);
+                    i = i + 1;
+                } else if (this.knownFlags.has(body)) {
+                    this.recordFlag(parsed, body);
+                    i = i + 1;
+                } else if (this.knownOptions.has(body)) {
+                    if (i + 1 >= rawArgs.length()) {
+                        throw "Missing value for CLI option '--" + body + "'";
+                    }
+                    this.recordOption(parsed, body, rawArgs[i + 1]);
+                    i = i + 2;
+                } else if (i + 1 < rawArgs.length() && CliArgs.isValueToken(rawArgs[i + 1])) {
+                    this.recordOption(parsed, body, rawArgs[i + 1]);
+                    i = i + 2;
+                } else {
+                    this.recordFlag(parsed, body);
+                    i = i + 1;
+                }
+            } else if (tok.startsWith("-") && tok.length() > 1) {
+                if (CliArgs.isNegativeNumericToken(tok)) {
+                    parsed._pushPositional(tok);
+                    i = i + 1;
+                } else {
+                    string shortBody = tok.substring(1, tok.length());
+                    int eqIdx = shortBody.indexOf("=");
+                    if (eqIdx == 0) {
+                        throw "Invalid CLI option syntax '" + tok + "'";
+                    } else if (eqIdx == 1) {
+                        string shortKey = shortBody.charAt(0);
+                        string shortVal = shortBody.substring(2, shortBody.length());
+                        if (this.knownFlags.has(shortKey)) {
+                            throw "CLI boolean flag '-" + shortKey + "' does not accept a value";
+                        }
+                        this.recordOption(parsed, shortKey, shortVal);
+                        i = i + 1;
+                    } else if (shortBody.length() == 1) {
+                        if (this.knownFlags.has(shortBody)) {
+                            this.recordFlag(parsed, shortBody);
+                            i = i + 1;
+                        } else if (this.knownOptions.has(shortBody)) {
+                            if (i + 1 >= rawArgs.length()) {
+                                throw "Missing value for CLI option '-" + shortBody + "'";
+                            }
+                            this.recordOption(parsed, shortBody, rawArgs[i + 1]);
+                            i = i + 2;
+                        } else if (i + 1 < rawArgs.length() && CliArgs.isValueToken(rawArgs[i + 1])) {
+                            this.recordOption(parsed, shortBody, rawArgs[i + 1]);
+                            i = i + 2;
+                        } else {
+                            this.recordFlag(parsed, shortBody);
+                            i = i + 1;
+                        }
+                    } else {
+                        int s = 0;
+                        while (s < shortBody.length()) {
+                            string ch = shortBody.charAt(s);
+                            this.recordFlag(parsed, ch);
+                            s = s + 1;
+                        }
+                        i = i + 1;
+                    }
+                }
+            } else {
+                parsed._pushPositional(tok);
+                i = i + 1;
+            }
+        }
+
+        return parsed;
     }
 }

@@ -10,6 +10,9 @@ on:
     - cron: '0 3 * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_MIN_STACK: 16777216
@@ -24,12 +27,12 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Clang & build tools
+      - name: Install Clang, OpenSSL, SQLite & build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang llvm python3
+          sudo apt-get install -y clang llvm python3 libssl-dev libsqlite3-dev
 
-      - name: Run C Runtime Fuzzers (ASan+UBSan), TSan Concurrency/GC, & Zero-Leak Soak
+      - name: Run C Runtime & Crypto Fuzzers (ASan+UBSan), TSan Concurrency/GC, & Zero-Leak Soak
         run: |
           FUZZ_ITERS=50000
           if [ "${{ github.event_name }}" = "schedule" ]; then
@@ -37,7 +40,7 @@ jobs:
           fi
           python3 tests/run_soak_and_fuzz.py --fuzz-iters "$FUZZ_ITERS"
 
-      - name: Run libFuzzer + ASan + UBSan Campaigns on All 4 C Runtime Targets
+      - name: Run libFuzzer + ASan + UBSan Campaigns on All 5 C Runtime & Crypto Targets
         run: |
           MAX_TIME=15
           if [ "${{ github.event_name }}" = "schedule" ]; then
@@ -53,6 +56,13 @@ jobs:
             UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
               "/tmp/syntra_libfuzzer/${target}" -max_total_time="$MAX_TIME" -rss_limit_mb=2048
           done
+          echo "=== Building & running libFuzzer target: fuzz_crypto (${MAX_TIME}s) ==="
+          clang -O2 -g -Wall -Wextra -Werror -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
+            tests/fuzz/fuzz_crypto.c crates/runtime/native/syntra_crypto.c \
+            -lm -lpthread -ldl -o /tmp/syntra_libfuzzer/fuzz_crypto
+          ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+          UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+            /tmp/syntra_libfuzzer/fuzz_crypto -max_total_time="$MAX_TIME" -rss_limit_mb=2048
 
       - name: Run Compiler Pipeline Structure-Aware & Mutated Seed Fuzzer
         run: |

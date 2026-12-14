@@ -19,7 +19,7 @@ export function isManifestDocument(document: vscode.TextDocument): boolean {
     return false;
 }
 
-export type ManifestSection = 'root' | 'package' | 'optimization' | 'build' | 'network' | 'dependencies';
+export type ManifestSection = 'root' | 'package' | 'optimization' | 'build' | 'network' | 'security' | 'dependencies';
 
 /**
  * Determines the current section context within a Package.syn document.
@@ -63,6 +63,8 @@ export function getManifestContext(document: vscode.TextDocument, position: vsco
             blockStack.push('build');
         } else if (line.includes('network') && line.includes('{')) {
             blockStack.push('network');
+        } else if (line.includes('security') && line.includes('{')) {
+            blockStack.push('security');
         } else if (line.includes('package') && line.includes('{')) {
             blockStack.push('package');
         } else if (line.includes('}')) {
@@ -80,6 +82,7 @@ export function getManifestContext(document: vscode.TextDocument, position: vsco
         else if (top === 'optimization') section = 'optimization';
         else if (top === 'build') section = 'build';
         else if (top === 'network') section = 'network';
+        else if (top === 'security') section = 'security';
         else if (top === 'package') section = 'package';
     }
 
@@ -124,6 +127,9 @@ export function getManifestCompletions(
             break;
         case 'network':
             items.push(...getNetworkSectionCompletions());
+            break;
+        case 'security':
+            items.push(...getSecuritySectionCompletions());
             break;
         case 'package':
         default:
@@ -185,6 +191,12 @@ function getPackageSectionCompletions(): vscode.CompletionItem[] {
     ));
 
     items.push(createBlockSnippet(
+        'security',
+        'Security capabilities configuration block (FFI gate)',
+        'security {\n\tallow_ffi = ${1|false,true|}\n}'
+    ));
+
+    items.push(createBlockSnippet(
         'dependencies',
         'Package dependencies list',
         'dependencies = [\n\t$0\n]'
@@ -231,6 +243,12 @@ function getBuildSectionCompletions(): vscode.CompletionItem[] {
             'Compile-time memory-domain verification mode ("strict" enforces MEM-014/MEM-023/MEM-002; "off" disables strict domain checks).',
             'memory_domains = "${1|strict,off|}"'
         ),
+        createFieldSnippet(
+            'link_libs',
+            'string[]',
+            'Additional native C libraries to link when building native binaries (e.g. ["m", "z"]).',
+            'link_libs = ["${1:m}"]'
+        ),
     ];
 }
 
@@ -241,6 +259,17 @@ function getNetworkSectionCompletions(): vscode.CompletionItem[] {
             '"pure" | "native" | "rustls" | "openssl"',
             'Cryptographic TLS engine provider for network sockets, HTTP client/server, and WebSockets.',
             'tls_provider = "${1|pure,native,rustls,openssl|}"'
+        ),
+    ];
+}
+
+function getSecuritySectionCompletions(): vscode.CompletionItem[] {
+    return [
+        createFieldSnippet(
+            'allow_ffi',
+            'bool (false | true)',
+            'Explicitly permits compilation and execution of declared extern "C" FFI symbols ([FFI-003]).',
+            'allow_ffi = ${1|false,true|}'
         ),
     ];
 }
@@ -532,12 +561,24 @@ export function getManifestSymbols(document: vscode.TextDocument): vscode.Docume
             continue;
         }
 
-        // Sub-blocks: optimization, build, network, dependencies
+        // Sub-blocks: optimization, build, network, security, dependencies
         const blockMatch = trimmed.match(/^([a-zA-Z0-9_]+)\s*(\{|=\s*\[)/);
         if (blockMatch) {
             const blockName = blockMatch[1];
-            if (['optimization', 'build', 'network', 'dependencies'].includes(blockName)) {
-                const endLine = Math.min(l + 5, Math.max(l, lines.length - 1));
+            if (['optimization', 'build', 'network', 'security', 'dependencies'].includes(blockName)) {
+                const openChar = blockMatch[2].includes('[') ? '[' : '{';
+                const closeChar = openChar === '[' ? ']' : '}';
+                let depth = 0;
+                let endLine = l;
+                for (let j = l; j < lines.length; j++) {
+                    for (const ch of lines[j]) {
+                        if (ch === openChar) depth++;
+                        else if (ch === closeChar) depth--;
+                    }
+                    endLine = j;
+                    if (depth <= 0 && j > l) break;
+                    if (depth <= 0 && lines[j].includes(closeChar)) break;
+                }
                 const range = new vscode.Range(l, 0, endLine, lines[endLine].length);
                 const selRange = new vscode.Range(l, 0, l, line.length);
                 currentBlock = new vscode.DocumentSymbol(blockName, 'Configuration Block', vscode.SymbolKind.Namespace, range, selRange);

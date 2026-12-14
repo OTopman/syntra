@@ -10,12 +10,13 @@ pub mod llvm_ir;
 
 pub use compiler::{
     compile_module_to_object, compile_module_to_object_target, compile_module_to_object_with_debug,
-    link_executable, link_executable_target, BackendError,
+    link_executable, link_executable_target, link_executable_with_libs, BackendError,
 };
 pub use dwarf::DebugSourceInfo;
 pub use llvm_ir::{
-    compile_and_link_llvm_release, compile_and_link_llvm_release_with_options,
-    compile_module_to_object_llvm, compile_module_to_object_llvm_with_options, emit_module_llvm_ir,
+    compile_and_link_llvm_release, compile_and_link_llvm_release_full,
+    compile_and_link_llvm_release_with_options, compile_module_to_object_llvm,
+    compile_module_to_object_llvm_with_options, emit_module_llvm_ir,
     emit_module_llvm_ir_with_options,
 };
 
@@ -227,6 +228,7 @@ func main(): int {
                 name: "invalid_backend_input".to_string(),
                 functions: vec![function],
                 class_sizes: std::collections::HashMap::new(),
+                extern_funcs: Vec::new(),
             };
             let object_path = dir.join(format!("{}_{}.o", std::process::id(), index));
             let error = compile_module_to_object(&module, &object_path)
@@ -1151,9 +1153,8 @@ typedef struct {
     int64_t* elements;
 } test_array_t;
 
-typedef struct {
-    int fd;
-} test_tcp_stream_t;
+void* syntra_tcp_test_wrap_fd(int fd);
+void syntra_tcp_close(void* stream);
 
 static void assert_native_ws_length_rejected(uint64_t payload_length) {
     int sockets[2];
@@ -1168,9 +1169,13 @@ static void assert_native_ws_length_rejected(uint64_t payload_length) {
     frame[13] = 0xD4;
     assert(send(sockets[1], frame, sizeof(frame), 0) == (ssize_t)sizeof(frame));
 
-    test_tcp_stream_t stream = {.fd = sockets[0]};
-    char* result = syntra_tcp_read_ws_frame(&stream);
+    void* stream = syntra_tcp_test_wrap_fd(sockets[0]);
+    assert(stream != NULL);
+    syntra_clear_error();
+    char* result = syntra_tcp_read_ws_frame(stream);
     assert(result != NULL && result[0] == '\0');
+    assert(syntra_has_error() == 1);
+    syntra_clear_error();
     syntra_free(result);
 
     uint8_t unread_mask[4];
@@ -1178,7 +1183,7 @@ static void assert_native_ws_length_rejected(uint64_t payload_length) {
            (ssize_t)sizeof(unread_mask));
     assert(unread_mask[0] == 0xA1 && unread_mask[1] == 0xB2 &&
            unread_mask[2] == 0xC3 && unread_mask[3] == 0xD4);
-    close(sockets[0]);
+    syntra_tcp_close(stream);
     close(sockets[1]);
 }
 
@@ -1194,11 +1199,14 @@ static void assert_native_ws_max_length_is_bounded(void) {
     assert(send(sockets[1], frame, sizeof(frame), 0) == (ssize_t)sizeof(frame));
     assert(shutdown(sockets[1], SHUT_WR) == 0);
 
-    test_tcp_stream_t stream = {.fd = sockets[0]};
-    char* result = syntra_tcp_read_ws_frame(&stream);
+    void* stream = syntra_tcp_test_wrap_fd(sockets[0]);
+    assert(stream != NULL);
+    syntra_clear_error();
+    char* result = syntra_tcp_read_ws_frame(stream);
     assert(result != NULL && result[0] == '\0');
+    syntra_clear_error();
     syntra_free(result);
-    close(sockets[0]);
+    syntra_tcp_close(stream);
     close(sockets[1]);
 }
 
@@ -1295,12 +1303,16 @@ int main(void) {
     assert(syntra_map_remove(map_string_lifetime, "key") == 1);
     assert(strcmp(fetched_map_value, "value survives removal") == 0);
     syntra_free(fetched_map_value);
+    free(stored_map_value);
     assert(syntra_try_free_pooled_map(map_string_lifetime) == 1);
 
     void* owned_value_map = syntra_map_new();
     char* owned_map_value = syntra_concat_str(NULL, "owned map value");
     syntra_map_set_typed(owned_value_map, "value", (int64_t)owned_map_value, 1);
     syntra_map_clear(owned_value_map);
+    assert(strcmp(owned_map_value, "owned map value") == 0);
+    syntra_free(owned_map_value);
+    assert(syntra_has_error() == 0);
     syntra_free(owned_map_value);
     assert(syntra_has_error() == 1);
     syntra_clear_error();
@@ -1594,7 +1606,8 @@ int main(void) {
 #include <sys/socket.h>
 #include <unistd.h>
 
-typedef struct { int fd; } test_tcp_stream_t;
+void* syntra_tcp_test_wrap_fd(int fd);
+void syntra_tcp_close(void* stream);
 int64_t syntra_tcp_write_ws_client_frame(void* stream, const char* data);
 void syntra_ws_test_random_enable(int enabled);
 
@@ -1623,15 +1636,16 @@ static void assert_text_frame(
 int main(void) {
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
-    test_tcp_stream_t stream = {.fd = sockets[0]};
+    void* stream = syntra_tcp_test_wrap_fd(sockets[0]);
+    assert(stream != NULL);
     const uint8_t first_mask[4] = {0, 1, 2, 3};
     const uint8_t second_mask[4] = {4, 5, 6, 7};
     uint8_t first_frame[11];
     uint8_t second_frame[11];
 
     syntra_ws_test_random_enable(1);
-    assert(syntra_tcp_write_ws_client_frame(&stream, "hello") == 11);
-    assert(syntra_tcp_write_ws_client_frame(&stream, "world") == 11);
+    assert(syntra_tcp_write_ws_client_frame(stream, "hello") == 11);
+    assert(syntra_tcp_write_ws_client_frame(stream, "world") == 11);
     read_exact(sockets[1], first_frame, sizeof(first_frame));
     read_exact(sockets[1], second_frame, sizeof(second_frame));
     assert_text_frame(first_frame, first_mask, "hello");
@@ -1639,7 +1653,7 @@ int main(void) {
     assert(memcmp(first_frame + 2, second_frame + 2, 4) != 0);
     syntra_ws_test_random_enable(0);
 
-    close(sockets[0]);
+    syntra_tcp_close(stream);
     close(sockets[1]);
     return 42;
 }
@@ -1897,6 +1911,7 @@ func main(): int {
             file_name: "dwarf_test.syn".to_string(),
             directory: dir.display().to_string(),
             source: code.to_string(),
+            function_sources: std::collections::HashMap::new(),
         };
 
         compile_module_to_object_with_debug(&module, &obj_path, None, Some(&dbg))
@@ -2024,7 +2039,14 @@ func main(): int {
         i = i + 1;
     }
     if (acc.add(sum) != 20) { return 4; }
-    if (arr[99] != 0) { return 5; }
+    bool oob_caught = false;
+    try {
+        int bad = arr[99];
+        if (bad == 0) { return 5; }
+    } catch (e) {
+        oob_caught = true;
+    }
+    if (oob_caught == false) { return 5; }
 
     string joined = "a" + "-" + "b" + "-" + "c" + "-" + sum;
     if (joined != "a-b-c-10") { return 6; }
@@ -2821,5 +2843,135 @@ func main(): int {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_phase2_exhaustive_llvm_runtime_c_abi_signature_audit() {
+        use crate::llvm_ir::{runtime_fn_signature, CAbiTy};
+
+        let rt_src = include_str!("../../runtime/native/syntra_rt.c");
+        fn parse_c_type(raw: &str) -> CAbiTy {
+            let t = raw.trim();
+            if t.contains('*') {
+                CAbiTy::Ptr
+            } else if t == "void" {
+                CAbiTy::Void
+            } else if t == "double" {
+                CAbiTy::F64
+            } else if t == "float" {
+                CAbiTy::F32
+            } else if t == "int" || t == "int32_t" || t == "uint32_t" {
+                CAbiTy::I32
+            } else if t == "uint8_t" || t == "int8_t" || t == "bool" || t == "_Bool" {
+                CAbiTy::I8
+            } else {
+                CAbiTy::I64
+            }
+        }
+
+        let lines: Vec<&str> = rt_src.lines().collect();
+        let mut checked = 0usize;
+        let mut i = 0usize;
+        while i < lines.len() {
+            let line = lines[i];
+            // Exported C definitions start at column 0 (non-static, non-preprocessor, non-comment).
+            if line.starts_with("void ")
+                || line.starts_with("int64_t ")
+                || line.starts_with("uint64_t ")
+                || line.starts_with("int32_t ")
+                || line.starts_with("int ")
+                || line.starts_with("double ")
+                || line.starts_with("float ")
+                || line.starts_with("char* ")
+                || line.starts_with("const char* ")
+                || line.starts_with("void* ")
+            {
+                let mut sig_buf = line.to_string();
+                let mut j = i;
+                while !sig_buf.contains('{') && !sig_buf.contains(';') && j + 1 < lines.len() {
+                    j += 1;
+                    sig_buf.push(' ');
+                    sig_buf.push_str(lines[j].trim());
+                }
+                if let Some(brace_pos) = sig_buf.find('{') {
+                    let header = sig_buf[..brace_pos].trim();
+                    if let (Some(lp), Some(rp)) = (header.find('('), header.rfind(')')) {
+                        let before_lp = header[..lp].trim();
+                        if let Some(space_pos) = before_lp.rfind(' ') {
+                            let ret_str = before_lp[..space_pos].trim();
+                            let fn_name = before_lp[space_pos + 1..].trim();
+                            if fn_name.starts_with("syntra_") || fn_name.starts_with("File_") {
+                                let expected_ret = parse_c_type(ret_str);
+                                let params_str = header[lp + 1..rp].trim();
+                                let expected_params: Vec<CAbiTy> =
+                                    if params_str.is_empty() || params_str == "void" {
+                                        Vec::new()
+                                    } else {
+                                        params_str
+                                            .split(',')
+                                            .map(|p| {
+                                                let p = p.trim();
+                                                // Strip trailing parameter identifier name
+                                                let ty_part = p
+                                                    .rfind(|c: char| {
+                                                        !(c.is_ascii_alphanumeric() || c == '_')
+                                                    })
+                                                    .map(|pos| &p[..=pos])
+                                                    .unwrap_or(p);
+                                                parse_c_type(ty_part)
+                                            })
+                                            .collect()
+                                    };
+                                let actual = runtime_fn_signature(fn_name).unwrap_or_else(|e| {
+                                    panic!(
+                                        "Exported C runtime function '{fn_name}' missing from llvm_ir::runtime_fn_signature: {e}"
+                                    )
+                                });
+                                assert_eq!(
+                                    actual.ret, expected_ret,
+                                    "Return C ABI mismatch for '{fn_name}': llvm_ir={:?}, syntra_rt.c={:?}",
+                                    actual.ret, expected_ret
+                                );
+                                assert_eq!(
+                                    actual.params, expected_params,
+                                    "Param C ABI mismatch for '{fn_name}': llvm_ir={:?}, syntra_rt.c={:?}",
+                                    actual.params, expected_params
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        assert!(
+            checked >= 150,
+            "Expected to audit >= 150 exported C runtime functions, audited {checked}"
+        );
+        // Verify unknown runtime symbols fail closed instead of emitting UB i64 catch-all.
+        assert!(
+            runtime_fn_signature("syntra_nonexistent_runtime_fn").is_err(),
+            "Unknown runtime symbol must return Err, not UB i64 catch-all"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_phase2_runtime_cache_dir_0700_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::compiler::resolve_runtime_cache_dir()
+            .expect("Expected valid private runtime cache dir");
+        let meta = fs::symlink_metadata(&dir).expect("symlink_metadata on cache dir");
+        assert!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "Cache dir must be a real non-symlink directory"
+        );
+        assert_eq!(
+            meta.permissions().mode() & 0o077,
+            0,
+            "Cache dir must not be readable/writable/executable by group or others: {:o}",
+            meta.permissions().mode()
+        );
     }
 }

@@ -1,4 +1,5 @@
-use crate::value::{Instance, Value};
+use crate::value::{lock_unpoison, Instance, ScopeMap, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -28,6 +29,13 @@ impl Drop for DebugTaskDropGuard {
             }
         }
     }
+}
+
+fn snapshot_scopes(scopes: &[ScopeMap]) -> Vec<HashMap<String, Value>> {
+    scopes
+        .iter()
+        .map(|scope| lock_unpoison(scope).clone())
+        .collect()
 }
 
 fn debug_scopes_for_frame(
@@ -114,7 +122,9 @@ fn eval_math_min(evaluated_args: &[Value]) -> Value {
     if evaluated_args.len() == 1 {
         match &evaluated_args[0] {
             Value::Array(arr) => {
-                let b = arr.lock().unwrap();
+                let b = arr
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if b.is_empty() {
                     return Value::Int(0);
                 }
@@ -170,7 +180,9 @@ fn eval_math_max(evaluated_args: &[Value]) -> Value {
     if evaluated_args.len() == 1 {
         match &evaluated_args[0] {
             Value::Array(arr) => {
-                let b = arr.lock().unwrap();
+                let b = arr
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if b.is_empty() {
                     return Value::Int(0);
                 }
@@ -230,15 +242,40 @@ pub enum RuntimeError {
 
 enum ControlFlow {
     Return(Value),
+    Break(Span),
+    Continue(Span),
     Error(RuntimeError),
+}
+
+impl ControlFlow {
+    fn into_unexpected_error(self) -> RuntimeError {
+        match self {
+            ControlFlow::Error(err) => err,
+            ControlFlow::Break(span) => RuntimeError::General {
+                message: "'break' used outside of a loop".to_string(),
+                span,
+            },
+            ControlFlow::Continue(span) => RuntimeError::General {
+                message: "'continue' used outside of a loop".to_string(),
+                span,
+            },
+            ControlFlow::Return(_) => RuntimeError::General {
+                message: "Unexpected return control flow".to_string(),
+                span: Span::default(),
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct Interpreter {
     classes: HashMap<String, ClassDecl>,
+    static_fields: Arc<Mutex<HashMap<(String, String), Value>>>,
     functions: HashMap<String, FunctionDecl>,
-    pub(crate) scopes: Vec<HashMap<String, Value>>,
+    extern_funcs: HashMap<String, ExternFuncDecl>,
+    pub(crate) scopes: Vec<ScopeMap>,
     current_instance: Option<Arc<Mutex<Instance>>>,
+    current_method_class: Option<String>,
     args: Vec<String>,
     pub profiler: crate::profile::SharedProfileCollector,
     pub debug_state: Option<Arc<Mutex<crate::debug::DebugHookState>>>,
@@ -260,9 +297,12 @@ impl Interpreter {
     pub fn new() -> Self {
         Self {
             classes: HashMap::new(),
+            static_fields: Arc::new(Mutex::new(HashMap::new())),
             functions: HashMap::new(),
-            scopes: vec![HashMap::new()],
+            extern_funcs: HashMap::new(),
+            scopes: vec![Arc::new(Mutex::new(HashMap::new()))],
             current_instance: None,
+            current_method_class: None,
             args: Vec::new(),
             profiler: crate::profile::SharedProfileCollector::new(),
             debug_state: None,
@@ -301,7 +341,7 @@ impl Interpreter {
             sub_interp.debug_task_id = task_id;
             if let Ok(mut state) = dbg.lock() {
                 if let Some(caller_task) = state.task_stacks.get_mut(&self.debug_task_id) {
-                    caller_task.paused_scopes = Some(self.scopes.clone());
+                    caller_task.paused_scopes = Some(snapshot_scopes(&self.scopes));
                 }
                 state.task_stacks.insert(
                     task_id,
@@ -333,8 +373,8 @@ impl Interpreter {
     }
 
     pub fn bind_global(&mut self, name: impl Into<String>, value: Value) {
-        if let Some(root) = self.scopes.first_mut() {
-            root.insert(name.into(), value);
+        if let Some(root) = self.scopes.first() {
+            lock_unpoison(root).insert(name.into(), value);
         }
     }
 
@@ -375,7 +415,9 @@ impl Interpreter {
                 line: 1,
                 scope_start: self.scopes.len(),
             };
-            let mut state = dbg.lock().unwrap();
+            let mut state = dbg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.debug_task_id == 1 {
                 state.call_stack.push(frame.clone());
             }
@@ -397,7 +439,9 @@ impl Interpreter {
 
     fn record_fn_exit(&mut self, _name: &str) {
         if let Some(ref dbg) = self.debug_state {
-            let mut state = dbg.lock().unwrap();
+            let mut state = dbg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.debug_task_id == 1 {
                 state.call_stack.pop();
             }
@@ -457,7 +501,9 @@ impl Interpreter {
         let mut pause_reason = crate::debug::PauseReason::Step;
 
         let pause_gate = {
-            let mut state = debug_state_arc.lock().unwrap();
+            let mut state = debug_state_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.debug_task_id == 1 {
                 if let Some(top) = state.call_stack.last_mut() {
                     top.line = line;
@@ -479,16 +525,29 @@ impl Interpreter {
                 }));
             }
 
-            // 1. Check if breakpoint hit
+            // 1. Check if breakpoint hit (both legacy breakpoints map and lock-free live_breakpoints)
             let base_file = std::path::Path::new(&cur_file)
                 .file_name()
                 .and_then(|f| f.to_str())
                 .unwrap_or(&cur_file);
+            let matches_file = |f: &str| {
+                if f == cur_file || f == base_file {
+                    return true;
+                }
+                std::path::Path::new(f)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|fb| fb == base_file)
+            };
 
             let hit_bp = state
                 .breakpoints
                 .iter()
-                .any(|(f, lines)| (f == &cur_file || f == base_file) && lines.contains(&line));
+                .any(|(f, lines)| matches_file(f) && lines.contains(&line))
+                || state.live_breakpoints.read().is_ok_and(|bps| {
+                    bps.iter()
+                        .any(|(f, lines)| matches_file(f) && lines.contains(&line))
+                });
 
             let hit_fn_bp = !self.current_fn.is_empty()
                 && state
@@ -539,14 +598,24 @@ impl Interpreter {
             return Ok(());
         }
 
-        let _pause_guard = pause_gate.lock().unwrap();
+        let _pause_guard = pause_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        // Record active paused task + send Paused event
-        {
-            let mut state = debug_state_arc.lock().unwrap();
+        // Record active paused task + atomic paused state + send Paused event
+        let paused_flag = {
+            let mut state = debug_state_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.active_paused_task = Some(self.debug_task_id);
+            state
+                .active_thread_id
+                .store(self.debug_task_id, std::sync::atomic::Ordering::Release);
+            state
+                .is_paused
+                .store(true, std::sync::atomic::Ordering::Release);
             if let Some(task) = state.task_stacks.get_mut(&self.debug_task_id) {
-                task.paused_scopes = Some(self.scopes.clone());
+                task.paused_scopes = Some(snapshot_scopes(&self.scopes));
             }
             let _ = state.event_tx.send(crate::debug::DebugEvent::Paused {
                 reason: pause_reason,
@@ -554,12 +623,22 @@ impl Interpreter {
                 line,
                 fn_name: cur_fn.clone(),
             });
+            Arc::clone(&state.is_paused)
+        };
+        struct PauseFlagGuard(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for PauseFlagGuard {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
         }
+        let _paused_flag_guard = PauseFlagGuard(paused_flag);
 
         // Wait for user/DAP commands while paused
         loop {
             let cmd = {
-                let state = debug_state_arc.lock().unwrap();
+                let state = debug_state_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.cmd_rx.recv().map_err(|_| {
                     ControlFlow::Error(RuntimeError::General {
                         message: "Debug connection closed".to_string(),
@@ -570,7 +649,9 @@ impl Interpreter {
 
             match cmd {
                 crate::debug::DebugCommand::Continue => {
-                    let mut state = debug_state_arc.lock().unwrap();
+                    let mut state = debug_state_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.step_mode = crate::debug::StepMode::Continue;
                     state.step_target_task = None;
                     state.active_paused_task = None;
@@ -580,7 +661,9 @@ impl Interpreter {
                     break;
                 }
                 crate::debug::DebugCommand::StepInto => {
-                    let mut state = debug_state_arc.lock().unwrap();
+                    let mut state = debug_state_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.step_mode = crate::debug::StepMode::StepInto;
                     state.step_target_task = Some(self.debug_task_id);
                     state.active_paused_task = None;
@@ -590,7 +673,9 @@ impl Interpreter {
                     break;
                 }
                 crate::debug::DebugCommand::StepOver => {
-                    let mut state = debug_state_arc.lock().unwrap();
+                    let mut state = debug_state_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.step_mode = crate::debug::StepMode::StepOver(cur_depth);
                     state.step_target_task = Some(self.debug_task_id);
                     state.active_paused_task = None;
@@ -600,7 +685,9 @@ impl Interpreter {
                     break;
                 }
                 crate::debug::DebugCommand::StepOut => {
-                    let mut state = debug_state_arc.lock().unwrap();
+                    let mut state = debug_state_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.step_mode = crate::debug::StepMode::StepOut(cur_depth);
                     state.step_target_task = Some(self.debug_task_id);
                     state.active_paused_task = None;
@@ -610,17 +697,23 @@ impl Interpreter {
                     break;
                 }
                 crate::debug::DebugCommand::SetBreakpoint { file, line } => {
-                    let mut state = debug_state_arc.lock().unwrap();
+                    let mut state = debug_state_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.breakpoints.entry(file).or_default().insert(line);
                 }
                 crate::debug::DebugCommand::RemoveBreakpoint { file, line } => {
-                    let mut state = debug_state_arc.lock().unwrap();
+                    let mut state = debug_state_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if let Some(lines) = state.breakpoints.get_mut(&file) {
                         lines.remove(&line);
                     }
                 }
                 crate::debug::DebugCommand::ClearBreakpoints { file } => {
-                    let mut state = debug_state_arc.lock().unwrap();
+                    let mut state = debug_state_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let target_base = std::path::Path::new(&file)
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -634,7 +727,9 @@ impl Interpreter {
                     });
                 }
                 crate::debug::DebugCommand::GetThreads(reply) => {
-                    let state = debug_state_arc.lock().unwrap();
+                    let state = debug_state_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let threads: Vec<crate::debug::DebugThreadInfo> = state
                         .task_stacks
                         .iter()
@@ -646,18 +741,23 @@ impl Interpreter {
                     let _ = reply.send(threads);
                 }
                 crate::debug::DebugCommand::GetActiveThread(reply) => {
-                    let state = debug_state_arc.lock().unwrap();
+                    let state = debug_state_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let active = state.active_paused_task.unwrap_or(self.debug_task_id);
                     let _ = reply.send(active);
                 }
                 crate::debug::DebugCommand::GetStackTrace(reply) => {
-                    let state = debug_state_arc.lock().unwrap();
+                    let state = debug_state_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let call_frames: Vec<_> = state
                         .task_stacks
                         .get(&self.debug_task_id)
                         .map(|t| t.call_stack.iter().rev().cloned().collect())
                         .unwrap_or_else(|| state.call_stack.iter().rev().cloned().collect());
                     drop(state);
+                    let cur_scopes = snapshot_scopes(&self.scopes);
                     let frames = call_frames
                         .iter()
                         .enumerate()
@@ -667,7 +767,7 @@ impl Interpreter {
                             file: call_frame.file.clone(),
                             line: call_frame.line,
                             variables: debug_variables_for_frame(
-                                &self.scopes,
+                                &cur_scopes,
                                 &call_frames,
                                 frame_id,
                             )
@@ -677,7 +777,7 @@ impl Interpreter {
                     let _ = reply.send(frames);
                 }
                 crate::debug::DebugCommand::GetStackTraceForThread { thread_id, reply } => {
-                    let state = debug_state_arc.lock().unwrap();
+                    let state = lock_unpoison(&debug_state_arc);
                     let (call_frames, task_scopes) =
                         if let Some(task) = state.task_stacks.get(&thread_id) {
                             (
@@ -690,12 +790,13 @@ impl Interpreter {
                             (Vec::new(), None)
                         };
                     drop(state);
+                    let cur_scopes = snapshot_scopes(&self.scopes);
                     let scopes_ref = if thread_id == self.debug_task_id {
-                        &self.scopes
+                        &cur_scopes
                     } else if let Some(ref snap) = task_scopes {
                         snap
                     } else {
-                        &self.scopes
+                        &cur_scopes
                     };
                     let frames = call_frames
                         .iter()
@@ -716,14 +817,15 @@ impl Interpreter {
                     let _ = reply.send(frames);
                 }
                 crate::debug::DebugCommand::GetVariables { frame_id, reply } => {
-                    let state = debug_state_arc.lock().unwrap();
+                    let state = lock_unpoison(&debug_state_arc);
                     let call_frames: Vec<_> = state
                         .task_stacks
                         .get(&self.debug_task_id)
                         .map(|t| t.call_stack.iter().rev().cloned().collect())
                         .unwrap_or_else(|| state.call_stack.iter().rev().cloned().collect());
                     drop(state);
-                    let vars = debug_variables_for_frame(&self.scopes, &call_frames, frame_id)
+                    let cur_scopes = snapshot_scopes(&self.scopes);
+                    let vars = debug_variables_for_frame(&cur_scopes, &call_frames, frame_id)
                         .unwrap_or_default();
                     let _ = reply.send(vars);
                 }
@@ -732,16 +834,21 @@ impl Interpreter {
                     frame_id,
                     reply,
                 } => {
-                    let state = debug_state_arc.lock().unwrap();
+                    let state = lock_unpoison(&debug_state_arc);
                     let call_frames: Vec<_> = state
                         .task_stacks
                         .get(&self.debug_task_id)
                         .map(|t| t.call_stack.iter().rev().cloned().collect())
                         .unwrap_or_else(|| state.call_stack.iter().rev().cloned().collect());
                     drop(state);
-                    let res = match debug_scopes_for_frame(&self.scopes, &call_frames, frame_id) {
+                    let cur_scopes = snapshot_scopes(&self.scopes);
+                    let res = match debug_scopes_for_frame(&cur_scopes, &call_frames, frame_id) {
                         Some(frame_scopes) => {
-                            let previous = std::mem::replace(&mut self.scopes, frame_scopes);
+                            let eval_scopes: Vec<ScopeMap> = frame_scopes
+                                .into_iter()
+                                .map(|m| Arc::new(Mutex::new(m)))
+                                .collect();
+                            let previous = std::mem::replace(&mut self.scopes, eval_scopes);
                             self.is_evaluating_debug_expr = true;
                             let result = self.eval_expr_str(&expr);
                             self.is_evaluating_debug_expr = false;
@@ -753,7 +860,9 @@ impl Interpreter {
                     let _ = reply.send(res);
                 }
                 crate::debug::DebugCommand::Quit => {
-                    let mut state = debug_state_arc.lock().unwrap();
+                    let mut state = debug_state_arc
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.active_paused_task = None;
                     return Err(ControlFlow::Error(RuntimeError::General {
                         message: "Debugger aborted execution".to_string(),
@@ -838,7 +947,7 @@ impl Interpreter {
         let result = match self.call_function(&main_func, Vec::new()) {
             Ok(val) => Ok(val),
             Err(ControlFlow::Return(val)) => Ok(val),
-            Err(ControlFlow::Error(err)) => Err(err),
+            Err(other) => Err(other.into_unexpected_error()),
         };
 
         if let Some(ref dbg) = self.debug_state {
@@ -858,36 +967,92 @@ impl Interpreter {
     }
 
     fn register_item(&mut self, item: &Item) {
+        self.register_item_with_prefix(item, None);
+    }
+
+    fn register_item_with_prefix(&mut self, item: &Item, prefix: Option<&str>) {
         match item {
             Item::Function(f) => {
-                self.functions.insert(f.name.clone(), f.clone());
+                let mut f = f.clone();
+                if let Some(p) = prefix {
+                    f.name = format!("{p}_{}", f.name);
+                }
+                self.functions.insert(f.name.clone(), f);
+            }
+            Item::ExternFunc(ext) => {
+                let mut ext = ext.clone();
+                if let Some(p) = prefix {
+                    ext.name = format!("{p}_{}", ext.name);
+                }
+                self.extern_funcs.insert(ext.name.clone(), ext);
             }
             Item::Class(c) => {
-                self.classes.insert(c.name.clone(), c.clone());
+                let mut c = c.clone();
+                if let Some(p) = prefix {
+                    c.name = format!("{p}_{}", c.name);
+                }
+                // Pre-initialize static fields
+                for m in &c.members {
+                    if let ClassMember::Field(f) = m {
+                        if f.is_static {
+                            let val = if let Some(init) = &f.init {
+                                self.eval_expr(init).unwrap_or(Value::Void)
+                            } else {
+                                match f.ty.name.as_str() {
+                                    "int" => Value::Int(0),
+                                    "float" => Value::Float(0.0),
+                                    "bool" => Value::Bool(false),
+                                    "string" => Value::String(String::new()),
+                                    _ => Value::Void,
+                                }
+                            };
+                            lock_unpoison(&self.static_fields)
+                                .insert((c.name.clone(), f.name.clone()), val);
+                        }
+                    }
+                }
+                self.classes.insert(c.name.clone(), c);
             }
             Item::Namespace(ns) => {
+                let next_prefix = match prefix {
+                    Some(p) => format!("{p}_{}", ns.name),
+                    None => ns.name.clone(),
+                };
                 for sub in &ns.items {
-                    match sub {
-                        Item::Function(f) => {
-                            let mut namespaced = f.clone();
-                            namespaced.name = format!("{}_{}", ns.name, f.name);
-                            self.functions.insert(namespaced.name.clone(), namespaced);
-                        }
-                        Item::Class(c) => {
-                            let mut namespaced = c.clone();
-                            namespaced.name = format!("{}_{}", ns.name, c.name);
-                            self.classes.insert(namespaced.name.clone(), namespaced);
-                        }
-                        _ => {}
-                    }
+                    self.register_item_with_prefix(sub, Some(&next_prefix));
                 }
             }
             _ => {}
         }
     }
 
+    fn lookup_method_in_hierarchy(
+        &self,
+        start_class: &str,
+        member: &str,
+    ) -> Option<(String, MethodDecl)> {
+        let mut cur = Some(start_class.to_string());
+        let mut depth = 0;
+        while let Some(cls_name) = cur {
+            let cls = self.classes.get(&cls_name)?;
+            for m in &cls.members {
+                if let ClassMember::Method(method) = m {
+                    if method.func.name == member {
+                        return Some((cls_name, method.clone()));
+                    }
+                }
+            }
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            cur = cls.extends.clone();
+        }
+        None
+    }
+
     fn enter_scope(&mut self) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(Arc::new(Mutex::new(HashMap::new())));
     }
 
     fn exit_scope(&mut self) {
@@ -897,27 +1062,28 @@ impl Interpreter {
     }
 
     fn define_variable(&mut self, name: &str, val: Value) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), val);
+        if let Some(scope) = self.scopes.last() {
+            lock_unpoison(scope).insert(name.to_string(), val);
         }
     }
 
     fn set_variable(&mut self, name: &str, val: Value) {
-        for scope in self.scopes.iter_mut().rev() {
-            if scope.contains_key(name) {
-                scope.insert(name.to_string(), val);
+        for scope in self.scopes.iter().rev() {
+            let mut guard = lock_unpoison(scope);
+            if guard.contains_key(name) {
+                guard.insert(name.to_string(), val);
                 return;
             }
         }
         // If not found in outer scopes, insert into innermost scope
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), val);
+        if let Some(scope) = self.scopes.last() {
+            lock_unpoison(scope).insert(name.to_string(), val);
         }
     }
 
     fn get_variable(&self, name: &str) -> Option<Value> {
         for scope in self.scopes.iter().rev() {
-            if let Some(val) = scope.get(name) {
+            if let Some(val) = lock_unpoison(scope).get(name) {
                 return Some(val.clone());
             }
         }
@@ -951,7 +1117,7 @@ impl Interpreter {
                     match execution {
                         Ok(()) => Ok(Value::Void),
                         Err(ControlFlow::Return(val)) => Ok(val),
-                        Err(ControlFlow::Error(err)) => Err(err.to_string()),
+                        Err(other) => Err(other.into_unexpected_error().to_string()),
                     }
                 }))
                 .unwrap_or_else(|_| Err("Task execution panicked".to_string()));
@@ -1020,14 +1186,15 @@ impl Interpreter {
             for (param, arg) in params.iter().zip(args) {
                 call_scope.insert(param.clone(), arg);
             }
-            run_scopes.push(call_scope);
-            let captured_this = captured_scopes
-                .iter()
-                .rev()
-                .find_map(|s| match s.get("this") {
-                    Some(Value::Object(inst)) => Some(inst.clone()),
-                    _ => None,
-                });
+            run_scopes.push(Arc::new(Mutex::new(call_scope)));
+            let captured_this =
+                captured_scopes
+                    .iter()
+                    .rev()
+                    .find_map(|s| match lock_unpoison(s).get("this") {
+                        Some(Value::Object(inst)) => Some(inst.clone()),
+                        _ => None,
+                    });
             let prev_instance = captured_this.map(|inst| self.current_instance.replace(inst));
             let prev_scopes = std::mem::replace(&mut self.scopes, run_scopes);
 
@@ -1037,24 +1204,15 @@ impl Interpreter {
                 match self.execute_block(block) {
                     Ok(()) => Ok(Value::Void),
                     Err(ControlFlow::Return(v)) => Ok(v),
-                    Err(ControlFlow::Error(e)) => Err(e),
+                    Err(other) => Err(other.into_unexpected_error()),
                 }
             } else {
                 Ok(Value::Void)
             };
 
-            let executed_scopes = std::mem::replace(&mut self.scopes, prev_scopes);
+            self.scopes = prev_scopes;
             if let Some(prev_inst) = prev_instance {
                 self.current_instance = prev_inst;
-            }
-            for (idx, scope) in executed_scopes.into_iter().enumerate() {
-                if idx < self.scopes.len() {
-                    for (k, v) in scope {
-                        if self.scopes[idx].contains_key(&k) {
-                            self.scopes[idx].insert(k, v);
-                        }
-                    }
-                }
             }
             res
         } else {
@@ -1077,9 +1235,7 @@ impl Interpreter {
         match stmt {
             Stmt::VarDecl { name, init, .. } => {
                 let val = self.eval_expr(init).map_err(ControlFlow::Error)?;
-                if let Some(scope) = self.scopes.last_mut() {
-                    scope.insert(name.clone(), val);
-                }
+                self.define_variable(name, val);
             }
             Stmt::Assignment {
                 target,
@@ -1092,9 +1248,21 @@ impl Interpreter {
                         self.set_variable(name, val);
                     }
                     Expr::MemberAccess { object, member, .. } => {
+                        if let Expr::Variable(cls_name, _) = object.as_ref() {
+                            if self.get_variable(cls_name).is_none()
+                                && self.classes.contains_key(cls_name)
+                            {
+                                lock_unpoison(&self.static_fields)
+                                    .insert((cls_name.clone(), member.clone()), val);
+                                return Ok(());
+                            }
+                        }
                         let obj_val = self.eval_expr(object).map_err(ControlFlow::Error)?;
                         if let Value::Object(inst) = obj_val {
-                            inst.lock().unwrap().fields.insert(member.clone(), val);
+                            inst.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .fields
+                                .insert(member.clone(), val);
                         } else {
                             return Err(ControlFlow::Error(RuntimeError::General {
                                 message: format!("Cannot set property '{member}' on non-object"),
@@ -1110,7 +1278,9 @@ impl Interpreter {
                         let arr_val = self.eval_expr(array).map_err(ControlFlow::Error)?;
                         let idx_val = self.eval_expr(index).map_err(ControlFlow::Error)?;
                         if let (Value::Array(arr), Value::Int(i)) = (&arr_val, &idx_val) {
-                            let mut borrowed = arr.lock().unwrap();
+                            let mut borrowed = arr
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             if *i < 0 || (*i as usize) >= borrowed.len() {
                                 return Err(ControlFlow::Error(RuntimeError::General {
                                     message: format!(
@@ -1127,7 +1297,9 @@ impl Interpreter {
                                 Value::String(s) => s,
                                 other => other.to_string(),
                             };
-                            map.lock().unwrap().insert(k, val);
+                            map.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(k, val);
                         } else {
                             return Err(ControlFlow::Error(RuntimeError::General {
                                 message: "Cannot assign index on non-array / non-map".to_string(),
@@ -1142,6 +1314,204 @@ impl Interpreter {
                         }));
                     }
                 }
+            }
+            Stmt::CompoundAssign {
+                op,
+                target,
+                value,
+                span,
+            } => {
+                let rhs = self.eval_expr(value).map_err(ControlFlow::Error)?;
+                let apply_op = |lhs: Value, rhs: Value| -> Result<Value, RuntimeError> {
+                    match (op, lhs, rhs) {
+                        (BinaryOp::Add, Value::Int(l), Value::Int(r)) => {
+                            Ok(Value::Int(l.wrapping_add(r)))
+                        }
+                        (BinaryOp::Add, Value::Float(l), Value::Float(r)) => {
+                            Ok(Value::Float(l + r))
+                        }
+                        (BinaryOp::Add, Value::Float(l), Value::Int(r)) => {
+                            Ok(Value::Float(l + r as f64))
+                        }
+                        (BinaryOp::Add, Value::Int(l), Value::Float(r)) => {
+                            Ok(Value::Float(l as f64 + r))
+                        }
+                        (BinaryOp::Add, Value::String(l), r) => {
+                            Ok(Value::String(format!("{l}{r}")))
+                        }
+                        (BinaryOp::Sub, Value::Int(l), Value::Int(r)) => {
+                            Ok(Value::Int(l.wrapping_sub(r)))
+                        }
+                        (BinaryOp::Sub, Value::Float(l), Value::Float(r)) => {
+                            Ok(Value::Float(l - r))
+                        }
+                        (BinaryOp::Sub, Value::Float(l), Value::Int(r)) => {
+                            Ok(Value::Float(l - r as f64))
+                        }
+                        (BinaryOp::Sub, Value::Int(l), Value::Float(r)) => {
+                            Ok(Value::Float(l as f64 - r))
+                        }
+                        (BinaryOp::Mul, Value::Int(l), Value::Int(r)) => {
+                            Ok(Value::Int(l.wrapping_mul(r)))
+                        }
+                        (BinaryOp::Mul, Value::Float(l), Value::Float(r)) => {
+                            Ok(Value::Float(l * r))
+                        }
+                        (BinaryOp::Mul, Value::Float(l), Value::Int(r)) => {
+                            Ok(Value::Float(l * r as f64))
+                        }
+                        (BinaryOp::Mul, Value::Int(l), Value::Float(r)) => {
+                            Ok(Value::Float(l as f64 * r))
+                        }
+                        (BinaryOp::Div, Value::Int(l), Value::Int(r)) => {
+                            if r == 0 {
+                                Err(RuntimeError::General {
+                                    message: "Division by zero".to_string(),
+                                    span: *span,
+                                })
+                            } else {
+                                Ok(Value::Int(l.wrapping_div(r)))
+                            }
+                        }
+                        (BinaryOp::Div, Value::Float(l), Value::Float(r)) => {
+                            Ok(Value::Float(l / r))
+                        }
+                        (BinaryOp::Div, Value::Float(l), Value::Int(r)) => {
+                            Ok(Value::Float(l / r as f64))
+                        }
+                        (BinaryOp::Div, Value::Int(l), Value::Float(r)) => {
+                            Ok(Value::Float(l as f64 / r))
+                        }
+                        (BinaryOp::Mod, Value::Int(l), Value::Int(r)) => {
+                            if r == 0 {
+                                Err(RuntimeError::General {
+                                    message: "Modulo by zero".to_string(),
+                                    span: *span,
+                                })
+                            } else {
+                                Ok(Value::Int(l.wrapping_rem(r)))
+                            }
+                        }
+                        (BinaryOp::Mod, Value::Float(l), Value::Float(r)) => {
+                            Ok(Value::Float(l % r))
+                        }
+                        _ => Err(RuntimeError::General {
+                            message: format!("Invalid operands for compound assignment '{op:?}'"),
+                            span: *span,
+                        }),
+                    }
+                };
+                match target {
+                    Expr::Variable(name, _) => {
+                        let cur = self.get_variable(name).ok_or_else(|| {
+                            ControlFlow::Error(RuntimeError::General {
+                                message: format!("Undefined variable '{name}'"),
+                                span: *span,
+                            })
+                        })?;
+                        let next = apply_op(cur, rhs).map_err(ControlFlow::Error)?;
+                        self.set_variable(name, next);
+                    }
+                    Expr::MemberAccess { object, member, .. } => {
+                        if let Expr::Variable(cls_name, _) = object.as_ref() {
+                            if self.get_variable(cls_name).is_none()
+                                && self.classes.contains_key(cls_name)
+                            {
+                                let key = (cls_name.clone(), member.clone());
+                                let cur_opt = lock_unpoison(&self.static_fields).get(&key).cloned();
+                                if let Some(cur) = cur_opt {
+                                    let next = apply_op(cur, rhs).map_err(ControlFlow::Error)?;
+                                    lock_unpoison(&self.static_fields).insert(key, next);
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        let obj_val = self.eval_expr(object).map_err(ControlFlow::Error)?;
+                        if let Value::Object(inst) = obj_val {
+                            let cur = {
+                                let guard = lock_unpoison(&inst);
+                                guard.fields.get(member).cloned().ok_or_else(|| {
+                                    ControlFlow::Error(RuntimeError::General {
+                                        message: format!(
+                                            "Unknown property '{member}' on '{}'",
+                                            guard.class_name
+                                        ),
+                                        span: *span,
+                                    })
+                                })?
+                            };
+                            let next = apply_op(cur, rhs).map_err(ControlFlow::Error)?;
+                            lock_unpoison(&inst).fields.insert(member.clone(), next);
+                        } else {
+                            return Err(ControlFlow::Error(RuntimeError::General {
+                                message: format!("Cannot set property '{member}' on non-object"),
+                                span: *span,
+                            }));
+                        }
+                    }
+                    Expr::Index {
+                        array,
+                        index,
+                        span: idx_span,
+                    } => {
+                        let arr_val = self.eval_expr(array).map_err(ControlFlow::Error)?;
+                        let idx_val = self.eval_expr(index).map_err(ControlFlow::Error)?;
+                        if let (Value::Array(arr), Value::Int(i)) = (&arr_val, &idx_val) {
+                            let cur = {
+                                let borrowed = lock_unpoison(arr);
+                                if *i < 0 || (*i as usize) >= borrowed.len() {
+                                    return Err(ControlFlow::Error(RuntimeError::General {
+                                        message: format!(
+                                            "Array index out of bounds: index {} for length {}",
+                                            i,
+                                            borrowed.len()
+                                        ),
+                                        span: *idx_span,
+                                    }));
+                                }
+                                borrowed[*i as usize].clone()
+                            };
+                            let next = apply_op(cur, rhs).map_err(ControlFlow::Error)?;
+                            let mut borrowed = lock_unpoison(arr);
+                            if *i < 0 || (*i as usize) >= borrowed.len() {
+                                return Err(ControlFlow::Error(RuntimeError::General {
+                                    message: format!(
+                                        "Array index out of bounds: index {} for length {}",
+                                        i,
+                                        borrowed.len()
+                                    ),
+                                    span: *idx_span,
+                                }));
+                            }
+                            borrowed[*i as usize] = next;
+                        } else if let Value::Map(map) = &arr_val {
+                            let k = match idx_val {
+                                Value::String(s) => s,
+                                other => other.to_string(),
+                            };
+                            let cur = lock_unpoison(map).get(&k).cloned().unwrap_or(Value::Int(0));
+                            let next = apply_op(cur, rhs).map_err(ControlFlow::Error)?;
+                            lock_unpoison(map).insert(k, next);
+                        } else {
+                            return Err(ControlFlow::Error(RuntimeError::General {
+                                message: "Cannot assign index on non-array / non-map".to_string(),
+                                span: *span,
+                            }));
+                        }
+                    }
+                    _ => {
+                        return Err(ControlFlow::Error(RuntimeError::General {
+                            message: "Invalid compound assignment target".to_string(),
+                            span: *span,
+                        }));
+                    }
+                }
+            }
+            Stmt::Break { span } => {
+                return Err(ControlFlow::Break(*span));
+            }
+            Stmt::Continue { span } => {
+                return Err(ControlFlow::Continue(*span));
             }
             Stmt::If {
                 condition,
@@ -1173,7 +1543,11 @@ impl Interpreter {
                     self.enter_scope();
                     let res = self.execute_block(body);
                     self.exit_scope();
-                    res?;
+                    match res {
+                        Ok(()) | Err(ControlFlow::Continue(_)) => {}
+                        Err(ControlFlow::Break(_)) => break,
+                        Err(other) => return Err(other),
+                    }
                 }
             }
             Stmt::For {
@@ -1197,7 +1571,11 @@ impl Interpreter {
                         self.enter_scope();
                         let res = self.execute_block(body);
                         self.exit_scope();
-                        res?;
+                        match res {
+                            Ok(()) | Err(ControlFlow::Continue(_)) => {}
+                            Err(ControlFlow::Break(_)) => break,
+                            Err(other) => return Err(other),
+                        }
 
                         if let Some(u) = update {
                             self.execute_statement(u)?;
@@ -1217,44 +1595,55 @@ impl Interpreter {
                 let iter_val = self.eval_expr(iterable).map_err(ControlFlow::Error)?;
                 match iter_val {
                     Value::Array(arr) => {
-                        let initial_len = arr.lock().unwrap().len();
+                        let initial_len = arr
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .len();
                         for idx in 0..initial_len {
                             let Some(item) = ({
-                                let guard = arr.lock().unwrap();
+                                let guard = arr
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 guard.get(idx).cloned()
                             }) else {
                                 break;
                             };
                             self.enter_scope();
-                            if let Some(scope) = self.scopes.last_mut() {
-                                scope.insert(item_name.clone(), item);
-                            }
+                            self.define_variable(item_name, item);
                             let res = self.execute_block(body);
                             self.exit_scope();
-                            res?;
+                            match res {
+                                Ok(()) | Err(ControlFlow::Continue(_)) => {}
+                                Err(ControlFlow::Break(_)) => break,
+                                Err(other) => return Err(other),
+                            }
                         }
                     }
                     Value::Map(map) => {
-                        let keys: Vec<String> = map.lock().unwrap().keys().cloned().collect();
+                        let keys: Vec<String> = lock_unpoison(&map).keys().cloned().collect();
                         for k in keys {
                             self.enter_scope();
-                            if let Some(scope) = self.scopes.last_mut() {
-                                scope.insert(item_name.clone(), Value::String(k));
-                            }
+                            self.define_variable(item_name, Value::String(k));
                             let res = self.execute_block(body);
                             self.exit_scope();
-                            res?;
+                            match res {
+                                Ok(()) | Err(ControlFlow::Continue(_)) => {}
+                                Err(ControlFlow::Break(_)) => break,
+                                Err(other) => return Err(other),
+                            }
                         }
                     }
                     Value::String(s) => {
                         for ch in s.chars() {
                             self.enter_scope();
-                            if let Some(scope) = self.scopes.last_mut() {
-                                scope.insert(item_name.clone(), Value::String(ch.to_string()));
-                            }
+                            self.define_variable(item_name, Value::String(ch.to_string()));
                             let res = self.execute_block(body);
                             self.exit_scope();
-                            res?;
+                            match res {
+                                Ok(()) | Err(ControlFlow::Continue(_)) => {}
+                                Err(ControlFlow::Break(_)) => break,
+                                Err(other) => return Err(other),
+                            }
                         }
                     }
                     _ => {
@@ -1316,6 +1705,8 @@ impl Interpreter {
                         }
                     }
                     Err(ControlFlow::Return(v)) => Err(ControlFlow::Return(v)),
+                    Err(ControlFlow::Break(sp)) => Err(ControlFlow::Break(sp)),
+                    Err(ControlFlow::Continue(sp)) => Err(ControlFlow::Continue(sp)),
                 };
 
                 // Finally block MUST execute unconditionally
@@ -1353,18 +1744,20 @@ impl Interpreter {
             Expr::Variable(name, span) => {
                 if let Some(val) = self.get_variable(name) {
                     Ok(val)
-                } else if let Some(val) = self
-                    .current_instance
-                    .as_ref()
-                    .and_then(|inst| inst.lock().unwrap().fields.get(name).cloned())
-                {
+                } else if let Some(val) = self.current_instance.as_ref().and_then(|inst| {
+                    inst.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .fields
+                        .get(name)
+                        .cloned()
+                }) {
                     Ok(val)
                 } else if let Some(func) = self.functions.get(name).cloned() {
                     Ok(Value::Lambda {
                         params: func.params.iter().map(|p| p.name.clone()).collect(),
                         body_expr: None,
                         body_block: Some(func.body.clone()),
-                        captured_scopes: vec![],
+                        captured_scopes: self.scopes.first().cloned().into_iter().collect(),
                     })
                 } else if self.classes.contains_key(name) {
                     Ok(Value::String(name.clone()))
@@ -1473,6 +1866,18 @@ impl Interpreter {
                         (Value::Float(l), Value::Float(r)) => Ok(Value::Bool(l == r)),
                         (Value::Bool(l), Value::Bool(r)) => Ok(Value::Bool(l == r)),
                         (Value::String(l), Value::String(r)) => Ok(Value::Bool(l == r)),
+                        (Value::Array(l), Value::Array(r)) => Ok(Value::Bool(Arc::ptr_eq(&l, &r))),
+                        (Value::Map(l), Value::Map(r)) => Ok(Value::Bool(Arc::ptr_eq(&l, &r))),
+                        (Value::Object(l), Value::Object(r)) => {
+                            Ok(Value::Bool(Arc::ptr_eq(&l, &r)))
+                        }
+                        (Value::Task(l), Value::Task(r)) => Ok(Value::Bool(l == r)),
+                        (Value::Channel(l), Value::Channel(r)) => Ok(Value::Bool(l == r)),
+                        (Value::ThreadPool(l), Value::ThreadPool(r)) => Ok(Value::Bool(l == r)),
+                        (Value::TcpListener(l), Value::TcpListener(r)) => Ok(Value::Bool(l == r)),
+                        (Value::TcpStream(l), Value::TcpStream(r)) => Ok(Value::Bool(l == r)),
+                        (Value::Arena(l), Value::Arena(r)) => Ok(Value::Bool(l == r)),
+                        (Value::Void, Value::Void) => Ok(Value::Bool(true)),
                         _ => Ok(Value::Bool(false)),
                     },
                     BinaryOp::NotEqual => match (l_val, r_val) {
@@ -1480,6 +1885,18 @@ impl Interpreter {
                         (Value::Float(l), Value::Float(r)) => Ok(Value::Bool(l != r)),
                         (Value::Bool(l), Value::Bool(r)) => Ok(Value::Bool(l != r)),
                         (Value::String(l), Value::String(r)) => Ok(Value::Bool(l != r)),
+                        (Value::Array(l), Value::Array(r)) => Ok(Value::Bool(!Arc::ptr_eq(&l, &r))),
+                        (Value::Map(l), Value::Map(r)) => Ok(Value::Bool(!Arc::ptr_eq(&l, &r))),
+                        (Value::Object(l), Value::Object(r)) => {
+                            Ok(Value::Bool(!Arc::ptr_eq(&l, &r)))
+                        }
+                        (Value::Task(l), Value::Task(r)) => Ok(Value::Bool(l != r)),
+                        (Value::Channel(l), Value::Channel(r)) => Ok(Value::Bool(l != r)),
+                        (Value::ThreadPool(l), Value::ThreadPool(r)) => Ok(Value::Bool(l != r)),
+                        (Value::TcpListener(l), Value::TcpListener(r)) => Ok(Value::Bool(l != r)),
+                        (Value::TcpStream(l), Value::TcpStream(r)) => Ok(Value::Bool(l != r)),
+                        (Value::Arena(l), Value::Arena(r)) => Ok(Value::Bool(l != r)),
+                        (Value::Void, Value::Void) => Ok(Value::Bool(false)),
                         _ => Ok(Value::Bool(true)),
                     },
                     BinaryOp::Less => match (l_val, r_val) {
@@ -1556,7 +1973,9 @@ impl Interpreter {
                         }),
                     },
                     BinaryOp::Shl => match (l_val, r_val) {
-                        (Value::Int(l), Value::Int(r)) => Ok(Value::Int(l << (r & 63))),
+                        (Value::Int(l), Value::Int(r)) => {
+                            Ok(Value::Int(l.wrapping_shl((r & 63) as u32)))
+                        }
                         _ => Err(RuntimeError::General {
                             message: "'<<' requires integers".to_string(),
                             span: *span,
@@ -1564,7 +1983,7 @@ impl Interpreter {
                     },
                     BinaryOp::Shr => match (l_val, r_val) {
                         (Value::Int(l), Value::Int(r)) => {
-                            Ok(Value::Int(((l as u64) >> (r & 63)) as i64))
+                            Ok(Value::Int(l.wrapping_shr((r & 63) as u32)))
                         }
                         _ => Err(RuntimeError::General {
                             message: "'>>' requires integers".to_string(),
@@ -1612,13 +2031,25 @@ impl Interpreter {
                             return Ok(eval_math_max(&evaluated_args));
                         }
 
-                        // User-defined function call
+                        // User-defined function call (local closure shadows global function)
+                        if let Some(val) = self.get_variable(fn_name) {
+                            if matches!(val, Value::Lambda { .. }) {
+                                return self.invoke_lambda(&val, evaluated_args, *span);
+                            }
+                        }
                         if let Some(func) = self.functions.get(fn_name).cloned() {
                             match self.call_function(&func, evaluated_args) {
                                 Ok(val) => Ok(val),
                                 Err(ControlFlow::Return(val)) => Ok(val),
-                                Err(ControlFlow::Error(err)) => Err(err),
+                                Err(other) => Err(other.into_unexpected_error()),
                             }
+                        } else if let Some(ext) = self.extern_funcs.get(fn_name).cloned() {
+                            crate::ffi::invoke_extern_func(&ext, &evaluated_args).map_err(|msg| {
+                                RuntimeError::General {
+                                    message: msg,
+                                    span: *span,
+                                }
+                            })
                         } else if let Some(val) = self.get_variable(fn_name) {
                             if matches!(val, Value::Lambda { .. }) {
                                 return self.invoke_lambda(&val, evaluated_args, *span);
@@ -1851,9 +2282,194 @@ impl Interpreter {
                                             .collect();
                                         return Ok(Value::Array(Arc::new(Mutex::new(lines))));
                                     }
+                                    "readBytes" => {
+                                        let path = evaluated_args
+                                            .first()
+                                            .map(|a| a.to_string())
+                                            .unwrap_or_default();
+                                        let data = std::fs::read(&path).map_err(|err| {
+                                            RuntimeError::General {
+                                                message: format!(
+                                                    "File.readBytes failed for '{path}': {err}"
+                                                ),
+                                                span: *span,
+                                            }
+                                        })?;
+                                        if data.len() > 64 * 1024 * 1024 {
+                                            return Err(RuntimeError::General {
+                                                message: "File.readBytes exceeds 64 MiB limit"
+                                                    .to_string(),
+                                                span: *span,
+                                            });
+                                        }
+                                        let arr: Vec<Value> = data
+                                            .into_iter()
+                                            .map(|b| Value::Int(i64::from(b)))
+                                            .collect();
+                                        return Ok(Value::Array(Arc::new(Mutex::new(arr))));
+                                    }
+                                    "writeBytes" => {
+                                        let path = evaluated_args
+                                            .first()
+                                            .map(|a| a.to_string())
+                                            .unwrap_or_default();
+                                        let raw: Vec<u8> = match evaluated_args.get(1) {
+                                            Some(Value::Array(arr)) => {
+                                                let guard = lock_unpoison(arr);
+                                                if guard.len() > 64 * 1024 * 1024 {
+                                                    return Err(RuntimeError::General {
+                                                        message:
+                                                            "File.writeBytes exceeds 64 MiB limit"
+                                                                .to_string(),
+                                                        span: *span,
+                                                    });
+                                                }
+                                                guard
+                                                    .iter()
+                                                    .map(|v| match v {
+                                                        Value::Int(i) => (*i & 0xFF) as u8,
+                                                        _ => 0u8,
+                                                    })
+                                                    .collect()
+                                            }
+                                            _ => Vec::new(),
+                                        };
+                                        std::fs::write(&path, &raw).map_err(|err| {
+                                            RuntimeError::General {
+                                                message: format!(
+                                                    "File.writeBytes failed for '{path}': {err}"
+                                                ),
+                                                span: *span,
+                                            }
+                                        })?;
+                                        return Ok(Value::Bool(true));
+                                    }
+                                    "isFile" => {
+                                        let path = evaluated_args
+                                            .first()
+                                            .map(|a| a.to_string())
+                                            .unwrap_or_default();
+                                        return Ok(Value::Bool(
+                                            std::path::Path::new(&path).is_file(),
+                                        ));
+                                    }
+                                    "isDir" => {
+                                        let path = evaluated_args
+                                            .first()
+                                            .map(|a| a.to_string())
+                                            .unwrap_or_default();
+                                        return Ok(Value::Bool(
+                                            std::path::Path::new(&path).is_dir(),
+                                        ));
+                                    }
+                                    "modifiedMs" => {
+                                        let path = evaluated_args
+                                            .first()
+                                            .map(|a| a.to_string())
+                                            .unwrap_or_default();
+                                        let ms = std::fs::metadata(&path)
+                                            .and_then(|m| m.modified())
+                                            .ok()
+                                            .and_then(|t| {
+                                                t.duration_since(std::time::UNIX_EPOCH).ok()
+                                            })
+                                            .map(|d| d.as_millis() as i64)
+                                            .unwrap_or(-1);
+                                        return Ok(Value::Int(ms));
+                                    }
                                     _ => {
                                         return Err(RuntimeError::General {
                                             message: format!("Unknown method 'File.{member}'"),
+                                            span: *span,
+                                        });
+                                    }
+                                }
+                            }
+
+                            if obj_name == "Dir" {
+                                match member.as_str() {
+                                    "exists" => {
+                                        let path = evaluated_args
+                                            .first()
+                                            .map(|a| a.to_string())
+                                            .unwrap_or_default();
+                                        return Ok(Value::Bool(
+                                            std::path::Path::new(&path).is_dir(),
+                                        ));
+                                    }
+                                    "create" => {
+                                        let path = evaluated_args
+                                            .first()
+                                            .map(|a| a.to_string())
+                                            .unwrap_or_default();
+                                        std::fs::create_dir_all(&path).map_err(|err| {
+                                            RuntimeError::General {
+                                                message: format!(
+                                                    "Dir.create failed for '{path}': {err}"
+                                                ),
+                                                span: *span,
+                                            }
+                                        })?;
+                                        return Ok(Value::Bool(true));
+                                    }
+                                    "list" => {
+                                        let path = evaluated_args
+                                            .first()
+                                            .map(|a| a.to_string())
+                                            .unwrap_or_default();
+                                        let rd = std::fs::read_dir(&path).map_err(|err| {
+                                            RuntimeError::General {
+                                                message: format!(
+                                                    "Dir.list failed for '{path}': {err}"
+                                                ),
+                                                span: *span,
+                                            }
+                                        })?;
+                                        let mut names: Vec<String> = Vec::new();
+                                        for entry in rd.flatten() {
+                                            if let Some(s) = entry.file_name().to_str() {
+                                                names.push(s.to_string());
+                                            }
+                                        }
+                                        names.sort();
+                                        let arr: Vec<Value> =
+                                            names.into_iter().map(Value::String).collect();
+                                        return Ok(Value::Array(Arc::new(Mutex::new(arr))));
+                                    }
+                                    "remove" => {
+                                        let path = evaluated_args
+                                            .first()
+                                            .map(|a| a.to_string())
+                                            .unwrap_or_default();
+                                        return Ok(Value::Bool(std::fs::remove_dir(&path).is_ok()));
+                                    }
+                                    _ => {
+                                        return Err(RuntimeError::General {
+                                            message: format!("Unknown method 'Dir.{member}'"),
+                                            span: *span,
+                                        });
+                                    }
+                                }
+                            }
+
+                            if obj_name == "Signal" {
+                                match member.as_str() {
+                                    "trapShutdown" => {
+                                        crate::value::signal_trap_shutdown();
+                                        return Ok(Value::Void);
+                                    }
+                                    "shouldShutdown" => {
+                                        return Ok(Value::Bool(
+                                            crate::value::signal_should_shutdown(),
+                                        ));
+                                    }
+                                    "reset" => {
+                                        crate::value::signal_reset();
+                                        return Ok(Value::Void);
+                                    }
+                                    _ => {
+                                        return Err(RuntimeError::General {
+                                            message: format!("Unknown method 'Signal.{member}'"),
                                             span: *span,
                                         });
                                     }
@@ -1881,6 +2497,34 @@ impl Interpreter {
                                     }
                                 };
                                 return Ok(Value::String(code.to_string()));
+                            }
+
+                            if obj_name == "Sha256" && member == "hash" {
+                                let input = match evaluated_args.first() {
+                                    Some(Value::String(s)) => s.as_bytes(),
+                                    Some(_) => {
+                                        return Err(RuntimeError::General {
+                                            message: "Sha256.hash expects a string argument"
+                                                .to_string(),
+                                            span: *span,
+                                        });
+                                    }
+                                    None => {
+                                        return Err(RuntimeError::General {
+                                            message: "Sha256.hash requires a string argument"
+                                                .to_string(),
+                                            span: *span,
+                                        });
+                                    }
+                                };
+                                let digest = Sha256::digest(input);
+                                const HEX: &[u8; 16] = b"0123456789abcdef";
+                                let mut out = String::with_capacity(64);
+                                for b in digest {
+                                    out.push(HEX[(b >> 4) as usize] as char);
+                                    out.push(HEX[(b & 0x0f) as usize] as char);
+                                }
+                                return Ok(Value::String(out));
                             }
 
                             if obj_name == "SecureRandom" {
@@ -1945,6 +2589,400 @@ impl Interpreter {
                                 return Ok(Value::String(encoded));
                             }
 
+                            // Check for static Sqlite native database calls
+                            if obj_name == "Sqlite" {
+                                let as_i64 = |idx: usize| -> i64 {
+                                    match evaluated_args.get(idx) {
+                                        Some(Value::Int(i)) => *i,
+                                        _ => 0,
+                                    }
+                                };
+                                let as_f64 = |idx: usize| -> f64 {
+                                    match evaluated_args.get(idx) {
+                                        Some(Value::Float(f)) => *f,
+                                        Some(Value::Int(i)) => *i as f64,
+                                        _ => 0.0,
+                                    }
+                                };
+                                let as_str = |idx: usize| -> String {
+                                    match evaluated_args.get(idx) {
+                                        Some(Value::String(s)) => s.clone(),
+                                        _ => String::new(),
+                                    }
+                                };
+                                let map_err = |msg: String| RuntimeError::General {
+                                    message: msg,
+                                    span: *span,
+                                };
+                                return match member.as_str() {
+                                    "open" => crate::db::sqlite_open(&as_str(0))
+                                        .map(Value::Int)
+                                        .map_err(map_err),
+                                    "close" => crate::db::sqlite_close(as_i64(0))
+                                        .map(|()| Value::Void)
+                                        .map_err(map_err),
+                                    "exec" => crate::db::sqlite_exec(as_i64(0), &as_str(1))
+                                        .map(|()| Value::Void)
+                                        .map_err(map_err),
+                                    "changes" => crate::db::sqlite_changes(as_i64(0))
+                                        .map(Value::Int)
+                                        .map_err(map_err),
+                                    "lastInsertRowId" => {
+                                        crate::db::sqlite_last_insert_rowid(as_i64(0))
+                                            .map(Value::Int)
+                                            .map_err(map_err)
+                                    }
+                                    "prepare" => crate::db::sqlite_prepare(as_i64(0), &as_str(1))
+                                        .map(Value::Int)
+                                        .map_err(map_err),
+                                    "bindInt" => {
+                                        crate::db::sqlite_bind_int(as_i64(0), as_i64(1), as_i64(2))
+                                            .map(|()| Value::Void)
+                                            .map_err(map_err)
+                                    }
+                                    "bindFloat" => crate::db::sqlite_bind_float(
+                                        as_i64(0),
+                                        as_i64(1),
+                                        as_f64(2),
+                                    )
+                                    .map(|()| Value::Void)
+                                    .map_err(map_err),
+                                    "bindText" => crate::db::sqlite_bind_text(
+                                        as_i64(0),
+                                        as_i64(1),
+                                        &as_str(2),
+                                    )
+                                    .map(|()| Value::Void)
+                                    .map_err(map_err),
+                                    "bindBlob" => {
+                                        let bytes: Vec<u8> = match evaluated_args.get(2) {
+                                            Some(Value::Array(arr)) => {
+                                                let guard = lock_unpoison(arr);
+                                                guard
+                                                    .iter()
+                                                    .map(|v| match v {
+                                                        Value::Int(i) => (*i & 0xFF) as u8,
+                                                        _ => 0u8,
+                                                    })
+                                                    .collect()
+                                            }
+                                            _ => {
+                                                return Err(RuntimeError::General {
+                                                    message: "Sqlite.bindBlob requires int[] data"
+                                                        .to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                        };
+                                        crate::db::sqlite_bind_blob(as_i64(0), as_i64(1), &bytes)
+                                            .map(|()| Value::Void)
+                                            .map_err(map_err)
+                                    }
+                                    "bindNull" => crate::db::sqlite_bind_null(as_i64(0), as_i64(1))
+                                        .map(|()| Value::Void)
+                                        .map_err(map_err),
+                                    "step" => crate::db::sqlite_step(as_i64(0))
+                                        .map(Value::Int)
+                                        .map_err(map_err),
+                                    "columnCount" => {
+                                        Ok(Value::Int(crate::db::sqlite_column_count(as_i64(0))))
+                                    }
+                                    "columnName" => Ok(Value::String(
+                                        crate::db::sqlite_column_name(as_i64(0), as_i64(1)),
+                                    )),
+                                    "columnType" => Ok(Value::Int(crate::db::sqlite_column_type(
+                                        as_i64(0),
+                                        as_i64(1),
+                                    ))),
+                                    "columnInt" => Ok(Value::Int(crate::db::sqlite_column_int(
+                                        as_i64(0),
+                                        as_i64(1),
+                                    ))),
+                                    "columnFloat" => Ok(Value::Float(
+                                        crate::db::sqlite_column_float(as_i64(0), as_i64(1)),
+                                    )),
+                                    "columnText" => Ok(Value::String(
+                                        crate::db::sqlite_column_text(as_i64(0), as_i64(1)),
+                                    )),
+                                    "columnBlob" => {
+                                        let bytes =
+                                            crate::db::sqlite_column_blob(as_i64(0), as_i64(1));
+                                        let arr: Vec<Value> = bytes
+                                            .into_iter()
+                                            .map(|b| Value::Int(i64::from(b)))
+                                            .collect();
+                                        Ok(Value::Array(Arc::new(Mutex::new(arr))))
+                                    }
+                                    "reset" => crate::db::sqlite_reset(as_i64(0))
+                                        .map(|()| Value::Void)
+                                        .map_err(map_err),
+                                    "finalize" => crate::db::sqlite_finalize(as_i64(0))
+                                        .map(|()| Value::Void)
+                                        .map_err(map_err),
+                                    _ => Err(RuntimeError::General {
+                                        message: format!("Unknown method 'Sqlite.{member}'"),
+                                        span: *span,
+                                    }),
+                                };
+                            }
+
+                            // Check for static Crypto native constant-time cryptography calls
+                            if obj_name == "Crypto" {
+                                let mut eval_args = Vec::with_capacity(args.len());
+                                for arg in args {
+                                    eval_args.push(self.eval_expr(arg)?);
+                                }
+                                let map_err = |msg: String| RuntimeError::General {
+                                    message: msg,
+                                    span: *span,
+                                };
+                                let extract_bytes = |idx: usize| -> Result<Vec<u8>, RuntimeError> {
+                                    match eval_args.get(idx) {
+                                        Some(Value::Array(arr)) => {
+                                            let guard = lock_unpoison(arr);
+                                            let mut out = Vec::with_capacity(guard.len());
+                                            for v in guard.iter() {
+                                                match v {
+                                                    Value::Int(n) => out.push((*n & 0xFF) as u8),
+                                                    other => {
+                                                        return Err(RuntimeError::General {
+                                                            message: format!(
+                                                                "Crypto byte array expects int elements, found '{other}'"
+                                                            ),
+                                                            span: *span,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                            Ok(out)
+                                        }
+                                        Some(other) => Err(RuntimeError::General {
+                                            message: format!(
+                                                "Crypto.{member} argument {idx} must be int[], found '{other}'"
+                                            ),
+                                            span: *span,
+                                        }),
+                                        None => Err(RuntimeError::General {
+                                            message: format!(
+                                                "Crypto.{member} missing required argument {idx}"
+                                            ),
+                                            span: *span,
+                                        }),
+                                    }
+                                };
+                                let bytes_to_val = |bytes: &[u8]| -> Value {
+                                    Value::Array(Arc::new(Mutex::new(
+                                        bytes.iter().map(|b| Value::Int(*b as i64)).collect(),
+                                    )))
+                                };
+                                let as_i64 = |idx: usize| -> i64 {
+                                    match eval_args.get(idx) {
+                                        Some(Value::Int(n)) => *n,
+                                        Some(Value::Bool(b)) => i64::from(*b),
+                                        _ => 0,
+                                    }
+                                };
+                                let as_str = |idx: usize| -> String {
+                                    match eval_args.get(idx) {
+                                        Some(Value::String(s)) => s.clone(),
+                                        Some(v) => v.to_string(),
+                                        None => String::new(),
+                                    }
+                                };
+
+                                return match member.as_str() {
+                                    "ctEquals" => {
+                                        let mut a = extract_bytes(0)?;
+                                        let mut b = extract_bytes(1)?;
+                                        let eq = crate::crypto::ct_eq(&a, &b);
+                                        crate::crypto::zeroize_bytes(&mut a);
+                                        crate::crypto::zeroize_bytes(&mut b);
+                                        Ok(Value::Bool(eq))
+                                    }
+                                    "ctEqualsStr" => {
+                                        let a = as_str(0);
+                                        let b = as_str(1);
+                                        Ok(Value::Bool(crate::crypto::ct_eq(
+                                            a.as_bytes(),
+                                            b.as_bytes(),
+                                        )))
+                                    }
+                                    "ctSelect" => Ok(Value::Int(crate::crypto::ct_select(
+                                        as_i64(0),
+                                        as_i64(1),
+                                        as_i64(2),
+                                    ))),
+                                    "zeroize" => {
+                                        if let Some(Value::Array(arr)) = eval_args.first() {
+                                            let mut guard = lock_unpoison(arr);
+                                            for slot in guard.iter_mut() {
+                                                *slot = Value::Int(0);
+                                            }
+                                            std::sync::atomic::compiler_fence(
+                                                std::sync::atomic::Ordering::SeqCst,
+                                            );
+                                        }
+                                        Ok(Value::Void)
+                                    }
+                                    "sha256Bytes" => {
+                                        let mut data = extract_bytes(0)?;
+                                        let out = crate::crypto::sha256(&data);
+                                        crate::crypto::zeroize_bytes(&mut data);
+                                        Ok(bytes_to_val(&out))
+                                    }
+                                    "sha512Bytes" => {
+                                        let mut data = extract_bytes(0)?;
+                                        let out = crate::crypto::sha512(&data);
+                                        crate::crypto::zeroize_bytes(&mut data);
+                                        Ok(bytes_to_val(&out))
+                                    }
+                                    "sha512Hex" => {
+                                        let s = as_str(0);
+                                        let out = crate::crypto::sha512(s.as_bytes());
+                                        let mut hex = String::with_capacity(128);
+                                        for b in out {
+                                            use std::fmt::Write;
+                                            let _ = write!(hex, "{b:02x}");
+                                        }
+                                        Ok(Value::String(hex))
+                                    }
+                                    "hmacSha256" => {
+                                        let mut key = extract_bytes(0)?;
+                                        let mut msg = extract_bytes(1)?;
+                                        let out = crate::crypto::hmac_sha256(&key, &msg);
+                                        crate::crypto::zeroize_bytes(&mut key);
+                                        crate::crypto::zeroize_bytes(&mut msg);
+                                        Ok(bytes_to_val(&out))
+                                    }
+                                    "pbkdf2Sha256" => {
+                                        let mut pw = extract_bytes(0)?;
+                                        let mut salt = extract_bytes(1)?;
+                                        let res = crate::crypto::pbkdf2_hmac_sha256(
+                                            &pw,
+                                            &salt,
+                                            as_i64(2),
+                                            as_i64(3),
+                                        );
+                                        crate::crypto::zeroize_bytes(&mut pw);
+                                        crate::crypto::zeroize_bytes(&mut salt);
+                                        let mut out = res.map_err(map_err)?;
+                                        let v = bytes_to_val(&out);
+                                        crate::crypto::zeroize_bytes(&mut out);
+                                        Ok(v)
+                                    }
+                                    "hkdfExtract" => {
+                                        let mut salt = extract_bytes(0)?;
+                                        let mut ikm = extract_bytes(1)?;
+                                        let out = crate::crypto::hkdf_extract(&salt, &ikm);
+                                        crate::crypto::zeroize_bytes(&mut salt);
+                                        crate::crypto::zeroize_bytes(&mut ikm);
+                                        Ok(bytes_to_val(&out))
+                                    }
+                                    "hkdfExpand" => {
+                                        let mut prk = extract_bytes(0)?;
+                                        let mut info = extract_bytes(1)?;
+                                        let res =
+                                            crate::crypto::hkdf_expand(&prk, &info, as_i64(2));
+                                        crate::crypto::zeroize_bytes(&mut prk);
+                                        crate::crypto::zeroize_bytes(&mut info);
+                                        let mut out = res.map_err(map_err)?;
+                                        let v = bytes_to_val(&out);
+                                        crate::crypto::zeroize_bytes(&mut out);
+                                        Ok(v)
+                                    }
+                                    "chacha20Poly1305Seal" => {
+                                        let mut key = extract_bytes(0)?;
+                                        let mut nonce = extract_bytes(1)?;
+                                        let mut aad = extract_bytes(2)?;
+                                        let mut pt = extract_bytes(3)?;
+                                        let res = crate::crypto::chacha20poly1305_seal(
+                                            &key, &nonce, &aad, &pt,
+                                        );
+                                        crate::crypto::zeroize_bytes(&mut key);
+                                        crate::crypto::zeroize_bytes(&mut nonce);
+                                        crate::crypto::zeroize_bytes(&mut aad);
+                                        crate::crypto::zeroize_bytes(&mut pt);
+                                        let out = res.map_err(map_err)?;
+                                        Ok(bytes_to_val(&out))
+                                    }
+                                    "chacha20Poly1305Open" => {
+                                        let mut key = extract_bytes(0)?;
+                                        let mut nonce = extract_bytes(1)?;
+                                        let mut aad = extract_bytes(2)?;
+                                        let mut ct = extract_bytes(3)?;
+                                        let res = crate::crypto::chacha20poly1305_open(
+                                            &key, &nonce, &aad, &ct,
+                                        );
+                                        crate::crypto::zeroize_bytes(&mut key);
+                                        crate::crypto::zeroize_bytes(&mut nonce);
+                                        crate::crypto::zeroize_bytes(&mut aad);
+                                        crate::crypto::zeroize_bytes(&mut ct);
+                                        let mut out = res.map_err(map_err)?;
+                                        let v = bytes_to_val(&out);
+                                        crate::crypto::zeroize_bytes(&mut out);
+                                        Ok(v)
+                                    }
+                                    "aes256GcmSeal" => {
+                                        let mut key = extract_bytes(0)?;
+                                        let mut nonce = extract_bytes(1)?;
+                                        let mut aad = extract_bytes(2)?;
+                                        let mut pt = extract_bytes(3)?;
+                                        let res =
+                                            crate::crypto::aes256gcm_seal(&key, &nonce, &aad, &pt);
+                                        crate::crypto::zeroize_bytes(&mut key);
+                                        crate::crypto::zeroize_bytes(&mut nonce);
+                                        crate::crypto::zeroize_bytes(&mut aad);
+                                        crate::crypto::zeroize_bytes(&mut pt);
+                                        let out = res.map_err(map_err)?;
+                                        Ok(bytes_to_val(&out))
+                                    }
+                                    "aes256GcmOpen" => {
+                                        let mut key = extract_bytes(0)?;
+                                        let mut nonce = extract_bytes(1)?;
+                                        let mut aad = extract_bytes(2)?;
+                                        let mut ct = extract_bytes(3)?;
+                                        let res =
+                                            crate::crypto::aes256gcm_open(&key, &nonce, &aad, &ct);
+                                        crate::crypto::zeroize_bytes(&mut key);
+                                        crate::crypto::zeroize_bytes(&mut nonce);
+                                        crate::crypto::zeroize_bytes(&mut aad);
+                                        crate::crypto::zeroize_bytes(&mut ct);
+                                        let mut out = res.map_err(map_err)?;
+                                        let v = bytes_to_val(&out);
+                                        crate::crypto::zeroize_bytes(&mut out);
+                                        Ok(v)
+                                    }
+                                    "ed25519PublicKey" => {
+                                        let mut seed = extract_bytes(0)?;
+                                        let res = crate::crypto::ed25519_public_key(&seed);
+                                        crate::crypto::zeroize_bytes(&mut seed);
+                                        let out = res.map_err(map_err)?;
+                                        Ok(bytes_to_val(&out))
+                                    }
+                                    "ed25519Sign" => {
+                                        let mut seed = extract_bytes(0)?;
+                                        let mut msg = extract_bytes(1)?;
+                                        let res = crate::crypto::ed25519_sign(&seed, &msg);
+                                        crate::crypto::zeroize_bytes(&mut seed);
+                                        crate::crypto::zeroize_bytes(&mut msg);
+                                        let out = res.map_err(map_err)?;
+                                        Ok(bytes_to_val(&out))
+                                    }
+                                    "ed25519Verify" => {
+                                        let pubkey = extract_bytes(0)?;
+                                        let msg = extract_bytes(1)?;
+                                        let sig = extract_bytes(2)?;
+                                        let ok = crate::crypto::ed25519_verify(&pubkey, &msg, &sig)
+                                            .map_err(map_err)?;
+                                        Ok(Value::Bool(ok))
+                                    }
+                                    _ => Err(RuntimeError::General {
+                                        message: format!("Unknown method 'Crypto.{member}'"),
+                                        span: *span,
+                                    }),
+                                };
+                            }
+
                             // Check for static System namespace calls
                             if obj_name == "System" {
                                 match member.as_str() {
@@ -1968,6 +3006,12 @@ impl Interpreter {
                                             Some(Value::String(s)) => s.clone(),
                                             _ => "".to_string(),
                                         };
+                                        #[cfg(windows)]
+                                        let status = std::process::Command::new("cmd")
+                                            .arg("/C")
+                                            .arg(&cmd)
+                                            .status();
+                                        #[cfg(not(windows))]
                                         let status = std::process::Command::new("sh")
                                             .arg("-c")
                                             .arg(&cmd)
@@ -2234,7 +3278,10 @@ impl Interpreter {
                                         let channels_arg =
                                             evaluated_args.first().cloned().unwrap_or(Value::Void);
                                         if let Value::Array(ch_list) = channels_arg {
-                                            let channels = ch_list.lock().unwrap().clone();
+                                            let channels = ch_list
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .clone();
                                             if channels.is_empty() {
                                                 return Ok(Value::Int(-1));
                                             }
@@ -2313,7 +3360,10 @@ impl Interpreter {
                             if obj_name == "TcpListener" {
                                 match member.as_str() {
                                     "serveReactor" => {
-                                        return Ok(Value::Int(0));
+                                        return Err(RuntimeError::General {
+                                            message: "TcpListener.serveReactor is not yet wired to a user HTTP callback; use listenConcurrent() instead".to_string(),
+                                            span: *span,
+                                        });
                                     }
                                     "listen" => {
                                         let port = match evaluated_args.first() {
@@ -2347,6 +3397,124 @@ impl Interpreter {
                                             crate::value::TcpListenerHandle::new(
                                                 actual_port,
                                                 std_listener,
+                                            ),
+                                        ));
+                                    }
+                                    "bind" => {
+                                        let host = evaluated_args
+                                            .first()
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_else(|| "0.0.0.0".to_string());
+                                        let port = match evaluated_args.get(1) {
+                                            Some(Value::Int(p)) if (0..=65535).contains(p) => {
+                                                *p as u16
+                                            }
+                                            _ => {
+                                                return Err(RuntimeError::General {
+                                                    message: "TCP listener port must be between 0 and 65535".to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                        };
+                                        let bind_addr =
+                                            if host.contains(':') && !host.starts_with('[') {
+                                                format!("[{host}]:{port}")
+                                            } else {
+                                                format!("{host}:{port}")
+                                            };
+                                        let std_listener = std::net::TcpListener::bind(&bind_addr)
+                                            .map_err(|e| RuntimeError::General {
+                                                message: format!(
+                                                    "TcpListener.bind failed for {bind_addr}: {e}"
+                                                ),
+                                                span: *span,
+                                            })?;
+                                        let actual_port = std_listener
+                                            .local_addr()
+                                            .map(|a| a.port())
+                                            .unwrap_or(port);
+                                        std_listener.set_nonblocking(true).map_err(|e| {
+                                            RuntimeError::General {
+                                                message: format!(
+                                                    "TcpListener could not enable interruptible accept: {e}"
+                                                ),
+                                                span: *span,
+                                            }
+                                        })?;
+                                        return Ok(Value::TcpListener(
+                                            crate::value::TcpListenerHandle::new(
+                                                actual_port,
+                                                std_listener,
+                                            ),
+                                        ));
+                                    }
+                                    "bindTls" => {
+                                        let host = evaluated_args
+                                            .first()
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_else(|| "0.0.0.0".to_string());
+                                        let port = match evaluated_args.get(1) {
+                                            Some(Value::Int(p)) if (0..=65535).contains(p) => {
+                                                *p as u16
+                                            }
+                                            _ => {
+                                                return Err(RuntimeError::General {
+                                                    message: "TLS listener port must be between 0 and 65535".to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                        };
+                                        let cert_path = evaluated_args
+                                            .get(2)
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_default();
+                                        let key_path = evaluated_args
+                                            .get(3)
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_default();
+                                        let tls_ctx =
+                                            std::sync::Arc::new(
+                                                crate::tls::TlsServerContext::new(
+                                                    std::path::Path::new(&cert_path),
+                                                    std::path::Path::new(&key_path),
+                                                )
+                                                .map_err(|message| RuntimeError::General {
+                                                    message: format!(
+                                                        "TcpListener.bindTls failed: {message}"
+                                                    ),
+                                                    span: *span,
+                                                })?,
+                                            );
+                                        let bind_addr =
+                                            if host.contains(':') && !host.starts_with('[') {
+                                                format!("[{host}]:{port}")
+                                            } else {
+                                                format!("{host}:{port}")
+                                            };
+                                        let std_listener = std::net::TcpListener::bind(&bind_addr)
+                                            .map_err(|e| RuntimeError::General {
+                                                message: format!(
+                                                    "TcpListener.bindTls failed for {bind_addr}: {e}"
+                                                ),
+                                                span: *span,
+                                            })?;
+                                        let actual_port = std_listener
+                                            .local_addr()
+                                            .map(|a| a.port())
+                                            .unwrap_or(port);
+                                        std_listener.set_nonblocking(true).map_err(|e| {
+                                            RuntimeError::General {
+                                                message: format!(
+                                                    "TcpListener could not enable interruptible accept: {e}"
+                                                ),
+                                                span: *span,
+                                            }
+                                        })?;
+                                        return Ok(Value::TcpListener(
+                                            crate::value::TcpListenerHandle::new_tls(
+                                                actual_port,
+                                                std_listener,
+                                                tls_ctx,
                                             ),
                                         ));
                                     }
@@ -2437,7 +3605,11 @@ impl Interpreter {
                                             Some(Value::Int(p)) => *p as u16,
                                             _ => 80,
                                         };
-                                        let addr = format!("{host}:{port}");
+                                        let addr = if host.contains(':') && !host.starts_with('[') {
+                                            format!("[{host}]:{port}")
+                                        } else {
+                                            format!("{host}:{port}")
+                                        };
                                         let std_stream = std::net::TcpStream::connect(&addr)
                                             .map_err(|e| RuntimeError::General {
                                                 message: format!(
@@ -2583,6 +3755,63 @@ impl Interpreter {
                                             })?;
                                         return Ok(parsed);
                                     }
+                                    "parseArray" => {
+                                        let json_str = match evaluated_args.first() {
+                                            Some(Value::String(s)) => s.clone(),
+                                            Some(other) => other.to_string(),
+                                            None => "".to_string(),
+                                        };
+                                        let parsed =
+                                            parse_json_value(&json_str).map_err(|message| {
+                                                RuntimeError::General {
+                                                    message: format!(
+                                                        "Json.parseArray failed: {message}"
+                                                    ),
+                                                    span: *span,
+                                                }
+                                            })?;
+                                        if matches!(parsed, Value::Array(_)) {
+                                            return Ok(parsed);
+                                        }
+                                        return Err(RuntimeError::General {
+                                            message: "Json.parseArray requires a root JSON array"
+                                                .to_string(),
+                                            span: *span,
+                                        });
+                                    }
+                                    "parseValue" => {
+                                        let json_str = match evaluated_args.first() {
+                                            Some(Value::String(s)) => s.clone(),
+                                            Some(other) => other.to_string(),
+                                            None => "".to_string(),
+                                        };
+                                        let parsed =
+                                            parse_json_value(&json_str).map_err(|message| {
+                                                RuntimeError::General {
+                                                    message: format!(
+                                                        "Json.parseValue failed: {message}"
+                                                    ),
+                                                    span: *span,
+                                                }
+                                            })?;
+                                        let kind = match &parsed {
+                                            Value::Int(_) => "int",
+                                            Value::Float(_) => "float",
+                                            Value::Bool(_) => "bool",
+                                            Value::String(_) => "string",
+                                            Value::Array(_) => "array",
+                                            Value::Map(_) => "object",
+                                            Value::Void => "null",
+                                            _ => "null",
+                                        };
+                                        let mut env = HashMap::new();
+                                        env.insert(
+                                            "kind".to_string(),
+                                            Value::String(kind.to_string()),
+                                        );
+                                        env.insert("value".to_string(), parsed);
+                                        return Ok(Value::Map(Arc::new(Mutex::new(env))));
+                                    }
                                     "stringify" => {
                                         let val = evaluated_args.first().unwrap_or(&Value::Void);
                                         let json = json_stringify(val).map_err(|message| {
@@ -2611,9 +3840,11 @@ impl Interpreter {
                                         let target = evaluated_args.first().unwrap_or(&Value::Void);
                                         let class_name = match target {
                                             Value::String(s) => s.clone(),
-                                            Value::Object(obj) => {
-                                                obj.lock().unwrap().class_name.clone()
-                                            }
+                                            Value::Object(obj) => obj
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .class_name
+                                                .clone(),
                                             _ => target.to_string(),
                                         };
                                         return Ok(Value::String(
@@ -2635,8 +3866,15 @@ impl Interpreter {
                                 return match self.call_function(&func, evaluated_args) {
                                     Ok(val) => Ok(val),
                                     Err(ControlFlow::Return(val)) => Ok(val),
-                                    Err(ControlFlow::Error(err)) => Err(err),
+                                    Err(other) => Err(other.into_unexpected_error()),
                                 };
+                            }
+                            if let Some(ext) = self.extern_funcs.get(&ns_fn_name).cloned() {
+                                return crate::ffi::invoke_extern_func(&ext, &evaluated_args)
+                                    .map_err(|msg| RuntimeError::General {
+                                        message: msg,
+                                        span: *span,
+                                    });
                             }
 
                             // Check user-defined class static methods
@@ -2649,7 +3887,7 @@ impl Interpreter {
                                             {
                                                 Ok(val) => Ok(val),
                                                 Err(ControlFlow::Return(val)) => Ok(val),
-                                                Err(ControlFlow::Error(err)) => Err(err),
+                                                Err(other) => Err(other.into_unexpected_error()),
                                             };
                                         }
                                     }
@@ -2798,9 +4036,15 @@ impl Interpreter {
                             match member.as_str() {
                                 "push" => {
                                     if let Some(val) = evaluated_args.first() {
-                                        arr.lock().unwrap().push(val.clone());
+                                        arr.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .push(val.clone());
                                     }
-                                    return Ok(Value::Int(arr.lock().unwrap().len() as i64));
+                                    return Ok(Value::Int(
+                                        arr.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .len() as i64,
+                                    ));
                                 }
                                 "get" => {
                                     let [Value::Int(index)] = evaluated_args.as_slice() else {
@@ -2811,7 +4055,9 @@ impl Interpreter {
                                             span: *span,
                                         });
                                     };
-                                    let values = arr.lock().unwrap();
+                                    let values = arr
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     if *index < 0 || (*index as usize) >= values.len() {
                                         return Err(RuntimeError::General {
                                             message: format!(
@@ -2825,10 +4071,18 @@ impl Interpreter {
                                     return Ok(values[*index as usize].clone());
                                 }
                                 "length" | "len" => {
-                                    return Ok(Value::Int(arr.lock().unwrap().len() as i64))
+                                    return Ok(Value::Int(
+                                        arr.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .len() as i64,
+                                    ))
                                 }
                                 "isEmpty" => {
-                                    return Ok(Value::Bool(arr.lock().unwrap().is_empty()))
+                                    return Ok(Value::Bool(
+                                        arr.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .is_empty(),
+                                    ))
                                 }
                                 "join" => {
                                     let sep = evaluated_args
@@ -2847,7 +4101,10 @@ impl Interpreter {
                                 "map" => {
                                     let fn_val =
                                         evaluated_args.first().cloned().unwrap_or(Value::Void);
-                                    let elements = arr.lock().unwrap().clone();
+                                    let elements = arr
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clone();
                                     let mut mapped = Vec::new();
                                     for elem in elements {
                                         mapped.push(self.invoke_lambda(
@@ -2861,7 +4118,10 @@ impl Interpreter {
                                 "filter" => {
                                     let fn_val =
                                         evaluated_args.first().cloned().unwrap_or(Value::Void);
-                                    let elements = arr.lock().unwrap().clone();
+                                    let elements = arr
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clone();
                                     let mut filtered = Vec::new();
                                     for elem in elements {
                                         let res =
@@ -2877,7 +4137,10 @@ impl Interpreter {
                                         evaluated_args.first().cloned().unwrap_or(Value::Void);
                                     let mut acc =
                                         evaluated_args.get(1).cloned().unwrap_or(Value::Void);
-                                    let elements = arr.lock().unwrap().clone();
+                                    let elements = arr
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clone();
                                     for elem in elements {
                                         acc =
                                             self.invoke_lambda(&fn_val, vec![acc, elem], *span)?;
@@ -2887,7 +4150,10 @@ impl Interpreter {
                                 "forEach" => {
                                     let fn_val =
                                         evaluated_args.first().cloned().unwrap_or(Value::Void);
-                                    let elements = arr.lock().unwrap().clone();
+                                    let elements = arr
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clone();
                                     for elem in elements {
                                         self.invoke_lambda(&fn_val, vec![elem], *span)?;
                                     }
@@ -2911,7 +4177,9 @@ impl Interpreter {
                                         None => "".to_string(),
                                     };
                                     let v = evaluated_args.get(1).cloned().unwrap_or(Value::Void);
-                                    map.lock().unwrap().insert(k, v);
+                                    map.lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .insert(k, v);
                                     return Ok(Value::Void);
                                 }
                                 "get" => {
@@ -2920,8 +4188,12 @@ impl Interpreter {
                                         Some(other) => other.to_string(),
                                         None => "".to_string(),
                                     };
-                                    let val =
-                                        map.lock().unwrap().get(&k).cloned().unwrap_or(Value::Void);
+                                    let val = map
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .get(&k)
+                                        .cloned()
+                                        .unwrap_or(Value::Void);
                                     return Ok(val);
                                 }
                                 "has" => {
@@ -2930,7 +4202,11 @@ impl Interpreter {
                                         Some(other) => other.to_string(),
                                         None => "".to_string(),
                                     };
-                                    return Ok(Value::Bool(map.lock().unwrap().contains_key(&k)));
+                                    return Ok(Value::Bool(
+                                        map.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .contains_key(&k),
+                                    ));
                                 }
                                 "remove" | "delete" => {
                                     let k = match evaluated_args.first() {
@@ -2938,11 +4214,19 @@ impl Interpreter {
                                         Some(other) => other.to_string(),
                                         None => "".to_string(),
                                     };
-                                    let removed = map.lock().unwrap().remove(&k).is_some();
+                                    let removed = map
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .remove(&k)
+                                        .is_some();
                                     return Ok(Value::Bool(removed));
                                 }
                                 "len" | "size" => {
-                                    return Ok(Value::Int(map.lock().unwrap().len() as i64));
+                                    return Ok(Value::Int(
+                                        map.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .len() as i64,
+                                    ));
                                 }
                                 "keys" => {
                                     let keys: Vec<Value> = map
@@ -2954,12 +4238,18 @@ impl Interpreter {
                                     return Ok(Value::Array(Arc::new(Mutex::new(keys))));
                                 }
                                 "values" => {
-                                    let vals: Vec<Value> =
-                                        map.lock().unwrap().values().cloned().collect();
+                                    let vals: Vec<Value> = map
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .values()
+                                        .cloned()
+                                        .collect();
                                     return Ok(Value::Array(Arc::new(Mutex::new(vals))));
                                 }
                                 "clear" => {
-                                    map.lock().unwrap().clear();
+                                    map.lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clear();
                                     return Ok(Value::Void);
                                 }
                                 _ => {
@@ -3106,6 +4396,46 @@ impl Interpreter {
                                         pool.clone(),
                                     )));
                                 }
+                                "trySubmit" => {
+                                    if evaluated_args.is_empty() {
+                                        return Err(RuntimeError::General {
+                                            message: "ThreadPool.trySubmit requires at least a function argument".to_string(),
+                                            span: *span,
+                                        });
+                                    }
+                                    let fn_val = evaluated_args[0].clone();
+                                    let task_arg = evaluated_args.get(1).cloned();
+                                    let shared: Arc<(
+                                        Mutex<Option<crate::value::TaskResult>>,
+                                        Condvar,
+                                    )> = Arc::new((Mutex::new(None), Condvar::new()));
+                                    let shared_clone = Arc::clone(&shared);
+                                    let mut sub_interp = self.clone();
+                                    let job = Box::new(move || {
+                                        let result = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| match fn_val {
+                                                Value::Lambda { .. } => {
+                                                    let args = task_arg
+                                                        .map(|a| vec![a])
+                                                        .unwrap_or_default();
+                                                    sub_interp
+                                                        .invoke_lambda(
+                                                            &fn_val,
+                                                            args,
+                                                            Span::default(),
+                                                        )
+                                                        .map_err(|err| err.to_string())
+                                                }
+                                                _ => Ok(Value::Void),
+                                            }),
+                                        )
+                                        .unwrap_or_else(|_| {
+                                            Err("Task execution panicked".to_string())
+                                        });
+                                        crate::value::publish_task_result(&shared_clone, result);
+                                    });
+                                    return Ok(Value::Bool(pool.try_submit(job).is_ok()));
+                                }
                                 "shutdown" => {
                                     pool.shutdown();
                                     return Ok(Value::Void);
@@ -3126,14 +4456,20 @@ impl Interpreter {
 
                         if let Value::TcpListener(ref lh) = obj_val {
                             match member.as_str() {
-                                "accept" => {
+                                "accept" | "acceptRaw" => {
+                                    let perform_tls = member == "accept";
                                     let listener = {
-                                        let lock = lh.listener.lock().unwrap();
+                                        let lock = lh
+                                            .listener
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                                         lock.as_ref()
                                             .map(|listener| listener.try_clone())
                                             .transpose()
                                             .map_err(|e| RuntimeError::General {
-                                                message: format!("TcpListener.accept failed: {e}"),
+                                                message: format!(
+                                                    "TcpListener.{member} failed: {e}"
+                                                ),
                                                 span: *span,
                                             })?
                                     };
@@ -3152,41 +4488,49 @@ impl Interpreter {
                                         }
                                         match listener.accept() {
                                             Ok((stream, _)) => {
-                                                // Accepted sockets can inherit O_NONBLOCK from the
-                                                // listener on BSD/macOS; restore blocking mode so
-                                                // read/write timeouts govern stream I/O accurately.
                                                 let _ = stream.set_nonblocking(false);
                                                 let _ = stream.set_nodelay(true);
-                                                if let Some(ref tls_ctx) = lh.tls_server_ctx {
-                                                    let _ = stream.set_read_timeout(Some(
-                                                        std::time::Duration::from_secs(10),
-                                                    ));
-                                                    let _ = stream.set_write_timeout(Some(
-                                                        std::time::Duration::from_secs(10),
-                                                    ));
-                                                    let tls_stream =
-                                                        crate::tls::TlsTcpStream::accept(
-                                                            stream, tls_ctx,
-                                                        )
-                                                        .map_err(|message| {
-                                                            RuntimeError::General {
-                                                                message: format!(
-                                                                    "TcpListener.accept TLS handshake failed: {message}"
-                                                                ),
-                                                                span: *span,
-                                                            }
-                                                        })?;
-                                                    return Ok(Value::TcpStream(
-                                                        crate::value::TcpStreamHandle::new_tls(
-                                                            tls_stream,
-                                                        ),
-                                                    ));
+                                                if perform_tls {
+                                                    if let Some(ref tls_ctx) = lh.tls_server_ctx {
+                                                        let _ = stream.set_read_timeout(Some(
+                                                            std::time::Duration::from_secs(10),
+                                                        ));
+                                                        let _ = stream.set_write_timeout(Some(
+                                                            std::time::Duration::from_secs(10),
+                                                        ));
+                                                        let raw_clone = stream.try_clone().ok();
+                                                        let tls_stream =
+                                                            crate::tls::TlsTcpStream::accept(
+                                                                stream, tls_ctx,
+                                                            )
+                                                            .map_err(|message| {
+                                                                RuntimeError::General {
+                                                                    message: format!(
+                                                                        "TcpListener.accept TLS handshake failed: {message}"
+                                                                    ),
+                                                                    span: *span,
+                                                                }
+                                                            })?;
+                                                        if let Some(ref raw) = raw_clone {
+                                                            let _ = raw.set_read_timeout(Some(
+                                                                std::time::Duration::from_secs(2),
+                                                            ));
+                                                            let _ = raw.set_write_timeout(Some(
+                                                                std::time::Duration::from_secs(5),
+                                                            ));
+                                                        }
+                                                        return Ok(Value::TcpStream(
+                                                            crate::value::TcpStreamHandle::new_tls(
+                                                                tls_stream,
+                                                            ),
+                                                        ));
+                                                    }
                                                 }
                                                 let _ = stream.set_read_timeout(Some(
                                                     std::time::Duration::from_secs(2),
                                                 ));
                                                 let _ = stream.set_write_timeout(Some(
-                                                    std::time::Duration::from_secs(2),
+                                                    std::time::Duration::from_secs(5),
                                                 ));
                                                 return Ok(Value::TcpStream(
                                                     crate::value::TcpStreamHandle::new(stream),
@@ -3218,7 +4562,10 @@ impl Interpreter {
                                 }
                                 "close" => {
                                     lh.closed.store(true, Ordering::SeqCst);
-                                    let mut lock = lh.listener.lock().unwrap();
+                                    let mut lock = lh
+                                        .listener
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     *lock = None;
                                     return Ok(Value::Void);
                                 }
@@ -3242,7 +4589,10 @@ impl Interpreter {
                                             .min(16 * 1024 * 1024),
                                         _ => 65536,
                                     };
-                                    let _read_guard = sh.read_lock.lock().unwrap();
+                                    let _read_guard = sh
+                                        .read_lock
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     let mut stream = sh.try_clone_stream().map_err(|e| {
                                         RuntimeError::General {
                                             message: format!("TcpStream.read failed: {e}"),
@@ -3253,6 +4603,7 @@ impl Interpreter {
                                     let mut buf = vec![0u8; max_len];
                                     match stream.read(&mut buf) {
                                         Ok(n) => {
+                                            sh.last_read_timed_out.store(false, Ordering::SeqCst);
                                             let s = String::from_utf8_lossy(&buf[..n]).to_string();
                                             return Ok(Value::String(s));
                                         }
@@ -3263,9 +4614,11 @@ impl Interpreter {
                                                     | std::io::ErrorKind::TimedOut
                                             ) =>
                                         {
+                                            sh.last_read_timed_out.store(true, Ordering::SeqCst);
                                             return Ok(Value::String(String::new()));
                                         }
                                         Err(e) => {
+                                            sh.last_read_timed_out.store(false, Ordering::SeqCst);
                                             return Err(RuntimeError::General {
                                                 message: format!("TcpStream.read failed: {e}"),
                                                 span: *span,
@@ -3286,7 +4639,10 @@ impl Interpreter {
                                             span: *span,
                                         });
                                     }
-                                    let _write_guard = sh.write_lock.lock().unwrap();
+                                    let _write_guard = sh
+                                        .write_lock
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     let mut stream = sh.try_clone_stream().map_err(|e| {
                                         RuntimeError::General {
                                             message: format!("TcpStream.write failed: {e}"),
@@ -3306,6 +4662,43 @@ impl Interpreter {
                                             });
                                         }
                                     }
+                                }
+                                "setReadTimeout" => {
+                                    let ms = match evaluated_args.first() {
+                                        Some(Value::Int(i)) => *i,
+                                        _ => -1,
+                                    };
+                                    sh.set_read_timeout(ms).map_err(|message| {
+                                        RuntimeError::General {
+                                            message,
+                                            span: *span,
+                                        }
+                                    })?;
+                                    return Ok(Value::Void);
+                                }
+                                "setWriteTimeout" => {
+                                    let ms = match evaluated_args.first() {
+                                        Some(Value::Int(i)) => *i,
+                                        _ => -1,
+                                    };
+                                    sh.set_write_timeout(ms).map_err(|message| {
+                                        RuntimeError::General {
+                                            message,
+                                            span: *span,
+                                        }
+                                    })?;
+                                    return Ok(Value::Void);
+                                }
+                                "peerAddr" => {
+                                    return Ok(Value::String(sh.peer_addr()));
+                                }
+                                "localAddr" => {
+                                    return Ok(Value::String(sh.local_addr()));
+                                }
+                                "lastReadTimedOut" => {
+                                    return Ok(Value::Bool(
+                                        sh.last_read_timed_out.load(Ordering::SeqCst),
+                                    ));
                                 }
                                 "close" => {
                                     sh.close();
@@ -3353,21 +4746,234 @@ impl Interpreter {
                                     }
                                     return Ok(Value::Void);
                                 }
-                                "readWsFrame" => {
-                                    let _read_guard = sh.read_lock.lock().unwrap();
-                                    let mut stream = sh.try_clone_stream().map_err(|e| {
+                                "readWsFrame"
+                                | "readWsClientFrame"
+                                | "readWsBinaryFrame"
+                                | "readWsFrameBytes"
+                                | "readWsClientBinaryFrame" => {
+                                    struct LockedWsStream<'a, S> {
+                                        inner: S,
+                                        write_lock: &'a Mutex<()>,
+                                    }
+                                    impl<S: std::io::Read> std::io::Read for LockedWsStream<'_, S> {
+                                        fn read(
+                                            &mut self,
+                                            buf: &mut [u8],
+                                        ) -> std::io::Result<usize>
+                                        {
+                                            self.inner.read(buf)
+                                        }
+                                    }
+                                    impl<S: std::io::Write> std::io::Write for LockedWsStream<'_, S> {
+                                        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                                            let _w = self
+                                                .write_lock
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            self.inner.write(buf)
+                                        }
+                                        fn flush(&mut self) -> std::io::Result<()> {
+                                            let _w = self
+                                                .write_lock
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            self.inner.flush()
+                                        }
+                                    }
+                                    let _read_guard = sh
+                                        .read_lock
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let stream = sh.try_clone_stream().map_err(|e| {
                                         RuntimeError::General {
-                                            message: format!("TcpStream.readWsFrame failed: {e}"),
+                                            message: format!("TcpStream.{member} failed: {e}"),
                                             span: *span,
                                         }
                                     })?;
-                                    match crate::websocket::read_websocket_frame(&mut stream) {
-                                        Ok(Some(text)) => return Ok(Value::String(text)),
-                                        Ok(None) => return Ok(Value::String(String::new())),
+                                    let mut locked = LockedWsStream {
+                                        inner: stream,
+                                        write_lock: &sh.write_lock,
+                                    };
+                                    match member.as_str() {
+                                        "readWsFrame" => {
+                                            match crate::websocket::read_websocket_frame(&mut locked) {
+                                                Ok(Some(text)) => return Ok(Value::String(text)),
+                                                Ok(None) => return Ok(Value::String(String::new())),
+                                                Err(e) => {
+                                                    return Err(RuntimeError::General {
+                                                        message: format!(
+                                                            "TcpStream.readWsFrame failed: {e}"
+                                                        ),
+                                                        span: *span,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        "readWsClientFrame" => {
+                                            match crate::websocket::read_websocket_client_frame(
+                                                &mut locked,
+                                            ) {
+                                                Ok(Some(text)) => return Ok(Value::String(text)),
+                                                Ok(None) => return Ok(Value::String(String::new())),
+                                                Err(e) => {
+                                                    return Err(RuntimeError::General {
+                                                        message: format!(
+                                                            "TcpStream.readWsClientFrame failed: {e}"
+                                                        ),
+                                                        span: *span,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        "readWsBinaryFrame" | "readWsFrameBytes" => {
+                                            match crate::websocket::read_websocket_binary_frame(
+                                                &mut locked,
+                                            ) {
+                                                Ok(Some(bytes)) => {
+                                                    let arr: Vec<Value> = bytes
+                                                        .into_iter()
+                                                        .map(|b| Value::Int(i64::from(b)))
+                                                        .collect();
+                                                    return Ok(Value::Array(Arc::new(Mutex::new(
+                                                        arr,
+                                                    ))));
+                                                }
+                                                Ok(None) => {
+                                                    return Ok(Value::Array(Arc::new(Mutex::new(
+                                                        Vec::new(),
+                                                    ))));
+                                                }
+                                                Err(e) => {
+                                                    return Err(RuntimeError::General {
+                                                        message: format!(
+                                                            "TcpStream.{member} failed: {e}"
+                                                        ),
+                                                        span: *span,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            match crate::websocket::read_websocket_client_binary_frame(
+                                                &mut locked,
+                                            ) {
+                                                Ok(Some(bytes)) => {
+                                                    let arr: Vec<Value> = bytes
+                                                        .into_iter()
+                                                        .map(|b| Value::Int(i64::from(b)))
+                                                        .collect();
+                                                    return Ok(Value::Array(Arc::new(Mutex::new(
+                                                        arr,
+                                                    ))));
+                                                }
+                                                Ok(None) => {
+                                                    return Ok(Value::Array(Arc::new(Mutex::new(
+                                                        Vec::new(),
+                                                    ))));
+                                                }
+                                                Err(e) => {
+                                                    return Err(RuntimeError::General {
+                                                        message: format!(
+                                                            "TcpStream.readWsClientBinaryFrame failed: {e}"
+                                                        ),
+                                                        span: *span,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                "readBytes" => {
+                                    let max_len = match evaluated_args.first() {
+                                        Some(Value::Int(n)) if *n > 0 => usize::try_from(*n)
+                                            .unwrap_or(65536)
+                                            .min(16 * 1024 * 1024),
+                                        _ => 65536,
+                                    };
+                                    let _read_guard = sh
+                                        .read_lock
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let mut stream = sh.try_clone_stream().map_err(|e| {
+                                        RuntimeError::General {
+                                            message: format!("TcpStream.readBytes failed: {e}"),
+                                            span: *span,
+                                        }
+                                    })?;
+                                    use std::io::Read;
+                                    let mut buf = vec![0u8; max_len];
+                                    match stream.read(&mut buf) {
+                                        Ok(n) => {
+                                            sh.last_read_timed_out.store(false, Ordering::SeqCst);
+                                            let arr: Vec<Value> = buf[..n]
+                                                .iter()
+                                                .map(|&b| Value::Int(i64::from(b)))
+                                                .collect();
+                                            return Ok(Value::Array(Arc::new(Mutex::new(arr))));
+                                        }
+                                        Err(e)
+                                            if matches!(
+                                                e.kind(),
+                                                std::io::ErrorKind::WouldBlock
+                                                    | std::io::ErrorKind::TimedOut
+                                            ) =>
+                                        {
+                                            sh.last_read_timed_out.store(true, Ordering::SeqCst);
+                                            return Ok(Value::Array(Arc::new(Mutex::new(
+                                                Vec::new(),
+                                            ))));
+                                        }
+                                        Err(e) => {
+                                            sh.last_read_timed_out.store(false, Ordering::SeqCst);
+                                            return Err(RuntimeError::General {
+                                                message: format!("TcpStream.readBytes failed: {e}"),
+                                                span: *span,
+                                            });
+                                        }
+                                    }
+                                }
+                                "writeBytes" => {
+                                    let raw: Vec<u8> = match evaluated_args.first() {
+                                        Some(Value::Array(arr)) => {
+                                            let guard = arr
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            if guard.len() > 16 * 1024 * 1024 {
+                                                return Err(RuntimeError::General {
+                                                    message: "TcpStream.writeBytes exceeds the 16 MiB per-call limit".to_string(),
+                                                    span: *span,
+                                                });
+                                            }
+                                            guard
+                                                .iter()
+                                                .map(|v| match v {
+                                                    Value::Int(i) => (*i & 0xFF) as u8,
+                                                    _ => 0u8,
+                                                })
+                                                .collect()
+                                        }
+                                        _ => Vec::new(),
+                                    };
+                                    let _write_guard = sh
+                                        .write_lock
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let mut stream = sh.try_clone_stream().map_err(|e| {
+                                        RuntimeError::General {
+                                            message: format!("TcpStream.writeBytes failed: {e}"),
+                                            span: *span,
+                                        }
+                                    })?;
+                                    use std::io::Write;
+                                    match stream.write_all(&raw) {
+                                        Ok(()) => {
+                                            let _ = stream.flush();
+                                            return Ok(Value::Int(raw.len() as i64));
+                                        }
                                         Err(e) => {
                                             return Err(RuntimeError::General {
                                                 message: format!(
-                                                    "TcpStream.readWsFrame failed: {e}"
+                                                    "TcpStream.writeBytes failed: {e}"
                                                 ),
                                                 span: *span,
                                             });
@@ -3379,7 +4985,10 @@ impl Interpreter {
                                         .first()
                                         .map(|a| a.to_string())
                                         .unwrap_or_default();
-                                    let _write_guard = sh.write_lock.lock().unwrap();
+                                    let _write_guard = sh
+                                        .write_lock
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     let mut stream = sh.try_clone_stream().map_err(|e| {
                                         RuntimeError::General {
                                             message: format!("TcpStream.writeWsFrame failed: {e}"),
@@ -3406,7 +5015,10 @@ impl Interpreter {
                                         .first()
                                         .map(|a| a.to_string())
                                         .unwrap_or_default();
-                                    let _write_guard = sh.write_lock.lock().unwrap();
+                                    let _write_guard = sh
+                                        .write_lock
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     let mut stream = sh.try_clone_stream().map_err(|e| {
                                         RuntimeError::General {
                                             message: format!(
@@ -3430,10 +5042,240 @@ impl Interpreter {
                                         }
                                     }
                                 }
+                                "writeWsBinaryFrame" | "writeWsClientBinaryFrame" => {
+                                    let raw: Vec<u8> = match evaluated_args.first() {
+                                        Some(Value::Array(arr)) => {
+                                            let guard = arr
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            if guard.len() > 16 * 1024 * 1024 {
+                                                return Err(RuntimeError::General {
+                                                    message: format!(
+                                                        "TcpStream.{member}: binary frame exceeds 16 MiB limit"
+                                                    ),
+                                                    span: *span,
+                                                });
+                                            }
+                                            guard
+                                                .iter()
+                                                .map(|v| match v {
+                                                    Value::Int(i) => (*i & 0xFF) as u8,
+                                                    _ => 0u8,
+                                                })
+                                                .collect()
+                                        }
+                                        _ => Vec::new(),
+                                    };
+                                    let _write_guard = sh
+                                        .write_lock
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let mut stream = sh.try_clone_stream().map_err(|e| {
+                                        RuntimeError::General {
+                                            message: format!("TcpStream.{member} failed: {e}"),
+                                            span: *span,
+                                        }
+                                    })?;
+                                    let res = if member == "writeWsClientBinaryFrame" {
+                                        crate::websocket::write_websocket_client_binary_frame(
+                                            &mut stream,
+                                            &raw,
+                                        )
+                                    } else {
+                                        crate::websocket::write_websocket_binary_frame(
+                                            &mut stream,
+                                            &raw,
+                                        )
+                                    };
+                                    match res {
+                                        Ok(n) => return Ok(Value::Int(n as i64)),
+                                        Err(e) => {
+                                            return Err(RuntimeError::General {
+                                                message: format!("TcpStream.{member} failed: {e}"),
+                                                span: *span,
+                                            });
+                                        }
+                                    }
+                                }
+                                "writeWsPing" => {
+                                    let data = evaluated_args
+                                        .first()
+                                        .map(|a| a.to_string())
+                                        .unwrap_or_default();
+                                    let _write_guard = sh
+                                        .write_lock
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let mut stream = sh.try_clone_stream().map_err(|e| {
+                                        RuntimeError::General {
+                                            message: format!("TcpStream.writeWsPing failed: {e}"),
+                                            span: *span,
+                                        }
+                                    })?;
+                                    match crate::websocket::write_websocket_ping(&mut stream, &data)
+                                    {
+                                        Ok(n) => return Ok(Value::Int(n as i64)),
+                                        Err(e) => {
+                                            return Err(RuntimeError::General {
+                                                message: format!(
+                                                    "TcpStream.writeWsPing failed: {e}"
+                                                ),
+                                                span: *span,
+                                            });
+                                        }
+                                    }
+                                }
+                                "writeWsPong" => {
+                                    let data = evaluated_args
+                                        .first()
+                                        .map(|a| a.to_string())
+                                        .unwrap_or_default();
+                                    let _write_guard = sh
+                                        .write_lock
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let mut stream = sh.try_clone_stream().map_err(|e| {
+                                        RuntimeError::General {
+                                            message: format!("TcpStream.writeWsPong failed: {e}"),
+                                            span: *span,
+                                        }
+                                    })?;
+                                    match crate::websocket::write_websocket_pong(&mut stream, &data)
+                                    {
+                                        Ok(n) => return Ok(Value::Int(n as i64)),
+                                        Err(e) => {
+                                            return Err(RuntimeError::General {
+                                                message: format!(
+                                                    "TcpStream.writeWsPong failed: {e}"
+                                                ),
+                                                span: *span,
+                                            });
+                                        }
+                                    }
+                                }
+                                "writeWsClose" => {
+                                    let code = match evaluated_args.first() {
+                                        Some(Value::Int(c)) => *c,
+                                        _ => 1000,
+                                    };
+                                    let reason = evaluated_args
+                                        .get(1)
+                                        .map(|a| a.to_string())
+                                        .unwrap_or_default();
+                                    let _write_guard = sh
+                                        .write_lock
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let mut stream = sh.try_clone_stream().map_err(|e| {
+                                        RuntimeError::General {
+                                            message: format!("TcpStream.writeWsClose failed: {e}"),
+                                            span: *span,
+                                        }
+                                    })?;
+                                    match crate::websocket::write_websocket_close(
+                                        &mut stream,
+                                        code,
+                                        &reason,
+                                    ) {
+                                        Ok(n) => return Ok(Value::Int(n as i64)),
+                                        Err(e) => {
+                                            return Err(RuntimeError::General {
+                                                message: format!(
+                                                    "TcpStream.writeWsClose failed: {e}"
+                                                ),
+                                                span: *span,
+                                            });
+                                        }
+                                    }
+                                }
                                 _ => {
                                     return Err(RuntimeError::General {
                                         message: format!(
                                             "Method '{member}' not found on TcpStream"
+                                        ),
+                                        span: *span,
+                                    });
+                                }
+                            }
+                        }
+
+                        if let Value::Mutex(ref mtx) = obj_val {
+                            match member.as_str() {
+                                "lock" => {
+                                    mtx.lock();
+                                    return Ok(Value::Void);
+                                }
+                                "unlock" => {
+                                    mtx.unlock();
+                                    return Ok(Value::Void);
+                                }
+                                "tryLock" => {
+                                    return Ok(Value::Bool(mtx.try_lock()));
+                                }
+                                _ => {
+                                    return Err(RuntimeError::General {
+                                        message: format!("Method '{member}' not found on Mutex"),
+                                        span: *span,
+                                    });
+                                }
+                            }
+                        }
+
+                        if let Value::AtomicInt(ref atom) = obj_val {
+                            match member.as_str() {
+                                "load" => {
+                                    return Ok(Value::Int(atom.value.load(Ordering::SeqCst)));
+                                }
+                                "store" => {
+                                    let v = match evaluated_args.first() {
+                                        Some(Value::Int(i)) => *i,
+                                        _ => 0,
+                                    };
+                                    atom.value.store(v, Ordering::SeqCst);
+                                    return Ok(Value::Void);
+                                }
+                                "fetchAdd" => {
+                                    let d = match evaluated_args.first() {
+                                        Some(Value::Int(i)) => *i,
+                                        _ => 0,
+                                    };
+                                    return Ok(Value::Int(
+                                        atom.value.fetch_add(d, Ordering::SeqCst),
+                                    ));
+                                }
+                                "fetchSub" => {
+                                    let d = match evaluated_args.first() {
+                                        Some(Value::Int(i)) => *i,
+                                        _ => 0,
+                                    };
+                                    return Ok(Value::Int(
+                                        atom.value.fetch_sub(d, Ordering::SeqCst),
+                                    ));
+                                }
+                                "compareExchange" => {
+                                    let expected = match evaluated_args.first() {
+                                        Some(Value::Int(i)) => *i,
+                                        _ => 0,
+                                    };
+                                    let desired = match evaluated_args.get(1) {
+                                        Some(Value::Int(i)) => *i,
+                                        _ => 0,
+                                    };
+                                    let ok = atom
+                                        .value
+                                        .compare_exchange(
+                                            expected,
+                                            desired,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        )
+                                        .is_ok();
+                                    return Ok(Value::Bool(ok));
+                                }
+                                _ => {
+                                    return Err(RuntimeError::General {
+                                        message: format!(
+                                            "Method '{member}' not found on AtomicInt"
                                         ),
                                         span: *span,
                                     });
@@ -3472,11 +5314,20 @@ impl Interpreter {
                         }
 
                         if let Value::Object(inst) = obj_val {
-                            let cls_name = inst.lock().unwrap().class_name.clone();
+                            let cls_name = inst
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .class_name
+                                .clone();
 
                             // Built-in class File instance methods
                             if cls_name == "File" {
-                                let path = match inst.lock().unwrap().fields.get("path") {
+                                let path = match inst
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .fields
+                                    .get("path")
+                                {
                                     Some(Value::String(s)) => s.clone(),
                                     _ => String::new(),
                                 };
@@ -3563,7 +5414,9 @@ impl Interpreter {
 
                             if cls_name == "Route" {
                                 if member == "with" {
-                                    let mut inst_lock = inst.lock().unwrap();
+                                    let mut inst_lock = inst
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     let m_list = inst_lock
                                         .fields
                                         .entry("middlewaresList".to_string())
@@ -3571,10 +5424,18 @@ impl Interpreter {
                                             Value::Array(Arc::new(Mutex::new(Vec::new())))
                                         });
                                     if let Value::Array(ref arr) = m_list {
-                                        let mut arr_lock = arr.lock().unwrap();
+                                        let mut arr_lock = arr
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                                         for arg in evaluated_args {
                                             if let Value::Array(ref inner) = arg {
-                                                for item in inner.lock().unwrap().iter() {
+                                                for item in inner
+                                                    .lock()
+                                                    .unwrap_or_else(
+                                                        std::sync::PoisonError::into_inner,
+                                                    )
+                                                    .iter()
+                                                {
                                                     arr_lock.push(item.clone());
                                                 }
                                             } else {
@@ -3585,7 +5446,9 @@ impl Interpreter {
                                     return Ok(Value::Object(inst.clone()));
                                 }
                                 if member == "response" {
-                                    let mut inst_lock = inst.lock().unwrap();
+                                    let mut inst_lock = inst
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     if evaluated_args.len() == 1 {
                                         inst_lock.fields.insert(
                                             "responseStatusCode".to_string(),
@@ -3593,9 +5456,11 @@ impl Interpreter {
                                         );
                                         let schema_name = match &evaluated_args[0] {
                                             Value::String(s) => s.clone(),
-                                            Value::Object(o) => {
-                                                o.lock().unwrap().class_name.clone()
-                                            }
+                                            Value::Object(o) => o
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .class_name
+                                                .clone(),
                                             other => other.to_string(),
                                         };
                                         inst_lock.fields.insert(
@@ -3604,10 +5469,13 @@ impl Interpreter {
                                         );
                                         drop(inst_lock);
                                         let schema_json = self.generate_class_schema(&schema_name);
-                                        inst.lock().unwrap().fields.insert(
-                                            "responseSchemaJson".to_string(),
-                                            Value::String(schema_json),
-                                        );
+                                        inst.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .fields
+                                            .insert(
+                                                "responseSchemaJson".to_string(),
+                                                Value::String(schema_json),
+                                            );
                                     } else if evaluated_args.len() == 2 {
                                         let code = match &evaluated_args[0] {
                                             Value::Int(n) => *n,
@@ -3633,9 +5501,11 @@ impl Interpreter {
                                         );
                                         let schema_name = match &evaluated_args[1] {
                                             Value::String(s) => s.clone(),
-                                            Value::Object(o) => {
-                                                o.lock().unwrap().class_name.clone()
-                                            }
+                                            Value::Object(o) => o
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .class_name
+                                                .clone(),
                                             other => other.to_string(),
                                         };
                                         inst_lock.fields.insert(
@@ -3649,10 +5519,13 @@ impl Interpreter {
                                         );
                                         drop(inst_lock);
                                         let schema_json = self.generate_class_schema(&schema_name);
-                                        inst.lock().unwrap().fields.insert(
-                                            "responseSchemaJson".to_string(),
-                                            Value::String(schema_json),
-                                        );
+                                        inst.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .fields
+                                            .insert(
+                                                "responseSchemaJson".to_string(),
+                                                Value::String(schema_json),
+                                            );
                                     }
                                     return Ok(Value::Object(inst.clone()));
                                 }
@@ -3660,74 +5533,110 @@ impl Interpreter {
                                     if let Some(target) = evaluated_args.first() {
                                         let schema_name = match target {
                                             Value::String(s) => s.clone(),
-                                            Value::Object(o) => {
-                                                o.lock().unwrap().class_name.clone()
-                                            }
+                                            Value::Object(o) => o
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .class_name
+                                                .clone(),
                                             other => other.to_string(),
                                         };
-                                        inst.lock().unwrap().fields.insert(
-                                            "requestSchemaName".to_string(),
-                                            Value::String(schema_name.clone()),
-                                        );
+                                        inst.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .fields
+                                            .insert(
+                                                "requestSchemaName".to_string(),
+                                                Value::String(schema_name.clone()),
+                                            );
                                         let schema_json = self.generate_class_schema(&schema_name);
-                                        inst.lock().unwrap().fields.insert(
-                                            "requestSchemaJson".to_string(),
-                                            Value::String(schema_json),
-                                        );
+                                        inst.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .fields
+                                            .insert(
+                                                "requestSchemaJson".to_string(),
+                                                Value::String(schema_json),
+                                            );
                                     }
                                     return Ok(Value::Object(inst.clone()));
                                 }
                                 if member == "tag" {
                                     if let Some(val) = evaluated_args.first() {
-                                        inst.lock().unwrap().fields.insert(
-                                            "routeTag".to_string(),
-                                            Value::String(val.to_string()),
-                                        );
+                                        inst.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .fields
+                                            .insert(
+                                                "routeTag".to_string(),
+                                                Value::String(val.to_string()),
+                                            );
                                     }
                                     return Ok(Value::Object(inst.clone()));
                                 }
                                 if member == "summary" {
                                     if let Some(val) = evaluated_args.first() {
-                                        inst.lock().unwrap().fields.insert(
-                                            "routeSummary".to_string(),
-                                            Value::String(val.to_string()),
-                                        );
+                                        inst.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .fields
+                                            .insert(
+                                                "routeSummary".to_string(),
+                                                Value::String(val.to_string()),
+                                            );
                                     }
                                     return Ok(Value::Object(inst.clone()));
                                 }
                                 if member == "description" {
                                     if let Some(val) = evaluated_args.first() {
-                                        inst.lock().unwrap().fields.insert(
-                                            "routeDescription".to_string(),
-                                            Value::String(val.to_string()),
-                                        );
+                                        inst.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .fields
+                                            .insert(
+                                                "routeDescription".to_string(),
+                                                Value::String(val.to_string()),
+                                            );
                                     }
                                     return Ok(Value::Object(inst.clone()));
                                 }
                             }
 
-                            if let Some(cls) = self.classes.get(&cls_name).cloned() {
-                                for m in &cls.members {
-                                    if let ClassMember::Method(method) = m {
-                                        if method.func.name == *member {
-                                            // Set current instance for 'this'
-                                            let prev_instance = self.current_instance.take();
-                                            self.current_instance = Some(inst.clone());
+                            let start_cls = if matches!(object.as_ref(), Expr::Super(_)) {
+                                self.current_method_class
+                                    .as_deref()
+                                    .unwrap_or(cls_name.as_str())
+                                    .to_string()
+                            } else {
+                                cls_name.clone()
+                            };
+                            let search_cls = if matches!(object.as_ref(), Expr::Super(_)) {
+                                self.classes
+                                    .get(&start_cls)
+                                    .and_then(|c| c.extends.clone())
+                                    .unwrap_or(start_cls)
+                            } else {
+                                start_cls
+                            };
+                            if let Some((owner_cls, method)) =
+                                self.lookup_method_in_hierarchy(&search_cls, member)
+                            {
+                                let prev_instance = self.current_instance.take();
+                                let prev_cls = self.current_method_class.replace(owner_cls);
+                                self.current_instance = Some(inst.clone());
 
-                                            let res =
-                                                self.call_function(&method.func, evaluated_args);
+                                let res = self.call_function(&method.func, evaluated_args);
 
-                                            self.current_instance = prev_instance;
+                                self.current_instance = prev_instance;
+                                self.current_method_class = prev_cls;
 
-                                            return match res {
-                                                Ok(val) => Ok(val),
-                                                Err(ControlFlow::Return(val)) => Ok(val),
-                                                Err(ControlFlow::Error(err)) => Err(err),
-                                            };
-                                        }
-                                    }
-                                }
-                                if let Some(val) = inst.lock().unwrap().fields.get(member) {
+                                return match res {
+                                    Ok(val) => Ok(val),
+                                    Err(ControlFlow::Return(val)) => Ok(val),
+                                    Err(other) => Err(other.into_unexpected_error()),
+                                };
+                            }
+                            if self.classes.contains_key(&cls_name) {
+                                if let Some(val) = inst
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .fields
+                                    .get(member)
+                                {
                                     if matches!(val, Value::Lambda { .. }) {
                                         let val_clone = val.clone();
                                         return self.invoke_lambda(
@@ -3750,6 +5659,43 @@ impl Interpreter {
                             span: *span,
                         })
                     }
+                    Expr::Super(_) => {
+                        if let Some(inst) = self.current_instance.clone() {
+                            let cur_cls = self.current_method_class.clone().unwrap_or_else(|| {
+                                inst.lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .class_name
+                                    .clone()
+                            });
+                            if let Some(parent_name) =
+                                self.classes.get(&cur_cls).and_then(|c| c.extends.clone())
+                            {
+                                if let Some(parent_cls) = self.classes.get(&parent_name).cloned() {
+                                    for m in &parent_cls.members {
+                                        if let ClassMember::Constructor(pctor) = m {
+                                            let prev_cls = self
+                                                .current_method_class
+                                                .replace(parent_name.clone());
+                                            self.enter_scope();
+                                            for (p, a) in
+                                                pctor.params.iter().zip(evaluated_args.clone())
+                                            {
+                                                self.define_variable(&p.name, a);
+                                            }
+                                            let res = self.execute_block(&pctor.body);
+                                            self.exit_scope();
+                                            self.current_method_class = prev_cls;
+                                            if let Err(ControlFlow::Error(err)) = res {
+                                                return Err(err);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Value::Void)
+                    }
                     _ => {
                         let callee_val = self.eval_expr(callee)?;
                         if matches!(callee_val, Value::Lambda { .. }) {
@@ -3767,27 +5713,55 @@ impl Interpreter {
                 member,
                 span,
             } => {
+                if let Expr::Variable(cls_name, _) = object.as_ref() {
+                    if self.get_variable(cls_name).is_none() && self.classes.contains_key(cls_name)
+                    {
+                        if let Some(val) = lock_unpoison(&self.static_fields)
+                            .get(&(cls_name.clone(), member.clone()))
+                            .cloned()
+                        {
+                            return Ok(val);
+                        }
+                    }
+                }
                 let obj_val = self.eval_expr(object)?;
                 if member == "length" || member == "len" || member == "size" {
                     match &obj_val {
                         Value::Array(arr) => {
-                            return Ok(Value::Int(arr.lock().unwrap().len() as i64))
+                            return Ok(Value::Int(
+                                arr.lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .len() as i64,
+                            ))
                         }
                         Value::String(s) => return Ok(Value::Int(s.chars().count() as i64)),
-                        Value::Map(m) => return Ok(Value::Int(m.lock().unwrap().len() as i64)),
+                        Value::Map(m) => {
+                            return Ok(Value::Int(
+                                m.lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .len() as i64,
+                            ))
+                        }
                         Value::Channel(ch) => return Ok(Value::Int(ch.state.len() as i64)),
                         _ => {}
                     }
                 }
                 if let Value::Object(inst) = obj_val {
-                    if let Some(val) = inst.lock().unwrap().fields.get(member) {
+                    if let Some(val) = inst
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .fields
+                        .get(member)
+                    {
                         return Ok(val.clone());
                     }
                     Err(RuntimeError::General {
                         message: format!(
                             "Field '{}' not found on instance of '{}'",
                             member,
-                            inst.lock().unwrap().class_name
+                            inst.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .class_name
                         ),
                         span: *span,
                     })
@@ -3874,6 +5848,20 @@ impl Interpreter {
                     return Ok(Value::ThreadPool(pool));
                 }
 
+                if class_name == "Mutex" {
+                    return Ok(Value::Mutex(crate::value::SyntraMutexHandle::new()));
+                }
+
+                if class_name == "AtomicInt" {
+                    let initial = match evaluated_args.first() {
+                        Some(Value::Int(i)) => *i,
+                        _ => 0,
+                    };
+                    return Ok(Value::AtomicInt(crate::value::AtomicIntHandle::new(
+                        initial,
+                    )));
+                }
+
                 if class_name == "Arena" {
                     let cap = match evaluated_args.first() {
                         Some(Value::Int(i)) if *i > 0 => {
@@ -3920,25 +5908,49 @@ impl Interpreter {
                         fields: HashMap::new(),
                     }));
 
-                    // Initialize fields with default values or initializers
-                    for m in &cls.members {
-                        if let ClassMember::Field(f) = m {
-                            let init_val = if let Some(init) = &f.init {
-                                self.eval_expr(init)?
-                            } else {
-                                match f.ty.name.as_str() {
-                                    "int" => Value::Int(0),
-                                    "float" => Value::Float(0.0),
-                                    "bool" => Value::Bool(false),
-                                    "string" => Value::String(String::new()),
-                                    _ => Value::Void,
+                    // Collect inheritance chain root -> ... -> cls
+                    let mut chain = Vec::new();
+                    let mut cur_parent = cls.extends.clone();
+                    let mut depth = 0;
+                    while let Some(pname) = cur_parent {
+                        if let Some(pdecl) = self.classes.get(&pname).cloned() {
+                            cur_parent = pdecl.extends.clone();
+                            chain.push(pdecl);
+                        } else {
+                            break;
+                        }
+                        depth += 1;
+                        if depth > 64 {
+                            break;
+                        }
+                    }
+                    chain.reverse();
+                    chain.push(cls.clone());
+
+                    // Initialize non-static fields along inheritance chain with defaults or initializers
+                    for cdecl in &chain {
+                        for m in &cdecl.members {
+                            if let ClassMember::Field(f) = m {
+                                if f.is_static {
+                                    continue;
                                 }
-                            };
-                            instance
-                                .lock()
-                                .unwrap()
-                                .fields
-                                .insert(f.name.clone(), init_val);
+                                let init_val = if let Some(init) = &f.init {
+                                    self.eval_expr(init)?
+                                } else {
+                                    match f.ty.name.as_str() {
+                                        "int" => Value::Int(0),
+                                        "float" => Value::Float(0.0),
+                                        "bool" => Value::Bool(false),
+                                        "string" => Value::String(String::new()),
+                                        _ => Value::Void,
+                                    }
+                                };
+                                instance
+                                    .lock()
+                                    .unwrap()
+                                    .fields
+                                    .insert(f.name.clone(), init_val);
+                            }
                         }
                     }
 
@@ -3946,6 +5958,7 @@ impl Interpreter {
                     for m in &cls.members {
                         if let ClassMember::Constructor(ctor) = m {
                             let prev_inst = self.current_instance.take();
+                            let prev_cls = self.current_method_class.replace(cls.name.clone());
                             self.current_instance = Some(instance.clone());
 
                             self.enter_scope();
@@ -3956,6 +5969,7 @@ impl Interpreter {
                             let res = self.execute_block(&ctor.body);
                             self.exit_scope();
                             self.current_instance = prev_inst;
+                            self.current_method_class = prev_cls;
 
                             if let Err(ControlFlow::Error(err)) = res {
                                 return Err(err);
@@ -3984,7 +5998,9 @@ impl Interpreter {
                 let idx_val = self.eval_expr(index)?;
                 match (arr_val, idx_val) {
                     (Value::Array(arr), Value::Int(i)) => {
-                        let borrowed = arr.lock().unwrap();
+                        let borrowed = arr
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if i < 0 || (i as usize) >= borrowed.len() {
                             return Err(RuntimeError::General {
                                 message: format!(
@@ -4040,7 +6056,7 @@ impl Interpreter {
                 if let Some(ref inst) = self.current_instance {
                     let mut this_scope = HashMap::new();
                     this_scope.insert("this".to_string(), Value::Object(inst.clone()));
-                    captured_scopes.push(this_scope);
+                    captured_scopes.push(Arc::new(Mutex::new(this_scope)));
                 }
                 Ok(Value::Lambda {
                     params: param_names,
@@ -4080,6 +6096,18 @@ impl Interpreter {
                             span: *span,
                         }),
                     },
+                    UnaryOp::Not => Ok(Value::Bool(!val.is_truthy())),
+                }
+            }
+            Expr::Super(span) => {
+                if let Some(ref inst) = self.current_instance {
+                    Ok(Value::Object(inst.clone()))
+                } else {
+                    Err(RuntimeError::General {
+                        message: "'super' cannot be used outside a class method or constructor"
+                            .to_string(),
+                        span: *span,
+                    })
                 }
             }
         }
@@ -4137,7 +6165,7 @@ impl Interpreter {
                 match self.execute_statement(stmt) {
                     Ok(()) => {}
                     Err(ControlFlow::Return(v)) => return Ok(Some(v)),
-                    Err(ControlFlow::Error(e)) => return Err(e),
+                    Err(other) => return Err(other.into_unexpected_error()),
                 }
             }
         }
@@ -4149,6 +6177,7 @@ impl Interpreter {
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 128;
 const MAX_JSON_VALUES: usize = 262_144;
+const MAX_JSON_KEY_BYTES: usize = 16_384;
 
 fn append_json(out: &mut String, text: &str) -> Result<(), String> {
     let new_len = out
@@ -4198,7 +6227,12 @@ fn append_json_string(out: &mut String, value: &str) -> Result<(), String> {
     append_json(out, "\"")
 }
 
-fn write_json_value(val: &Value, out: &mut String, depth: usize) -> Result<(), String> {
+fn write_json_value(
+    val: &Value,
+    out: &mut String,
+    depth: usize,
+    ancestors: &mut Vec<usize>,
+) -> Result<(), String> {
     if depth > MAX_JSON_DEPTH {
         return Err(format!("JSON nesting exceeds {MAX_JSON_DEPTH} levels"));
     }
@@ -4213,96 +6247,130 @@ fn write_json_value(val: &Value, out: &mut String, depth: usize) -> Result<(), S
         Value::Bool(b) => append_json(out, if *b { "true" } else { "false" }),
         Value::String(s) => append_json_string(out, s),
         Value::Array(arr) => {
-            let guard = arr.lock().unwrap();
-            if guard.len() > MAX_JSON_VALUES {
-                return Err(format!("JSON array exceeds {MAX_JSON_VALUES} values"));
+            let ptr = Arc::as_ptr(arr) as usize;
+            if ancestors.contains(&ptr) {
+                return Err("Json.stringify encountered a cyclic array reference".to_string());
             }
-            let mut values = Vec::new();
-            values
-                .try_reserve(guard.len())
-                .map_err(|_| "could not allocate JSON array snapshot".to_string())?;
-            values.extend(guard.iter().cloned());
-            drop(guard);
-            append_json(out, "[")?;
-            for (index, value) in values.iter().enumerate() {
-                if index > 0 {
-                    append_json(out, ",")?;
+            ancestors.push(ptr);
+            let res = (|| {
+                let guard = arr
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.len() > MAX_JSON_VALUES {
+                    return Err(format!("JSON array exceeds {MAX_JSON_VALUES} values"));
                 }
-                write_json_value(value, out, depth + 1)?;
-            }
-            append_json(out, "]")
+                let mut values = Vec::new();
+                values
+                    .try_reserve(guard.len())
+                    .map_err(|_| "could not allocate JSON array snapshot".to_string())?;
+                values.extend(guard.iter().cloned());
+                drop(guard);
+                append_json(out, "[")?;
+                for (index, value) in values.iter().enumerate() {
+                    if index > 0 {
+                        append_json(out, ",")?;
+                    }
+                    write_json_value(value, out, depth + 1, ancestors)?;
+                }
+                append_json(out, "]")
+            })();
+            ancestors.pop();
+            res
         }
         Value::Map(map) => {
-            let guard = map.lock().unwrap();
-            if guard.len() > MAX_JSON_VALUES {
-                return Err(format!("JSON object exceeds {MAX_JSON_VALUES} fields"));
+            let ptr = Arc::as_ptr(map) as usize;
+            if ancestors.contains(&ptr) {
+                return Err("Json.stringify encountered a cyclic map reference".to_string());
             }
-            let mut entries = Vec::new();
-            entries
-                .try_reserve(guard.len())
-                .map_err(|_| "could not allocate JSON object snapshot".to_string())?;
-            entries.extend(
-                guard
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
-            drop(guard);
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-            append_json(out, "{")?;
-            for (index, (key, value)) in entries.iter().enumerate() {
-                if index > 0 {
-                    append_json(out, ",")?;
+            ancestors.push(ptr);
+            let res = (|| {
+                let guard = map
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.len() > MAX_JSON_VALUES {
+                    return Err(format!("JSON object exceeds {MAX_JSON_VALUES} fields"));
                 }
-                append_json_string(out, key)?;
-                append_json(out, ":")?;
-                write_json_value(value, out, depth + 1)?;
-            }
-            append_json(out, "}")
+                let mut entries = Vec::new();
+                entries
+                    .try_reserve(guard.len())
+                    .map_err(|_| "could not allocate JSON object snapshot".to_string())?;
+                entries.extend(
+                    guard
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone())),
+                );
+                drop(guard);
+                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+                append_json(out, "{")?;
+                for (index, (key, value)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        append_json(out, ",")?;
+                    }
+                    append_json_string(out, key)?;
+                    append_json(out, ":")?;
+                    write_json_value(value, out, depth + 1, ancestors)?;
+                }
+                append_json(out, "}")
+            })();
+            ancestors.pop();
+            res
         }
         Value::Object(object) => {
-            let guard = object.lock().unwrap();
-            if guard.fields.len() > MAX_JSON_VALUES {
-                return Err(format!("JSON object exceeds {MAX_JSON_VALUES} fields"));
+            let ptr = Arc::as_ptr(object) as usize;
+            if ancestors.contains(&ptr) {
+                return Err("Json.stringify encountered a cyclic object reference".to_string());
             }
-            let mut entries = Vec::new();
-            entries
-                .try_reserve(guard.fields.len())
-                .map_err(|_| "could not allocate JSON object snapshot".to_string())?;
-            entries.extend(
-                guard
-                    .fields
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
-            drop(guard);
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-            append_json(out, "{")?;
-            for (index, (key, value)) in entries.iter().enumerate() {
-                if index > 0 {
-                    append_json(out, ",")?;
+            ancestors.push(ptr);
+            let res = (|| {
+                let guard = object
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.fields.len() > MAX_JSON_VALUES {
+                    return Err(format!("JSON object exceeds {MAX_JSON_VALUES} fields"));
                 }
-                append_json_string(out, key)?;
-                append_json(out, ":")?;
-                write_json_value(value, out, depth + 1)?;
-            }
-            append_json(out, "}")
+                let mut entries = Vec::new();
+                entries
+                    .try_reserve(guard.fields.len())
+                    .map_err(|_| "could not allocate JSON object snapshot".to_string())?;
+                entries.extend(
+                    guard
+                        .fields
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone())),
+                );
+                drop(guard);
+                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+                append_json(out, "{")?;
+                for (index, (key, value)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        append_json(out, ",")?;
+                    }
+                    append_json_string(out, key)?;
+                    append_json(out, ":")?;
+                    write_json_value(value, out, depth + 1, ancestors)?;
+                }
+                append_json(out, "}")
+            })();
+            ancestors.pop();
+            res
         }
-        Value::Task(task) => append_json_string(out, &format!("<Task #{}>", task.id)),
-        Value::Channel(channel) => append_json_string(out, &format!("<Channel #{}>", channel.id)),
-        Value::ThreadPool(pool) => append_json_string(out, &format!("<ThreadPool #{}>", pool.id)),
-        Value::TcpListener(listener) => {
-            append_json_string(out, &format!("<TcpListener port={}>", listener.port))
-        }
-        Value::TcpStream(stream) => append_json_string(out, &format!("<TcpStream #{}>", stream.id)),
-        Value::Arena(arena) => append_json_string(out, &format!("<Arena #{}>", arena.id)),
-        Value::Lambda { .. } => append_json_string(out, "<lambda>"),
+        Value::Task(_)
+        | Value::Channel(_)
+        | Value::ThreadPool(_)
+        | Value::TcpListener(_)
+        | Value::TcpStream(_)
+        | Value::Arena(_)
+        | Value::Mutex(_)
+        | Value::AtomicInt(_)
+        | Value::Lambda { .. } => Err(format!("Json.stringify does not support value '{val}'")),
         Value::Void => append_json(out, "null"),
     }
 }
 
 pub fn json_stringify(val: &Value) -> Result<String, String> {
     let mut out = String::new();
-    write_json_value(val, &mut out, 0)?;
+    let mut ancestors = Vec::new();
+    write_json_value(val, &mut out, 0, &mut ancestors)?;
     Ok(out)
 }
 
@@ -4378,6 +6446,11 @@ impl<'a> JsonParser<'a> {
                 return Err("object keys must be JSON strings".to_string());
             }
             let key = self.parse_string()?;
+            if key.len() > MAX_JSON_KEY_BYTES {
+                return Err(format!(
+                    "JSON object key exceeds {MAX_JSON_KEY_BYTES} bytes"
+                ));
+            }
             self.skip_whitespace();
             if self.chars.next() != Some(':') {
                 return Err("expected ':' after object key".to_string());
@@ -4576,11 +6649,16 @@ impl<'a> JsonParser<'a> {
                 return Err("JSON number is outside the finite float range".to_string());
             }
             Ok(Value::Float(value))
+        } else if let Ok(i) = number.parse::<i64>() {
+            Ok(Value::Int(i))
         } else {
-            number
-                .parse::<i64>()
-                .map(Value::Int)
-                .map_err(|_| "JSON integer is outside the supported 64-bit range".to_string())
+            let value = number
+                .parse::<f64>()
+                .map_err(|_| "JSON integer is outside the supported range".to_string())?;
+            if !value.is_finite() {
+                return Err("JSON number is outside the finite float range".to_string());
+            }
+            Ok(Value::Float(value))
         }
     }
 

@@ -558,7 +558,14 @@ func main(): int {
         c4.read_to_end(&mut ws_resp).unwrap();
         assert_eq!(ws_resp[0], 0x81);
         assert_eq!(ws_resp[1] as usize, "ECHO:ping!".len());
-        assert_eq!(&ws_resp[2..], b"ECHO:ping!");
+        assert_eq!(&ws_resp[2..2 + "ECHO:ping!".len()], b"ECHO:ping!");
+        // RFC 6455 clean close frame (1000 Normal Closure) emitted by ws.close()
+        let close_offset = 2 + "ECHO:ping!".len();
+        assert_eq!(
+            &ws_resp[close_offset..],
+            &[0x88, 0x02, 0x03, 0xE8],
+            "expected RFC 6455 1000 Normal Closure frame after ws.close()"
+        );
     }
 
     let result = server_thread.join().expect("join server thread");

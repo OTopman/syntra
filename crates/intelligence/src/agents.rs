@@ -313,6 +313,7 @@ mod tests {
             name: "test".to_string(),
             functions: Vec::new(),
             class_sizes: HashMap::new(),
+            extern_funcs: Vec::new(),
         };
         let features = ProgramFeatures {
             total_functions: 1,

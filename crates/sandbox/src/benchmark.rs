@@ -57,7 +57,7 @@ impl BenchmarkEvaluator {
 
         sample_durations_us.sort_unstable();
 
-        let sum: u64 = sample_durations_us.iter().sum();
+        let sum: u128 = sample_durations_us.iter().map(|&v| u128::from(v)).sum();
         let mean = sum as f64 / iterations as f64;
         let min = *sample_durations_us.first().unwrap_or(&0);
 
@@ -101,12 +101,21 @@ impl BenchmarkEvaluator {
         let mut dominated = vec![false; n];
 
         for i in 0..n {
+            if !candidates[i].1.mean_time_us.is_finite()
+                || !candidates[i].1.stddev_time_us.is_finite()
+            {
+                dominated[i] = true;
+                continue;
+            }
             for j in 0..n {
                 if i == j {
                     continue;
                 }
                 let a = &candidates[j].1; // potential dominator
                 let b = &candidates[i].1; // potential dominated
+                if !a.mean_time_us.is_finite() || !a.stddev_time_us.is_finite() {
+                    continue;
+                }
 
                 // A dominates B if A is <= B on all metrics, and strictly < on at least one
                 let time_better_or_equal = a.mean_time_us <= b.mean_time_us;

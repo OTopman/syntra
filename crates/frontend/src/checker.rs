@@ -9,8 +9,10 @@ pub struct TypeChecker {
     diagnostics: Vec<Diagnostic>,
     current_return_type: Option<Type>,
     current_class: Option<String>,
+    current_method_is_static: bool,
     current_generic_params: Vec<String>,
     lambda_returns: Vec<Vec<(Type, Span)>>,
+    loop_depth: usize,
 }
 
 impl Default for TypeChecker {
@@ -26,15 +28,163 @@ impl TypeChecker {
             diagnostics: Vec::new(),
             current_return_type: None,
             current_class: None,
+            current_method_is_static: false,
             current_generic_params: Vec::new(),
             lambda_returns: Vec::new(),
+            loop_depth: 0,
         };
         checker.register_builtins();
         checker
     }
 
+    fn resolve_interfaces(&self, ty: Type) -> Type {
+        match ty {
+            Type::Class(name) if self.symbols.interfaces.contains_key(&name) => {
+                Type::Interface(name)
+            }
+            Type::Array(inner) => Type::Array(Box::new(self.resolve_interfaces(*inner))),
+            Type::GenericInstance(name, args) => Type::GenericInstance(
+                name,
+                args.into_iter()
+                    .map(|a| self.resolve_interfaces(a))
+                    .collect(),
+            ),
+            Type::Function {
+                params,
+                return_type,
+            } => Type::Function {
+                params: params
+                    .into_iter()
+                    .map(|p| self.resolve_interfaces(p))
+                    .collect(),
+                return_type: Box::new(self.resolve_interfaces(*return_type)),
+            },
+            other => other,
+        }
+    }
+
     fn resolve_type(&self, type_ref: &TypeRef) -> Type {
-        bind_generic_params(&Type::from_ast(type_ref), &self.current_generic_params)
+        let bound = bind_generic_params(&Type::from_ast(type_ref), &self.current_generic_params);
+        self.resolve_interfaces(bound)
+    }
+
+    fn validate_type(&mut self, ty: &Type, span: Span) {
+        match ty {
+            Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::String
+            | Type::Void
+            | Type::Unknown
+            | Type::GenericParam(_) => {}
+            Type::Array(inner) => self.validate_type(inner, span),
+            Type::Interface(name) => {
+                if !self.symbols.interfaces.contains_key(name) {
+                    self.error(format!("Undefined interface type '{name}'"), span);
+                }
+            }
+            Type::Class(name) => {
+                if self.symbols.classes.contains_key(name)
+                    || self.symbols.interfaces.contains_key(name)
+                    || self.current_generic_params.iter().any(|g| g == name)
+                {
+                    return;
+                }
+                self.error(format!("Undefined type '{name}'"), span);
+            }
+            Type::GenericInstance(name, args) => {
+                for a in args {
+                    self.validate_type(a, span);
+                }
+                if let Some(cls) = self.symbols.classes.get(name) {
+                    let expected = cls.generic_params.len();
+                    if expected != args.len() {
+                        self.error(
+                            format!(
+                                "Generic type '{name}' expects {expected} type argument(s), found {}",
+                                args.len()
+                            ),
+                            span,
+                        );
+                    }
+                } else {
+                    self.error(format!("Undefined generic type '{name}'"), span);
+                }
+            }
+            Type::Function {
+                params,
+                return_type,
+            } => {
+                for p in params {
+                    self.validate_type(p, span);
+                }
+                self.validate_type(return_type, span);
+            }
+        }
+    }
+
+    fn class_inherits_from(&self, child: &str, ancestor: &str) -> bool {
+        let mut cur = Some(child);
+        let mut steps = 0usize;
+        while let Some(name) = cur {
+            if name == ancestor {
+                return true;
+            }
+            steps += 1;
+            if steps > 64 {
+                break;
+            }
+            cur = self
+                .symbols
+                .classes
+                .get(name)
+                .and_then(|c| c.extends.as_deref());
+        }
+        false
+    }
+
+    fn class_implements_interface(&self, cls_name: &str, iface_name: &str) -> bool {
+        let mut cur = Some(cls_name);
+        let mut steps = 0usize;
+        while let Some(name) = cur {
+            if let Some(cls) = self.symbols.classes.get(name) {
+                if cls.implements.iter().any(|i| i == iface_name) {
+                    return true;
+                }
+                cur = cls.extends.as_deref();
+            } else {
+                break;
+            }
+            steps += 1;
+            if steps > 64 {
+                break;
+            }
+        }
+        false
+    }
+
+    fn is_assignable(&self, src: &Type, dst: &Type) -> bool {
+        if src.is_assignable_to(dst) {
+            return true;
+        }
+        match (src, dst) {
+            (Type::Class(c_src), Type::Class(c_dst)) => {
+                self.class_inherits_from(c_src, c_dst)
+                    || (self.symbols.interfaces.contains_key(c_dst)
+                        && self.class_implements_interface(c_src, c_dst))
+            }
+            (Type::Class(c_src), Type::Interface(i_dst))
+            | (Type::GenericInstance(c_src, _), Type::Interface(i_dst)) => {
+                self.class_implements_interface(c_src, i_dst)
+            }
+            (Type::GenericInstance(c_src, _), Type::Class(c_dst))
+                if self.symbols.interfaces.contains_key(c_dst) =>
+            {
+                self.class_implements_interface(c_src, c_dst)
+            }
+            (Type::Array(s_in), Type::Array(d_in)) => self.is_assignable(s_in, d_in),
+            _ => false,
+        }
     }
 
     fn register_builtins(&mut self) {
@@ -60,6 +210,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -72,6 +224,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -84,6 +238,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -96,6 +252,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -108,6 +266,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -120,6 +280,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -132,6 +294,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -144,6 +308,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -178,6 +344,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -190,6 +358,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -202,6 +372,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -214,6 +386,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -226,6 +400,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -238,6 +414,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -250,6 +428,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -262,6 +442,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -274,6 +456,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -286,6 +470,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -318,6 +504,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: true,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -330,6 +518,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: true,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -342,6 +532,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -354,6 +546,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -366,6 +560,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -378,6 +574,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -390,6 +588,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -398,7 +598,7 @@ impl TypeChecker {
             "Task".to_string(),
             ClassSymbol {
                 name: "Task".to_string(),
-                generic_params: vec![],
+                generic_params: vec!["T".to_string()],
                 extends: None,
                 implements: vec![],
                 fields: HashMap::new(),
@@ -419,6 +619,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -431,6 +633,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -443,6 +647,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -455,6 +661,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -467,6 +675,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -479,6 +689,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -491,6 +703,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -503,6 +717,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -515,6 +731,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -530,6 +748,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: true,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -565,6 +785,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -577,6 +799,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -589,10 +813,29 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
 
+        tp_methods.insert(
+            "trySubmit".to_string(),
+            MethodSymbol {
+                name: "trySubmit".to_string(),
+                params: vec![
+                    ("fn".to_string(), Type::Unknown),
+                    ("arg".to_string(), Type::Unknown),
+                ],
+                return_type: Type::Bool,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
         self.symbols.classes.insert(
             "ThreadPool".to_string(),
             ClassSymbol {
@@ -624,6 +867,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: true,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -636,6 +881,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: true,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -652,6 +899,58 @@ impl TypeChecker {
                 is_public: true,
                 is_static: true,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        listener_methods.insert(
+            "bind".to_string(),
+            MethodSymbol {
+                name: "bind".to_string(),
+                params: vec![
+                    ("host".to_string(), Type::String),
+                    ("port".to_string(), Type::Int),
+                ],
+                return_type: Type::Class("TcpListener".to_string()),
+                is_public: true,
+                is_static: true,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        listener_methods.insert(
+            "bindTls".to_string(),
+            MethodSymbol {
+                name: "bindTls".to_string(),
+                params: vec![
+                    ("host".to_string(), Type::String),
+                    ("port".to_string(), Type::Int),
+                    ("certPemPath".to_string(), Type::String),
+                    ("keyPemPath".to_string(), Type::String),
+                ],
+                return_type: Type::Class("TcpListener".to_string()),
+                is_public: true,
+                is_static: true,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        listener_methods.insert(
+            "acceptRaw".to_string(),
+            MethodSymbol {
+                name: "acceptRaw".to_string(),
+                params: vec![],
+                return_type: Type::Class("TcpStream".to_string()),
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -664,6 +963,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -676,6 +977,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -688,6 +991,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -719,6 +1024,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: true,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -734,6 +1041,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: true,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -750,6 +1059,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: true,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -762,6 +1073,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: true,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -774,6 +1087,36 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "readBytes".to_string(),
+            MethodSymbol {
+                name: "readBytes".to_string(),
+                params: vec![("maxLen".to_string(), Type::Int)],
+                return_type: Type::Array(Box::new(Type::Int)),
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "writeBytes".to_string(),
+            MethodSymbol {
+                name: "writeBytes".to_string(),
+                params: vec![("data".to_string(), Type::Array(Box::new(Type::Int)))],
+                return_type: Type::Int,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -786,6 +1129,64 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "readWsClientFrame".to_string(),
+            MethodSymbol {
+                name: "readWsClientFrame".to_string(),
+                params: vec![],
+                return_type: Type::String,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "readWsBinaryFrame".to_string(),
+            MethodSymbol {
+                name: "readWsBinaryFrame".to_string(),
+                params: vec![],
+                return_type: Type::Array(Box::new(Type::Int)),
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "readWsFrameBytes".to_string(),
+            MethodSymbol {
+                name: "readWsFrameBytes".to_string(),
+                params: vec![],
+                return_type: Type::Array(Box::new(Type::Int)),
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "readWsClientBinaryFrame".to_string(),
+            MethodSymbol {
+                name: "readWsClientBinaryFrame".to_string(),
+                params: vec![],
+                return_type: Type::Array(Box::new(Type::Int)),
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -798,6 +1199,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -810,6 +1213,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -822,6 +1227,81 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "writeWsBinaryFrame".to_string(),
+            MethodSymbol {
+                name: "writeWsBinaryFrame".to_string(),
+                params: vec![("data".to_string(), Type::Array(Box::new(Type::Int)))],
+                return_type: Type::Int,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "writeWsClientBinaryFrame".to_string(),
+            MethodSymbol {
+                name: "writeWsClientBinaryFrame".to_string(),
+                params: vec![("data".to_string(), Type::Array(Box::new(Type::Int)))],
+                return_type: Type::Int,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "writeWsPing".to_string(),
+            MethodSymbol {
+                name: "writeWsPing".to_string(),
+                params: vec![("data".to_string(), Type::String)],
+                return_type: Type::Int,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "writeWsPong".to_string(),
+            MethodSymbol {
+                name: "writeWsPong".to_string(),
+                params: vec![("data".to_string(), Type::String)],
+                return_type: Type::Int,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "writeWsClose".to_string(),
+            MethodSymbol {
+                name: "writeWsClose".to_string(),
+                params: vec![
+                    ("code".to_string(), Type::Int),
+                    ("reason".to_string(), Type::String),
+                ],
+                return_type: Type::Int,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -834,6 +1314,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -846,6 +1328,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -861,6 +1345,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -876,6 +1362,78 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "setReadTimeout".to_string(),
+            MethodSymbol {
+                name: "setReadTimeout".to_string(),
+                params: vec![("ms".to_string(), Type::Int)],
+                return_type: Type::Void,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "setWriteTimeout".to_string(),
+            MethodSymbol {
+                name: "setWriteTimeout".to_string(),
+                params: vec![("ms".to_string(), Type::Int)],
+                return_type: Type::Void,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "peerAddr".to_string(),
+            MethodSymbol {
+                name: "peerAddr".to_string(),
+                params: vec![],
+                return_type: Type::String,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "localAddr".to_string(),
+            MethodSymbol {
+                name: "localAddr".to_string(),
+                params: vec![],
+                return_type: Type::String,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
+                span: Span::default(),
+            },
+        );
+        stream_methods.insert(
+            "lastReadTimedOut".to_string(),
+            MethodSymbol {
+                name: "lastReadTimedOut".to_string(),
+                params: vec![],
+                return_type: Type::Bool,
+                is_public: true,
+                is_static: false,
+                is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -904,6 +1462,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: true,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -916,6 +1476,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: true,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -928,6 +1490,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -940,6 +1504,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -952,6 +1518,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -964,6 +1532,8 @@ impl TypeChecker {
                 is_public: true,
                 is_static: false,
                 is_override: false,
+                is_async: false,
+                generic_params: Vec::new(),
                 span: Span::default(),
             },
         );
@@ -984,6 +1554,534 @@ impl TypeChecker {
                 span: Span::default(),
             },
         );
+
+        // Built-in `Sqlite` native database driver static interface
+        let mut sqlite_methods = HashMap::new();
+        let add_sq = |map: &mut HashMap<String, MethodSymbol>,
+                      name: &str,
+                      params: Vec<(&str, Type)>,
+                      return_type: Type| {
+            map.insert(
+                name.to_string(),
+                MethodSymbol {
+                    name: name.to_string(),
+                    params: params
+                        .into_iter()
+                        .map(|(n, t)| (n.to_string(), t))
+                        .collect(),
+                    return_type,
+                    is_public: true,
+                    is_static: true,
+                    is_override: false,
+                    is_async: false,
+                    generic_params: Vec::new(),
+                    span: Span::default(),
+                },
+            );
+        };
+        add_sq(
+            &mut sqlite_methods,
+            "open",
+            vec![("path", Type::String)],
+            Type::Int,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "close",
+            vec![("handle", Type::Int)],
+            Type::Void,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "exec",
+            vec![("handle", Type::Int), ("sql", Type::String)],
+            Type::Void,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "changes",
+            vec![("handle", Type::Int)],
+            Type::Int,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "lastInsertRowId",
+            vec![("handle", Type::Int)],
+            Type::Int,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "prepare",
+            vec![("handle", Type::Int), ("sql", Type::String)],
+            Type::Int,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "bindInt",
+            vec![
+                ("stmt", Type::Int),
+                ("index", Type::Int),
+                ("val", Type::Int),
+            ],
+            Type::Void,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "bindFloat",
+            vec![
+                ("stmt", Type::Int),
+                ("index", Type::Int),
+                ("val", Type::Float),
+            ],
+            Type::Void,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "bindText",
+            vec![
+                ("stmt", Type::Int),
+                ("index", Type::Int),
+                ("val", Type::String),
+            ],
+            Type::Void,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "bindNull",
+            vec![("stmt", Type::Int), ("index", Type::Int)],
+            Type::Void,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "step",
+            vec![("stmt", Type::Int)],
+            Type::Int,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "columnCount",
+            vec![("stmt", Type::Int)],
+            Type::Int,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "columnName",
+            vec![("stmt", Type::Int), ("col", Type::Int)],
+            Type::String,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "columnType",
+            vec![("stmt", Type::Int), ("col", Type::Int)],
+            Type::Int,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "columnInt",
+            vec![("stmt", Type::Int), ("col", Type::Int)],
+            Type::Int,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "columnFloat",
+            vec![("stmt", Type::Int), ("col", Type::Int)],
+            Type::Float,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "columnText",
+            vec![("stmt", Type::Int), ("col", Type::Int)],
+            Type::String,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "bindBlob",
+            vec![
+                ("stmt", Type::Int),
+                ("idx", Type::Int),
+                ("val", Type::Array(Box::new(Type::Int))),
+            ],
+            Type::Void,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "columnBlob",
+            vec![("stmt", Type::Int), ("col", Type::Int)],
+            Type::Array(Box::new(Type::Int)),
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "reset",
+            vec![("stmt", Type::Int)],
+            Type::Void,
+        );
+        add_sq(
+            &mut sqlite_methods,
+            "finalize",
+            vec![("stmt", Type::Int)],
+            Type::Void,
+        );
+        self.symbols.classes.insert(
+            "Sqlite".to_string(),
+            ClassSymbol {
+                name: "Sqlite".to_string(),
+                generic_params: vec![],
+                extends: None,
+                implements: vec![],
+                fields: HashMap::new(),
+                methods: sqlite_methods,
+                constructor: None,
+                span: Span::default(),
+            },
+        );
+
+        // Built-in static Crypto native constant-time cryptography bridge
+        let int_arr = Type::Array(Box::new(Type::Int));
+        let mut crypto_methods = HashMap::new();
+        let add_cr = |map: &mut HashMap<String, MethodSymbol>,
+                      name: &str,
+                      params: Vec<(&str, Type)>,
+                      return_type: Type| {
+            map.insert(
+                name.to_string(),
+                MethodSymbol {
+                    name: name.to_string(),
+                    params: params
+                        .into_iter()
+                        .map(|(n, t)| (n.to_string(), t))
+                        .collect(),
+                    return_type,
+                    is_public: true,
+                    is_static: true,
+                    is_override: false,
+                    is_async: false,
+                    generic_params: Vec::new(),
+                    span: Span::default(),
+                },
+            );
+        };
+        add_cr(
+            &mut crypto_methods,
+            "ctEquals",
+            vec![("a", int_arr.clone()), ("b", int_arr.clone())],
+            Type::Bool,
+        );
+        add_cr(
+            &mut crypto_methods,
+            "ctEqualsStr",
+            vec![("a", Type::String), ("b", Type::String)],
+            Type::Bool,
+        );
+        add_cr(
+            &mut crypto_methods,
+            "ctSelect",
+            vec![
+                ("cond", Type::Int),
+                ("ifTrue", Type::Int),
+                ("ifFalse", Type::Int),
+            ],
+            Type::Int,
+        );
+        add_cr(
+            &mut crypto_methods,
+            "zeroize",
+            vec![("buf", int_arr.clone())],
+            Type::Void,
+        );
+        add_cr(
+            &mut crypto_methods,
+            "sha256Bytes",
+            vec![("data", int_arr.clone())],
+            int_arr.clone(),
+        );
+        add_cr(
+            &mut crypto_methods,
+            "sha512Bytes",
+            vec![("data", int_arr.clone())],
+            int_arr.clone(),
+        );
+        add_cr(
+            &mut crypto_methods,
+            "sha512Hex",
+            vec![("input", Type::String)],
+            Type::String,
+        );
+        add_cr(
+            &mut crypto_methods,
+            "hmacSha256",
+            vec![("key", int_arr.clone()), ("msg", int_arr.clone())],
+            int_arr.clone(),
+        );
+        add_cr(
+            &mut crypto_methods,
+            "pbkdf2Sha256",
+            vec![
+                ("password", int_arr.clone()),
+                ("salt", int_arr.clone()),
+                ("iterations", Type::Int),
+                ("dkLen", Type::Int),
+            ],
+            int_arr.clone(),
+        );
+        add_cr(
+            &mut crypto_methods,
+            "hkdfExtract",
+            vec![("salt", int_arr.clone()), ("ikm", int_arr.clone())],
+            int_arr.clone(),
+        );
+        add_cr(
+            &mut crypto_methods,
+            "hkdfExpand",
+            vec![
+                ("prk", int_arr.clone()),
+                ("info", int_arr.clone()),
+                ("okmLen", Type::Int),
+            ],
+            int_arr.clone(),
+        );
+        add_cr(
+            &mut crypto_methods,
+            "chacha20Poly1305Seal",
+            vec![
+                ("key", int_arr.clone()),
+                ("nonce", int_arr.clone()),
+                ("aad", int_arr.clone()),
+                ("plaintext", int_arr.clone()),
+            ],
+            int_arr.clone(),
+        );
+        add_cr(
+            &mut crypto_methods,
+            "chacha20Poly1305Open",
+            vec![
+                ("key", int_arr.clone()),
+                ("nonce", int_arr.clone()),
+                ("aad", int_arr.clone()),
+                ("ciphertextAndTag", int_arr.clone()),
+            ],
+            int_arr.clone(),
+        );
+        add_cr(
+            &mut crypto_methods,
+            "aes256GcmSeal",
+            vec![
+                ("key", int_arr.clone()),
+                ("nonce", int_arr.clone()),
+                ("aad", int_arr.clone()),
+                ("plaintext", int_arr.clone()),
+            ],
+            int_arr.clone(),
+        );
+        add_cr(
+            &mut crypto_methods,
+            "aes256GcmOpen",
+            vec![
+                ("key", int_arr.clone()),
+                ("nonce", int_arr.clone()),
+                ("aad", int_arr.clone()),
+                ("ciphertextAndTag", int_arr.clone()),
+            ],
+            int_arr.clone(),
+        );
+        add_cr(
+            &mut crypto_methods,
+            "ed25519PublicKey",
+            vec![("seed", int_arr.clone())],
+            int_arr.clone(),
+        );
+        add_cr(
+            &mut crypto_methods,
+            "ed25519Sign",
+            vec![("seed", int_arr.clone()), ("msg", int_arr.clone())],
+            int_arr.clone(),
+        );
+        add_cr(
+            &mut crypto_methods,
+            "ed25519Verify",
+            vec![
+                ("publicKey", int_arr.clone()),
+                ("msg", int_arr.clone()),
+                ("signature", int_arr),
+            ],
+            Type::Bool,
+        );
+        self.symbols.classes.insert(
+            "Crypto".to_string(),
+            ClassSymbol {
+                name: "Crypto".to_string(),
+                generic_params: vec![],
+                extends: None,
+                implements: vec![],
+                fields: HashMap::new(),
+                methods: crypto_methods,
+                constructor: None,
+                span: Span::default(),
+            },
+        );
+
+        // Built-in Mutex synchronization primitive
+        let mut mutex_methods = HashMap::new();
+        for (mname, ret) in [
+            ("lock", Type::Void),
+            ("unlock", Type::Void),
+            ("tryLock", Type::Bool),
+        ] {
+            mutex_methods.insert(
+                mname.to_string(),
+                MethodSymbol {
+                    name: mname.to_string(),
+                    params: vec![],
+                    return_type: ret,
+                    is_public: true,
+                    is_static: false,
+                    is_override: false,
+                    is_async: false,
+                    generic_params: Vec::new(),
+                    span: Span::default(),
+                },
+            );
+        }
+        self.symbols.classes.insert(
+            "Mutex".to_string(),
+            ClassSymbol {
+                name: "Mutex".to_string(),
+                generic_params: vec![],
+                extends: None,
+                implements: vec![],
+                fields: HashMap::new(),
+                methods: mutex_methods,
+                constructor: Some(ConstructorSymbol {
+                    params: vec![],
+                    span: Span::default(),
+                }),
+                span: Span::default(),
+            },
+        );
+
+        // Built-in AtomicInt lock-free synchronization primitive
+        let mut atomic_methods = HashMap::new();
+        let add_at = |map: &mut HashMap<String, MethodSymbol>,
+                      name: &str,
+                      params: Vec<(&str, Type)>,
+                      return_type: Type| {
+            map.insert(
+                name.to_string(),
+                MethodSymbol {
+                    name: name.to_string(),
+                    params: params
+                        .into_iter()
+                        .map(|(n, t)| (n.to_string(), t))
+                        .collect(),
+                    return_type,
+                    is_public: true,
+                    is_static: false,
+                    is_override: false,
+                    is_async: false,
+                    generic_params: Vec::new(),
+                    span: Span::default(),
+                },
+            );
+        };
+        add_at(&mut atomic_methods, "load", vec![], Type::Int);
+        add_at(
+            &mut atomic_methods,
+            "store",
+            vec![("val", Type::Int)],
+            Type::Void,
+        );
+        add_at(
+            &mut atomic_methods,
+            "fetchAdd",
+            vec![("delta", Type::Int)],
+            Type::Int,
+        );
+        add_at(
+            &mut atomic_methods,
+            "fetchSub",
+            vec![("delta", Type::Int)],
+            Type::Int,
+        );
+        add_at(
+            &mut atomic_methods,
+            "compareExchange",
+            vec![("expected", Type::Int), ("desired", Type::Int)],
+            Type::Bool,
+        );
+        self.symbols.classes.insert(
+            "AtomicInt".to_string(),
+            ClassSymbol {
+                name: "AtomicInt".to_string(),
+                generic_params: vec![],
+                extends: None,
+                implements: vec![],
+                fields: HashMap::new(),
+                methods: atomic_methods,
+                constructor: Some(ConstructorSymbol {
+                    params: vec![("initial".to_string(), Type::Int)],
+                    span: Span::default(),
+                }),
+                span: Span::default(),
+            },
+        );
+
+        // Built-in static Dir filesystem operations
+        let mut dir_methods = HashMap::new();
+        add_cr(
+            &mut dir_methods,
+            "exists",
+            vec![("path", Type::String)],
+            Type::Bool,
+        );
+        add_cr(
+            &mut dir_methods,
+            "create",
+            vec![("path", Type::String)],
+            Type::Bool,
+        );
+        add_cr(
+            &mut dir_methods,
+            "list",
+            vec![("path", Type::String)],
+            Type::Array(Box::new(Type::String)),
+        );
+        add_cr(
+            &mut dir_methods,
+            "remove",
+            vec![("path", Type::String)],
+            Type::Bool,
+        );
+        self.symbols.classes.insert(
+            "Dir".to_string(),
+            ClassSymbol {
+                name: "Dir".to_string(),
+                generic_params: vec![],
+                extends: None,
+                implements: vec![],
+                fields: HashMap::new(),
+                methods: dir_methods,
+                constructor: None,
+                span: Span::default(),
+            },
+        );
+
+        // Built-in static Signal handling (SIGINT / SIGTERM)
+        let mut sig_methods = HashMap::new();
+        add_cr(&mut sig_methods, "trapShutdown", vec![], Type::Void);
+        add_cr(&mut sig_methods, "shouldShutdown", vec![], Type::Bool);
+        add_cr(&mut sig_methods, "reset", vec![], Type::Void);
+        self.symbols.classes.insert(
+            "Signal".to_string(),
+            ClassSymbol {
+                name: "Signal".to_string(),
+                generic_params: vec![],
+                extends: None,
+                implements: vec![],
+                fields: HashMap::new(),
+                methods: sig_methods,
+                constructor: None,
+                span: Span::default(),
+            },
+        );
     }
 
     pub fn check_program(&mut self, program: &Program) -> Result<(), Vec<Diagnostic>> {
@@ -993,33 +2091,25 @@ impl TypeChecker {
                 Item::Interface(iface) => self.register_interface(iface),
                 Item::Class(cls) => self.register_class(cls),
                 Item::Function(func) => self.register_function(func),
-                Item::Namespace(ns) => self.register_namespace(ns),
+                Item::ExternFunc(ext) => self.register_extern_func(ext),
+                Item::Namespace(ns) => self.register_namespace(ns, None),
                 Item::Import(_) => {}
             }
         }
 
-        // Pass 2: Check interface conformance for all classes
-        for item in &program.items {
-            match item {
-                Item::Class(cls) => self.check_interface_conformance(cls),
-                Item::Namespace(ns) => {
-                    for sub in &ns.items {
-                        if let Item::Class(cls) = sub {
-                            self.check_interface_conformance(cls);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        // Pass 1.5: Resolve class inheritance (`extends`), detect cycles, inherit fields & methods
+        self.resolve_class_inheritance();
+
+        // Pass 2: Check interface conformance for all classes (including nested namespaces)
+        self.check_items_interface_conformance(&program.items, None);
 
         // Pass 3: Type check all bodies (functions, methods, constructors)
         for item in &program.items {
             match item {
                 Item::Function(func) => self.check_function(func),
                 Item::Class(cls) => self.check_class_body(cls),
-                Item::Namespace(ns) => self.check_namespace_body(ns),
-                Item::Interface(_) | Item::Import(_) => {}
+                Item::Namespace(ns) => self.check_namespace_body(ns, None),
+                Item::Interface(_) | Item::Import(_) | Item::ExternFunc(_) => {}
             }
         }
 
@@ -1030,41 +2120,208 @@ impl TypeChecker {
         }
     }
 
-    fn register_namespace(&mut self, ns: &NamespaceDecl) {
-        for item in &ns.items {
+    fn resolve_class_inheritance(&mut self) {
+        let class_names: Vec<String> = self.symbols.classes.keys().cloned().collect();
+        // 1. Validate parent existence & reject cycles
+        let mut valid_parents: HashMap<String, String> = HashMap::new();
+        for name in &class_names {
+            let Some(cls) = self.symbols.classes.get(name) else {
+                continue;
+            };
+            let Some(parent) = cls.extends.clone() else {
+                continue;
+            };
+            let span = cls.span;
+            if !self.symbols.classes.contains_key(&parent) {
+                self.error(
+                    format!("Class '{name}' extends undefined class '{parent}'"),
+                    span,
+                );
+                continue;
+            }
+            let mut visited = std::collections::HashSet::new();
+            visited.insert(name.clone());
+            let mut cur = Some(parent.clone());
+            let mut has_cycle = false;
+            while let Some(p) = cur {
+                if !visited.insert(p.clone()) {
+                    self.error(
+                        format!("Cyclic inheritance detected involving class '{name}'"),
+                        span,
+                    );
+                    has_cycle = true;
+                    break;
+                }
+                cur = self.symbols.classes.get(&p).and_then(|c| c.extends.clone());
+            }
+            if !has_cycle {
+                valid_parents.insert(name.clone(), parent);
+            }
+        }
+
+        // 2. Topological inheritance propagation: copy parent fields/methods into subclasses
+        //    and validate `override` annotations.
+        let mut resolved = std::collections::HashSet::new();
+        for _ in 0..=class_names.len() {
+            let mut progress = false;
+            for name in &class_names {
+                if resolved.contains(name) {
+                    continue;
+                }
+                let Some(parent_name) = valid_parents.get(name) else {
+                    // Root class: validate no spurious `override` methods
+                    if let Some(cls) = self.symbols.classes.get(name).cloned() {
+                        for m in cls.methods.values() {
+                            if m.is_override {
+                                self.error(
+                                    format!(
+                                        "Method '{}' in class '{}' is marked 'override' but '{}' has no parent class",
+                                        m.name, name, name
+                                    ),
+                                    m.span,
+                                );
+                            }
+                        }
+                    }
+                    resolved.insert(name.clone());
+                    progress = true;
+                    continue;
+                };
+                if !resolved.contains(parent_name) {
+                    continue;
+                }
+                let Some(parent_sym) = self.symbols.classes.get(parent_name).cloned() else {
+                    resolved.insert(name.clone());
+                    progress = true;
+                    continue;
+                };
+                let Some(mut child_sym) = self.symbols.classes.get(name).cloned() else {
+                    resolved.insert(name.clone());
+                    progress = true;
+                    continue;
+                };
+                // Inherit parent fields not shadowed by child
+                for (fname, fsym) in &parent_sym.fields {
+                    child_sym
+                        .fields
+                        .entry(fname.clone())
+                        .or_insert_with(|| fsym.clone());
+                }
+                // Check override validity on child methods
+                for (mname, cm) in &child_sym.methods {
+                    if let Some(pm) = parent_sym.methods.get(mname) {
+                        if cm.params.len() != pm.params.len() || cm.return_type != pm.return_type {
+                            self.error(
+                                format!(
+                                    "Method '{mname}' in subclass '{name}' has incompatible signature with parent '{parent_name}'"
+                                ),
+                                cm.span,
+                            );
+                        }
+                    } else if cm.is_override {
+                        self.error(
+                            format!(
+                                "Method '{mname}' in class '{name}' is marked 'override' but does not override any method in '{parent_name}'"
+                            ),
+                            cm.span,
+                        );
+                    }
+                }
+                // Inherit parent methods not overridden by child
+                for (mname, pm) in &parent_sym.methods {
+                    child_sym
+                        .methods
+                        .entry(mname.clone())
+                        .or_insert_with(|| pm.clone());
+                }
+                self.symbols.classes.insert(name.clone(), child_sym);
+                resolved.insert(name.clone());
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    fn check_items_interface_conformance(&mut self, items: &[Item], ns_prefix: Option<&str>) {
+        for item in items {
             match item {
-                Item::Function(func) => {
-                    let mut namespaced_func = func.clone();
-                    namespaced_func.name = format!("{}_{}", ns.name, func.name);
-                    self.register_function(&namespaced_func);
-                }
                 Item::Class(cls) => {
-                    let mut namespaced_cls = cls.clone();
-                    namespaced_cls.name = format!("{}_{}", ns.name, cls.name);
-                    self.register_class(&namespaced_cls);
+                    if let Some(prefix) = ns_prefix {
+                        let mut prefixed = cls.clone();
+                        prefixed.name = format!("{prefix}_{}", cls.name);
+                        self.check_interface_conformance(&prefixed);
+                    } else {
+                        self.check_interface_conformance(cls);
+                    }
                 }
-                Item::Interface(iface) => {
-                    let mut namespaced_iface = iface.clone();
-                    namespaced_iface.name = format!("{}_{}", ns.name, iface.name);
-                    self.register_interface(&namespaced_iface);
+                Item::Namespace(ns) => {
+                    let next_prefix = match ns_prefix {
+                        Some(p) => format!("{p}_{}", ns.name),
+                        None => ns.name.clone(),
+                    };
+                    self.check_items_interface_conformance(&ns.items, Some(&next_prefix));
                 }
                 _ => {}
             }
         }
     }
 
-    fn check_namespace_body(&mut self, ns: &NamespaceDecl) {
+    fn register_namespace(&mut self, ns: &NamespaceDecl, parent_prefix: Option<&str>) {
+        let prefix = match parent_prefix {
+            Some(p) => format!("{p}_{}", ns.name),
+            None => ns.name.clone(),
+        };
         for item in &ns.items {
             match item {
                 Item::Function(func) => {
                     let mut namespaced_func = func.clone();
-                    namespaced_func.name = format!("{}_{}", ns.name, func.name);
+                    namespaced_func.name = format!("{prefix}_{}", func.name);
+                    self.register_function(&namespaced_func);
+                }
+                Item::ExternFunc(ext) => {
+                    let mut namespaced_ext = ext.clone();
+                    namespaced_ext.name = format!("{prefix}_{}", ext.name);
+                    self.register_extern_func(&namespaced_ext);
+                }
+                Item::Class(cls) => {
+                    let mut namespaced_cls = cls.clone();
+                    namespaced_cls.name = format!("{prefix}_{}", cls.name);
+                    self.register_class(&namespaced_cls);
+                }
+                Item::Interface(iface) => {
+                    let mut namespaced_iface = iface.clone();
+                    namespaced_iface.name = format!("{prefix}_{}", iface.name);
+                    self.register_interface(&namespaced_iface);
+                }
+                Item::Namespace(sub_ns) => {
+                    self.register_namespace(sub_ns, Some(&prefix));
+                }
+                Item::Import(_) => {}
+            }
+        }
+    }
+
+    fn check_namespace_body(&mut self, ns: &NamespaceDecl, parent_prefix: Option<&str>) {
+        let prefix = match parent_prefix {
+            Some(p) => format!("{p}_{}", ns.name),
+            None => ns.name.clone(),
+        };
+        for item in &ns.items {
+            match item {
+                Item::Function(func) => {
+                    let mut namespaced_func = func.clone();
+                    namespaced_func.name = format!("{prefix}_{}", func.name);
                     self.check_function(&namespaced_func);
                 }
                 Item::Class(cls) => {
                     let mut namespaced_cls = cls.clone();
-                    namespaced_cls.name = format!("{}_{}", ns.name, cls.name);
+                    namespaced_cls.name = format!("{prefix}_{}", cls.name);
                     self.check_class_body(&namespaced_cls);
+                }
+                Item::Namespace(sub_ns) => {
+                    self.check_namespace_body(sub_ns, Some(&prefix));
                 }
                 _ => {}
             }
@@ -1143,23 +2400,39 @@ impl TypeChecker {
             let params = sig
                 .params
                 .iter()
-                .map(|p| (p.name.clone(), Type::from_ast(&p.ty)))
+                .map(|p| {
+                    (
+                        p.name.clone(),
+                        bind_generic_params(&Type::from_ast(&p.ty), &sig.generic_params),
+                    )
+                })
                 .collect();
-            let return_type = sig
-                .return_type
-                .as_ref()
-                .map(Type::from_ast)
-                .unwrap_or(Type::Void);
+            let raw_return_type = if sig.is_async {
+                let inner = sig
+                    .return_type
+                    .as_ref()
+                    .map(Type::from_ast)
+                    .unwrap_or(Type::Void);
+                Type::GenericInstance("Task".to_string(), vec![inner])
+            } else {
+                sig.return_type
+                    .as_ref()
+                    .map(Type::from_ast)
+                    .unwrap_or(Type::Void)
+            };
+            let return_type = bind_generic_params(&raw_return_type, &sig.generic_params);
 
             methods.insert(
                 sig.name.clone(),
                 MethodSymbol {
                     name: sig.name.clone(),
+                    generic_params: sig.generic_params.clone(),
                     params,
                     return_type,
                     is_public: true,
                     is_static: false,
                     is_override: false,
+                    is_async: sig.is_async,
                     span: sig.span,
                 },
             );
@@ -1255,11 +2528,13 @@ impl TypeChecker {
 
                     let method = MethodSymbol {
                         name: m.func.name.clone(),
+                        generic_params: m.func.generic_params.clone(),
                         params,
                         return_type,
                         is_public: m.is_public,
                         is_static: m.is_static,
                         is_override: m.is_override,
+                        is_async: m.func.is_async,
                         span: m.span,
                     };
                     if methods.contains_key(&m.func.name) {
@@ -1274,17 +2549,11 @@ impl TypeChecker {
             }
         }
 
-        if self.symbols.classes.contains_key(&cls.name)
-            && cls.name != "File"
-            && cls.name != "Map"
-            && cls.name != "Task"
-            && cls.name != "Channel"
-            && cls.name != "ThreadPool"
-            && cls.name != "TcpListener"
-            && cls.name != "TcpStream"
-            && cls.name != "Arena"
-        {
-            self.error(format!("Duplicate class '{}'", cls.name), cls.span);
+        if self.symbols.classes.contains_key(&cls.name) {
+            self.error(
+                format!("Duplicate or reserved built-in class name '{}'", cls.name),
+                cls.span,
+            );
         } else {
             self.symbols.classes.insert(
                 cls.name.clone(),
@@ -1344,6 +2613,123 @@ impl TypeChecker {
         }
     }
 
+    fn is_ffi_safe_param_type(ty: &Type) -> bool {
+        matches!(ty, Type::Int | Type::Float | Type::Bool | Type::String)
+    }
+
+    fn is_ffi_safe_return_type(ty: &Type) -> bool {
+        matches!(
+            ty,
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Void
+        )
+    }
+
+    fn is_safe_ffi_ident(s: &str) -> bool {
+        !s.is_empty()
+            && s.len() <= 256
+            && !s.contains("..")
+            && !s.contains('\0')
+            && s.bytes().all(|b| (0x20..=0x7E).contains(&b))
+    }
+
+    fn register_extern_func(&mut self, ext: &ExternFuncDecl) {
+        if ext.abi != "C" {
+            self.diagnostics.push(Diagnostic::error(
+                "FFI-001",
+                format!(
+                    "Unsupported extern ABI '{}' on '{}'; only \"C\" ABI is permitted",
+                    ext.abi, ext.name
+                ),
+                ext.span,
+            ));
+        }
+        if let Some(lib) = &ext.library {
+            if !Self::is_safe_ffi_ident(lib) || lib.contains('/') || lib.contains('\\') {
+                self.diagnostics.push(Diagnostic::error(
+                    "FFI-001",
+                    format!(
+                        "Invalid extern library name '{}' on '{}': must be a plain library name without path separators or control characters",
+                        lib, ext.name
+                    ),
+                    ext.span,
+                ));
+            }
+        }
+        if !Self::is_safe_ffi_ident(&ext.symbol)
+            || !ext
+                .symbol
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            self.diagnostics.push(Diagnostic::error(
+                "FFI-001",
+                format!(
+                    "Invalid C symbol name '{}' on extern function '{}'",
+                    ext.symbol, ext.name
+                ),
+                ext.span,
+            ));
+        }
+        if ext.params.len() > 8 {
+            self.diagnostics.push(Diagnostic::error(
+                "FFI-002",
+                format!(
+                    "Extern C function '{}' declares {} parameters; maximum supported FFI arity is 8",
+                    ext.name,
+                    ext.params.len()
+                ),
+                ext.span,
+            ));
+        }
+
+        let mut params = Vec::with_capacity(ext.params.len());
+        for p in &ext.params {
+            let pty = Type::from_ast(&p.ty);
+            if !Self::is_ffi_safe_param_type(&pty) {
+                self.diagnostics.push(Diagnostic::error(
+                    "FFI-001",
+                    format!(
+                        "Extern C parameter '{}' of '{}' has non-FFI-safe type '{}'; only int, float, bool, and string are permitted across C FFI boundaries",
+                        p.name, ext.name, pty
+                    ),
+                    p.span,
+                ));
+            }
+            params.push((p.name.clone(), pty));
+        }
+
+        let return_type = ext
+            .return_type
+            .as_ref()
+            .map(Type::from_ast)
+            .unwrap_or(Type::Void);
+        if !Self::is_ffi_safe_return_type(&return_type) {
+            self.diagnostics.push(Diagnostic::error(
+                "FFI-001",
+                format!(
+                    "Extern C function '{}' has non-FFI-safe return type '{}'; only int, float, bool, string, and void are permitted across C FFI boundaries",
+                    ext.name, return_type
+                ),
+                ext.span,
+            ));
+        }
+
+        if self.symbols.functions.contains_key(&ext.name) {
+            self.error(format!("Duplicate function '{}'", ext.name), ext.span);
+        } else {
+            self.symbols.functions.insert(
+                ext.name.clone(),
+                FunctionSymbol {
+                    name: ext.name.clone(),
+                    generic_params: Vec::new(),
+                    params,
+                    return_type,
+                    span: ext.span,
+                },
+            );
+        }
+    }
+
     // --- Pass 2: Interface Conformance ---
     fn check_interface_conformance(&mut self, cls: &ClassDecl) {
         let class_sym = match self.symbols.classes.get(&cls.name).cloned() {
@@ -1369,6 +2755,42 @@ impl TypeChecker {
             for (m_name, req_m) in &iface_sym.methods {
                 match class_sym.methods.get(m_name) {
                     Some(cls_m) => {
+                        if !cls_m.is_public {
+                            self.error(
+                                format!(
+                                    "Class '{}' implements interface '{}' but method '{}' must be public",
+                                    cls.name, iface_name, m_name
+                                ),
+                                cls_m.span,
+                            );
+                        }
+                        if cls_m.is_static {
+                            self.error(
+                                format!(
+                                    "Class '{}' implements interface '{}' but method '{}' cannot be static",
+                                    cls.name, iface_name, m_name
+                                ),
+                                cls_m.span,
+                            );
+                        }
+                        if cls_m.is_async != req_m.is_async {
+                            self.error(
+                                format!(
+                                    "Class '{}' implements interface '{}' but method '{}' async modifier does not match interface contract",
+                                    cls.name, iface_name, m_name
+                                ),
+                                cls_m.span,
+                            );
+                        }
+                        if cls_m.generic_params.len() != req_m.generic_params.len() {
+                            self.error(
+                                format!(
+                                    "Class '{}' implements interface '{}' but method '{}' generic parameter count ({}) does not match expected ({})",
+                                    cls.name, iface_name, m_name, cls_m.generic_params.len(), req_m.generic_params.len()
+                                ),
+                                cls_m.span,
+                            );
+                        }
                         if cls_m.return_type != req_m.return_type {
                             self.error(
                                 format!(
@@ -1423,10 +2845,13 @@ impl TypeChecker {
         for member in &cls.members {
             match member {
                 ClassMember::Constructor(c) => {
+                    let prev_static = self.current_method_is_static;
+                    self.current_method_is_static = false;
                     self.symbols.enter_scope();
                     // Inject parameters into scope
                     for p in &c.params {
                         let ty = self.resolve_type(&p.ty);
+                        self.validate_type(&ty, p.ty.span);
                         let _ = self.symbols.define_var(VariableSymbol {
                             name: p.name.clone(),
                             ty,
@@ -1437,15 +2862,23 @@ impl TypeChecker {
                     self.current_return_type = Some(Type::Void);
                     self.check_block(&c.body);
                     self.symbols.exit_scope();
+                    self.current_method_is_static = prev_static;
                 }
                 ClassMember::Method(m) => {
+                    let prev_static = self.current_method_is_static;
+                    self.current_method_is_static = m.is_static;
                     self.check_function(&m.func);
+                    self.current_method_is_static = prev_static;
                 }
                 ClassMember::Field(f) => {
+                    let field_ty = self.resolve_type(&f.ty);
+                    self.validate_type(&field_ty, f.ty.span);
                     if let Some(init) = &f.init {
+                        let prev_static = self.current_method_is_static;
+                        self.current_method_is_static = f.is_static;
                         let init_ty = self.check_expression(init);
-                        let field_ty = self.resolve_type(&f.ty);
-                        if !init_ty.is_assignable_to(&field_ty) {
+                        self.current_method_is_static = prev_static;
+                        if !self.is_assignable(&init_ty, &field_ty) {
                             self.error(
                                 format!("Cannot initialize field '{}' of type '{}' with value of type '{}'", f.name, field_ty, init_ty),
                                 f.span,
@@ -1471,7 +2904,11 @@ impl TypeChecker {
         let return_type = func
             .return_type
             .as_ref()
-            .map(|t| self.resolve_type(t))
+            .map(|t| {
+                let resolved = self.resolve_type(t);
+                self.validate_type(&resolved, t.span);
+                resolved
+            })
             .unwrap_or(Type::Void);
 
         self.current_return_type = Some(return_type.clone());
@@ -1480,7 +2917,8 @@ impl TypeChecker {
         // Inject parameters into scope
         for p in &func.params {
             let ty = self.resolve_type(&p.ty);
-            if let Err(existing) = self.symbols.define_var(VariableSymbol {
+            self.validate_type(&ty, p.ty.span);
+            if let Err(_existing) = self.symbols.define_var(VariableSymbol {
                 name: p.name.clone(),
                 ty,
                 is_const: false,
@@ -1491,7 +2929,7 @@ impl TypeChecker {
                         "Duplicate parameter name '{}' in function '{}'",
                         p.name, func.name
                     ),
-                    existing.span,
+                    p.span,
                 );
             }
         }
@@ -1527,9 +2965,10 @@ impl TypeChecker {
                 span,
             } => {
                 let declared_ty = self.resolve_type(ty);
+                self.validate_type(&declared_ty, ty.span);
                 let init_ty = self.check_expression(init);
 
-                if !init_ty.is_assignable_to(&declared_ty) {
+                if !self.is_assignable(&init_ty, &declared_ty) {
                     self.error(
                         format!(
                             "Cannot assign value of type '{init_ty}' to variable '{name}' of type '{declared_ty}'"
@@ -1538,7 +2977,7 @@ impl TypeChecker {
                     );
                 }
 
-                if let Err(existing) = self.symbols.define_var(VariableSymbol {
+                if let Err(_existing) = self.symbols.define_var(VariableSymbol {
                     name: name.clone(),
                     ty: declared_ty,
                     is_const: *is_const,
@@ -1546,7 +2985,7 @@ impl TypeChecker {
                 }) {
                     self.error(
                         format!("Variable '{name}' is already defined in this scope"),
-                        existing.span,
+                        *span,
                     );
                 }
             }
@@ -1555,6 +2994,15 @@ impl TypeChecker {
                 value,
                 span,
             } => {
+                if !matches!(
+                    target,
+                    Expr::Variable(_, _) | Expr::MemberAccess { .. } | Expr::Index { .. }
+                ) {
+                    self.error(
+                        "Invalid assignment target: expected variable, field, or index expression",
+                        target.span(),
+                    );
+                }
                 let target_ty = self.check_expression(target);
                 let value_ty = self.check_expression(value);
 
@@ -1567,7 +3015,7 @@ impl TypeChecker {
                     }
                 }
 
-                if !value_ty.is_assignable_to(&target_ty) {
+                if !self.is_assignable(&value_ty, &target_ty) {
                     self.error(
                         format!(
                             "Cannot assign value of type '{value_ty}' to target of type '{target_ty}'"
@@ -1624,7 +3072,9 @@ impl TypeChecker {
                     );
                 }
                 self.symbols.enter_scope();
+                self.loop_depth += 1;
                 self.check_block(body);
+                self.loop_depth -= 1;
                 self.symbols.exit_scope();
             }
             Stmt::For {
@@ -1650,7 +3100,9 @@ impl TypeChecker {
                 if let Some(u) = update {
                     self.check_statement(u);
                 }
+                self.loop_depth += 1;
                 self.check_block(body);
+                self.loop_depth -= 1;
                 self.symbols.exit_scope();
             }
             Stmt::ForIn {
@@ -1673,7 +3125,7 @@ impl TypeChecker {
                 };
 
                 self.symbols.enter_scope();
-                if let Err(existing) = self.symbols.define_var(VariableSymbol {
+                if let Err(_existing) = self.symbols.define_var(VariableSymbol {
                     name: item_name.clone(),
                     ty: elem_ty,
                     is_const: false,
@@ -1681,10 +3133,12 @@ impl TypeChecker {
                 }) {
                     self.error(
                         format!("Variable '{item_name}' is already defined in scope"),
-                        existing.span,
+                        *span,
                     );
                 }
+                self.loop_depth += 1;
                 self.check_block(body);
+                self.loop_depth -= 1;
                 self.symbols.exit_scope();
             }
             Stmt::Return { value, span } => {
@@ -1697,8 +3151,8 @@ impl TypeChecker {
                     active_lambda_returns.push((val_ty.clone(), *span));
                 }
 
-                if let Some(expected) = &self.current_return_type {
-                    if !val_ty.is_assignable_to(expected) {
+                if let Some(expected) = &self.current_return_type.clone() {
+                    if !self.is_assignable(&val_ty, expected) {
                         self.error(
                             format!(
                                 "Return type mismatch: expected '{expected}', found '{val_ty}'"
@@ -1711,12 +3165,24 @@ impl TypeChecker {
             Stmt::Expr { expr, .. } => {
                 self.check_expression(expr);
             }
-            Stmt::Throw { expr, .. } => {
-                self.check_expression(expr);
+            Stmt::Throw { expr, span } => {
+                let thrown_ty = self.check_expression(expr);
+                if !matches!(
+                    thrown_ty,
+                    Type::String | Type::Int | Type::Float | Type::Bool | Type::Unknown
+                ) {
+                    self.error(
+                        format!(
+                            "Cannot throw value of type '{thrown_ty}'; expected string or primitive"
+                        ),
+                        *span,
+                    );
+                }
             }
             Stmt::TryCatch {
                 try_block,
                 catch_param,
+                catch_type,
                 catch_block,
                 finally_block,
                 span,
@@ -1728,15 +3194,29 @@ impl TypeChecker {
                 if let Some(cb) = catch_block {
                     self.symbols.enter_scope();
                     if let Some(cp) = catch_param {
-                        if let Err(existing) = self.symbols.define_var(VariableSymbol {
+                        let catch_ty = if let Some(ct) = catch_type {
+                            let resolved = Type::from_ast(ct);
+                            if resolved != Type::String && resolved != Type::Unknown {
+                                self.error(
+                                    format!(
+                                        "Catch parameter type must be 'string' or 'any', found '{resolved}'"
+                                    ),
+                                    ct.span,
+                                );
+                            }
+                            Type::String
+                        } else {
+                            Type::String
+                        };
+                        if let Err(_existing) = self.symbols.define_var(VariableSymbol {
                             name: cp.clone(),
-                            ty: Type::String,
+                            ty: catch_ty,
                             is_const: false,
                             span: *span,
                         }) {
                             self.error(
                                 format!("Variable '{cp}' is already defined in catch scope"),
-                                existing.span,
+                                *span,
                             );
                         }
                     }
@@ -1748,6 +3228,57 @@ impl TypeChecker {
                     self.symbols.enter_scope();
                     self.check_block(fb);
                     self.symbols.exit_scope();
+                }
+            }
+            Stmt::CompoundAssign {
+                op,
+                target,
+                value,
+                span,
+            } => {
+                if !matches!(
+                    target,
+                    Expr::Variable(_, _) | Expr::MemberAccess { .. } | Expr::Index { .. }
+                ) {
+                    self.error("Invalid compound assignment target", target.span());
+                }
+                if let Expr::Variable(name, v_span) = target {
+                    if let Some(var) = self.symbols.lookup_var(name) {
+                        if var.is_const {
+                            self.error(
+                                format!("Cannot reassign constant variable '{name}'"),
+                                *v_span,
+                            );
+                        }
+                    }
+                }
+                let lhs_ty = self.check_expression(target);
+                let rhs_ty = self.check_expression(value);
+                if lhs_ty == Type::String && *op == BinaryOp::Add {
+                    // String += any displayable value
+                } else if (lhs_ty.is_numeric() || lhs_ty == Type::Unknown)
+                    && (rhs_ty.is_numeric() || rhs_ty == Type::Unknown)
+                {
+                    if lhs_ty == Type::Int && rhs_ty == Type::Float {
+                        self.error("Cannot compound-assign 'float' into 'int' target", *span);
+                    }
+                } else {
+                    self.error(
+                        format!(
+                            "Invalid compound assignment '{op:?}' between '{lhs_ty}' and '{rhs_ty}'"
+                        ),
+                        *span,
+                    );
+                }
+            }
+            Stmt::Break { span } => {
+                if self.loop_depth == 0 {
+                    self.error("'break' can only be used inside a loop", *span);
+                }
+            }
+            Stmt::Continue { span } => {
+                if self.loop_depth == 0 {
+                    self.error("'continue' can only be used inside a loop", *span);
                 }
             }
         }
@@ -1771,9 +3302,17 @@ impl TypeChecker {
                     }
                 } else if self.current_class.is_some() {
                     // Check if it's a field on this
-                    let cls_name = self.current_class.as_ref().unwrap();
-                    if let Some(cls) = self.symbols.classes.get(cls_name) {
+                    let cls_name = self.current_class.as_ref().unwrap().clone();
+                    if let Some(cls) = self.symbols.classes.get(&cls_name).cloned() {
                         if let Some(field) = cls.fields.get(name) {
+                            if self.current_method_is_static && !field.is_static {
+                                self.error(
+                                    format!(
+                                        "Cannot access instance field '{name}' from static method of class '{cls_name}'"
+                                    ),
+                                    *span,
+                                );
+                            }
                             return field.ty.clone();
                         }
                     }
@@ -1785,11 +3324,51 @@ impl TypeChecker {
                 }
             }
             Expr::This(span) => {
-                if let Some(cls_name) = &self.current_class {
+                if self.current_method_is_static {
+                    self.error("'this' cannot be used inside a 'static' method or static field initializer", *span);
+                    Type::Unknown
+                } else if let Some(cls_name) = &self.current_class {
+                    if let Some(cls) = self.symbols.classes.get(cls_name) {
+                        if !cls.generic_params.is_empty() {
+                            return Type::GenericInstance(
+                                cls_name.clone(),
+                                cls.generic_params
+                                    .iter()
+                                    .map(|gp| Type::GenericParam(gp.clone()))
+                                    .collect(),
+                            );
+                        }
+                    }
                     Type::Class(cls_name.clone())
                 } else {
                     self.error(
                         "'this' can only be used inside a class method or constructor",
+                        *span,
+                    );
+                    Type::Unknown
+                }
+            }
+            Expr::Super(span) => {
+                if let Some(cls_name) = &self.current_class {
+                    if let Some(parent) = self
+                        .symbols
+                        .classes
+                        .get(cls_name)
+                        .and_then(|c| c.extends.clone())
+                    {
+                        Type::Class(parent)
+                    } else {
+                        self.error(
+                            format!(
+                                "Class '{cls_name}' does not extend a parent class for 'super'"
+                            ),
+                            *span,
+                        );
+                        Type::Unknown
+                    }
+                } else {
+                    self.error(
+                        "'super' can only be used inside a subclass method or constructor",
                         *span,
                     );
                     Type::Unknown
@@ -1824,6 +3403,19 @@ impl TypeChecker {
                                 *span,
                             );
                             Type::Unknown
+                        }
+                    }
+                    UnaryOp::Not => {
+                        if operand_ty == Type::Bool || operand_ty == Type::Unknown {
+                            Type::Bool
+                        } else {
+                            self.error(
+                                format!(
+                                    "Logical '!' requires 'bool' operand, found '{operand_ty}'"
+                                ),
+                                *span,
+                            );
+                            Type::Bool
                         }
                     }
                 }
@@ -1880,8 +3472,8 @@ impl TypeChecker {
                         }
                     }
                     BinaryOp::EqualEqual | BinaryOp::NotEqual => {
-                        if left_ty.is_assignable_to(&right_ty)
-                            || right_ty.is_assignable_to(&left_ty)
+                        if self.is_assignable(&left_ty, &right_ty)
+                            || self.is_assignable(&right_ty, &left_ty)
                         {
                             Type::Bool
                         } else {
@@ -2030,6 +3622,60 @@ impl TypeChecker {
                             }
                         }
 
+                        // Local variable (e.g. closure) shadows top-level function of the same name.
+                        if let Some(var) = self.symbols.lookup_var(fn_name).cloned() {
+                            return match &var.ty {
+                                Type::Function {
+                                    params,
+                                    return_type,
+                                } => {
+                                    if params.len() != args.len() {
+                                        self.error(
+                                            format!(
+                                                "Callable '{}' expects {} argument(s), but got {}",
+                                                fn_name,
+                                                params.len(),
+                                                args.len()
+                                            ),
+                                            *span,
+                                        );
+                                        for arg in args {
+                                            self.check_expression(arg);
+                                        }
+                                    } else {
+                                        for (arg_expr, param_ty) in args.iter().zip(params.iter()) {
+                                            let arg_ty = self.check_expression(arg_expr);
+                                            if !self.is_assignable(&arg_ty, param_ty) {
+                                                self.error(
+                                                    format!("Argument type '{arg_ty}' does not match parameter type '{param_ty}'"),
+                                                    arg_expr.span(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    *return_type.clone()
+                                }
+                                Type::Unknown => {
+                                    for arg in args {
+                                        self.check_expression(arg);
+                                    }
+                                    Type::Unknown
+                                }
+                                other => {
+                                    for arg in args {
+                                        self.check_expression(arg);
+                                    }
+                                    self.error(
+                                        format!(
+                                            "Cannot call non-callable variable '{fn_name}' of type '{other}'"
+                                        ),
+                                        *fn_span,
+                                    );
+                                    Type::Unknown
+                                }
+                            };
+                        }
+
                         if let Some(func) = self.symbols.functions.get(fn_name).cloned() {
                             if func.params.len() != args.len() {
                                 self.error(
@@ -2052,7 +3698,7 @@ impl TypeChecker {
                             } else if func.generic_params.is_empty() {
                                 for (arg_expr, (_, param_ty)) in args.iter().zip(&func.params) {
                                     let arg_ty = self.check_expression(arg_expr);
-                                    if !arg_ty.is_assignable_to(param_ty) {
+                                    if !self.is_assignable(&arg_ty, param_ty) {
                                         self.error(
                                             format!("Argument type '{arg_ty}' does not match parameter type '{param_ty}'"),
                                             arg_expr.span(),
@@ -2096,7 +3742,7 @@ impl TypeChecker {
                                 {
                                     let expected_ty = substitute_type_mapping(param_ty, &mapping);
                                     if !matches!(expected_ty, Type::GenericParam(_))
-                                        && !arg_ty.is_assignable_to(&expected_ty)
+                                        && !self.is_assignable(arg_ty, &expected_ty)
                                     {
                                         self.error(
                                             format!(
@@ -2111,14 +3757,6 @@ impl TypeChecker {
                                 } else {
                                     Type::Unknown
                                 }
-                            }
-                        } else if let Some(var) = self.symbols.lookup_var(fn_name).cloned() {
-                            for arg in args {
-                                self.check_expression(arg);
-                            }
-                            match var.ty {
-                                Type::Function { return_type, .. } => *return_type,
-                                _ => Type::Unknown,
                             }
                         } else {
                             self.error(format!("Call to undefined function '{fn_name}'"), *fn_span);
@@ -2393,6 +4031,80 @@ impl TypeChecker {
                                         }
                                         return Type::Array(Box::new(Type::String));
                                     }
+                                    "readBytes" => {
+                                        if args.len() != 1 {
+                                            self.error(
+                                                "File.readBytes(path) expects 1 argument",
+                                                *span,
+                                            );
+                                        } else {
+                                            let a_ty = self.check_expression(&args[0]);
+                                            if !a_ty.is_assignable_to(&Type::String)
+                                                && a_ty != Type::Unknown
+                                            {
+                                                self.error(format!("File.readBytes expects string path, found '{a_ty}'"), args[0].span());
+                                            }
+                                        }
+                                        return Type::Array(Box::new(Type::Int));
+                                    }
+                                    "writeBytes" => {
+                                        if args.len() != 2 {
+                                            self.error(
+                                                "File.writeBytes(path, data) expects 2 arguments",
+                                                *span,
+                                            );
+                                            for a in args {
+                                                self.check_expression(a);
+                                            }
+                                        } else {
+                                            let p_ty = self.check_expression(&args[0]);
+                                            let d_ty = self.check_expression(&args[1]);
+                                            if !p_ty.is_assignable_to(&Type::String)
+                                                && p_ty != Type::Unknown
+                                            {
+                                                self.error(format!("File.writeBytes expects string path, found '{p_ty}'"), args[0].span());
+                                            }
+                                            let int_arr = Type::Array(Box::new(Type::Int));
+                                            if !d_ty.is_assignable_to(&int_arr)
+                                                && d_ty != Type::Unknown
+                                            {
+                                                self.error(format!("File.writeBytes expects int[] data, found '{d_ty}'"), args[1].span());
+                                            }
+                                        }
+                                        return Type::Bool;
+                                    }
+                                    "isFile" | "isDir" => {
+                                        if args.len() != 1 {
+                                            self.error(
+                                                format!("File.{member}(path) expects 1 argument"),
+                                                *span,
+                                            );
+                                        } else {
+                                            let a_ty = self.check_expression(&args[0]);
+                                            if !a_ty.is_assignable_to(&Type::String)
+                                                && a_ty != Type::Unknown
+                                            {
+                                                self.error(format!("File.{member} expects string path, found '{a_ty}'"), args[0].span());
+                                            }
+                                        }
+                                        return Type::Bool;
+                                    }
+                                    "modifiedMs" => {
+                                        if args.len() != 1 {
+                                            self.error(
+                                                "File.modifiedMs(path) expects 1 argument",
+                                                *span,
+                                            );
+                                        } else {
+                                            let a_ty = self.check_expression(&args[0]);
+                                            if !a_ty.is_assignable_to(&Type::String)
+                                                && a_ty != Type::Unknown
+                                            {
+                                                self.error(format!("File.modifiedMs expects string path, found '{a_ty}'"), args[0].span());
+                                            }
+                                        }
+                                        return Type::Int;
+                                    }
                                     _ => {
                                         self.error(
                                             format!("Unknown method 'File.{member}'"),
@@ -2594,6 +4306,41 @@ impl TypeChecker {
                                             vec![Type::String, Type::Unknown],
                                         );
                                     }
+                                    "parseArray" => {
+                                        if args.len() != 1 {
+                                            self.error(
+                                                "Json.parseArray(json_str) expects 1 argument",
+                                                *span,
+                                            );
+                                        } else {
+                                            let a_ty = self.check_expression(&args[0]);
+                                            if !a_ty.is_assignable_to(&Type::String)
+                                                && a_ty != Type::Unknown
+                                            {
+                                                self.error(format!("Json.parseArray expects string argument, found '{a_ty}'"), args[0].span());
+                                            }
+                                        }
+                                        return Type::Array(Box::new(Type::Unknown));
+                                    }
+                                    "parseValue" => {
+                                        if args.len() != 1 {
+                                            self.error(
+                                                "Json.parseValue(json_str) expects 1 argument",
+                                                *span,
+                                            );
+                                        } else {
+                                            let a_ty = self.check_expression(&args[0]);
+                                            if !a_ty.is_assignable_to(&Type::String)
+                                                && a_ty != Type::Unknown
+                                            {
+                                                self.error(format!("Json.parseValue expects string argument, found '{a_ty}'"), args[0].span());
+                                            }
+                                        }
+                                        return Type::GenericInstance(
+                                            "Map".to_string(),
+                                            vec![Type::String, Type::Unknown],
+                                        );
+                                    }
                                     "stringify" => {
                                         if args.len() != 1 {
                                             self.error(
@@ -2667,6 +4414,63 @@ impl TypeChecker {
                                 }
                             }
 
+                            if obj_name == "Sha256"
+                                && !self.symbols.classes.contains_key("Sha256")
+                                && member == "hash"
+                            {
+                                if args.len() != 1 {
+                                    self.error("Sha256.hash(input) expects 1 argument", *span);
+                                } else {
+                                    let a_ty = self.check_expression(&args[0]);
+                                    if !a_ty.is_assignable_to(&Type::String)
+                                        && a_ty != Type::Unknown
+                                    {
+                                        self.error(
+                                            format!("Sha256.hash expects string, found '{a_ty}'"),
+                                            args[0].span(),
+                                        );
+                                    }
+                                }
+                                return Type::String;
+                            }
+
+                            if obj_name == "SecureRandom"
+                                && !self.symbols.classes.contains_key("SecureRandom")
+                            {
+                                match member.as_str() {
+                                    "bytes" | "hex" => {
+                                        if args.len() != 1 {
+                                            self.error(
+                                                format!("SecureRandom.{member}(count) expects 1 argument"),
+                                                *span,
+                                            );
+                                        } else {
+                                            let a_ty = self.check_expression(&args[0]);
+                                            if !a_ty.is_assignable_to(&Type::Int)
+                                                && a_ty != Type::Unknown
+                                            {
+                                                self.error(
+                                                    format!("SecureRandom.{member} expects int count, found '{a_ty}'"),
+                                                    args[0].span(),
+                                                );
+                                            }
+                                        }
+                                        return if member == "hex" {
+                                            Type::String
+                                        } else {
+                                            Type::Array(Box::new(Type::Int))
+                                        };
+                                    }
+                                    _ => {
+                                        self.error(
+                                            format!("Unknown method 'SecureRandom.{member}'"),
+                                            *m_span,
+                                        );
+                                        return Type::Unknown;
+                                    }
+                                }
+                            }
+
                             // Check user-defined namespace functions
                             let ns_fn_name = format!("{obj_name}_{member}");
                             if let Some(func) = self.symbols.functions.get(&ns_fn_name).cloned() {
@@ -2681,75 +4485,112 @@ impl TypeChecker {
                                         ),
                                         *span,
                                     );
-                                } else {
+                                    for arg in args {
+                                        self.check_expression(arg);
+                                    }
+                                    return func.return_type;
+                                } else if func.generic_params.is_empty() {
                                     for (arg_expr, (_, param_ty)) in args.iter().zip(&func.params) {
                                         let arg_ty = self.check_expression(arg_expr);
-                                        if !arg_ty.is_assignable_to(param_ty) {
+                                        if !self.is_assignable(&arg_ty, param_ty) {
                                             self.error(
                                                 format!("Argument type '{arg_ty}' does not match parameter type '{param_ty}'"),
                                                 arg_expr.span(),
                                             );
                                         }
                                     }
+                                    return func.return_type;
+                                } else {
+                                    let mut mapping = HashMap::new();
+                                    let mut arg_types = Vec::with_capacity(args.len());
+                                    for (arg_expr, (_, param_ty)) in args.iter().zip(&func.params) {
+                                        let arg_ty = self.check_expression(arg_expr);
+                                        arg_types.push(arg_ty.clone());
+                                        if let Err(msg) = unify_generic_type(
+                                            param_ty,
+                                            &arg_ty,
+                                            &func.generic_params,
+                                            &mut mapping,
+                                        ) {
+                                            self.error(msg, arg_expr.span());
+                                        }
+                                    }
+                                    for ((_, param_ty), (arg_expr, arg_ty)) in
+                                        func.params.iter().zip(args.iter().zip(arg_types.iter()))
+                                    {
+                                        let expected_ty =
+                                            substitute_type_mapping(param_ty, &mapping);
+                                        if !matches!(expected_ty, Type::GenericParam(_))
+                                            && !self.is_assignable(arg_ty, &expected_ty)
+                                        {
+                                            self.error(
+                                                format!("Argument type '{arg_ty}' does not match instantiated parameter type '{expected_ty}'"),
+                                                arg_expr.span(),
+                                            );
+                                        }
+                                    }
+                                    return substitute_type_mapping(&func.return_type, &mapping);
                                 }
-                                return func.return_type;
                             }
 
-                            // Check user-defined class static methods
-                            if let Some(cls) = self.symbols.classes.get(obj_name).cloned() {
-                                if let Some(m) = cls.methods.get(member) {
-                                    self.check_member_visibility(
-                                        obj_name,
-                                        member,
-                                        m.is_public,
-                                        *m_span,
-                                    );
-                                    if m.is_static {
-                                        if obj_name == "Task" && member == "spawn" {
-                                            if args.is_empty() || args.len() > 2 {
-                                                self.error(
+                            // Check user-defined class static methods (ONLY when `obj_name` is NOT a local variable)
+                            if self.symbols.lookup_var(obj_name).is_none() {
+                                if let Some(cls) = self.symbols.classes.get(obj_name).cloned() {
+                                    if let Some(m) = cls.methods.get(member) {
+                                        self.check_member_visibility(
+                                            obj_name,
+                                            member,
+                                            m.is_public,
+                                            *m_span,
+                                        );
+                                        if m.is_static {
+                                            if obj_name == "Task" && member == "spawn" {
+                                                if args.is_empty() || args.len() > 2 {
+                                                    self.error(
                                                     format!("Static method 'Task.spawn' expects 1 or 2 arguments, but got {}", args.len()),
                                                     *span,
                                                 );
-                                                for a in args {
-                                                    self.check_expression(a);
+                                                    for a in args {
+                                                        self.check_expression(a);
+                                                    }
+                                                    return m.return_type.clone();
                                                 }
-                                                return m.return_type.clone();
-                                            }
-                                            let user_arg_ty = if args.len() == 2 {
-                                                Some(self.check_expression(&args[1]))
-                                            } else {
-                                                None
-                                            };
-                                            let cb_ty = match &args[0] {
-                                                Expr::Lambda {
-                                                    params,
-                                                    body_expr,
-                                                    body_block,
-                                                    span: lam_span,
-                                                } if params.len() == 1 && user_arg_ty.is_some() => {
-                                                    let exp = vec![user_arg_ty
-                                                        .as_ref()
-                                                        .expect("checked is_some")
-                                                        .clone()];
-                                                    self.check_lambda_expr(
+                                                let user_arg_ty = if args.len() == 2 {
+                                                    Some(self.check_expression(&args[1]))
+                                                } else {
+                                                    None
+                                                };
+                                                let cb_ty = match &args[0] {
+                                                    Expr::Lambda {
                                                         params,
-                                                        body_expr.as_deref(),
-                                                        body_block.as_ref(),
-                                                        *lam_span,
-                                                        Some(&exp),
-                                                    )
-                                                }
-                                                _ => self.check_expression(&args[0]),
-                                            };
-                                            match cb_ty {
-                                                Type::Function {
-                                                    params,
-                                                    return_type,
-                                                } => {
-                                                    let expected_arity = args.len() - 1;
-                                                    if params.len() != expected_arity {
-                                                        self.error(
+                                                        body_expr,
+                                                        body_block,
+                                                        span: lam_span,
+                                                    } if params.len() == 1
+                                                        && user_arg_ty.is_some() =>
+                                                    {
+                                                        let exp = vec![user_arg_ty
+                                                            .as_ref()
+                                                            .expect("checked is_some")
+                                                            .clone()];
+                                                        self.check_lambda_expr(
+                                                            params,
+                                                            body_expr.as_deref(),
+                                                            body_block.as_ref(),
+                                                            *lam_span,
+                                                            Some(&exp),
+                                                        )
+                                                    }
+                                                    _ => self.check_expression(&args[0]),
+                                                };
+                                                match cb_ty {
+                                                    Type::Function {
+                                                        params,
+                                                        return_type,
+                                                    } => {
+                                                        let expected_arity = args.len() - 1;
+                                                        if params.len() != expected_arity {
+                                                            self.error(
                                                             format!(
                                                                 "Static method 'Task.spawn' callback expects {} parameter(s) when called with {} argument(s), found {}",
                                                                 expected_arity,
@@ -2758,81 +4599,199 @@ impl TypeChecker {
                                                             ),
                                                             args[0].span(),
                                                         );
-                                                    } else if let (
-                                                        Some(actual_arg_ty),
-                                                        Some(param_ty),
-                                                    ) =
-                                                        (user_arg_ty.as_ref(), params.first())
-                                                    {
-                                                        if !actual_arg_ty.is_assignable_to(param_ty)
-                                                            && *actual_arg_ty != Type::Unknown
+                                                        } else if let (
+                                                            Some(actual_arg_ty),
+                                                            Some(param_ty),
+                                                        ) =
+                                                            (user_arg_ty.as_ref(), params.first())
                                                         {
-                                                            self.error(
+                                                            if !actual_arg_ty
+                                                                .is_assignable_to(param_ty)
+                                                                && *actual_arg_ty != Type::Unknown
+                                                            {
+                                                                self.error(
                                                                 format!(
                                                                     "Argument type '{actual_arg_ty}' does not match Task.spawn callback parameter type '{param_ty}'"
                                                                 ),
                                                                 args[1].span(),
                                                             );
+                                                            }
                                                         }
+                                                        return Type::GenericInstance(
+                                                            "Task".to_string(),
+                                                            vec![*return_type],
+                                                        );
                                                     }
-                                                    return Type::GenericInstance(
-                                                        "Task".to_string(),
-                                                        vec![*return_type],
-                                                    );
-                                                }
-                                                Type::Unknown => {}
-                                                other => {
-                                                    self.error(
+                                                    Type::Unknown => {}
+                                                    other => {
+                                                        self.error(
                                                         format!(
                                                             "First argument to 'Task.spawn' must be a function or lambda, found '{other}'"
                                                         ),
                                                         args[0].span(),
                                                     );
+                                                    }
                                                 }
+                                                return m.return_type.clone();
                                             }
-                                            return m.return_type.clone();
-                                        }
-                                        if obj_name == "Channel" && member == "select" {
-                                            if args.len() != 1 {
-                                                self.error(
+                                            if obj_name == "Channel" && member == "select" {
+                                                if args.len() != 1 {
+                                                    self.error(
                                                     format!("Static method 'Channel.select' expects 1 argument, but got {}", args.len()),
                                                     *span,
                                                 );
-                                            } else {
-                                                self.check_expression(&args[0]);
-                                            }
-                                            return Type::Int;
-                                        }
-                                        if obj_name == "Arena" && member == "create" {
-                                            if args.len() > 1 {
-                                                self.error(format!("Static method 'Arena.create' expects 0 or 1 argument, but got {}", args.len()), *span);
-                                            } else if !args.is_empty() {
-                                                let arg_ty = self.check_expression(&args[0]);
-                                                if !arg_ty.is_assignable_to(&Type::Int) {
-                                                    self.error(format!("Argument to 'Arena.create' must be an int, found '{arg_ty}'"), args[0].span());
+                                                } else {
+                                                    let ch_arr_ty = self.check_expression(&args[0]);
+                                                    let ok = match &ch_arr_ty {
+                                                        Type::Unknown => true,
+                                                        Type::Array(inner) => {
+                                                            match inner.as_ref() {
+                                                                Type::Class(c)
+                                                                    if c == "Channel" =>
+                                                                {
+                                                                    true
+                                                                }
+                                                                Type::GenericInstance(c, _)
+                                                                    if c == "Channel" =>
+                                                                {
+                                                                    true
+                                                                }
+                                                                Type::Unknown => true,
+                                                                _ => false,
+                                                            }
+                                                        }
+                                                        _ => false,
+                                                    };
+                                                    if !ok {
+                                                        self.error(
+                                                        format!("Static method 'Channel.select' expects an array of Channels, found '{ch_arr_ty}'"),
+                                                        args[0].span(),
+                                                    );
+                                                    }
                                                 }
+                                                return Type::Int;
                                             }
-                                            return m.return_type.clone();
-                                        }
-                                        if m.params.len() != args.len() {
-                                            self.error(
+                                            if obj_name == "Arena" && member == "create" {
+                                                if args.len() > 1 {
+                                                    self.error(format!("Static method 'Arena.create' expects 0 or 1 argument, but got {}", args.len()), *span);
+                                                } else if !args.is_empty() {
+                                                    let arg_ty = self.check_expression(&args[0]);
+                                                    if !arg_ty.is_assignable_to(&Type::Int) {
+                                                        self.error(format!("Argument to 'Arena.create' must be an int, found '{arg_ty}'"), args[0].span());
+                                                    }
+                                                }
+                                                return m.return_type.clone();
+                                            }
+                                            if m.params.len() != args.len() {
+                                                self.error(
                                                 format!("Static method '{}.{}' expects {} arguments, but got {}", obj_name, member, m.params.len(), args.len()),
                                                 *span,
                                             );
-                                        } else {
-                                            for (arg_expr, (_, param_ty)) in
-                                                args.iter().zip(&m.params)
-                                            {
-                                                let arg_ty = self.check_expression(arg_expr);
-                                                if !arg_ty.is_assignable_to(param_ty) {
-                                                    self.error(
+                                                for arg_expr in args {
+                                                    self.check_expression(arg_expr);
+                                                }
+                                            } else {
+                                                for (arg_expr, (_, param_ty)) in
+                                                    args.iter().zip(&m.params)
+                                                {
+                                                    let arg_ty = self.check_expression(arg_expr);
+                                                    if !self.is_assignable(&arg_ty, param_ty) {
+                                                        self.error(
                                                         format!("Argument type '{arg_ty}' does not match parameter type '{param_ty}'"),
                                                         arg_expr.span(),
                                                     );
+                                                    }
                                                 }
                                             }
+                                            return m.return_type.clone();
+                                        } else {
+                                            for a in args {
+                                                self.check_expression(a);
+                                            }
+                                            self.error(
+                                            format!(
+                                                "Cannot invoke instance method '{member}' on class '{obj_name}' without an instance"
+                                            ),
+                                            *m_span,
+                                        );
+                                            return Type::Unknown;
                                         }
-                                        return m.return_type.clone();
+                                    } else if let Some(field) = cls.fields.get(member) {
+                                        if !field.is_static {
+                                            for a in args {
+                                                self.check_expression(a);
+                                            }
+                                            self.error(
+                                            format!(
+                                                "Cannot access instance field '{member}' on class '{obj_name}' without an instance"
+                                            ),
+                                            *m_span,
+                                        );
+                                            return Type::Unknown;
+                                        }
+                                        match &field.ty {
+                                            Type::Function {
+                                                params,
+                                                return_type,
+                                            } => {
+                                                if params.len() != args.len() {
+                                                    self.error(
+                                                    format!(
+                                                        "Callable static field '{obj_name}.{member}' expects {} argument(s), but got {}",
+                                                        params.len(),
+                                                        args.len()
+                                                    ),
+                                                    *span,
+                                                );
+                                                    for a in args {
+                                                        self.check_expression(a);
+                                                    }
+                                                } else {
+                                                    for (arg_expr, param_ty) in
+                                                        args.iter().zip(params.iter())
+                                                    {
+                                                        let arg_ty =
+                                                            self.check_expression(arg_expr);
+                                                        if !self.is_assignable(&arg_ty, param_ty) {
+                                                            self.error(
+                                                            format!("Argument type '{arg_ty}' does not match parameter type '{param_ty}'"),
+                                                            arg_expr.span(),
+                                                        );
+                                                        }
+                                                    }
+                                                }
+                                                return *return_type.clone();
+                                            }
+                                            Type::Unknown => {
+                                                for a in args {
+                                                    self.check_expression(a);
+                                                }
+                                                return Type::Unknown;
+                                            }
+                                            other => {
+                                                for a in args {
+                                                    self.check_expression(a);
+                                                }
+                                                self.error(
+                                                format!(
+                                                    "Cannot call non-callable static field '{obj_name}.{member}' of type '{other}'"
+                                                ),
+                                                *m_span,
+                                            );
+                                                return Type::Unknown;
+                                            }
+                                        }
+                                    } else {
+                                        for a in args {
+                                            self.check_expression(a);
+                                        }
+                                        self.error(
+                                        format!(
+                                            "No static method named '{member}' found on class '{obj_name}'"
+                                        ),
+                                        *m_span,
+                                    );
+                                        return Type::Unknown;
                                     }
                                 }
                             }
@@ -3429,6 +5388,18 @@ impl TypeChecker {
                                         m.is_public,
                                         *span,
                                     );
+                                    if m.is_static {
+                                        for a in args {
+                                            self.check_expression(a);
+                                        }
+                                        self.error(
+                                            format!(
+                                                "Cannot call static method '{member}' on an instance of '{cls_name}'; call '{cls_name}.{member}(...)' instead"
+                                            ),
+                                            *m_span,
+                                        );
+                                        return Type::Unknown;
+                                    }
                                     let mut mapping = HashMap::new();
                                     for (p, a) in cls.generic_params.iter().zip(generic_args.iter())
                                     {
@@ -3439,13 +5410,36 @@ impl TypeChecker {
                                             format!("Method '{}' on class '{}' expects {} arguments, but got {}", member, cls_name, m.params.len(), args.len()),
                                             *span,
                                         );
+                                        for a in args {
+                                            self.check_expression(a);
+                                        }
                                     } else {
+                                        let mut arg_types = Vec::with_capacity(args.len());
                                         for (arg_expr, (_, param_ty)) in args.iter().zip(&m.params)
                                         {
                                             let arg_ty = self.check_expression(arg_expr);
+                                            arg_types.push(arg_ty.clone());
+                                            if !m.generic_params.is_empty() {
+                                                let pre_sub =
+                                                    substitute_type_mapping(param_ty, &mapping);
+                                                if let Err(msg) = unify_generic_type(
+                                                    &pre_sub,
+                                                    &arg_ty,
+                                                    &m.generic_params,
+                                                    &mut mapping,
+                                                ) {
+                                                    self.error(msg, arg_expr.span());
+                                                }
+                                            }
+                                        }
+                                        for ((arg_expr, arg_ty), (_, param_ty)) in
+                                            args.iter().zip(arg_types.iter()).zip(&m.params)
+                                        {
                                             let exp_ty =
                                                 substitute_type_mapping(param_ty, &mapping);
-                                            if !arg_ty.is_assignable_to(&exp_ty) {
+                                            if !matches!(exp_ty, Type::GenericParam(_))
+                                                && !self.is_assignable(arg_ty, &exp_ty)
+                                            {
                                                 self.error(
                                                     format!("Argument type '{arg_ty}' does not match method parameter type '{exp_ty}'"),
                                                     arg_expr.span(),
@@ -3461,14 +5455,62 @@ impl TypeChecker {
                                         field.is_public,
                                         *span,
                                     );
-                                    for a in args {
-                                        self.check_expression(a);
+                                    let mut mapping = HashMap::new();
+                                    for (p, a) in cls.generic_params.iter().zip(generic_args.iter())
+                                    {
+                                        mapping.insert(p.clone(), a.clone());
                                     }
-                                    match &field.ty {
-                                        Type::Function { return_type, .. } => {
-                                            return *return_type.clone()
+                                    let field_ty = substitute_type_mapping(&field.ty, &mapping);
+                                    match &field_ty {
+                                        Type::Function {
+                                            params,
+                                            return_type,
+                                        } => {
+                                            if params.len() != args.len() {
+                                                self.error(
+                                                    format!(
+                                                        "Callable field '{cls_name}.{member}' expects {} argument(s), but got {}",
+                                                        params.len(),
+                                                        args.len()
+                                                    ),
+                                                    *span,
+                                                );
+                                                for a in args {
+                                                    self.check_expression(a);
+                                                }
+                                            } else {
+                                                for (arg_expr, param_ty) in
+                                                    args.iter().zip(params.iter())
+                                                {
+                                                    let arg_ty = self.check_expression(arg_expr);
+                                                    if !self.is_assignable(&arg_ty, param_ty) {
+                                                        self.error(
+                                                            format!("Argument type '{arg_ty}' does not match parameter type '{param_ty}'"),
+                                                            arg_expr.span(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            return *return_type.clone();
                                         }
-                                        _ => return Type::Unknown,
+                                        Type::Unknown => {
+                                            for a in args {
+                                                self.check_expression(a);
+                                            }
+                                            return Type::Unknown;
+                                        }
+                                        other => {
+                                            for a in args {
+                                                self.check_expression(a);
+                                            }
+                                            self.error(
+                                                format!(
+                                                    "Cannot call non-callable field '{member}' of type '{other}' on class '{cls_name}'"
+                                                ),
+                                                *m_span,
+                                            );
+                                            return Type::Unknown;
+                                        }
                                     }
                                 } else {
                                     self.error(
@@ -3587,17 +5629,72 @@ impl TypeChecker {
                                         m.is_public,
                                         *span,
                                     );
+                                    if m.is_static {
+                                        for a in args {
+                                            self.check_expression(a);
+                                        }
+                                        self.error(
+                                            format!(
+                                                "Cannot call static method '{member}' on an instance of '{cls_name}'; call '{cls_name}.{member}(...)' instead"
+                                            ),
+                                            *m_span,
+                                        );
+                                        return Type::Unknown;
+                                    }
                                     if cls_name == "ThreadPool" && member == "submit" {
                                         if args.is_empty() || args.len() > 2 {
                                             self.error(
                                                 format!("Method 'submit' on class 'ThreadPool' expects 1 or 2 arguments, but got {}", args.len()),
                                                 *span,
                                             );
+                                            for a in args {
+                                                self.check_expression(a);
+                                            }
+                                            return m.return_type.clone();
                                         }
-                                        for a in args {
-                                            self.check_expression(a);
+                                        let cb_ty = self.check_expression(&args[0]);
+                                        if args.len() == 2 {
+                                            self.check_expression(&args[1]);
                                         }
-                                        return m.return_type.clone();
+                                        return match cb_ty {
+                                            Type::Function { return_type, .. } => {
+                                                Type::GenericInstance(
+                                                    "Task".to_string(),
+                                                    vec![*return_type],
+                                                )
+                                            }
+                                            Type::Unknown => m.return_type.clone(),
+                                            other => {
+                                                self.error(
+                                                    format!("First argument to 'ThreadPool.submit' must be a function or lambda, found '{other}'"),
+                                                    args[0].span(),
+                                                );
+                                                m.return_type.clone()
+                                            }
+                                        };
+                                    }
+                                    if cls_name == "ThreadPool" && member == "trySubmit" {
+                                        if args.is_empty() || args.len() > 2 {
+                                            self.error(
+                                                format!("Method 'trySubmit' on class 'ThreadPool' expects 1 or 2 arguments, but got {}", args.len()),
+                                                *span,
+                                            );
+                                            for a in args {
+                                                self.check_expression(a);
+                                            }
+                                            return Type::Bool;
+                                        }
+                                        let cb_ty = self.check_expression(&args[0]);
+                                        if args.len() == 2 {
+                                            self.check_expression(&args[1]);
+                                        }
+                                        if !matches!(cb_ty, Type::Function { .. } | Type::Unknown) {
+                                            self.error(
+                                                format!("First argument to 'ThreadPool.trySubmit' must be a function or lambda, found '{cb_ty}'"),
+                                                args[0].span(),
+                                            );
+                                        }
+                                        return Type::Bool;
                                     }
                                     if cls_name == "TcpStream" && member == "read" {
                                         if args.len() > 1 {
@@ -3617,20 +5714,22 @@ impl TypeChecker {
                                         return Type::String;
                                     }
                                     if cls_name == "Arena" && member == "alloc" {
-                                        if args.is_empty() {
-                                            self.error("Method 'alloc' on class 'Arena' expects 1 argument", *span);
+                                        if args.len() != 1 {
+                                            self.error(
+                                                format!("Method 'alloc' on class 'Arena' expects 1 argument, but got {}", args.len()),
+                                                *span,
+                                            );
+                                            for a in args {
+                                                self.check_expression(a);
+                                            }
                                             return Type::Unknown;
                                         }
                                         let arg_ty = self.check_expression(&args[0]);
                                         return arg_ty;
                                     }
-                                    if cls_name == "Arena" && member == "create" {
-                                        for a in args {
-                                            self.check_expression(a);
-                                        }
-                                        return Type::Class("Arena".to_string());
-                                    }
-                                    if cls_name == "Route" {
+                                    if cls_name == "Route"
+                                        && cls.fields.contains_key("middlewaresList")
+                                    {
                                         if member == "with" {
                                             if args.is_empty() {
                                                 self.error("Route.with requires at least 1 middleware argument", *span);
@@ -3698,10 +5797,33 @@ impl TypeChecker {
                                             format!("Method '{}' on class '{}' expects {} arguments, but got {}", member, cls_name, m.params.len(), args.len()),
                                             *span,
                                         );
+                                        for a in args {
+                                            self.check_expression(a);
+                                        }
                                     } else {
+                                        let mut arg_types = Vec::with_capacity(args.len());
                                         for (arg_expr, (_, param_ty)) in args.iter().zip(&m.params)
                                         {
                                             let arg_ty = self.check_expression(arg_expr);
+                                            arg_types.push(arg_ty.clone());
+                                            if !m.generic_params.is_empty() {
+                                                let pre_sub = substitute_type_mapping(
+                                                    param_ty,
+                                                    &raw_builtin_mapping,
+                                                );
+                                                if let Err(msg) = unify_generic_type(
+                                                    &pre_sub,
+                                                    &arg_ty,
+                                                    &m.generic_params,
+                                                    &mut raw_builtin_mapping,
+                                                ) {
+                                                    self.error(msg, arg_expr.span());
+                                                }
+                                            }
+                                        }
+                                        for ((arg_expr, arg_ty), (_, param_ty)) in
+                                            args.iter().zip(arg_types.iter()).zip(&m.params)
+                                        {
                                             let expected_ty = if raw_builtin_mapping.is_empty() {
                                                 param_ty.clone()
                                             } else {
@@ -3710,7 +5832,9 @@ impl TypeChecker {
                                                     &raw_builtin_mapping,
                                                 )
                                             };
-                                            if !arg_ty.is_assignable_to(&expected_ty) {
+                                            if !matches!(expected_ty, Type::GenericParam(_))
+                                                && !self.is_assignable(arg_ty, &expected_ty)
+                                            {
                                                 self.error(
                                                     format!("Argument type '{arg_ty}' does not match method parameter type '{expected_ty}'"),
                                                     arg_expr.span(),
@@ -3733,14 +5857,56 @@ impl TypeChecker {
                                         field.is_public,
                                         *span,
                                     );
-                                    for a in args {
-                                        self.check_expression(a);
-                                    }
                                     match &field.ty {
-                                        Type::Function { return_type, .. } => {
-                                            return *return_type.clone()
+                                        Type::Function {
+                                            params,
+                                            return_type,
+                                        } => {
+                                            if params.len() != args.len() {
+                                                self.error(
+                                                    format!(
+                                                        "Callable field '{cls_name}.{member}' expects {} argument(s), but got {}",
+                                                        params.len(),
+                                                        args.len()
+                                                    ),
+                                                    *span,
+                                                );
+                                                for a in args {
+                                                    self.check_expression(a);
+                                                }
+                                            } else {
+                                                for (arg_expr, param_ty) in
+                                                    args.iter().zip(params.iter())
+                                                {
+                                                    let arg_ty = self.check_expression(arg_expr);
+                                                    if !self.is_assignable(&arg_ty, param_ty) {
+                                                        self.error(
+                                                            format!("Argument type '{arg_ty}' does not match parameter type '{param_ty}'"),
+                                                            arg_expr.span(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            return *return_type.clone();
                                         }
-                                        _ => return Type::Unknown,
+                                        Type::Unknown => {
+                                            for a in args {
+                                                self.check_expression(a);
+                                            }
+                                            return Type::Unknown;
+                                        }
+                                        other => {
+                                            for a in args {
+                                                self.check_expression(a);
+                                            }
+                                            self.error(
+                                                format!(
+                                                    "Cannot call non-callable field '{member}' of type '{other}' on class '{cls_name}'"
+                                                ),
+                                                *m_span,
+                                            );
+                                            return Type::Unknown;
+                                        }
                                     }
                                 } else {
                                     self.error(
@@ -3753,11 +5919,147 @@ impl TypeChecker {
                                 }
                             }
                         }
+
+                        if let Type::Interface(iface_name) = &obj_ty {
+                            if let Some(iface) = self.symbols.interfaces.get(iface_name).cloned() {
+                                if let Some(m) = iface.methods.get(member) {
+                                    let mut mapping = HashMap::new();
+                                    if m.params.len() != args.len() {
+                                        self.error(
+                                            format!(
+                                                "Interface method '{iface_name}.{member}' expects {} arguments, but got {}",
+                                                m.params.len(),
+                                                args.len()
+                                            ),
+                                            *span,
+                                        );
+                                        for a in args {
+                                            self.check_expression(a);
+                                        }
+                                    } else {
+                                        let mut arg_types = Vec::with_capacity(args.len());
+                                        for (arg_expr, (_, param_ty)) in args.iter().zip(&m.params)
+                                        {
+                                            let arg_ty = self.check_expression(arg_expr);
+                                            arg_types.push(arg_ty.clone());
+                                            if !m.generic_params.is_empty() {
+                                                if let Err(msg) = unify_generic_type(
+                                                    param_ty,
+                                                    &arg_ty,
+                                                    &m.generic_params,
+                                                    &mut mapping,
+                                                ) {
+                                                    self.error(msg, arg_expr.span());
+                                                }
+                                            }
+                                        }
+                                        for ((arg_expr, arg_ty), (_, param_ty)) in
+                                            args.iter().zip(arg_types.iter()).zip(&m.params)
+                                        {
+                                            let expected_ty =
+                                                substitute_type_mapping(param_ty, &mapping);
+                                            if !matches!(expected_ty, Type::GenericParam(_))
+                                                && !self.is_assignable(arg_ty, &expected_ty)
+                                            {
+                                                self.error(
+                                                    format!("Argument type '{arg_ty}' does not match interface parameter type '{expected_ty}'"),
+                                                    arg_expr.span(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    return substitute_type_mapping(&m.return_type, &mapping);
+                                } else {
+                                    self.error(
+                                        format!(
+                                            "No method named '{member}' found on interface '{iface_name}'"
+                                        ),
+                                        *m_span,
+                                    );
+                                    return Type::Unknown;
+                                }
+                            }
+                        }
+
+                        if obj_ty == Type::Unknown {
+                            for a in args {
+                                self.check_expression(a);
+                            }
+                            return Type::Unknown;
+                        }
                         self.error(
                             format!("Cannot invoke method '{member}' on non-class type '{obj_ty}'"),
                             *span,
                         );
                         Type::Unknown
+                    }
+                    Expr::Super(s_span) => {
+                        if self.current_method_is_static {
+                            self.error(
+                                "'super(...)' cannot be called inside a static method",
+                                *s_span,
+                            );
+                            return Type::Void;
+                        }
+                        if let Some(cls_name) = self.current_class.clone() {
+                            if let Some(parent_name) = self
+                                .symbols
+                                .classes
+                                .get(&cls_name)
+                                .and_then(|c| c.extends.clone())
+                            {
+                                if let Some(parent_cls) =
+                                    self.symbols.classes.get(&parent_name).cloned()
+                                {
+                                    if let Some(ctor) = &parent_cls.constructor {
+                                        if ctor.params.len() != args.len() {
+                                            self.error(
+                                                format!(
+                                                    "Parent constructor '{parent_name}' expects {} arguments, but got {}",
+                                                    ctor.params.len(),
+                                                    args.len()
+                                                ),
+                                                *span,
+                                            );
+                                            for a in args {
+                                                self.check_expression(a);
+                                            }
+                                        } else {
+                                            for (arg_expr, (_, param_ty)) in
+                                                args.iter().zip(&ctor.params)
+                                            {
+                                                let arg_ty = self.check_expression(arg_expr);
+                                                if !self.is_assignable(&arg_ty, param_ty) {
+                                                    self.error(
+                                                        format!("Parent constructor argument type '{arg_ty}' does not match parameter type '{param_ty}'"),
+                                                        arg_expr.span(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    } else if !args.is_empty() {
+                                        self.error(
+                                            format!(
+                                                "Parent class '{parent_name}' has no constructor taking {} arguments",
+                                                args.len()
+                                            ),
+                                            *span,
+                                        );
+                                    }
+                                    return Type::Void;
+                                }
+                            }
+                            self.error(
+                                format!("Class '{cls_name}' does not extend a parent class for 'super(...)'"),
+                                *s_span,
+                            );
+                        } else {
+                            self.error(
+                                "'super(...)' can only be called inside a subclass constructor",
+                                *s_span,
+                            );
+                        }
+                        Type::Void
                     }
                     _ => {
                         self.error("Invalid call expression", *span);
@@ -3770,6 +6072,39 @@ impl TypeChecker {
                 member,
                 span,
             } => {
+                // Static field access on class name (`ClassName.staticField`) — reject instance fields!
+                if let Expr::Variable(obj_name, _) = object.as_ref() {
+                    if self.symbols.lookup_var(obj_name).is_none() {
+                        if let Some(cls) = self.symbols.classes.get(obj_name).cloned() {
+                            if let Some(field) = cls.fields.get(member) {
+                                self.check_member_visibility(
+                                    obj_name,
+                                    member,
+                                    field.is_public,
+                                    *span,
+                                );
+                                if !field.is_static {
+                                    self.error(
+                                        format!(
+                                            "Cannot access instance field '{member}' on class '{obj_name}' without an instance"
+                                        ),
+                                        *span,
+                                    );
+                                    return Type::Unknown;
+                                }
+                                return field.ty.clone();
+                            } else {
+                                self.error(
+                                    format!(
+                                        "No static field '{member}' found on class '{obj_name}'"
+                                    ),
+                                    *span,
+                                );
+                                return Type::Unknown;
+                            }
+                        }
+                    }
+                }
                 let obj_ty = self.check_expression(object);
                 if (member == "length" || member == "len")
                     && matches!(obj_ty, Type::Array(_) | Type::String)
@@ -3813,6 +6148,9 @@ impl TypeChecker {
                             return Type::Unknown;
                         }
                     }
+                }
+                if obj_ty == Type::Unknown {
+                    return Type::Unknown;
                 }
                 self.error(
                     format!("Cannot access property '{member}' on non-class type '{obj_ty}'"),
@@ -3887,6 +6225,38 @@ impl TypeChecker {
                     }
                     return Type::Class("ThreadPool".to_string());
                 }
+                if class_name == "Mutex" {
+                    if !args.is_empty() {
+                        self.error(
+                            format!(
+                                "Constructor for 'Mutex' expects 0 arguments, but got {}",
+                                args.len()
+                            ),
+                            *span,
+                        );
+                    }
+                    return Type::Class("Mutex".to_string());
+                }
+                if class_name == "AtomicInt" {
+                    if args.len() > 1 {
+                        self.error(
+                            format!(
+                                "Constructor for 'AtomicInt' expects 0 or 1 argument, but got {}",
+                                args.len()
+                            ),
+                            *span,
+                        );
+                    } else if !args.is_empty() {
+                        let arg_ty = self.check_expression(&args[0]);
+                        if !arg_ty.is_assignable_to(&Type::Int) {
+                            self.error(
+                                format!("Constructor argument for 'AtomicInt' must be an int, found '{arg_ty}'"),
+                                args[0].span(),
+                            );
+                        }
+                    }
+                    return Type::Class("AtomicInt".to_string());
+                }
                 if class_name == "Arena" {
                     if args.len() > 1 {
                         self.error(
@@ -3936,7 +6306,7 @@ impl TypeChecker {
                             for (arg_expr, (_, param_ty)) in args.iter().zip(&ctor.params) {
                                 let arg_ty = self.check_expression(arg_expr);
                                 let exp_ty = substitute_type_mapping(param_ty, &mapping);
-                                if !arg_ty.is_assignable_to(&exp_ty) {
+                                if !self.is_assignable(&arg_ty, &exp_ty) {
                                     self.error(
                                         format!("Constructor argument type '{arg_ty}' does not match parameter type '{exp_ty}'"),
                                         arg_expr.span(),
@@ -3974,7 +6344,7 @@ impl TypeChecker {
                     let first_ty = self.check_expression(&elements[0]);
                     for elem in &elements[1..] {
                         let ty = self.check_expression(elem);
-                        if !ty.is_assignable_to(&first_ty) {
+                        if !self.is_assignable(&ty, &first_ty) {
                             self.error(
                                 format!(
                                     "Array element type '{ty}' does not match expected '{first_ty}'"
@@ -4359,6 +6729,9 @@ fn statement_cannot_fall_through(statement: &Stmt) -> bool {
         }
         Stmt::VarDecl { .. }
         | Stmt::Assignment { .. }
+        | Stmt::CompoundAssign { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. }
         | Stmt::If { .. }
         | Stmt::While { .. }
         | Stmt::For { .. }

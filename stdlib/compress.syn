@@ -16,14 +16,23 @@ class CompressUtf8 {
                 bytes.push(192 | ((cp >> 6) & 31));
                 bytes.push(128 | (cp & 63));
             } else if (cp < 65536) {
+                // Replace lone UTF-16 surrogates (U+D800..U+DFFF) with U+FFFD for strict RFC 3629 validity.
+                if (cp >= 55296 && cp <= 57343) {
+                    cp = 65533;
+                }
                 bytes.push(224 | ((cp >> 12) & 15));
                 bytes.push(128 | ((cp >> 6) & 63));
                 bytes.push(128 | (cp & 63));
-            } else {
+            } else if (cp <= 1114111) {
                 bytes.push(240 | ((cp >> 18) & 7));
                 bytes.push(128 | ((cp >> 12) & 63));
                 bytes.push(128 | ((cp >> 6) & 63));
                 bytes.push(128 | (cp & 63));
+            } else {
+                // Out-of-range code point -> U+FFFD (EF BF BD)
+                bytes.push(239);
+                bytes.push(191);
+                bytes.push(189);
             }
             i = i + 1;
             cp = text.charCodeAt(i);
@@ -31,39 +40,118 @@ class CompressUtf8 {
         return bytes;
     }
 
+    /// Strict O(N) RFC 3629 UTF-8 decoder with W3C maximal-subpart replacement (U+FFFD).
+    /// Rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), code points > U+10FFFF,
+    /// and invalid continuation bytes without swallowing valid trailing bytes.
     public static func decodeString(int[] bytes): string {
-        string out = "";
+        string[] parts = [];
+        string replacement = String.fromCharCode(65533);
         int len = bytes.length();
         int i = 0;
         while (i < len) {
             int b0 = bytes[i] & 255;
             if (b0 < 128) {
-                out = out + String.fromCharCode(b0);
+                parts.push(String.fromCharCode(b0));
                 i = i + 1;
-            } else if (b0 >= 192 && b0 < 224 && i + 1 < len) {
-                int b1 = bytes[i + 1] & 255;
-                int cp2 = ((b0 & 31) << 6) | (b1 & 63);
-                out = out + String.fromCharCode(cp2);
-                i = i + 2;
-            } else if (b0 >= 224 && b0 < 240 && i + 2 < len) {
-                int b1 = bytes[i + 1] & 255;
-                int b2 = bytes[i + 2] & 255;
-                int cp3 = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
-                out = out + String.fromCharCode(cp3);
-                i = i + 3;
-            } else if (b0 >= 240 && i + 3 < len) {
-                int b1 = bytes[i + 1] & 255;
-                int b2 = bytes[i + 2] & 255;
-                int b3 = bytes[i + 3] & 255;
-                int cp4 = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63);
-                out = out + String.fromCharCode(cp4);
-                i = i + 4;
+            } else if (b0 >= 194 && b0 <= 223) {
+                if (i + 1 < len) {
+                    int b1 = bytes[i + 1] & 255;
+                    if (b1 >= 128 && b1 <= 191) {
+                        int cp2 = ((b0 & 31) << 6) | (b1 & 63);
+                        parts.push(String.fromCharCode(cp2));
+                        i = i + 2;
+                    } else {
+                        parts.push(replacement);
+                        i = i + 1;
+                    }
+                } else {
+                    parts.push(replacement);
+                    i = i + 1;
+                }
+            } else if (b0 >= 224 && b0 <= 239) {
+                int lo1 = 128;
+                int hi1 = 191;
+                if (b0 == 224) {
+                    lo1 = 160; // Reject overlong 3-byte sequences (< U+0800)
+                } else if (b0 == 237) {
+                    hi1 = 159; // Reject UTF-16 surrogates (U+D800..U+DFFF)
+                }
+                if (i + 1 < len) {
+                    int b1 = bytes[i + 1] & 255;
+                    if (b1 >= lo1 && b1 <= hi1) {
+                        if (i + 2 < len) {
+                            int b2 = bytes[i + 2] & 255;
+                            if (b2 >= 128 && b2 <= 191) {
+                                int cp3 = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+                                parts.push(String.fromCharCode(cp3));
+                                i = i + 3;
+                            } else {
+                                // Maximal valid 2-byte subpart ends before invalid b2
+                                parts.push(replacement);
+                                i = i + 2;
+                            }
+                        } else {
+                            parts.push(replacement);
+                            i = i + 2;
+                        }
+                    } else {
+                        parts.push(replacement);
+                        i = i + 1;
+                    }
+                } else {
+                    parts.push(replacement);
+                    i = i + 1;
+                }
+            } else if (b0 >= 240 && b0 <= 244) {
+                int lo1 = 128;
+                int hi1 = 191;
+                if (b0 == 240) {
+                    lo1 = 144; // Reject overlong 4-byte sequences (< U+10000)
+                } else if (b0 == 244) {
+                    hi1 = 143; // Reject code points > U+10FFFF
+                }
+                if (i + 1 < len) {
+                    int b1 = bytes[i + 1] & 255;
+                    if (b1 >= lo1 && b1 <= hi1) {
+                        if (i + 2 < len) {
+                            int b2 = bytes[i + 2] & 255;
+                            if (b2 >= 128 && b2 <= 191) {
+                                if (i + 3 < len) {
+                                    int b3 = bytes[i + 3] & 255;
+                                    if (b3 >= 128 && b3 <= 191) {
+                                        int cp4 = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63);
+                                        parts.push(String.fromCharCode(cp4));
+                                        i = i + 4;
+                                    } else {
+                                        parts.push(replacement);
+                                        i = i + 3;
+                                    }
+                                } else {
+                                    parts.push(replacement);
+                                    i = i + 3;
+                                }
+                            } else {
+                                parts.push(replacement);
+                                i = i + 2;
+                            }
+                        } else {
+                            parts.push(replacement);
+                            i = i + 2;
+                        }
+                    } else {
+                        parts.push(replacement);
+                        i = i + 1;
+                    }
+                } else {
+                    parts.push(replacement);
+                    i = i + 1;
+                }
             } else {
-                out = out + String.fromCharCode(65533);
+                parts.push(replacement);
                 i = i + 1;
             }
         }
-        return out;
+        return parts.join("");
     }
 
     public static func toHex8(int value): string {

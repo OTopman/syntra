@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use syntra_analysis::effects::EffectReport;
 use syntra_sir::ir::*;
 
 pub struct DeadCodeEliminationPass;
@@ -15,13 +16,74 @@ impl DeadCodeEliminationPass {
     }
 
     pub fn run_on_function(&self, func: &mut SirFunction) -> bool {
-        let mut overall_changed = false;
+        self.run_on_function_with_effects(func, None)
+    }
+
+    /// Prunes basic blocks unreachable from `func.entry_block`, preserving SSA dominance invariants.
+    pub fn prune_unreachable_blocks(func: &mut SirFunction) -> bool {
+        if func.blocks.is_empty() {
+            return false;
+        }
+        let block_map: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(idx, b)| (b.id, idx))
+            .collect();
+        let mut reachable: HashSet<BlockId> = HashSet::new();
+        let mut worklist: Vec<BlockId> = vec![func.entry_block];
+        while let Some(bid) = worklist.pop() {
+            if !reachable.insert(bid) {
+                continue;
+            }
+            if let Some(&idx) = block_map.get(&bid) {
+                let b = &func.blocks[idx];
+                for inst in &b.instructions {
+                    if let Op::Guard { deopt_target, .. } = &inst.op {
+                        worklist.push(*deopt_target);
+                    }
+                }
+                match &b.terminator {
+                    Terminator::Branch(target, _, _) => worklist.push(*target),
+                    Terminator::CondBranch {
+                        then_block,
+                        else_block,
+                        ..
+                    } => {
+                        worklist.push(*then_block);
+                        worklist.push(*else_block);
+                    }
+                    Terminator::Return(_, _) => {}
+                }
+            }
+        }
+        let before = func.blocks.len();
+        func.blocks.retain(|b| reachable.contains(&b.id));
+        func.blocks.len() != before
+    }
+
+    pub fn run_on_function_with_effects(
+        &self,
+        func: &mut SirFunction,
+        effects: Option<&EffectReport>,
+    ) -> bool {
+        let mut overall_changed = Self::prune_unreachable_blocks(func);
 
         let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+        let mut local_stack_slots: HashSet<ValueId> = HashSet::new();
         for block in &func.blocks {
             for inst in &block.instructions {
-                if let Op::ConstInt(v) = inst.op {
-                    const_ints.insert(inst.result, v);
+                match &inst.op {
+                    Op::ConstInt(v) => {
+                        const_ints.insert(inst.result, *v);
+                    }
+                    Op::Alloc {
+                        domain: MemoryDomain::Stack,
+                        ..
+                    } => {
+                        local_stack_slots.insert(inst.result);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -65,6 +127,9 @@ impl DeadCodeEliminationPass {
                         }
                         Op::ArrayLength { array } => {
                             used.insert(*array);
+                        }
+                        Op::IntToFloat(val) => {
+                            used.insert(*val);
                         }
                         Op::Call { args, .. } => {
                             for a in args {
@@ -132,13 +197,27 @@ impl DeadCodeEliminationPass {
                         Op::Store { .. }
                         | Op::SetField { .. }
                         | Op::SetIndex { .. }
-                        | Op::Call { .. }
                         | Op::NewObject { .. }
                         | Op::Guard { .. }
-                        | Op::Load { .. }
                         | Op::GetField { .. }
                         | Op::GetIndex { .. }
                         | Op::ArrayLength { .. } => true,
+                        Op::Load { ptr } => {
+                            if local_stack_slots.contains(ptr) {
+                                used.contains(&inst.result)
+                            } else {
+                                true
+                            }
+                        }
+                        Op::Call { func_name, .. } => {
+                            let is_pure_call =
+                                effects.is_some_and(|e| e.is_function_pure(func_name));
+                            if is_pure_call {
+                                used.contains(&inst.result)
+                            } else {
+                                true
+                            }
+                        }
                         Op::Binary {
                             op: syntra_syntax::ast::BinaryOp::Div | syntra_syntax::ast::BinaryOp::Mod,
                             right,
@@ -153,6 +232,7 @@ impl DeadCodeEliminationPass {
                         }
                         // Pure instructions without side effects can be removed if unused
                         Op::ConstInt(_)
+                        | Op::IntToFloat(_)
                         | Op::ConstFloat(_)
                         | Op::ConstBool(_)
                         | Op::ConstString(_)

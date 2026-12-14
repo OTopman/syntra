@@ -1,39 +1,51 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
 # Resolve repository root
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXT_SRC="$DIR/editors/vscode/syntra-lang"
-EXT_DEST="$HOME/.vscode/extensions/syntra-lang"
+VSCODE_DEST="$HOME/.vscode/extensions/syntra-lang"
+CURSOR_DEST="$HOME/.cursor/extensions/syntra-lang"
 
 echo "=================================================="
-echo "📦 Installing Syntra VS Code TypeScript Extension..."
+echo "Installing Syntra VS Code / Cursor Extension..."
 echo "=================================================="
 
-# 1. Ensure target/debug/syn binary is built
-if [ ! -f "$DIR/target/debug/syn" ]; then
-    echo "🔨 Building 'syn' binary..."
+# 1. Ensure syn binary is built
+if [ ! -f "$DIR/target/release/syn" ] && [ ! -f "$DIR/target/debug/syn" ]; then
+    echo "Building 'syn' binary..."
     cargo build --bin syn
 else
-    echo "✅ Found 'syn' binary at $DIR/target/debug/syn"
+    echo "Found built 'syn' binary."
 fi
 
 # 2. Compile TypeScript extension source
-echo "⚡ Compiling TypeScript IntelliSense extension..."
-cd "$EXT_SRC"
-./node_modules/.bin/tsc -p ./
-cd "$DIR"
+echo "Compiling TypeScript IntelliSense extension..."
+(
+    cd "$EXT_SRC"
+    if [ ! -x "./node_modules/.bin/tsc" ]; then
+        npm ci
+    fi
+    ./node_modules/.bin/tsc -p ./
+)
 
-# 3. Copy extension to VS Code extensions directory
-mkdir -p "$EXT_DEST"
-cp -R "$EXT_SRC"/* "$EXT_DEST/"
+install_into() {
+    local dest="$1"
+    rm -rf "$dest"
+    mkdir -p "$dest"
+    for item in package.json README.md CHANGELOG.md language-configuration.json toml-language-configuration.json out syntaxes snippets icons; do
+        if [ -e "$EXT_SRC/$item" ]; then
+            cp -R "$EXT_SRC/$item" "$dest/"
+        fi
+    done
+    echo "Installed extension to: $dest"
+}
 
-echo "✅ Installed extension to: $EXT_DEST"
+install_into "$VSCODE_DEST"
+if [ -d "$HOME/.cursor" ]; then
+    install_into "$CURSOR_DEST"
+fi
+
 echo ""
-echo "🎉 SUCCESS! The Syntra TypeScript IntelliSense extension is now compiled and installed."
-echo ""
-echo "Next step in VS Code / Editor:"
-echo "1. Press 'Cmd+Shift+P' (macOS) or 'Ctrl+Shift+P' (Windows/Linux)"
-echo "2. Type: 'Developer: Reload Window' and press Enter"
-echo "3. Open any '.syn' file to experience full TypeScript IntelliSense, syntax autocomplete, diagnostics, hover, signature help, and formatting!"
+echo "SUCCESS! Reload your editor window ('Developer: Reload Window') to activate."
 echo "=================================================="

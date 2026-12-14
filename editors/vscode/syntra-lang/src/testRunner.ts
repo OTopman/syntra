@@ -49,7 +49,7 @@ export function registerTestController(
     };
 
     const discoverWorkspaceTests = async (): Promise<void> => {
-        const files = await vscode.workspace.findFiles('{**/*_test.syn,tests/**/*.syn}', '**/target/**');
+        const files = await vscode.workspace.findFiles('{**/*_test.syn,**/test_*.syn,tests/**/*.syn}', '**/target/**');
         for (const uri of files) {
             await parseFileIntoItems(uri);
         }
@@ -60,7 +60,7 @@ export function registerTestController(
         await discoverWorkspaceTests();
     };
 
-    const watcher = vscode.workspace.createFileSystemWatcher('{**/*_test.syn,tests/**/*.syn}');
+    const watcher = vscode.workspace.createFileSystemWatcher('{**/*_test.syn,**/test_*.syn,tests/**/*.syn}');
     watcher.onDidCreate((uri) => void parseFileIntoItems(uri));
     watcher.onDidChange((uri) => void parseFileIntoItems(uri));
     watcher.onDidDelete((uri) => controller.items.delete(uri.toString()));

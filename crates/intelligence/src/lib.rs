@@ -565,6 +565,7 @@ mod tests {
             name: "empty".to_string(),
             functions: Vec::new(),
             class_sizes: std::collections::HashMap::new(),
+            extern_funcs: Vec::new(),
         };
         let mut coordinator = IntelligenceCoordinator::new(PolicyMode::Approve);
         coordinator.planner.max_candidate_plans = 0;

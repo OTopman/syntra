@@ -1303,7 +1303,8 @@ mod tests {
             .expect("SAR JIT execution should succeed");
         assert_eq!(jit_run, baseline);
 
-        // Verify -1 >> 1 executes identically via direct JIT specialization
+        // Verify signed arithmetic right shift (-1 >> 1 == -1, -8 >> 1 == -4) via direct JIT
+        // specialization, matching eval, constant folding, Cranelift, and LLVM backends.
         let shr_fn = program
             .items
             .iter()
@@ -1315,7 +1316,11 @@ mod tests {
         let compiled_shr = crate::jit::try_compile_function(shr_fn).expect("compile logical_shr");
         assert_eq!(
             compiled_shr.execute(&[Value::Int(-1)]),
-            Some(Value::Int(i64::MAX))
+            Some(Value::Int(-1))
+        );
+        assert_eq!(
+            compiled_shr.execute(&[Value::Int(-8)]),
+            Some(Value::Int(-4))
         );
     }
 

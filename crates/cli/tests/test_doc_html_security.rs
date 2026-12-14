@@ -59,7 +59,7 @@ fn documentation_output_keeps_untrusted_comments_and_names_inert() {
 
     let module_html =
         fs::read_to_string(output_dir.join("docs_test.html")).expect("read generated module page");
-    assert!(module_html.contains("&lt;script&gt;alert('xss')&lt;/script&gt;"));
+    assert!(module_html.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
     assert!(!module_html.contains("<script>alert('xss')</script>"));
 
     let search_js =

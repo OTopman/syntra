@@ -2,11 +2,15 @@ use crate::ast::*;
 use crate::token::Token;
 use syntra_diagnostics::{Diagnostic, Span};
 
+const MAX_PARSE_DEPTH: usize = 128;
+
 pub struct Parser<'a> {
     tokens: &'a [(Token, Span)],
     cursor: usize,
     file_end_span: Span,
     split_greater: Option<Span>,
+    depth: usize,
+    errors: Vec<Diagnostic>,
 }
 
 impl<'a> Parser<'a> {
@@ -16,15 +20,118 @@ impl<'a> Parser<'a> {
             cursor: 0,
             file_end_span,
             split_greater: None,
+            depth: 0,
+            errors: Vec::new(),
         }
     }
 
+    fn enter_depth(&mut self, span: Span) -> Result<(), Diagnostic> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(Diagnostic::error(
+                "LANG-010",
+                format!("Maximum syntax nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+                span,
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn exit_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
     pub fn parse_program(&mut self) -> Result<Program, Diagnostic> {
+        match self.parse_program_recovering() {
+            Ok(prog) => Ok(prog),
+            Err(mut errs) => Err(errs.remove(0)),
+        }
+    }
+
+    pub fn parse_program_recovering(&mut self) -> Result<Program, Vec<Diagnostic>> {
         let mut items = Vec::new();
         while !self.is_at_end() {
-            items.push(self.parse_item()?);
+            let start_cursor = self.cursor;
+            match self.parse_item() {
+                Ok(item) => items.push(item),
+                Err(diag) => {
+                    self.errors.push(diag);
+                    self.synchronize_item();
+                    if self.cursor == start_cursor && !self.is_at_end() {
+                        self.advance();
+                    }
+                }
+            }
         }
-        Ok(Program { items })
+        if self.errors.is_empty() {
+            Ok(Program { items })
+        } else {
+            Err(std::mem::take(&mut self.errors))
+        }
+    }
+
+    fn synchronize_item(&mut self) {
+        let mut brace_depth = 0usize;
+        while !self.is_at_end() {
+            match self.peek_token() {
+                Some(Token::LBrace) => {
+                    brace_depth += 1;
+                    self.advance();
+                }
+                Some(Token::RBrace) => {
+                    self.advance();
+                    if brace_depth == 0 {
+                        return;
+                    }
+                    brace_depth -= 1;
+                    if brace_depth == 0 {
+                        return;
+                    }
+                }
+                Some(Token::Semicolon) if brace_depth == 0 => {
+                    self.advance();
+                    return;
+                }
+                Some(
+                    Token::Func
+                    | Token::Async
+                    | Token::Extern
+                    | Token::Class
+                    | Token::Custom
+                    | Token::Struct
+                    | Token::Interface
+                    | Token::Namespace
+                    | Token::Import,
+                ) if brace_depth == 0 => {
+                    return;
+                }
+                _ => self.advance(),
+            }
+        }
+    }
+
+    fn synchronize_statement(&mut self) {
+        while !self.is_at_end() {
+            match self.peek_token() {
+                Some(Token::Semicolon) => {
+                    self.advance();
+                    return;
+                }
+                Some(Token::RBrace) => return,
+                Some(
+                    Token::Const
+                    | Token::Return
+                    | Token::Break
+                    | Token::Continue
+                    | Token::If
+                    | Token::While
+                    | Token::For
+                    | Token::Try
+                    | Token::Throw,
+                ) => return,
+                _ => self.advance(),
+            }
+        }
     }
 
     fn parse_doc_comments(&mut self) -> Option<String> {
@@ -41,6 +148,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_item(&mut self) -> Result<Item, Diagnostic> {
+        self.enter_depth(self.peek_span())?;
+        let res = self.parse_item_inner();
+        self.exit_depth();
+        res
+    }
+
+    fn parse_item_inner(&mut self) -> Result<Item, Diagnostic> {
         let doc = self.parse_doc_comments();
         let is_async = self.match_token(&Token::Async);
         if self.check(&Token::Func) {
@@ -55,6 +169,8 @@ impl<'a> Parser<'a> {
                 ),
                 span,
             ))
+        } else if self.check(&Token::Extern) {
+            Ok(Item::ExternFunc(self.parse_extern_func(doc)?))
         } else if self.check(&Token::Class)
             || self.check(&Token::Custom)
             || self.check(&Token::Struct)
@@ -70,10 +186,91 @@ impl<'a> Parser<'a> {
             let span = self.peek_span();
             Err(Diagnostic::error(
                 "LANG-010",
-                format!("Expected top-level declaration ('namespace', 'import', 'class', 'interface', or 'func'), found {:?}", self.peek_token()),
+                format!("Expected top-level declaration ('namespace', 'import', 'extern', 'class', 'interface', or 'func'), found {:?}", self.peek_token()),
                 span,
             ))
         }
+    }
+
+    // --- Extern C FFI Declaration Parsing ---
+    // Forms:
+    //   extern "C" func foo(int x): int;
+    //   extern "C" "libm" func hypot(float x, float y): float;
+    //   extern "C" as "abs" func c_abs(int x): int;
+    //   extern "C" "libm" as "hypot" func c_hypot(float x, float y): float;
+    fn parse_extern_func(&mut self, doc: Option<String>) -> Result<ExternFuncDecl, Diagnostic> {
+        let extern_span = self.expect(&Token::Extern, "Expected 'extern'")?;
+
+        let abi = match self.peek_token().cloned() {
+            Some(Token::StringLit(s)) => {
+                self.advance();
+                s
+            }
+            other => {
+                return Err(Diagnostic::error(
+                    "LANG-010",
+                    format!(
+                        "Expected ABI string literal (e.g. \"C\") after 'extern', found {other:?}"
+                    ),
+                    self.peek_span(),
+                ));
+            }
+        };
+
+        let library = if let Some(Token::StringLit(lib)) = self.peek_token().cloned() {
+            self.advance();
+            Some(lib)
+        } else {
+            None
+        };
+
+        let explicit_symbol = if matches!(self.peek_token(), Some(Token::Ident(s)) if s == "as") {
+            self.advance();
+            match self.peek_token().cloned() {
+                Some(Token::StringLit(sym)) => {
+                    self.advance();
+                    Some(sym)
+                }
+                other => {
+                    return Err(Diagnostic::error(
+                        "LANG-010",
+                        format!("Expected C symbol string literal after 'as', found {other:?}"),
+                        self.peek_span(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        self.expect(
+            &Token::Func,
+            "Expected 'func' or 'fn' in extern declaration",
+        )?;
+        let (name, _) = self.expect_ident("Expected function name in extern declaration")?;
+        self.expect(&Token::LParen, "Expected '(' after extern function name")?;
+        let params = self.parse_param_list()?;
+        self.expect(&Token::RParen, "Expected ')' after extern parameter list")?;
+
+        let return_type = if self.match_token(&Token::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+
+        let semi_span = self.expect(&Token::Semicolon, "Expected ';' after extern declaration")?;
+        let symbol = explicit_symbol.unwrap_or_else(|| name.clone());
+
+        Ok(ExternFuncDecl {
+            abi,
+            library,
+            symbol,
+            name,
+            doc,
+            params,
+            return_type,
+            span: extern_span.merge(semi_span),
+        })
     }
 
     // --- Namespace Parsing ---
@@ -129,8 +326,10 @@ impl<'a> Parser<'a> {
         let mut methods = Vec::new();
         while !self.check(&Token::RBrace) && !self.is_at_end() {
             let m_doc = self.parse_doc_comments();
+            let leading_async = self.match_token(&Token::Async);
             self.expect(&Token::Func, "Expected 'func' for interface method")?;
-            let is_async = self.match_token(&Token::Async);
+            let trailing_async = !leading_async && self.match_token(&Token::Async);
+            let is_async = leading_async || trailing_async;
             let (m_name, _) = self.expect_ident("Expected method name")?;
             let mut generic_params = Vec::new();
             if self.match_token(&Token::Less) {
@@ -277,6 +476,13 @@ impl<'a> Parser<'a> {
                     .unwrap_or(false));
         if is_ctor {
             let start_span = self.peek_span();
+            if (has_explicit_visibility && !is_public) || is_static || is_override {
+                return Err(Diagnostic::error(
+                    "LANG-010",
+                    "Constructors cannot have 'private', 'static', or 'override' modifiers",
+                    start_span,
+                ));
+            }
             self.advance();
             self.expect(&Token::LParen, "Expected '(' for constructor parameters")?;
             let params = self.parse_param_list()?;
@@ -311,6 +517,21 @@ impl<'a> Parser<'a> {
                 func,
                 span,
             }));
+        }
+
+        if is_async {
+            return Err(Diagnostic::error(
+                "LANG-010",
+                "Field declarations cannot be marked 'async'",
+                self.prev_span(),
+            ));
+        }
+        if is_override {
+            return Err(Diagnostic::error(
+                "LANG-010",
+                "Field declarations cannot be marked 'override'",
+                self.peek_span(),
+            ));
         }
 
         // Otherwise, it must be a field:
@@ -406,6 +627,27 @@ impl<'a> Parser<'a> {
     fn parse_param_list(&mut self) -> Result<Vec<Param>, Diagnostic> {
         let mut params = Vec::new();
         while !self.check(&Token::RParen) && !self.is_at_end() {
+            if self.check(&Token::Dot)
+                && matches!(
+                    self.tokens.get(self.cursor + 1).map(|(t, _)| t),
+                    Some(Token::Dot)
+                )
+                && matches!(
+                    self.tokens.get(self.cursor + 2).map(|(t, _)| t),
+                    Some(Token::Dot)
+                )
+            {
+                let start = self.peek_span();
+                self.advance();
+                self.advance();
+                let end = self.peek_span();
+                self.advance();
+                return Err(Diagnostic::error(
+                    "FFI-004",
+                    "Variadic parameters ('...') are not supported; wrap variadic C functions in a fixed-arity C helper",
+                    start.merge(end),
+                ));
+            }
             let ty = self.parse_type()?;
             let (param_name, p_span) = self.expect_ident("Expected parameter name")?;
             params.push(Param {
@@ -421,7 +663,49 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<TypeRef, Diagnostic> {
+        self.enter_depth(self.peek_span())?;
+        let res = self.parse_type_inner();
+        self.exit_depth();
+        res
+    }
+
+    fn parse_type_inner(&mut self) -> Result<TypeRef, Diagnostic> {
         let span = self.peek_span();
+
+        // Function type syntax: (T1, T2) => RetType
+        if self.match_token(&Token::LParen) {
+            let mut fn_params = Vec::new();
+            if !self.check(&Token::RParen) {
+                loop {
+                    fn_params.push(self.parse_type()?);
+                    if !self.match_token(&Token::Comma) {
+                        break;
+                    }
+                    if self.check(&Token::RParen) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&Token::RParen, "Expected ')' in function type")?;
+            self.expect(&Token::FatArrow, "Expected '=>' in function type")?;
+            let ret = self.parse_type()?;
+            let end_span = ret.span;
+            let mut array_dims = 0usize;
+            while self.match_token(&Token::LBracket) {
+                self.expect(&Token::RBracket, "Expected ']' for array type")?;
+                array_dims += 1;
+            }
+            return Ok(TypeRef {
+                name: "__fn".to_string(),
+                generic_args: Vec::new(),
+                is_array: array_dims > 0,
+                array_dims,
+                fn_params: Some(fn_params),
+                fn_return: Some(Box::new(ret)),
+                span: span.merge(end_span),
+            });
+        }
+
         let name = match self.peek_token() {
             Some(Token::IntType) => {
                 self.advance();
@@ -444,14 +728,19 @@ impl<'a> Parser<'a> {
                 "void".to_string()
             }
             Some(Token::Ident(custom)) => {
-                let c = custom.clone();
+                let mut c = custom.clone();
                 self.advance();
+                while self.match_token(&Token::Dot) {
+                    let (seg, _) = self.expect_ident("Expected type name segment after '.'")?;
+                    c.push('_');
+                    c.push_str(&seg);
+                }
                 c
             }
             _ => {
                 return Err(Diagnostic::error(
                     "LANG-010",
-                    format!("Expected type name (int, float, bool, string, void, or custom class), found {:?}", self.peek_token()),
+                    format!("Expected type name (int, float, bool, string, void, function type, or custom class), found {:?}", self.peek_token()),
                     span,
                 ));
             }
@@ -468,26 +757,50 @@ impl<'a> Parser<'a> {
             self.expect_generic_close("Expected '>' after generic type arguments")?;
         }
 
-        let mut is_array = false;
-        if self.match_token(&Token::LBracket) {
+        let mut array_dims = 0usize;
+        while self.match_token(&Token::LBracket) {
             self.expect(&Token::RBracket, "Expected ']' for array type")?;
-            is_array = true;
+            array_dims += 1;
         }
 
         Ok(TypeRef {
             name,
             generic_args,
-            is_array,
+            is_array: array_dims > 0,
+            array_dims,
+            fn_params: None,
+            fn_return: None,
             span,
         })
     }
 
     fn parse_block(&mut self) -> Result<Block, Diagnostic> {
+        self.enter_depth(self.peek_span())?;
+        let res = self.parse_block_inner();
+        self.exit_depth();
+        res
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Block, Diagnostic> {
         let lbrace_span = self.expect(&Token::LBrace, "Expected '{'")?;
         let mut statements = Vec::new();
 
         while !self.check(&Token::RBrace) && !self.is_at_end() {
-            statements.push(self.parse_statement()?);
+            let start_cursor = self.cursor;
+            match self.parse_statement() {
+                Ok(stmt) => statements.push(stmt),
+                Err(diag) => {
+                    // Fail fast when hitting max nesting depth to avoid cascading errors.
+                    if diag.message.contains("Maximum syntax nesting depth") {
+                        return Err(diag);
+                    }
+                    self.errors.push(diag);
+                    self.synchronize_statement();
+                    if self.cursor == start_cursor && !self.is_at_end() {
+                        self.advance();
+                    }
+                }
+            }
         }
 
         let rbrace_span = self.expect(&Token::RBrace, "Expected '}'")?;
@@ -497,8 +810,28 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn match_compound_assign_op(&mut self) -> Option<BinaryOp> {
+        let op = match self.peek_token() {
+            Some(Token::PlusEq) => BinaryOp::Add,
+            Some(Token::MinusEq) => BinaryOp::Sub,
+            Some(Token::StarEq) => BinaryOp::Mul,
+            Some(Token::SlashEq) => BinaryOp::Div,
+            Some(Token::PercentEq) => BinaryOp::Mod,
+            _ => return None,
+        };
+        self.advance();
+        Some(op)
+    }
+
     // --- Statement Parsing ---
     fn parse_statement(&mut self) -> Result<Stmt, Diagnostic> {
+        self.enter_depth(self.peek_span())?;
+        let res = self.parse_statement_inner();
+        self.exit_depth();
+        res
+    }
+
+    fn parse_statement_inner(&mut self) -> Result<Stmt, Diagnostic> {
         // 1. Const variable declaration: const int MAX = 100;
         if self.match_token(&Token::Const) {
             let ty = self.parse_type()?;
@@ -516,7 +849,7 @@ impl<'a> Parser<'a> {
             });
         }
 
-        // 2. Return statement
+        // 2. Return, Break, Continue statements
         if self.match_token(&Token::Return) {
             let ret_span = self.prev_span();
             let value = if !self.check(&Token::Semicolon) {
@@ -528,6 +861,22 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Return {
                 value,
                 span: ret_span.merge(semi_span),
+            });
+        }
+
+        if self.match_token(&Token::Break) {
+            let brk_span = self.prev_span();
+            let semi_span = self.expect(&Token::Semicolon, "Expected ';' after break")?;
+            return Ok(Stmt::Break {
+                span: brk_span.merge(semi_span),
+            });
+        }
+
+        if self.match_token(&Token::Continue) {
+            let cont_span = self.prev_span();
+            let semi_span = self.expect(&Token::Semicolon, "Expected ';' after continue")?;
+            return Ok(Stmt::Continue {
+                span: cont_span.merge(semi_span),
             });
         }
 
@@ -548,11 +897,12 @@ impl<'a> Parser<'a> {
             let try_block = self.parse_block()?;
 
             let mut catch_param = None;
+            let mut catch_type = None;
             let mut catch_block = None;
             if self.match_token(&Token::Catch) {
                 if self.match_token(&Token::LParen) {
-                    if self.is_start_of_type_decl() {
-                        let _ty = self.parse_type()?;
+                    if self.is_start_of_type_decl(false) {
+                        catch_type = Some(self.parse_type()?);
                     }
                     let (p_name, _) =
                         self.expect_ident("Expected identifier for catch parameter")?;
@@ -586,6 +936,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::TryCatch {
                 try_block,
                 catch_param,
+                catch_type,
                 catch_block,
                 finally_block,
                 span: try_span.merge(end_span),
@@ -667,7 +1018,7 @@ impl<'a> Parser<'a> {
             // Standard for: for [init]; [cond]; [update] { body }
             let init = if self.match_token(&Token::Semicolon) {
                 None
-            } else if self.is_start_of_type_decl() {
+            } else if self.is_start_of_type_decl(true) {
                 let ty = self.parse_type()?;
                 let (name, name_span) = self.expect_ident("Expected variable name")?;
                 self.expect(&Token::Assign, "Expected '=' in variable declaration")?;
@@ -690,6 +1041,17 @@ impl<'a> Parser<'a> {
                         target: expr,
                         value: val,
                         span: semi_span,
+                    }))
+                } else if let Some(op) = self.match_compound_assign_op() {
+                    let val = self.parse_expression(0)?;
+                    let semi_span =
+                        self.expect(&Token::Semicolon, "Expected ';' after compound assignment")?;
+                    let span = expr.span().merge(semi_span);
+                    Some(Box::new(Stmt::CompoundAssign {
+                        op,
+                        target: expr,
+                        value: val,
+                        span,
                     }))
                 } else {
                     let semi_span =
@@ -721,6 +1083,15 @@ impl<'a> Parser<'a> {
                         value: val,
                         span: self.prev_span(),
                     }))
+                } else if let Some(op) = self.match_compound_assign_op() {
+                    let val = self.parse_expression(0)?;
+                    let span = expr.span().merge(val.span());
+                    Some(Box::new(Stmt::CompoundAssign {
+                        op,
+                        target: expr,
+                        value: val,
+                        span,
+                    }))
                 } else {
                     Some(Box::new(Stmt::Expr {
                         expr,
@@ -745,7 +1116,7 @@ impl<'a> Parser<'a> {
         }
 
         // 5. Check if it's a typed variable declaration: e.g. "int x = 10;" or "Player p = ...;"
-        if self.is_start_of_type_decl() {
+        if self.is_start_of_type_decl(true) {
             let ty = self.parse_type()?;
             let (name, name_span) = self.expect_ident("Expected variable name")?;
             self.expect(&Token::Assign, "Expected '=' in variable declaration")?;
@@ -761,7 +1132,7 @@ impl<'a> Parser<'a> {
             });
         }
 
-        // 6. Otherwise, it is an Expression or Assignment statement:
+        // 6. Otherwise, it is an Expression, Assignment, or Compound Assignment statement:
         let expr = self.parse_expression(0)?;
         if self.match_token(&Token::Assign) {
             let val = self.parse_expression(0)?;
@@ -773,78 +1144,155 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
+        if let Some(op) = self.match_compound_assign_op() {
+            let val = self.parse_expression(0)?;
+            let semi_span =
+                self.expect(&Token::Semicolon, "Expected ';' after compound assignment")?;
+            let span = expr.span().merge(semi_span);
+            return Ok(Stmt::CompoundAssign {
+                op,
+                target: expr,
+                value: val,
+                span,
+            });
+        }
 
         let semi_span = self.expect(&Token::Semicolon, "Expected ';' after expression")?;
         let span = expr.span().merge(semi_span);
         Ok(Stmt::Expr { expr, span })
     }
 
-    fn is_start_of_type_decl(&self) -> bool {
-        match self.peek_token() {
-            Some(Token::IntType)
-            | Some(Token::FloatType)
-            | Some(Token::BoolType)
-            | Some(Token::StringType) => true,
-            Some(Token::Ident(_)) => {
-                if let Some(next_tok) = self.tokens.get(self.cursor + 1).map(|(t, _)| t) {
-                    if matches!(next_tok, Token::Ident(_)) {
-                        return true;
-                    }
-                    if *next_tok == Token::LBracket {
-                        if let Some(after_bracket) =
-                            self.tokens.get(self.cursor + 2).map(|(t, _)| t)
-                        {
-                            return *after_bracket == Token::RBracket;
-                        }
-                    }
-                    if *next_tok == Token::Less {
-                        let mut depth: i32 = 1;
-                        let mut idx = self.cursor + 2;
-                        while idx < self.tokens.len() && depth > 0 {
-                            match &self.tokens[idx].0 {
-                                Token::Less => depth += 1,
-                                Token::Greater => depth -= 1,
-                                Token::GreaterGreater => {
-                                    if depth >= 2 {
-                                        depth -= 2;
-                                    } else {
-                                        depth = -1;
-                                        break;
-                                    }
-                                }
-                                Token::Ident(_)
-                                | Token::IntType
-                                | Token::FloatType
-                                | Token::BoolType
-                                | Token::StringType
-                                | Token::VoidType
-                                | Token::Comma
-                                | Token::LBracket
-                                | Token::RBracket => {}
-                                _ => return false,
-                            }
+    /// Lookahead for a type syntax starting at `idx`, returning the index immediately after
+    /// the type if it parses syntactically as a type.
+    fn scan_type_end(&self, mut idx: usize) -> Option<usize> {
+        let tok = self.tokens.get(idx).map(|(t, _)| t)?;
+        match tok {
+            Token::LParen => {
+                // Function type: (T1, T2) => RetType
+                idx += 1;
+                if self.tokens.get(idx).map(|(t, _)| t) != Some(&Token::RParen) {
+                    loop {
+                        idx = self.scan_type_end(idx)?;
+                        if self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::Comma) {
                             idx += 1;
-                        }
-                        if depth == 0 && idx < self.tokens.len() {
-                            if self.tokens[idx].0 == Token::LBracket
-                                && self.tokens.get(idx + 1).map(|(t, _)| t)
-                                    == Some(&Token::RBracket)
-                            {
-                                idx += 2;
+                            if self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::RParen) {
+                                break;
                             }
-                            return idx < self.tokens.len()
-                                && matches!(self.tokens[idx].0, Token::Ident(_));
+                        } else {
+                            break;
                         }
                     }
                 }
-                false
+                if self.tokens.get(idx).map(|(t, _)| t) != Some(&Token::RParen) {
+                    return None;
+                }
+                idx += 1;
+                if self.tokens.get(idx).map(|(t, _)| t) != Some(&Token::FatArrow) {
+                    return None;
+                }
+                idx += 1;
+                idx = self.scan_type_end(idx)?;
             }
-            _ => false,
+            Token::IntType
+            | Token::FloatType
+            | Token::BoolType
+            | Token::StringType
+            | Token::VoidType => {
+                idx += 1;
+            }
+            Token::Ident(_) => {
+                idx += 1;
+                while self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::Dot)
+                    && matches!(
+                        self.tokens.get(idx + 1).map(|(t, _)| t),
+                        Some(Token::Ident(_))
+                    )
+                {
+                    idx += 2;
+                }
+                if self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::Less) {
+                    let mut depth: i32 = 1;
+                    idx += 1;
+                    while idx < self.tokens.len() && depth > 0 {
+                        match &self.tokens[idx].0 {
+                            Token::Less => depth += 1,
+                            Token::Greater => depth -= 1,
+                            Token::GreaterGreater => {
+                                if depth >= 2 {
+                                    depth -= 2;
+                                } else {
+                                    return None;
+                                }
+                            }
+                            Token::Ident(_)
+                            | Token::IntType
+                            | Token::FloatType
+                            | Token::BoolType
+                            | Token::StringType
+                            | Token::VoidType
+                            | Token::Comma
+                            | Token::LBracket
+                            | Token::RBracket
+                            | Token::LParen
+                            | Token::RParen
+                            | Token::FatArrow => {}
+                            _ => return None,
+                        }
+                        idx += 1;
+                    }
+                    if depth != 0 {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        while self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::LBracket)
+            && self.tokens.get(idx + 1).map(|(t, _)| t) == Some(&Token::RBracket)
+        {
+            idx += 2;
+        }
+        Some(idx)
+    }
+
+    /// Returns true if the current position starts a typed declaration (`Type name ...`).
+    /// When `require_assign` is true (statement / for-init), requires `=` after `name`
+    /// so expressions like `a < b > c;` are never misclassified as generic variable declarations.
+    fn is_start_of_type_decl(&self, require_assign: bool) -> bool {
+        if matches!(
+            self.peek_token(),
+            Some(Token::IntType | Token::FloatType | Token::BoolType | Token::StringType)
+        ) {
+            return true;
+        }
+        let Some(after_type) = self.scan_type_end(self.cursor) else {
+            return false;
+        };
+        if !matches!(
+            self.tokens.get(after_type).map(|(t, _)| t),
+            Some(Token::Ident(_))
+        ) {
+            return false;
+        }
+        if require_assign {
+            self.tokens.get(after_type + 1).map(|(t, _)| t) == Some(&Token::Assign)
+        } else {
+            matches!(
+                self.tokens.get(after_type + 1).map(|(t, _)| t),
+                Some(Token::Comma | Token::RParen)
+            )
         }
     }
 
     // --- Pratt Parser for Expressions ---
     fn parse_expression(&mut self, min_bp: u8) -> Result<Expr, Diagnostic> {
+        self.enter_depth(self.peek_span())?;
+        let res = self.parse_expression_inner(min_bp);
+        self.exit_depth();
+        res
+    }
+
+    fn parse_expression_inner(&mut self, min_bp: u8) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_primary()?;
 
         loop {
@@ -969,7 +1417,14 @@ impl<'a> Parser<'a> {
             Some(Token::IntegerLit(val)) => {
                 let val = *val;
                 self.advance();
-                Ok(Expr::Integer(val, span))
+                if val > i64::MAX as u64 {
+                    return Err(Diagnostic::error(
+                        "LANG-010",
+                        format!("Integer literal '{val}' overflows signed 64-bit integer range"),
+                        span,
+                    ));
+                }
+                Ok(Expr::Integer(val as i64, span))
             }
             Some(Token::FloatLit(val)) => {
                 let val = *val;
@@ -999,6 +1454,12 @@ impl<'a> Parser<'a> {
             Some(Token::Minus) => {
                 let minus_span = self.peek_span();
                 self.advance(); // consume '-'
+                                // Handle i64::MIN (-9223372036854775808) cleanly before overflow check.
+                if let Some(Token::IntegerLit(9223372036854775808u64)) = self.peek_token() {
+                    let lit_span = self.peek_span();
+                    self.advance();
+                    return Ok(Expr::Integer(i64::MIN, minus_span.merge(lit_span)));
+                }
                 let expr = self.parse_expression(21)?;
                 match expr {
                     Expr::Integer(val, span) => {
@@ -1014,6 +1475,17 @@ impl<'a> Parser<'a> {
                         })
                     }
                 }
+            }
+            Some(Token::Bang) => {
+                let bang_span = self.peek_span();
+                self.advance(); // consume '!'
+                let expr = self.parse_expression(21)?;
+                let span = bang_span.merge(expr.span());
+                Ok(Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(expr),
+                    span,
+                })
             }
             Some(Token::Tilde) => {
                 let tilde_span = self.peek_span();
@@ -1038,9 +1510,18 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Expr::This(span))
             }
+            Some(Token::Super) => {
+                self.advance();
+                Ok(Expr::Super(span))
+            }
             Some(Token::New) => {
                 self.advance(); // consume 'new'
-                let (class_name, _) = self.expect_ident("Expected class name after 'new'")?;
+                let (mut class_name, _) = self.expect_ident("Expected class name after 'new'")?;
+                while self.match_token(&Token::Dot) {
+                    let (seg, _) = self.expect_ident("Expected class name segment after '.'")?;
+                    class_name.push('_');
+                    class_name.push_str(&seg);
+                }
                 let mut generic_args = Vec::new();
                 if self.match_token(&Token::Less) {
                     loop {
@@ -1080,12 +1561,7 @@ impl<'a> Parser<'a> {
                             .unwrap_or_else(|| body_block.as_ref().unwrap().span);
                         return Ok(Expr::Lambda {
                             params: vec![Param {
-                                ty: TypeRef {
-                                    name: "any".to_string(),
-                                    generic_args: Vec::new(),
-                                    is_array: false,
-                                    span: id_span,
-                                },
+                                ty: TypeRef::simple("any", id_span),
                                 name,
                                 span: id_span,
                             }],
@@ -1120,7 +1596,7 @@ impl<'a> Parser<'a> {
                     let mut params = Vec::new();
                     if !self.check(&Token::RParen) {
                         loop {
-                            if self.is_start_of_type_decl() {
+                            if self.is_start_of_type_decl(false) {
                                 let ty = self.parse_type()?;
                                 let (p_name, p_span) =
                                     self.expect_ident("Expected parameter name")?;
@@ -1133,17 +1609,15 @@ impl<'a> Parser<'a> {
                                 let (p_name, p_span) =
                                     self.expect_ident("Expected parameter name")?;
                                 params.push(Param {
-                                    ty: TypeRef {
-                                        name: "any".to_string(),
-                                        generic_args: Vec::new(),
-                                        is_array: false,
-                                        span: p_span,
-                                    },
+                                    ty: TypeRef::simple("any", p_span),
                                     name: p_name,
                                     span: p_span,
                                 });
                             }
                             if !self.match_token(&Token::Comma) {
+                                break;
+                            }
+                            if self.check(&Token::RParen) {
                                 break;
                             }
                         }
@@ -1177,12 +1651,10 @@ impl<'a> Parser<'a> {
                 let lbracket_span = self.peek_span();
                 self.advance(); // consume '['
                 let mut elements = Vec::new();
-                if !self.check(&Token::RBracket) {
-                    loop {
-                        elements.push(self.parse_expression(0)?);
-                        if !self.match_token(&Token::Comma) {
-                            break;
-                        }
+                while !self.check(&Token::RBracket) && !self.is_at_end() {
+                    elements.push(self.parse_expression(0)?);
+                    if !self.match_token(&Token::Comma) {
+                        break;
                     }
                 }
                 let rbracket_span =
@@ -1201,47 +1673,66 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_interpolated_string(&mut self, raw: &str, span: Span) -> Result<Expr, Diagnostic> {
-        let mut pieces: Vec<Expr> = Vec::new();
-        let mut chars = raw.chars().peekable();
-        let mut current_lit = String::new();
+        self.enter_depth(span)?;
+        let res = self.parse_interpolated_string_inner(raw, span);
+        self.exit_depth();
+        res
+    }
 
-        while let Some(c) = chars.next() {
+    fn parse_interpolated_string_inner(
+        &mut self,
+        raw: &str,
+        span: Span,
+    ) -> Result<Expr, Diagnostic> {
+        let mut pieces: Vec<Expr> = Vec::new();
+        let mut chars = raw.char_indices().peekable();
+        let mut lit_raw = String::new();
+        // Raw content inside $"..." starts 2 bytes after span.start (`$"`)
+        let content_base = span.start.saturating_add(2);
+
+        while let Some((byte_idx, c)) = chars.next() {
             if c == '\\' {
-                match chars.next() {
-                    Some('{') => current_lit.push('{'),
-                    Some('}') => current_lit.push('}'),
-                    Some('n') => current_lit.push('\n'),
-                    Some('t') => current_lit.push('\t'),
-                    Some('r') => current_lit.push('\r'),
-                    Some('\\') => current_lit.push('\\'),
-                    Some('"') => current_lit.push('"'),
-                    Some(other) => {
-                        current_lit.push('\\');
-                        current_lit.push(other);
-                    }
-                    None => current_lit.push('\\'),
+                lit_raw.push('\\');
+                if let Some((_, next_c)) = chars.next() {
+                    lit_raw.push(next_c);
                 }
             } else if c == '{' {
-                if !current_lit.is_empty() {
-                    pieces.push(Expr::StringLit(current_lit.clone(), span));
-                    current_lit.clear();
+                if !lit_raw.is_empty() {
+                    let unescaped =
+                        crate::token::unescape_string_body(&lit_raw, true).ok_or_else(|| {
+                            Diagnostic::error(
+                                "LANG-010",
+                                "Invalid escape sequence in interpolated string",
+                                span,
+                            )
+                        })?;
+                    pieces.push(Expr::StringLit(unescaped, span));
+                    lit_raw.clear();
                 }
+                let expr_start_offset = content_base.saturating_add(byte_idx + 1);
                 let mut expr_str = String::new();
-                let mut depth = 1;
-                while let Some(ec) = chars.next() {
+                let mut depth = 1usize;
+                let mut in_quotes = false;
+                while let Some((_, ec)) = chars.next() {
                     if ec == '\\' {
                         match chars.next() {
-                            Some('"') => expr_str.push('"'),
-                            Some(escaped) => {
+                            Some((_, '"')) => {
+                                in_quotes = !in_quotes;
+                                expr_str.push('"');
+                            }
+                            Some((_, escaped)) => {
                                 expr_str.push('\\');
                                 expr_str.push(escaped);
                             }
                             None => expr_str.push('\\'),
                         }
-                    } else if ec == '{' {
+                    } else if ec == '"' {
+                        in_quotes = !in_quotes;
+                        expr_str.push('"');
+                    } else if !in_quotes && ec == '{' {
                         depth += 1;
                         expr_str.push('{');
-                    } else if ec == '}' {
+                    } else if !in_quotes && ec == '}' {
                         depth -= 1;
                         if depth == 0 {
                             break;
@@ -1260,11 +1751,18 @@ impl<'a> Parser<'a> {
                     ));
                 }
 
-                let (sub_tokens, sub_diags) = crate::tokenize(&expr_str);
-                if !sub_diags.is_empty() {
-                    return Err(sub_diags.into_iter().next().unwrap());
+                let (mut sub_tokens, sub_diags) = crate::tokenize(&expr_str);
+                for (_, tok_span) in &mut sub_tokens {
+                    tok_span.start = expr_start_offset.saturating_add(tok_span.start);
+                    tok_span.end = expr_start_offset.saturating_add(tok_span.end);
+                }
+                if let Some(mut d) = sub_diags.into_iter().next() {
+                    d.span.start = expr_start_offset.saturating_add(d.span.start);
+                    d.span.end = expr_start_offset.saturating_add(d.span.end);
+                    return Err(d);
                 }
                 let mut sub_parser = Parser::new(&sub_tokens, span);
+                sub_parser.depth = self.depth;
                 let expr = sub_parser.parse_expression(0)?;
                 if !sub_parser.is_at_end() {
                     return Err(Diagnostic::error(
@@ -1273,17 +1771,25 @@ impl<'a> Parser<'a> {
                             "Unexpected token {:?} after interpolation expression",
                             sub_parser.peek_token()
                         ),
-                        span,
+                        sub_parser.peek_span(),
                     ));
                 }
                 pieces.push(expr);
             } else {
-                current_lit.push(c);
+                lit_raw.push(c);
             }
         }
 
-        if !current_lit.is_empty() {
-            pieces.push(Expr::StringLit(current_lit, span));
+        if !lit_raw.is_empty() {
+            let unescaped =
+                crate::token::unescape_string_body(&lit_raw, true).ok_or_else(|| {
+                    Diagnostic::error(
+                        "LANG-010",
+                        "Invalid escape sequence in interpolated string",
+                        span,
+                    )
+                })?;
+            pieces.push(Expr::StringLit(unescaped, span));
         }
 
         if pieces.is_empty() {

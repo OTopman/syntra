@@ -200,12 +200,36 @@ async function main() {
     assert.equal(defs[0].uri.toString(), 'file:///lib.syn');
     assert.equal(defs[0].range.start.line, 2);
 
-    // 6. Grammar check: #functions appears before #keywords so declarations highlight properly
+    // 6. Grammar check: #functions appears before #keywords, interpolated strings & Phase 3 built-ins present
     const grammar = JSON.parse(
         fs.readFileSync(path.join(__dirname, '..', 'syntaxes', 'syntra.tmLanguage.json'), 'utf8')
     );
     const includes = grammar.patterns.map((p) => p.include);
     assert.ok(includes.indexOf('#functions') < includes.indexOf('#keywords'), '#functions must precede #keywords');
+    assert.ok(
+        grammar.repository.strings.patterns.some((p) => p.name === 'string.interpolated.double.syntra'),
+        'TextMate grammar must highlight $"..." interpolated strings'
+    );
+    assert.ok(
+        grammar.repository.types.patterns.some((p) => p.match && p.match.includes('Mutex') && p.match.includes('Crypto') && p.match.includes('AtomicInt')),
+        'TextMate grammar must include Phase 3 built-in types'
+    );
+
+    // 7. Workspace trust security check in client.ts
+    const clientSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'client.ts'), 'utf8');
+    assert.ok(
+        clientSrc.includes('vscode.workspace.isTrusted'),
+        'client.ts must gate workspace-local syn binary resolution behind vscode.workspace.isTrusted'
+    );
+
+    // 8. Override method recognized in offline DocumentSymbolProvider
+    const overrideSrc = 'class Child extends Base {\n  public override func speak(): void {}\n}\n';
+    const overrideSyms = await symProviderOffline.provideDocumentSymbols(
+        { languageId: 'syntra', uri: { toString: () => 'file:///child.syn' }, getText: () => overrideSrc },
+        {}
+    );
+    assert.equal(overrideSyms.length, 1);
+    assert.deepEqual(overrideSyms[0].children.map((c) => c.name), ['speak']);
 
     process.stdout.write('All VS Code provider and grammar unit tests passed.\n');
 }

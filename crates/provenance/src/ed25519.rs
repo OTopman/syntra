@@ -388,51 +388,50 @@ fn scalar_is_canonical(s: &[u8; 32]) -> bool {
     false
 }
 
-/// Big-endian reduction modulo L over a 512-bit little-endian integer.
+/// Constant-time reduction modulo L over a 512-bit little-endian integer.
+/// Uses fixed-iteration branchless subtraction and conditional mask selection so neither
+/// timing nor control flow depends on secret nonces `r` or secret scalars `s`.
 fn scalar_reduce_512(input: &[u8; 64]) -> [u8; 32] {
-    // Long division remainder: process bit by bit from bit 511 down to 0
-    let mut rem = [0u8; 33]; // extra top bit so doubling never overflows 256 bits
+    let mut rem = [0u8; 33]; // extra top byte so doubling never overflows 256 bits
+    let mut cand = [0u8; 33];
     for byte_idx in (0..64).rev() {
         for bit_idx in (0..8).rev() {
-            // rem <<= 1
+            // rem = (rem << 1) | bit
             let mut carry = (input[byte_idx] >> bit_idx) & 1;
             for b in &mut rem {
                 let next_carry = (*b >> 7) & 1;
                 *b = (*b << 1) | carry;
                 carry = next_carry;
             }
-            // if rem >= L, rem -= L
-            let ge_l = if rem[32] != 0 {
-                true
-            } else {
-                let mut cmp = std::cmp::Ordering::Equal;
-                for i in (0..32).rev() {
-                    if rem[i] != L_BYTES[i] {
-                        cmp = rem[i].cmp(&L_BYTES[i]);
-                        break;
-                    }
-                }
-                cmp != std::cmp::Ordering::Less
-            };
-            if ge_l {
-                let mut borrow = 0i16;
-                for i in 0..33 {
-                    let l_b = if i < 32 { L_BYTES[i] as i16 } else { 0 };
-                    let diff = (rem[i] as i16) - l_b - borrow;
-                    if diff < 0 {
-                        rem[i] = (diff + 256) as u8;
-                        borrow = 1;
-                    } else {
-                        rem[i] = diff as u8;
-                        borrow = 0;
-                    }
-                }
+            // Branchless cand = rem - L; borrow == 0 iff rem >= L.
+            let mut borrow: u16 = 0;
+            for i in 0..33 {
+                let l_b = if i < 32 { L_BYTES[i] as u16 } else { 0u16 };
+                let sub = (rem[i] as u16).wrapping_sub(l_b).wrapping_sub(borrow);
+                cand[i] = (sub & 0xFF) as u8;
+                borrow = (sub >> 15) & 1;
+            }
+            let keep_cand = ((borrow as u8) ^ 1).wrapping_neg(); // 0xFF if rem >= L, else 0x00
+            let keep_rem = !keep_cand;
+            for i in 0..33 {
+                rem[i] = (cand[i] & keep_cand) | (rem[i] & keep_rem);
             }
         }
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&rem[..32]);
+    zeroize_bytes(&mut rem);
+    zeroize_bytes(&mut cand);
     out
+}
+
+fn zeroize_u16s(buf: &mut [u16]) {
+    for v in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(v, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 fn scalar_mul_add_mod_l(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
@@ -458,7 +457,10 @@ fn scalar_mul_add_mod_l(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
     for i in 0..64 {
         wide[i] = prod[i] as u8;
     }
-    scalar_reduce_512(&wide)
+    let reduced = scalar_reduce_512(&wide);
+    zeroize_u16s(&mut prod);
+    zeroize_bytes(&mut wide);
+    reduced
 }
 
 fn zeroize_bytes(buf: &mut [u8]) {
@@ -528,7 +530,10 @@ impl Ed25519KeyPair {
         let mut r_hasher = Sha512::new();
         r_hasher.update(prefix);
         r_hasher.update(message);
-        let mut r_digest: [u8; 64] = r_hasher.finalize().into();
+        let mut r_digest: [u8; 64] = r_hasher.finalize_reset().into();
+        // Overwrite internal SHA-512 state after finalizing nonce derivation.
+        r_hasher.update([0u8; 128]);
+        let _ = r_hasher.finalize();
         let mut r = scalar_reduce_512(&r_digest);
         let r_point = Point::basepoint().scalar_mul(&r);
         let r_encoded = r_point.encode();

@@ -151,7 +151,7 @@ mod linux_supervisor {
         })?;
 
         let status = wait_pidfd_and_reap(pidfd_pid1.as_raw_fd(), pid1_host)?;
-        if probe_msg.contains("setup_error=") {
+        if probe_msg.contains("setup_error=") || (probe_msg.trim().is_empty() && status != 0) {
             return Err("Trusted PID 1 / Tier 2 isolation setup failed".to_string());
         }
         Ok(status)
@@ -184,8 +184,18 @@ mod linux_supervisor {
         if rc >= 0 {
             let pid = rc as libc::pid_t;
             let pidfd = if pid == 0 {
-                unsafe { OwnedFd::from_raw_fd(libc::dup(0)) }
+                let dup_fd = unsafe { libc::dup(0) };
+                if dup_fd < 0 {
+                    return Err(format!(
+                        "dup(0) failed in child placeholder pidfd: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                unsafe { OwnedFd::from_raw_fd(dup_fd) }
             } else {
+                if pidfd_raw < 0 {
+                    return Err("clone3 returned invalid pidfd".to_string());
+                }
                 unsafe { OwnedFd::from_raw_fd(pidfd_raw) }
             };
             return Ok((pid, pidfd));
@@ -738,7 +748,9 @@ mod linux_supervisor {
                 std::io::Error::last_os_error()
             ));
         }
+        const MAX_NETLINK_DUMP_BYTES: usize = 4 * 1024 * 1024;
         let mut all = Vec::new();
+        let mut parsed_off = 0usize;
         let mut buf = [0u8; 8192];
         loop {
             let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
@@ -753,29 +765,31 @@ mod linux_supervisor {
                 break;
             }
             let chunk = &buf[..n as usize];
+            if all.len().saturating_add(chunk.len()) > MAX_NETLINK_DUMP_BYTES {
+                return Err("Netlink dump exceeded maximum safety buffer (4 MiB)".to_string());
+            }
             all.extend_from_slice(chunk);
             // Stop reading once NLMSG_DONE or NLMSG_ERROR terminates the multi-part dump.
-            if all.len() >= 16 {
-                let mut off = 0usize;
-                let mut ended = false;
-                while off + 16 <= all.len() {
-                    let msg_len =
-                        u32::from_ne_bytes(all[off..off + 4].try_into().unwrap()) as usize;
-                    let msg_type = u16::from_ne_bytes(all[off + 4..off + 6].try_into().unwrap());
-                    if msg_len < 16 || off + msg_len > all.len() {
-                        break;
-                    }
-                    if msg_type == syntra_sandbox::security_checks::NLMSG_DONE
-                        || msg_type == syntra_sandbox::security_checks::NLMSG_ERROR
-                    {
-                        ended = true;
-                        break;
-                    }
-                    off += (msg_len + 3) & !3;
-                }
-                if ended {
+            let mut ended = false;
+            while parsed_off + 16 <= all.len() {
+                let msg_len =
+                    u32::from_ne_bytes(all[parsed_off..parsed_off + 4].try_into().unwrap())
+                        as usize;
+                let msg_type =
+                    u16::from_ne_bytes(all[parsed_off + 4..parsed_off + 6].try_into().unwrap());
+                if msg_len < 16 || parsed_off + msg_len > all.len() {
                     break;
                 }
+                parsed_off += (msg_len + 3) & !3;
+                if msg_type == syntra_sandbox::security_checks::NLMSG_DONE
+                    || msg_type == syntra_sandbox::security_checks::NLMSG_ERROR
+                {
+                    ended = true;
+                    break;
+                }
+            }
+            if ended {
+                break;
             }
         }
         Ok(all)
@@ -1282,20 +1296,51 @@ mod linux_supervisor {
     }
 
     fn write_all_fd(fd: libc::c_int, buf: &[u8]) -> Result<(), String> {
-        let n = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
-        if n < 0 {
-            return Err("write failed".to_string());
+        let mut written = 0usize;
+        while written < buf.len() {
+            let n = unsafe {
+                libc::write(
+                    fd,
+                    buf[written..].as_ptr() as *const libc::c_void,
+                    buf.len() - written,
+                )
+            };
+            if n < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(format!("write failed: {}", std::io::Error::last_os_error()));
+            }
+            if n == 0 {
+                return Err("write returned 0 bytes before buffer completion".to_string());
+            }
+            written += n as usize;
         }
         Ok(())
     }
 
     fn read_exact_fd(fd: libc::c_int, buf: &mut [u8]) -> Result<(), ()> {
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n == buf.len() as isize {
-            Ok(())
-        } else {
-            Err(())
+        let mut read_total = 0usize;
+        while read_total < buf.len() {
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    buf[read_total..].as_mut_ptr() as *mut libc::c_void,
+                    buf.len() - read_total,
+                )
+            };
+            if n < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(());
+            }
+            if n == 0 {
+                return Err(());
+            }
+            read_total += n as usize;
         }
+        Ok(())
     }
 
     fn wait_pidfd_and_reap(pidfd: libc::c_int, pid: libc::pid_t) -> Result<i32, String> {
@@ -1315,7 +1360,19 @@ mod linux_supervisor {
             break;
         }
         let mut status: libc::c_int = 0;
-        unsafe { libc::waitpid(pid, &mut status, 0) };
+        loop {
+            let wrc = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if wrc < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(format!(
+                    "waitpid({pid}) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            break;
+        }
         if libc::WIFEXITED(status) {
             Ok(libc::WEXITSTATUS(status))
         } else {

@@ -31,11 +31,13 @@ pub struct FieldSymbol {
 #[derive(Debug, Clone)]
 pub struct MethodSymbol {
     pub name: String,
+    pub generic_params: Vec<String>,
     pub params: Vec<(String, Type)>,
     pub return_type: Type,
     pub is_public: bool,
     pub is_static: bool,
     pub is_override: bool,
+    pub is_async: bool,
     pub span: Span,
 }
 

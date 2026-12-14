@@ -1059,6 +1059,9 @@ class SirLowering {
                             if (memberName == "args") {
                                 return this.emit("call", argsStr, "", "syntra_system_args", Type.Array(Type.String()), expr.span);
                             }
+                            if (memberName == "secureRandomBytes") {
+                                return this.emit("call", argsStr, "", "syntra_crypto_secure_random", Type.Array(Type.Int()), expr.span);
+                            }
                             if (memberName == "arch") {
                                 return this.emit("call", argsStr, "", "syntra_system_arch", Type.String(), expr.span);
                             }
@@ -1082,6 +1085,17 @@ class SirLowering {
                             }
                             if (memberName == "free") {
                                 return this.emit("call", argsStr, "", "syntra_free", Type.Void(), expr.span);
+                            }
+                        }
+                        if (prefix == "Signal") {
+                            if (memberName == "trapShutdown") {
+                                return this.emit("call", argsStr, "", "syntra_signal_trap_shutdown", Type.Void(), expr.span);
+                            }
+                            if (memberName == "shouldShutdown") {
+                                return this.emit("call", argsStr, "", "syntra_signal_should_shutdown", Type.Bool(), expr.span);
+                            }
+                            if (memberName == "reset") {
+                                return this.emit("call", argsStr, "", "syntra_signal_reset", Type.Void(), expr.span);
                             }
                         }
                         if (prefix == "File") {
@@ -1114,7 +1128,7 @@ class SirLowering {
                         }
                         if (prefix == "Math") {
                             if (memberName == "abs") {
-                                return this.emit("call", argsStr, "", "syntra_math_abs_i64", Type.Int(), expr.span);
+                                return this.emit("call", argsStr, "", "syntra_math_abs", Type.Int(), expr.span);
                             }
                         }
                         if (prefix == "String") {
@@ -1196,9 +1210,21 @@ class SirLowering {
                     } else if (objVal.ty.kind == "class") {
                         if (objVal.ty.name == "Arena") {
                             if (memberName == "alloc" && argVals.length() > 0) {
-                                SirValue szVal = this.emit("const.int", "64", "", "", Type.Int(), expr.span);
+                                SirValue allocArg = argVals[0];
+                                if (allocArg.ty.kind == "int") {
+                                    return this.emit("call", objVal.toString() + ", " + allocArg.toString(), "", "syntra_arena_alloc", Type.Int(), expr.span);
+                                }
+                                int allocBytes = 64;
+                                if (allocArg.ty.kind == "class" && this.checker.hasClass(allocArg.ty.name)) {
+                                    ClassSymbol allocCls = this.checker.getClass(allocArg.ty.name);
+                                    allocBytes = allocCls.fieldNames.length() * 8;
+                                    if (allocBytes < 8) {
+                                        allocBytes = 8;
+                                    }
+                                }
+                                SirValue szVal = this.emit("const.int", "" + allocBytes, "", "", Type.Int(), expr.span);
                                 this.emit("call", objVal.toString() + ", " + szVal.toString(), "", "syntra_arena_alloc", Type.Class("Arena"), expr.span);
-                                return argVals[0];
+                                return allocArg;
                             }
                             if (memberName == "allocatedBytes") {
                                 return this.emit("call", objVal.toString(), "", "syntra_arena_bytes_allocated", Type.Int(), expr.span);
@@ -1214,6 +1240,9 @@ class SirLowering {
                             if (memberName == "set" && argVals.length() >= 2) {
                                 SirValue keyArg = argVals[0];
                                 SirValue valArg = argVals[1];
+                                if (valArg.ty.kind == "float") {
+                                    return this.emit("call.iif", objVal.toString() + ", " + keyArg.toString() + ", " + valArg.toString(), "", "syntra_map_set_float", Type.Void(), expr.span);
+                                }
                                 string setTarget = "syntra_map_set";
                                 if (valArg.ty.isString()) {
                                     setTarget = "syntra_map_set_string";
@@ -1225,6 +1254,9 @@ class SirLowering {
                             if (memberName == "get" && argVals.length() >= 1) {
                                 if (objVal.ty.extra.endsWith(",string")) {
                                     return this.emit("call", objAndArgs, "", "syntra_map_get_string", Type.String(), expr.span);
+                                }
+                                if (objVal.ty.extra.endsWith(",float")) {
+                                    return this.emit("call.retf", objAndArgs, "", "syntra_map_get_float", Type.Float(), expr.span);
                                 }
                                 return this.emit("call", objAndArgs, "", "syntra_map_get", Type.Int(), expr.span);
                             }

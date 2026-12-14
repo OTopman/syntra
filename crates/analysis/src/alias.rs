@@ -1,4 +1,5 @@
-use syntra_sir::ir::{Op, SirFunction, SirModule, ValueId};
+use std::collections::{HashMap, HashSet, VecDeque};
+use syntra_sir::ir::{BlockId, Op, SirFunction, SirModule, Terminator, ValueId};
 
 /// Relationship between two pointer / reference values
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,8 +42,69 @@ pub struct AliasReport {
 pub struct AliasAnalyzer;
 
 impl AliasAnalyzer {
+    fn compute_loop_blocks(func: &SirFunction) -> HashSet<BlockId> {
+        let mut succs: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+        for block in &func.blocks {
+            let mut edges = match &block.terminator {
+                Terminator::Return(_, _) => Vec::new(),
+                Terminator::Branch(target, _, _) => vec![*target],
+                Terminator::CondBranch {
+                    then_block,
+                    else_block,
+                    ..
+                } => vec![*then_block, *else_block],
+            };
+            for inst in &block.instructions {
+                if let Op::Guard { deopt_target, .. } = &inst.op {
+                    edges.push(*deopt_target);
+                }
+            }
+            succs.insert(block.id, edges);
+        }
+        let mut loop_blocks = HashSet::new();
+        for block in &func.blocks {
+            let Some(start) = succs.get(&block.id) else {
+                continue;
+            };
+            let mut visited = HashSet::new();
+            let mut q: VecDeque<BlockId> = start.iter().copied().collect();
+            while let Some(cur) = q.pop_front() {
+                if cur == block.id {
+                    loop_blocks.insert(block.id);
+                    break;
+                }
+                if visited.insert(cur) {
+                    if let Some(nexts) = succs.get(&cur) {
+                        for &n in nexts {
+                            q.push_back(n);
+                        }
+                    }
+                }
+            }
+        }
+        loop_blocks
+    }
+
+    fn defining_block(func: &SirFunction, val: ValueId) -> Option<BlockId> {
+        for block in &func.blocks {
+            if block.instructions.iter().any(|i| i.result == val) {
+                return Some(block.id);
+            }
+        }
+        None
+    }
+
     pub fn query_alias(func: &SirFunction, v1: ValueId, v2: ValueId) -> AliasResult {
         if v1 == v2 {
+            // An allocation site inside a loop represents distinct runtime objects across
+            // loop iterations, so conservatively report MayAlias rather than MustAlias.
+            if matches!(Self::trace_origin(func, v1), PointerOrigin::LocalAlloc(_)) {
+                if let Some(def_bb) = Self::defining_block(func, v1) {
+                    if Self::compute_loop_blocks(func).contains(&def_bb) {
+                        return AliasResult::MayAlias;
+                    }
+                }
+            }
             return AliasResult::MustAlias;
         }
 

@@ -8,6 +8,9 @@ on:
         required: false
         default: 'self-hosted'
 
+permissions:
+  contents: read
+
 jobs:
   linux-strict-sandbox:
     name: Verify Linux Strict Sandbox (FIND-002)
@@ -32,4 +35,3 @@ jobs:
           name: linux-strict-sandbox-evidence
           path: remediation_output/evidence/linux_strict_sandbox_acceptance.txt
           retention-days: 30
-

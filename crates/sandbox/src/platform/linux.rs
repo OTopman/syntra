@@ -74,8 +74,20 @@ impl SandboxProvider for LinuxProvider {
             .map_err(SandboxError::PlatformSetupFailure)?;
 
         let supervisor_bin = locate_tier1_supervisor()?;
-        let spec_path = config.sandbox_base.join("tier1_spec.txt");
-        let evidence_out_path = config.sandbox_base.join("tier1_evidence.txt");
+        static TIER1_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let run_seq = TIER1_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let run_nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let spec_path = config.sandbox_base.join(format!(
+            "tier1_spec_{}_{run_nonce}_{run_seq}.txt",
+            std::process::id()
+        ));
+        let evidence_out_path = config.sandbox_base.join(format!(
+            "tier1_evidence_{}_{run_nonce}_{run_seq}.txt",
+            std::process::id()
+        ));
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -169,6 +181,7 @@ impl SandboxProvider for LinuxProvider {
             stdout_fd,
             stderr_fd,
             cgroup_dir,
+            spec_path,
             evidence_out_path,
             sandbox_base: config.sandbox_base.clone(),
             config: config.clone(),
@@ -211,6 +224,7 @@ struct LinuxTier1Handle {
     stdout_fd: Option<OwnedFd>,
     stderr_fd: Option<OwnedFd>,
     cgroup_dir: PathBuf,
+    spec_path: PathBuf,
     evidence_out_path: PathBuf,
     sandbox_base: PathBuf,
     config: SandboxConfig,
@@ -254,12 +268,20 @@ impl IsolatedChild for LinuxTier1Handle {
         }
         if !self.reaped {
             let _ = self.tier1_child.kill();
-            if let Ok(status) = self.tier1_child.wait() {
-                self.reaped = true;
-                self.exit_status = Some(ChildExitStatus {
-                    code: status.code(),
-                    signal: status.signal(),
-                });
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < wait_deadline {
+                match self.tier1_child.try_wait() {
+                    Ok(Some(status)) => {
+                        self.reaped = true;
+                        self.exit_status = Some(ChildExitStatus {
+                            code: status.code(),
+                            signal: status.signal(),
+                        });
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    Err(_) => break,
+                }
             }
         }
         if let Some(err) = kill_err {
@@ -444,9 +466,20 @@ impl IsolatedChild for LinuxTier1Handle {
 
         if !self.reaped {
             let _ = self.tier1_child.kill();
-            let _ = self.tier1_child.wait();
-            self.reaped = true;
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < wait_deadline {
+                match self.tier1_child.try_wait() {
+                    Ok(Some(_)) => {
+                        self.reaped = true;
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    Err(_) => break,
+                }
+            }
         }
+        let _ = fs::remove_file(&self.spec_path);
+        let _ = fs::remove_file(&self.evidence_out_path);
 
         Ok(CleanupVerification {
             cgroup_procs_empty: Some(surviving.is_empty()),
@@ -488,6 +521,25 @@ fn spawn_linux_guarded_child(
     cmd.env("USER", "syntra_sandbox");
     cmd.env("LC_ALL", "C");
     for (k, v) in &config.env_vars {
+        let upper = k.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "PATH"
+                | "HOME"
+                | "TMPDIR"
+                | "TMP"
+                | "TEMP"
+                | "USER"
+                | "LOGNAME"
+                | "LC_ALL"
+                | "IFS"
+                | "ENV"
+                | "BASH_ENV"
+        ) || upper.starts_with("LD_")
+            || upper.starts_with("DYLD_")
+        {
+            continue;
+        }
         cmd.env(k, v);
     }
 
@@ -517,10 +569,19 @@ fn spawn_linux_guarded_child(
                 return Err(std::io::Error::last_os_error());
             }
 
-            for fd in 3..sweep_upper_bound {
-                let flags = libc::fcntl(fd, libc::F_GETFD);
-                if flags >= 0 {
-                    let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+            let cr_rc = libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            );
+            if cr_rc != 0 {
+                for fd in 3..sweep_upper_bound {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                    }
                 }
             }
 

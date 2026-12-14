@@ -57,6 +57,12 @@ pub fn handle_learn_command(cmd: LearnCommand) {
             dataset,
             test_ratio,
         } => {
+            if !test_ratio.is_finite() || test_ratio <= 0.0 || test_ratio >= 1.0 {
+                eprintln!(
+                    "❌ Invalid --test-ratio '{test_ratio}': must be a finite value strictly between 0.0 and 1.0."
+                );
+                exit(1);
+            }
             let path = dataset.unwrap_or(dataset_default);
             println!("🧠 Syntra Learning System (SLS Training Pipeline)");
             println!("═════════════════════════════════════════════════════════════");
@@ -323,11 +329,7 @@ pub fn handle_learn_command(cmd: LearnCommand) {
                 } else {
                     ""
                 };
-                let short_digest = if m.digest.len() > 10 {
-                    &m.digest[..10]
-                } else {
-                    &m.digest
-                };
+                let short_digest: String = m.digest.chars().take(10).collect();
 
                 println!(
                     "{:<24} {:<16} {:<12} {:<10.1}% {:<8.2} {:<8} {:<8}",

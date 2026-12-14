@@ -1,5 +1,100 @@
 use logos::Logos;
 
+fn lex_block_comment(lex: &mut logos::Lexer<Token>) -> Option<()> {
+    let rem = lex.remainder();
+    let bytes = rem.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                lex.bump(i);
+                return Some(());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    // Unterminated block comment: consume remainder and fail token lexing cleanly.
+    lex.bump(bytes.len());
+    None
+}
+
+fn parse_u64_int_lit(slice: &str, radix: u32) -> Option<u64> {
+    let v = u64::from_str_radix(slice, radix).ok()?;
+    // Allow up to 9223372036854775808 (i64::MIN magnitude); parser rejects unnegated 2^63.
+    if v <= (i64::MAX as u64) + 1 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn unescape_string_body(inner: &str, allow_brace_escapes: bool) -> Option<String> {
+    let mut unescaped = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => unescaped.push('\n'),
+                Some('t') => unescaped.push('\t'),
+                Some('r') => unescaped.push('\r'),
+                Some('0') => unescaped.push('\0'),
+                Some('\\') => unescaped.push('\\'),
+                Some('"') => unescaped.push('"'),
+                Some('{') if allow_brace_escapes => unescaped.push('{'),
+                Some('}') if allow_brace_escapes => unescaped.push('}'),
+                Some('x') => {
+                    let h1 = chars.next()?;
+                    let h2 = chars.next()?;
+                    let hex = format!("{h1}{h2}");
+                    let byte = u8::from_str_radix(&hex, 16).ok()?;
+                    if byte > 0x7F {
+                        return None;
+                    }
+                    unescaped.push(byte as char);
+                }
+                Some('u') => {
+                    if chars.next() != Some('{') {
+                        return None;
+                    }
+                    let mut hex = String::new();
+                    let mut closed = false;
+                    for ch in chars.by_ref() {
+                        if ch == '}' {
+                            closed = true;
+                            break;
+                        }
+                        if hex.len() >= 6 || !ch.is_ascii_hexdigit() {
+                            return None;
+                        }
+                        hex.push(ch);
+                    }
+                    if !closed || hex.is_empty() {
+                        return None;
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    let scalar = char::from_u32(code)?;
+                    unescaped.push(scalar);
+                }
+                Some(other) => {
+                    unescaped.push('\\');
+                    unescaped.push(other);
+                }
+                None => unescaped.push('\\'),
+            }
+        } else {
+            unescaped.push(c);
+        }
+    }
+    Some(unescaped)
+}
+
 #[derive(Logos, Debug, Clone, PartialEq)]
 #[logos(skip r"[ \t\r\n\f]+")] // Skip whitespace
 pub enum Token {
@@ -14,6 +109,8 @@ pub enum Token {
 
     // Regular line comments: // ... (filtered in tokenize)
     #[regex(r"//[^\r\n]*", |_| ())]
+    // Nested-safe block comments: /* ... */ (filtered in tokenize)
+    #[token("/*", lex_block_comment)]
     Comment,
 
     // Keywords - Modules & Namespaces
@@ -23,6 +120,8 @@ pub enum Token {
     Import,
 
     // Keywords - Functions & Control Flow
+    #[token("extern")]
+    Extern,
     #[token("func")]
     #[token("fn")]
     Func,
@@ -32,6 +131,10 @@ pub enum Token {
     Await,
     #[token("return")]
     Return,
+    #[token("break")]
+    Break,
+    #[token("continue")]
+    Continue,
     #[token("if")]
     If,
     #[token("else")]
@@ -121,11 +224,21 @@ pub enum Token {
     #[token(".")]
     Dot,
 
-    // Operators - Arithmetic
+    // Operators - Arithmetic & Compound Assignment
     #[token("=")]
     Assign,
     #[token("=>")]
     FatArrow,
+    #[token("+=")]
+    PlusEq,
+    #[token("-=")]
+    MinusEq,
+    #[token("*=")]
+    StarEq,
+    #[token("/=")]
+    SlashEq,
+    #[token("%=")]
+    PercentEq,
     #[token("+")]
     Plus,
     #[token("-")]
@@ -166,66 +279,32 @@ pub enum Token {
     GreaterEqual,
 
     // Operators - Logical
+    #[token("!")]
+    Bang,
     #[token("&&")]
     AmpAmp,
     #[token("||")]
     PipePipe,
 
     // Literals & Identifiers
-    #[regex(r"[0-9]+\.[0-9]+", |lex| lex.slice().parse::<f64>().ok())]
+    #[regex(r"[0-9]+\.[0-9]+([eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+", |lex| lex.slice().parse::<f64>().ok())]
     FloatLit(f64),
 
-    #[regex(r"[0-9]+", |lex| lex.slice().parse::<i64>().ok())]
-    IntegerLit(i64),
+    #[regex(r"0[xX][0-9a-fA-F]+", |lex| parse_u64_int_lit(&lex.slice()[2..], 16))]
+    #[regex(r"0[bB][01]+", |lex| parse_u64_int_lit(&lex.slice()[2..], 2))]
+    #[regex(r"0[oO][0-7]+", |lex| parse_u64_int_lit(&lex.slice()[2..], 8))]
+    #[regex(r"[0-9]+", |lex| parse_u64_int_lit(lex.slice(), 10))]
+    IntegerLit(u64),
 
     #[regex(r#""([^"\\]|\\.)*""#, |lex| {
         let s = lex.slice();
-        let inner = &s[1..s.len()-1];
-        let mut unescaped = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => unescaped.push('\n'),
-                    Some('t') => unescaped.push('\t'),
-                    Some('r') => unescaped.push('\r'),
-                    Some('x') => {
-                        let h1 = chars.next();
-                        let h2 = chars.next();
-                        if let (Some(c1), Some(c2)) = (h1, h2) {
-                            if let Ok(b) = u8::from_str_radix(&format!("{c1}{c2}"), 16) {
-                                unescaped.push(b as char);
-                            } else {
-                                unescaped.push('\\');
-                                unescaped.push('x');
-                                unescaped.push(c1);
-                                unescaped.push(c2);
-                            }
-                        } else {
-                            unescaped.push('\\');
-                            unescaped.push('x');
-                            if let Some(c1) = h1 { unescaped.push(c1); }
-                        }
-                    }
-                    Some('\\') => unescaped.push('\\'),
-                    Some('"') => unescaped.push('"'),
-                    Some(other) => {
-                        unescaped.push('\\');
-                        unescaped.push(other);
-                    }
-                    None => unescaped.push('\\'),
-                }
-            } else {
-                unescaped.push(c);
-            }
-        }
-        Some(unescaped)
+        unescape_string_body(&s[1..s.len() - 1], false)
     })]
     StringLit(String),
 
     #[regex(r#"\$"([^"\\]|\\.)*""#, |lex| {
         let s = lex.slice();
-        Some(s[2..s.len()-1].to_string())
+        Some(s[2..s.len() - 1].to_string())
     })]
     InterpolatedStringLit(String),
 

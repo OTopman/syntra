@@ -1,28 +1,34 @@
-# Networking and WebSockets
+# Networking, TLS, Cryptography & WebSockets
 
-Syntra's standard library exposes TCP sockets, verified TLS (>=1.2) streams, a bounded HTTP/1 request parser, a small web framework, and text WebSocket framing. The APIs are synchronous.
+Syntra `v1.0.0` exposes cross-platform TCP sockets (text and binary), verified TLS 1.2/1.3 streams on Unix OpenSSL, a bounded HTTP/1.1 framework with RFC 9112 chunked transfer decoding and Keep-Alive, text and binary WebSocket framing, and constant-time native cryptography.
 
-## TCP, Verified TLS, and HTTP
+## TCP, Verified TLS, and HTTP/1.1
 
-`TcpListener.listen(port)` binds a listener and `accept()` returns a `TcpStream`. `TcpStream.connectTls(host, port)` and `TcpStream.connectTlsWithCa(host, port, caPemPath)` establish verified TLS >=1.2 connections using dynamically loaded OpenSSL/LibreSSL (`libssl`) with X.509 certificate chain validation, SNI, and strict SAN/CN hostname matching (failing closed on untrusted certificates or hostname mismatches). Connected plaintext streams can upgrade in-place via `startTls(host)` or `startTlsWithCa(host, caPemPath)` (invalidating/closing the underlying socket fail-closed on upgrade failure). `TcpStream.read(maxBytes)` performs one bounded socket read; it does not promise to fill the buffer. The `App.listen()` HTTP server accumulates reads until the request headers and declared `Content-Length` body are complete, with an 8 MiB request limit, a 64 KiB header limit, and a 10-second request assembly deadline. It rejects duplicate headers, malformed lengths, transfer encoding, incomplete requests, and non-ASCII request bodies. Chunked requests and persistent connections are not supported by this API.
-
-`HttpRequest.getHeader(name)` compares header names without regard to ASCII case. `HttpClient` uses verified TLS automatically for port `443`, enforces CRLF header-injection rejection, and exposes `requestTls`, `requestTlsWithCa`, `getTls`, `postTls`, `requestWithHeaders`, `requestTlsWithHeaders`, `requestTlsWithCaHeaders`, and `postTlsWithHeaders`. Plain HTTP remains explicit via non-443 `request`/`get`/`post`. In `stdlib/email.syn`, `SmtpTransport` supports implicit TLS on port `465` and mandatory `STARTTLS` + `AUTH PLAIN` on submission ports, while `ResendTransport`, `SendGridTransport`, `PostmarkTransport`, and `MailgunTransport` transmit `Authorization` / API-key headers over verified HTTPS with JSON/form escaping (non-Unix verified TLS remains unsupported).
-
-The native `serveHttpReactor` entry point implements a multi-worker HTTP reactor using `kqueue` on macOS and `epoll` on Linux (the Linux path is implemented in source and remains untested on a Linux host; other targets return an unsupported-platform error). It is not the `App` framework's general-purpose server.
+* **TCP & Binary I/O:** `TcpListener.listen(port)` / `TcpListener.bind(host, port)` bind listeners and `accept()` returns a `TcpStream`. `TcpStream` supports both UTF-8 (`read`/`write`) and binary (`readBytes`/`writeBytes`) bounded socket I/O with configurable read/write timeouts.
+* **Verified Outbound & Inbound TLS 1.2/1.3 (Unix OpenSSL):**
+  * Outbound: `TcpStream.connectTls(host, port)`, `TcpStream.connectTlsWithCa(host, port, caPemPath)`, `startTls(host)`, and `startTlsWithCa(host, caPemPath)` enforce TLS 1.2+, X.509 certificate chain validation, SNI, and strict SAN/CN hostname matching (failing closed and invalidating the socket on handshake/upgrade failure).
+  * Inbound: `TcpListener.listenTls(port, certPemPath, keyPemPath)` and `App.listenTlsConcurrent(port, certPemPath, keyPemPath, workers)` serve verified HTTPS traffic.
+* **HTTP/1.1 Server (`std/web.syn`):**
+  * Supports bounded HTTP/1.1 **Keep-Alive** persistent connections, **RFC 9112 chunked transfer decoding**, full UTF-8 and binary request/response bodies, and case-insensitive `HttpRequest.getHeader(name)`.
+  * Enforces strict anti-smuggling validation: rejects duplicate `Content-Length`, conflicting `Transfer-Encoding` + `Content-Length`, malformed chunk headers, CRLF header injection, oversized headers (>64 KiB), and oversized bodies (>8 MiB).
+* **HTTP Client & Email (`std/http.syn`, `std/email.syn`):**
+  * `HttpClient` uses verified TLS automatically for port `443`, rejects CRLF header injection, and exposes `requestTls`, `requestTlsWithCa`, `getTls`, `postTls`, and `*WithHeaders` variants.
+  * `SmtpTransport` supports implicit TLS (port `465`) and mandatory `STARTTLS` + `AUTH PLAIN` with pipelined-plaintext anti-stripping; cloud API transports (`ResendTransport`, `SendGridTransport`, `PostmarkTransport`, `MailgunTransport`) transmit credentials strictly over verified HTTPS.
 
 ## WebSockets
 
-The web framework accepts only GET HTTP/1.1 upgrades with `Connection: Upgrade`, `Upgrade: websocket`, version 13, and a canonical Base64 key encoding 16 bytes. Text frame reads are synchronous, require masked client frames, validate UTF-8 and close status/reason, and cap individual and assembled messages at 16 MiB. Binary messages are rejected. `WebSocket.receive()` reads directly from the socket; no background reader populates the optional caller-managed channel.
+* Accepts RFC 6455 HTTP/1.1 upgrades (`GET`, `Connection: Upgrade`, `Upgrade: websocket`, version `13`, canonical 16-byte Base64 key).
+* Supports both **UTF-8 text frames (`0x1`)** and **binary frames (`0x2`)**, continuation frames, ping/pong, and validated close status codes, capped at 16 MiB per message.
+* Server reads require masked client frames; client frames use a fresh OS CSPRNG mask per frame (failing closed if CSPRNG is unavailable).
 
-Client frames use a fresh operating-system random mask for each frame. If secure randomness is unavailable, the frame is not sent.
+## Constant-Time Cryptography (`std/crypto.syn` / `syntra_crypto.c`)
 
-## Cryptographic boundaries
+* **AEAD Encryption:** `ChaCha20Poly1305.seal` / `.open` (RFC 8439) and `Aes256Gcm.seal` / `.open` (NIST SP 800-38D). Authentication failure fails closed and wipes output buffers.
+* **Digital Signatures:** `Ed25519.generateSeed`, `.publicKey`, `.sign`, `.verify` (RFC 8032, constant-time scalar reduction).
+* **Hashes & KDFs:** `Sha256`, `Sha512`, `HmacSha256`, `Pbkdf2` (PBKDF2-HMAC-SHA256), and `HkdfSha256` (RFC 5869).
+* **Constant-Time & Entropy Primitives:** `SecureRandom.bytes` / `.hex` (OS CSPRNG, capped at 1 MiB), `ConstantTime.equals` / `.equalsHex` / `.select` (backed by native `syntra_crypto_ct_memeq` and `syntra_crypto_ct_select_i64`), and `Zeroize.wipe` (volatile zeroization).
 
-`SecureRandom.bytes()` and `.hex()` use the operating-system CSPRNG and reject requests over 1 MiB. The legacy `ConstantTime` helpers do not guarantee constant-time execution. Use a reviewed cryptographic provider where that property is required.
+## Platform Boundaries
 
-## Current limitations
-
-- Verified TLS requires OpenSSL/LibreSSL shared libraries (`libssl`) on Unix; Windows verified TLS and `syn mail` non-Unix transport support remain unimplemented.
-- HTTP chunked framing and binary request bodies are rejected.
-- WebSocket message delivery is synchronous and text-only.
-- Linux `epoll` HTTP reactor and Linux `libssl` paths are implemented in source but remain untested on a Linux host; Windows native HTTP reactor backends are unavailable.
+* **Windows TLS:** Verified native TLS relies on OpenSSL/LibreSSL (`libssl`) on Unix; Windows verified TLS and non-Unix `syn mail` TLS are not yet implemented and fail closed.
+* **Experimental HTTP Reactor:** `TcpListener.serveReactor` uses `kqueue` (macOS) / `epoll` (Linux) and is an opt-in experimental surface; use `App.listenConcurrent` / `App.listenTlsConcurrent` for production HTTP/HTTPS workloads.

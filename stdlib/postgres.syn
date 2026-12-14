@@ -1,0 +1,1041 @@
+/// Production-grade Pure-Syntra PostgreSQL Wire Protocol v3.0 Driver.
+///
+/// Implements:
+/// - `SSLRequest` negotiation + TLS 1.2/1.3 upgrade (`TcpStream.startTls` / `startTlsWithCa`)
+/// - Authentication: `AuthenticationOk`, `CleartextPassword`, and hardened `SCRAM-SHA-256`
+///   (RFC 5802 / RFC 7677) with username escaping, exact mechanism matching, non-empty server
+///   nonce validation, native C PBKDF2-HMAC-SHA256, constant-time server signature verification,
+///   and `try/finally` secret zeroization
+/// - Extended Query Protocol (`Parse` + `Bind` + `Describe` + `Execute` + `Sync`) with true
+///   server-side parameterized bindings (`$1`, `$2`, ...), real SQL `NULL` (`int32(-1)`),
+///   typed `PgParam` bindings (int8, float8, bool, bytea, text, NULL), and per-row null flags
+/// - Thread-safe, bounded, self-healing `PgPool` (`Mutex`-synchronized, active-count bounded,
+///   automatic dirty-transaction `ROLLBACK` on release, idle/lifetime eviction, and wire-level
+///   `Sync` health checks)
+///
+/// @since v1.0.0
+
+import "crypto.syn";
+
+/// Binary wire helpers for PostgreSQL v3.0 framing.
+class PgWire {
+    public static func pushI16(int[] buf, int val): void {
+        buf.push((val >> 8) & 255);
+        buf.push(val & 255);
+    }
+
+    public static func pushI32(int[] buf, int val): void {
+        buf.push((val >> 24) & 255);
+        buf.push((val >> 16) & 255);
+        buf.push((val >> 8) & 255);
+        buf.push(val & 255);
+    }
+
+    public static func pushBytes(int[] dst, int[] src): void {
+        int i = 0;
+        while (i < src.length()) {
+            dst.push(src[i] & 255);
+            i = i + 1;
+        }
+    }
+
+    public static func pushCStr(int[] buf, string s): void {
+        int[] utf = Sha256.utf8Bytes(s);
+        PgWire.pushBytes(buf, utf);
+        buf.push(0);
+    }
+
+    public static func readI16(int[] buf, int off): int {
+        int hi = buf[off] & 255;
+        int lo = buf[off + 1] & 255;
+        return (hi << 8) | lo;
+    }
+
+    public static func readI32(int[] buf, int off): int {
+        int b0 = buf[off] & 255;
+        int b1 = buf[off + 1] & 255;
+        int b2 = buf[off + 2] & 255;
+        int b3 = buf[off + 3] & 255;
+        int u = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+        if (b0 >= 128) {
+            return u - 4294967296;
+        }
+        return u;
+    }
+
+    /// Decodes a UTF-8 byte slice in O(N) time, rejecting overlong encodings,
+    /// UTF-16 surrogates (0xD800..0xDFFF), and out-of-range scalars (> 0x10FFFF).
+    public static func decodeUtf8Slice(int[] bytes, int start, int len): string {
+        string[] parts = [];
+        int i = start;
+        int end = start + len;
+        if (end > bytes.length()) {
+            end = bytes.length();
+        }
+        while (i < end) {
+            int b0 = bytes[i] & 255;
+            if (b0 < 128) {
+                parts.push(String.fromCharCode(b0));
+                i = i + 1;
+            } else if ((b0 & 224) == 192 && i + 1 < end && (bytes[i + 1] & 192) == 128) {
+                int cp2 = ((b0 & 31) << 6) | (bytes[i + 1] & 63);
+                if (cp2 < 128) {
+                    parts.push(String.fromCharCode(65533));
+                } else {
+                    parts.push(String.fromCharCode(cp2));
+                }
+                i = i + 2;
+            } else if ((b0 & 240) == 224 && i + 2 < end && (bytes[i + 1] & 192) == 128 && (bytes[i + 2] & 192) == 128) {
+                int cp3 = ((b0 & 15) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63);
+                if (cp3 < 2048 || (cp3 >= 55296 && cp3 <= 57343)) {
+                    parts.push(String.fromCharCode(65533));
+                } else {
+                    parts.push(String.fromCharCode(cp3));
+                }
+                i = i + 3;
+            } else if ((b0 & 248) == 240 && i + 3 < end && (bytes[i + 1] & 192) == 128 && (bytes[i + 2] & 192) == 128 && (bytes[i + 3] & 192) == 128) {
+                int cp4 = ((b0 & 7) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63);
+                if (cp4 < 65536 || cp4 > 1114111) {
+                    parts.push(String.fromCharCode(65533));
+                } else {
+                    parts.push(String.fromCharCode(cp4));
+                }
+                i = i + 4;
+            } else {
+                parts.push(String.fromCharCode(65533));
+                i = i + 1;
+            }
+        }
+        return parts.join("");
+    }
+
+    public static func findZero(int[] buf, int start): int {
+        int i = start;
+        while (i < buf.length()) {
+            if ((buf[i] & 255) == 0) {
+                return i;
+            }
+            i = i + 1;
+        }
+        return buf.length();
+    }
+
+    public static func buildTypedMessage(int tagByte, int[] payload): int[] {
+        int[] frame = [];
+        frame.push(tagByte & 255);
+        PgWire.pushI32(frame, payload.length() + 4);
+        PgWire.pushBytes(frame, payload);
+        return frame;
+    }
+
+    public static func parseErrorResponse(int[] payload): string {
+        string severity = "ERROR";
+        string code = "";
+        string message = "PostgreSQL error";
+        string detail = "";
+        string hint = "";
+        int pos = 0;
+        while (pos < payload.length()) {
+            int fieldType = payload[pos] & 255;
+            pos = pos + 1;
+            if (fieldType == 0) {
+                pos = payload.length();
+            } else {
+                int z = PgWire.findZero(payload, pos);
+                string val = PgWire.decodeUtf8Slice(payload, pos, z - pos);
+                if (fieldType == 83 || fieldType == 86) { // 'S' or 'V'
+                    severity = val;
+                } else if (fieldType == 67) { // 'C'
+                    code = val;
+                } else if (fieldType == 77) { // 'M'
+                    message = val;
+                } else if (fieldType == 68) { // 'D'
+                    detail = val;
+                } else if (fieldType == 72) { // 'H'
+                    hint = val;
+                }
+                pos = z + 1;
+            }
+        }
+        string out = severity + ": " + message;
+        if (code.length() > 0) {
+            out = severity + " [" + code + "]: " + message;
+        }
+        if (detail.length() > 0) {
+            out = out + " (detail: " + detail + ")";
+        }
+        if (hint.length() > 0) {
+            out = out + " (hint: " + hint + ")";
+        }
+        return out;
+    }
+
+    public static func xorBytes32(int[] a, int[] b): int[] {
+        int[] out = [];
+        int i = 0;
+        while (i < 32) {
+            out.push((a[i] ^ b[i]) & 255);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public static func scramField(string msg, string keyPrefix): string {
+        string[] parts = msg.split(",");
+        int i = 0;
+        while (i < parts.length()) {
+            string p = parts[i];
+            if (p.startsWith(keyPrefix)) {
+                return p.slice(keyPrefix.length(), p.length());
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+
+    /// Escapes `,` (`=2C`) and `=` (`=3D`) per RFC 5802 §5.1 and rejects ASCII control characters.
+    public static func escapeScramUsername(string user): string {
+        string[] parts = [];
+        int i = 0;
+        while (i < user.length()) {
+            int c = user.charCodeAt(i);
+            if (c < 32 || c == 127) {
+                throw "PostgreSQL SCRAM-SHA-256 username contains forbidden control character";
+            }
+            if (c == 61) { // '='
+                parts.push("=3D");
+            } else if (c == 44) { // ','
+                parts.push("=2C");
+            } else {
+                parts.push(user.charAt(i));
+            }
+            i = i + 1;
+        }
+        return parts.join("");
+    }
+
+    /// Checks for an exact NUL-terminated SASL mechanism entry in an AuthenticationSASL payload.
+    public static func containsMechanism(int[] payload, string wanted): bool {
+        int pos = 4;
+        while (pos < payload.length()) {
+            int z = PgWire.findZero(payload, pos);
+            if (z == pos) {
+                return false;
+            }
+            string mech = PgWire.decodeUtf8Slice(payload, pos, z - pos);
+            if (mech == wanted) {
+                return true;
+            }
+            pos = z + 1;
+        }
+        return false;
+    }
+
+    /// Safely parses a trailing integer row count from a PostgreSQL CommandComplete tag.
+    public static func parseTrailingRowCount(string tag): int {
+        string[] parts = tag.split(" ");
+        if (parts.length() == 0) {
+            return 0;
+        }
+        string last = parts[parts.length() - 1];
+        if (last.length() == 0) {
+            return 0;
+        }
+        int i = 0;
+        while (i < last.length()) {
+            int c = last.charCodeAt(i);
+            if (c < 48 || c > 57) {
+                return 0;
+            }
+            i = i + 1;
+        }
+        return last.toInt();
+    }
+}
+
+/// Typed parameter value for PostgreSQL Extended Query `Bind` supporting real SQL `NULL`,
+/// int8, float8, bool, binary bytea, and UTF-8 text.
+class PgParam {
+    public string kind;
+    public int oid;
+    public int formatCode;
+    public string textVal;
+    public int[] rawBytes;
+
+    public constructor(string kind, int oid, int formatCode) {
+        this.kind = kind;
+        this.oid = oid;
+        this.formatCode = formatCode;
+        this.textVal = "";
+        this.rawBytes = [];
+    }
+
+    public static func ofNull(): PgParam {
+        return new PgParam("null", 0, 0);
+    }
+
+    public static func ofText(string v): PgParam {
+        PgParam p = new PgParam("text", 25, 0);
+        p.textVal = v;
+        return p;
+    }
+
+    public static func ofInt(int v): PgParam {
+        PgParam p = new PgParam("int", 20, 0);
+        p.textVal = "" + v;
+        return p;
+    }
+
+    public static func ofFloat(float v): PgParam {
+        PgParam p = new PgParam("float", 701, 0);
+        p.textVal = "" + v;
+        return p;
+    }
+
+    public static func ofBool(bool v): PgParam {
+        PgParam p = new PgParam("bool", 16, 0);
+        if (v) {
+            p.textVal = "true";
+        } else {
+            p.textVal = "false";
+        }
+        return p;
+    }
+
+    public static func ofBytes(int[] data): PgParam {
+        PgParam p = new PgParam("bytes", 17, 1);
+        p.rawBytes = data;
+        return p;
+    }
+}
+
+/// Decoded backend PostgreSQL message frame.
+class PgFrame {
+    public int tag;
+    public int[] payload;
+
+    public constructor(int tag, int[] payload) {
+        this.tag = tag;
+        this.payload = payload;
+    }
+}
+
+/// Structured result of a PostgreSQL query or command.
+class PgResult {
+    public string[] columns;
+    public Map<string, string>[] rows;
+    public Map<string, bool>[] nullFlags;
+    public string commandTag;
+    public int rowCount;
+
+    public constructor(string[] columns, Map<string, string>[] rows, string commandTag) {
+        this.columns = columns;
+        this.rows = rows;
+        this.nullFlags = [];
+        this.commandTag = commandTag;
+        this.rowCount = rows.length();
+    }
+
+    /// Returns `true` if column `colName` in row `rowIdx` was SQL `NULL`.
+    public func isNull(int rowIdx, string colName): bool {
+        if (rowIdx < 0 || rowIdx >= this.nullFlags.length()) {
+            return false;
+        }
+        Map<string, bool> flags = this.nullFlags[rowIdx];
+        if (flags.has(colName)) {
+            return flags.get(colName);
+        }
+        return false;
+    }
+}
+
+/// Stateful PostgreSQL v3.0 client connection.
+class PgClient {
+    public TcpStream stream;
+    public int[] rxBuf;
+    public int rxPos;
+    public bool closed;
+    public int txStatus;
+    public int createdAtMs;
+    public int lastUsedMs;
+
+    public constructor(TcpStream stream) {
+        this.stream = stream;
+        this.rxBuf = [];
+        this.rxPos = 0;
+        this.closed = false;
+        this.txStatus = 73; // 'I' idle
+        int now = System.timeMs();
+        this.createdAtMs = now;
+        this.lastUsedMs = now;
+    }
+
+    /// Connects to a PostgreSQL server over plain TCP and completes v3.0 authentication.
+    /// Closes the socket cleanly if authentication or startup fails.
+    public static func connect(string host, int port, string user, string password, string database): PgClient {
+        TcpStream sock = TcpStream.connect(host, port);
+        PgClient client = new PgClient(sock);
+        try {
+            client.handshake(user, password, database);
+            return client;
+        } catch (e) {
+            client.closed = true;
+            sock.close();
+            throw e;
+        }
+    }
+
+    /// Connects to a PostgreSQL server using `SSLRequest` followed by verified TLS 1.2/1.3 upgrade.
+    /// Pass an empty `caPemPath` to verify against system trust roots, or a PEM path for a private CA.
+    public static func connectTls(string host, int port, string user, string password, string database, string caPemPath): PgClient {
+        TcpStream sock = TcpStream.connect(host, port);
+        try {
+            // Send SSLRequest: int32(8), int32(80877103)
+            int[] sslReq = [];
+            PgWire.pushI32(sslReq, 8);
+            PgWire.pushI32(sslReq, 80877103);
+            sock.writeBytes(sslReq);
+            int[] resp = sock.readBytes(1);
+            if (resp.length() < 1 || (resp[0] & 255) != 83) {
+                throw "PostgreSQL server rejected SSLRequest (expected 'S')";
+            }
+            if (caPemPath.length() > 0) {
+                sock.startTlsWithCa(host, caPemPath);
+            } else {
+                sock.startTls(host);
+            }
+            PgClient client = new PgClient(sock);
+            client.handshake(user, password, database);
+            return client;
+        } catch (e) {
+            sock.close();
+            throw e;
+        }
+    }
+
+    public func readExact(int count): int[] {
+        while (this.rxBuf.length() - this.rxPos < count) {
+            // Amortized compaction: only shift when consumed prefix is >= 4096 bytes and >= half buffer
+            if (this.rxPos > 0 && (this.rxPos >= this.rxBuf.length() || (this.rxPos >= 4096 && this.rxPos * 2 >= this.rxBuf.length()))) {
+                int[] remaining = [];
+                int ri = this.rxPos;
+                while (ri < this.rxBuf.length()) {
+                    remaining.push(this.rxBuf[ri]);
+                    ri = ri + 1;
+                }
+                this.rxBuf = remaining;
+                this.rxPos = 0;
+            }
+            int[] chunk = this.stream.readBytes(65536);
+            if (chunk.length() == 0) {
+                this.closed = true;
+                throw "PostgreSQL connection closed unexpectedly";
+            }
+            PgWire.pushBytes(this.rxBuf, chunk);
+        }
+        int[] out = [];
+        int i = 0;
+        while (i < count) {
+            out.push(this.rxBuf[this.rxPos + i]);
+            i = i + 1;
+        }
+        this.rxPos = this.rxPos + count;
+        if (this.rxPos == this.rxBuf.length() && this.rxPos >= 4096) {
+            this.rxBuf = [];
+            this.rxPos = 0;
+        }
+        return out;
+    }
+
+    public func readFrame(): PgFrame {
+        int[] hdr = this.readExact(5);
+        int tag = hdr[0] & 255;
+        int totalLen = PgWire.readI32(hdr, 1);
+        if (totalLen < 4 || totalLen > 16777216) {
+            this.closed = true;
+            throw "PostgreSQL invalid frame length: " + totalLen;
+        }
+        int payloadLen = totalLen - 4;
+        int[] payload = [];
+        if (payloadLen > 0) {
+            payload = this.readExact(payloadLen);
+        }
+        return new PgFrame(tag, payload);
+    }
+
+    /// Reads the next authentication/protocol frame while tolerating interleaved asynchronous
+    /// notices ('N'), parameter updates ('S'), notifications ('A'), and backend keys ('K').
+    private func readAuthFrame(): PgFrame {
+        while (true) {
+            PgFrame f = this.readFrame();
+            if (f.tag == 78 || f.tag == 83 || f.tag == 75 || f.tag == 65) {
+                continue;
+            }
+            return f;
+        }
+        return new PgFrame(0, []);
+    }
+
+    public func handshake(string user, string password, string database): void {
+        int[] body = [];
+        PgWire.pushI32(body, 196608); // Protocol 3.0 (0x00030000)
+        PgWire.pushCStr(body, "user");
+        PgWire.pushCStr(body, user);
+        PgWire.pushCStr(body, "database");
+        PgWire.pushCStr(body, database);
+        PgWire.pushCStr(body, "client_encoding");
+        PgWire.pushCStr(body, "UTF8");
+        body.push(0);
+
+        int[] startup = [];
+        PgWire.pushI32(startup, body.length() + 4);
+        PgWire.pushBytes(startup, body);
+        this.stream.writeBytes(startup);
+
+        bool ready = false;
+        while (ready == false) {
+            PgFrame f = this.readFrame();
+            if (f.tag == 82) {
+                // 'R' Authentication
+                int authType = PgWire.readI32(f.payload, 0);
+                if (authType == 0) {
+                    // AuthenticationOk
+                } else if (authType == 3) {
+                    // AuthenticationCleartextPassword
+                    int[] pwPayload = [];
+                    PgWire.pushCStr(pwPayload, password);
+                    this.stream.writeBytes(PgWire.buildTypedMessage(112, pwPayload));
+                } else if (authType == 10) {
+                    // AuthenticationSASL (SCRAM-SHA-256)
+                    this.completeScramSha256(user, password, f.payload);
+                } else {
+                    throw "PostgreSQL unsupported authentication method: " + authType;
+                }
+            } else if (f.tag == 69) {
+                // 'E' ErrorResponse
+                throw PgWire.parseErrorResponse(f.payload);
+            } else if (f.tag == 90) {
+                // 'Z' ReadyForQuery
+                if (f.payload.length() > 0) {
+                    this.txStatus = f.payload[0] & 255;
+                }
+                ready = true;
+            }
+        }
+    }
+
+    public func completeScramSha256(string user, string password, int[] mechPayload): void {
+        if (PgWire.containsMechanism(mechPayload, "SCRAM-SHA-256") == false) {
+            throw "PostgreSQL server does not offer SCRAM-SHA-256 authentication";
+        }
+
+        string safeUser = PgWire.escapeScramUsername(user);
+        string clientNonce = SecureRandom.hex(18);
+        string clientFirstBare = "n=" + safeUser + ",r=" + clientNonce;
+        string clientFirstMsg = "n,," + clientFirstBare;
+        int[] cfBytes = Sha256.utf8Bytes(clientFirstMsg);
+
+        // SASLInitialResponse ('p'): mech\0 + int32(len) + client-first-message
+        int[] initPayload = [];
+        PgWire.pushCStr(initPayload, "SCRAM-SHA-256");
+        PgWire.pushI32(initPayload, cfBytes.length());
+        PgWire.pushBytes(initPayload, cfBytes);
+        this.stream.writeBytes(PgWire.buildTypedMessage(112, initPayload));
+
+        PgFrame fCont = this.readAuthFrame();
+        if (fCont.tag == 69) {
+            throw PgWire.parseErrorResponse(fCont.payload);
+        }
+        if (fCont.tag != 82 || PgWire.readI32(fCont.payload, 0) != 11) {
+            throw "PostgreSQL expected AuthenticationSASLContinue (11)";
+        }
+
+        string serverFirstMsg = PgWire.decodeUtf8Slice(fCont.payload, 4, fCont.payload.length() - 4);
+        string serverNonce = PgWire.scramField(serverFirstMsg, "r=");
+        string saltB64 = PgWire.scramField(serverFirstMsg, "s=");
+        string iterStr = PgWire.scramField(serverFirstMsg, "i=");
+        if (serverNonce.startsWith(clientNonce) == false || serverNonce.length() <= clientNonce.length()) {
+            throw "PostgreSQL SCRAM-SHA-256 server nonce mismatch or missing server entropy";
+        }
+        int iterations = iterStr.toInt();
+        if (iterations < 1 || iterations > 600000) {
+            throw "PostgreSQL SCRAM-SHA-256 invalid iteration count: " + iterations;
+        }
+
+        int[] passBytes = Sha256.utf8Bytes(password);
+        int[] saltBytes = Base64.decode(saltB64);
+        int[] saltedPassword = [];
+        int[] clientKey = [];
+        int[] storedKey = [];
+        int[] serverKey = [];
+        int[] clientSig = [];
+        int[] clientProof = [];
+        int[] expectedServerSig = [];
+
+        try {
+            saltedPassword = Pbkdf2Sha256.derive32(passBytes, saltBytes, iterations);
+            clientKey = HmacSha256.computeBytes(saltedPassword, Sha256.utf8Bytes("Client Key"));
+            storedKey = Sha256.digest(clientKey);
+            serverKey = HmacSha256.computeBytes(saltedPassword, Sha256.utf8Bytes("Server Key"));
+
+            string clientFinalNoProof = "c=biws,r=" + serverNonce;
+            string authMessage = clientFirstBare + "," + serverFirstMsg + "," + clientFinalNoProof;
+            int[] authBytes = Sha256.utf8Bytes(authMessage);
+
+            clientSig = HmacSha256.computeBytes(storedKey, authBytes);
+            clientProof = PgWire.xorBytes32(clientKey, clientSig);
+            expectedServerSig = HmacSha256.computeBytes(serverKey, authBytes);
+
+            string clientFinalMsg = clientFinalNoProof + ",p=" + Base64.encode(clientProof);
+            int[] finalPayload = Sha256.utf8Bytes(clientFinalMsg);
+            this.stream.writeBytes(PgWire.buildTypedMessage(112, finalPayload));
+
+            PgFrame fFinal = this.readAuthFrame();
+            if (fFinal.tag == 69) {
+                throw PgWire.parseErrorResponse(fFinal.payload);
+            }
+            if (fFinal.tag != 82 || PgWire.readI32(fFinal.payload, 0) != 12) {
+                throw "PostgreSQL expected AuthenticationSASLFinal (12)";
+            }
+
+            string serverFinalMsg = PgWire.decodeUtf8Slice(fFinal.payload, 4, fFinal.payload.length() - 4);
+            string serverSigB64 = PgWire.scramField(serverFinalMsg, "v=");
+            int[] actualServerSig = Base64.decode(serverSigB64);
+            if (ConstantTime.equals(expectedServerSig, actualServerSig) == false) {
+                throw "PostgreSQL SCRAM-SHA-256 server signature verification failed";
+            }
+
+            PgFrame fOk = this.readAuthFrame();
+            if (fOk.tag == 69) {
+                throw PgWire.parseErrorResponse(fOk.payload);
+            }
+            if (fOk.tag != 82 || PgWire.readI32(fOk.payload, 0) != 0) {
+                throw "PostgreSQL expected AuthenticationOk (0) after SCRAM-SHA-256";
+            }
+        } finally {
+            Zeroize.wipe(passBytes);
+            Zeroize.wipe(saltedPassword);
+            Zeroize.wipe(clientKey);
+            Zeroize.wipe(storedKey);
+            Zeroize.wipe(serverKey);
+            Zeroize.wipe(clientSig);
+            Zeroize.wipe(clientProof);
+            Zeroize.wipe(expectedServerSig);
+        }
+    }
+
+    /// Executes a lightweight wire-level `Sync` ('S') liveness check and updates `txStatus`.
+    public func ping(): bool {
+        if (this.closed) {
+            return false;
+        }
+        try {
+            int[] empty = [];
+            this.stream.writeBytes(PgWire.buildTypedMessage(83, empty));
+            while (true) {
+                PgFrame f = this.readFrame();
+                if (f.tag == 90) {
+                    if (f.payload.length() > 0) {
+                        this.txStatus = f.payload[0] & 255;
+                    }
+                    this.lastUsedMs = System.timeMs();
+                    return true;
+                }
+                if (f.tag == 69) {
+                    return false;
+                }
+            }
+        } catch (e) {
+            this.closed = true;
+            return false;
+        }
+        return false;
+    }
+
+    /// Executes a parameterized SQL query using typed `PgParam` bindings (supporting real SQL `NULL`,
+    /// int8, float8, bool, binary bytea, and UTF-8 text).
+    public func queryTyped(string sql, PgParam[] params): PgResult {
+        if (this.closed) {
+            throw "PostgreSQL client connection is closed";
+        }
+
+        // 1. Parse ('P'): unnamed stmt "", query\0, param OIDs
+        int[] parsePayload = [];
+        parsePayload.push(0);
+        PgWire.pushCStr(parsePayload, sql);
+        PgWire.pushI16(parsePayload, params.length());
+        int oi = 0;
+        while (oi < params.length()) {
+            PgWire.pushI32(parsePayload, params[oi].oid);
+            oi = oi + 1;
+        }
+
+        // 2. Bind ('B'): unnamed portal "", unnamed stmt "", per-param format codes,
+        //    N typed parameters (int32(-1) for SQL NULL), 0 result formats (all text)
+        int[] bindPayload = [];
+        bindPayload.push(0);
+        bindPayload.push(0);
+        PgWire.pushI16(bindPayload, params.length());
+        int fi = 0;
+        while (fi < params.length()) {
+            PgWire.pushI16(bindPayload, params[fi].formatCode);
+            fi = fi + 1;
+        }
+        PgWire.pushI16(bindPayload, params.length());
+        int pi = 0;
+        while (pi < params.length()) {
+            PgParam p = params[pi];
+            if (p.kind == "null") {
+                PgWire.pushI32(bindPayload, -1);
+            } else if (p.formatCode == 1) {
+                PgWire.pushI32(bindPayload, p.rawBytes.length());
+                PgWire.pushBytes(bindPayload, p.rawBytes);
+            } else {
+                int[] pbytes = Sha256.utf8Bytes(p.textVal);
+                PgWire.pushI32(bindPayload, pbytes.length());
+                PgWire.pushBytes(bindPayload, pbytes);
+            }
+            pi = pi + 1;
+        }
+        PgWire.pushI16(bindPayload, 0);
+
+        // 3. Describe ('D'): 'P' (portal), ""
+        int[] descPayload = [];
+        descPayload.push(80);
+        descPayload.push(0);
+
+        // 4. Execute ('E'): "", max_rows = 0 (unlimited)
+        int[] execPayload = [];
+        execPayload.push(0);
+        PgWire.pushI32(execPayload, 0);
+
+        // 5. Sync ('S'): empty
+        int[] syncPayload = [];
+
+        int[] batch = [];
+        PgWire.pushBytes(batch, PgWire.buildTypedMessage(80, parsePayload));
+        PgWire.pushBytes(batch, PgWire.buildTypedMessage(66, bindPayload));
+        PgWire.pushBytes(batch, PgWire.buildTypedMessage(68, descPayload));
+        PgWire.pushBytes(batch, PgWire.buildTypedMessage(69, execPayload));
+        PgWire.pushBytes(batch, PgWire.buildTypedMessage(83, syncPayload));
+        this.stream.writeBytes(batch);
+
+        string[] columns = [];
+        Map<string, string>[] rows = [];
+        Map<string, bool>[] nullFlags = [];
+        string commandTag = "";
+        string pendingError = "";
+        bool done = false;
+
+        while (done == false) {
+            PgFrame f = this.readFrame();
+            if (f.tag == 84) {
+                // 'T' RowDescription
+                columns = [];
+                int colCount = PgWire.readI16(f.payload, 0);
+                int pos = 2;
+                int c = 0;
+                while (c < colCount) {
+                    int z = PgWire.findZero(f.payload, pos);
+                    columns.push(PgWire.decodeUtf8Slice(f.payload, pos, z - pos));
+                    pos = z + 1 + 18;
+                    c = c + 1;
+                }
+            } else if (f.tag == 68) {
+                // 'D' DataRow
+                int colCount = PgWire.readI16(f.payload, 0);
+                Map<string, string> row = new Map<string, string>();
+                Map<string, bool> nflags = new Map<string, bool>();
+                int pos = 2;
+                int c = 0;
+                while (c < colCount) {
+                    int flen = PgWire.readI32(f.payload, pos);
+                    pos = pos + 4;
+                    string colName = "col_" + c;
+                    if (c < columns.length()) {
+                        colName = columns[c];
+                    }
+                    if (flen < 0) {
+                        row.set(colName, "");
+                        nflags.set(colName, true);
+                    } else {
+                        row.set(colName, PgWire.decodeUtf8Slice(f.payload, pos, flen));
+                        nflags.set(colName, false);
+                        pos = pos + flen;
+                    }
+                    c = c + 1;
+                }
+                rows.push(row);
+                nullFlags.push(nflags);
+            } else if (f.tag == 67) {
+                // 'C' CommandComplete
+                int z = PgWire.findZero(f.payload, 0);
+                commandTag = PgWire.decodeUtf8Slice(f.payload, 0, z);
+            } else if (f.tag == 69) {
+                // 'E' ErrorResponse (wait for ReadyForQuery 'Z' before throwing)
+                pendingError = PgWire.parseErrorResponse(f.payload);
+            } else if (f.tag == 90) {
+                // 'Z' ReadyForQuery
+                if (f.payload.length() > 0) {
+                    this.txStatus = f.payload[0] & 255;
+                }
+                done = true;
+            }
+        }
+
+        this.lastUsedMs = System.timeMs();
+        if (pendingError.length() > 0) {
+            throw pendingError;
+        }
+        PgResult res = new PgResult(columns, rows, commandTag);
+        res.nullFlags = nullFlags;
+        return res;
+    }
+
+    /// Executes a parameterized SQL query using PostgreSQL Extended Query Protocol
+    /// (`Parse` + `Bind` + `Describe` + `Execute` + `Sync`) with `$1, $2, ...` string bindings.
+    public func query(string sql, string[] params): PgResult {
+        PgParam[] typed = [];
+        int i = 0;
+        while (i < params.length()) {
+            typed.push(PgParam.ofText(params[i]));
+            i = i + 1;
+        }
+        return this.queryTyped(sql, typed);
+    }
+
+    /// Executes a parameterized DML/DDL command and returns the parsed affected-row count (or 0).
+    public func execute(string sql, string[] params): int {
+        PgResult res = this.query(sql, params);
+        return PgWire.parseTrailingRowCount(res.commandTag);
+    }
+
+    /// Executes a typed parameterized DML/DDL command and returns affected rows (or 0 for DDL).
+    public func executeTyped(string sql, PgParam[] params): int {
+        PgResult res = this.queryTyped(sql, params);
+        return PgWire.parseTrailingRowCount(res.commandTag);
+    }
+
+    public func begin(): void {
+        this.query("BEGIN", []);
+    }
+
+    public func commit(): void {
+        this.query("COMMIT", []);
+    }
+
+    public func rollback(): void {
+        this.query("ROLLBACK", []);
+    }
+
+    /// Sends PostgreSQL `Terminate` ('X') and closes the socket cleanly.
+    public func close(): void {
+        if (this.closed == false) {
+            this.closed = true;
+            try {
+                int[] term = [];
+                this.stream.writeBytes(PgWire.buildTypedMessage(88, term));
+            } catch (e) {
+            }
+            this.stream.close();
+        }
+    }
+}
+
+/// Thread-safe, bounded, self-healing PostgreSQL connection pool.
+///
+/// Guarantees:
+/// - `Mutex`-synchronized pool operations across concurrent worker threads
+/// - Hard upper bound on total active + idle connections (`maxSize`) with configurable `acquireTimeoutMs`
+/// - Automatic dirty-transaction `ROLLBACK` on `release()` (evicting connections whose rollback fails)
+/// - Idle-time (`maxIdleMs`) and lifetime (`maxLifetimeMs`) eviction + wire-level `Sync` liveness checks
+class PgPool {
+    public string host;
+    public int port;
+    public string user;
+    public string password;
+    public string database;
+    public bool useTls;
+    public string caPemPath;
+    public int maxSize;
+    public PgClient[] idle;
+    public int maxIdleMs;
+    public int maxLifetimeMs;
+    public int acquireTimeoutMs;
+    private Mutex lock;
+    private int activeCount;
+    private bool poolClosed;
+
+    public constructor(string host, int port, string user, string password, string database, int maxSize) {
+        if (maxSize < 1) {
+            throw "PgPool maxSize must be >= 1";
+        }
+        this.host = host;
+        this.port = port;
+        this.user = user;
+        this.password = password;
+        this.database = database;
+        this.useTls = false;
+        this.caPemPath = "";
+        this.maxSize = maxSize;
+        this.idle = [];
+        this.maxIdleMs = 300000;       // 5 minutes
+        this.maxLifetimeMs = 1800000;  // 30 minutes
+        this.acquireTimeoutMs = 5000;  // 5 seconds
+        this.lock = new Mutex();
+        this.activeCount = 0;
+        this.poolClosed = false;
+    }
+
+    public func withTls(string caPemPath): PgPool {
+        this.useTls = true;
+        this.caPemPath = caPemPath;
+        return this;
+    }
+
+    public func activeConnections(): int {
+        this.lock.lock();
+        try {
+            return this.activeCount;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    private func isExpired(PgClient c, int nowMs): bool {
+        if (c.closed) {
+            return true;
+        }
+        if (this.maxIdleMs > 0 && (nowMs - c.lastUsedMs) > this.maxIdleMs) {
+            return true;
+        }
+        if (this.maxLifetimeMs > 0 && (nowMs - c.createdAtMs) > this.maxLifetimeMs) {
+            return true;
+        }
+        return false;
+    }
+
+    public func acquire(): PgClient {
+        int deadline = System.timeMs() + this.acquireTimeoutMs;
+        while (true) {
+            PgClient[] found = [];
+            bool shouldConnect = false;
+
+            this.lock.lock();
+            try {
+                if (this.poolClosed) {
+                    throw "PgPool is closed";
+                }
+                int now = System.timeMs();
+                while (this.idle.length() > 0) {
+                    int lastIdx = this.idle.length() - 1;
+                    PgClient popped = this.idle[lastIdx];
+                    PgClient[] nextIdle = [];
+                    int i = 0;
+                    while (i < lastIdx) {
+                        nextIdle.push(this.idle[i]);
+                        i = i + 1;
+                    }
+                    this.idle = nextIdle;
+                    if (this.isExpired(popped, now)) {
+                        popped.close();
+                    } else {
+                        found.push(popped);
+                        this.activeCount = this.activeCount + 1;
+                        break;
+                    }
+                }
+                if (found.length() == 0 && (this.activeCount + this.idle.length()) < this.maxSize) {
+                    this.activeCount = this.activeCount + 1;
+                    shouldConnect = true;
+                }
+            } finally {
+                this.lock.unlock();
+            }
+
+            if (found.length() > 0) {
+                PgClient candidate = found[0];
+                if (candidate.ping()) {
+                    return candidate;
+                }
+                candidate.close();
+                this.lock.lock();
+                this.activeCount = this.activeCount - 1;
+                this.lock.unlock();
+                continue;
+            }
+
+            if (shouldConnect) {
+                try {
+                    if (this.useTls) {
+                        return PgClient.connectTls(this.host, this.port, this.user, this.password, this.database, this.caPemPath);
+                    }
+                    return PgClient.connect(this.host, this.port, this.user, this.password, this.database);
+                } catch (e) {
+                    this.lock.lock();
+                    this.activeCount = this.activeCount - 1;
+                    this.lock.unlock();
+                    throw e;
+                }
+            }
+
+            if (System.timeMs() >= deadline) {
+                throw "PgPool acquire timed out (maxSize=" + this.maxSize + " exhausted)";
+            }
+            Task.sleep(5);
+        }
+        throw "PgPool acquire failed";
+    }
+
+    public func release(PgClient client): void {
+        bool healthy = !client.closed;
+        // Clean up any open ('T' = 84) or aborted ('E' = 69) transaction before recycling
+        if (healthy && client.txStatus != 73) {
+            try {
+                client.rollback();
+                if (client.txStatus != 73) {
+                    healthy = false;
+                }
+            } catch (e) {
+                healthy = false;
+            }
+        }
+
+        int now = System.timeMs();
+        bool keep = false;
+        this.lock.lock();
+        try {
+            if (this.activeCount > 0) {
+                this.activeCount = this.activeCount - 1;
+            }
+            if (healthy && this.poolClosed == false && this.isExpired(client, now) == false && this.idle.length() < this.maxSize) {
+                client.lastUsedMs = now;
+                this.idle.push(client);
+                keep = true;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+
+        if (keep == false) {
+            client.close();
+        }
+    }
+
+    public func closeAll(): void {
+        PgClient[] toClose = [];
+        this.lock.lock();
+        try {
+            this.poolClosed = true;
+            toClose = this.idle;
+            this.idle = [];
+        } finally {
+            this.lock.unlock();
+        }
+        int i = 0;
+        while (i < toClose.length()) {
+            toClose[i].close();
+            i = i + 1;
+        }
+    }
+}

@@ -33,6 +33,17 @@ class JsonHelper {
         return Json.parse(jsonStr);
     }
 
+    /// Parses a root RFC 8259 JSON array into a Syntra array.
+    static func parseArray(string jsonStr): any[] {
+        return Json.parseArray(jsonStr);
+    }
+
+    /// Parses any RFC 8259 root JSON value (object, array, string, int, float, bool, null)
+    /// into a typed envelope map `{"kind": ..., "value": ...}`.
+    static func parseValue(string jsonStr): Map<string, any> {
+        return Json.parseValue(jsonStr);
+    }
+
     /// Serializes a Syntra key-value map into a compact JSON string.
     ///
     /// ```syntra

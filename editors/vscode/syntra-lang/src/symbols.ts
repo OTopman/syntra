@@ -134,7 +134,7 @@ export class SyntraDocumentSymbolProvider implements vscode.DocumentSymbolProvid
                 const nsMatch = classMatch || ifaceMatch ? null : trimmed.match(/^namespace\s+([a-zA-Z0-9_]+)/);
                 const fnMatch = classMatch || ifaceMatch || nsMatch
                     ? null
-                    : trimmed.match(/^(?:public\s+|private\s+|static\s+|async\s+)*(?:func|fn)\s+([a-zA-Z0-9_]+)\s*\(/);
+                    : trimmed.match(/^(?:public\s+|private\s+|static\s+|override\s+|async\s+)*(?:func|fn)\s+([a-zA-Z0-9_]+)\s*\(/);
                 const ctorMatch = classMatch || ifaceMatch || nsMatch || fnMatch
                     ? null
                     : trimmed.match(/^new\s*\(/);

@@ -12,11 +12,18 @@
 #include <time.h>
 #include <errno.h>
 #include <setjmp.h>
+#include <locale.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 
 void syntra_set_error(const char* msg);
 
 #ifdef _WIN32
 #include <io.h>
+#include <direct.h>
+#include <sys/stat.h>
+#include <signal.h>
 #include <process.h>
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -33,6 +40,9 @@ void syntra_set_error(const char* msg);
 #include <sched.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <signal.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <netinet/in.h>
@@ -42,7 +52,6 @@ void syntra_set_error(const char* msg);
 #ifdef __linux__
 #include <sys/random.h>
 #include <sys/epoll.h>
-#include <signal.h>
 #include <ucontext.h>
 #include <semaphore.h>
 #endif
@@ -299,26 +308,6 @@ static void syntra_string_registry_changed(const char* value) {
     syntra_string_registry_changed_bucket(syntra_string_registry_bucket(value));
 }
 
-static void syntra_string_length_cache_publish_locked(
-    const char* value,
-    size_t length,
-    int is_ascii
-) {
-    size_t bucket = syntra_string_registry_bucket(value);
-    syntra_string_length_cache_t* cache = &g_syntra_string_length_cache[bucket];
-    size_t packed = (length << 1) | (is_ascii ? (size_t)1 : (size_t)0);
-    if (syntra_is_multithreaded()) {
-        uint64_t generation = __atomic_load_n(&cache->generation, __ATOMIC_RELAXED);
-        __atomic_store_n(&cache->length, packed, __ATOMIC_RELAXED);
-        __atomic_store_n(&cache->value, (uintptr_t)value, __ATOMIC_RELAXED);
-        __atomic_store_n(&cache->cached_generation, generation, __ATOMIC_RELEASE);
-    } else {
-        cache->length = packed;
-        cache->value = (uintptr_t)value;
-        cache->cached_generation = cache->generation;
-    }
-}
-
 static syntra_str_hdr_t** syntra_string_registry_link_locked(const char* value) {
     syntra_str_hdr_t** link =
         &g_syntra_string_registry_table[syntra_str_table_bucket(value)];
@@ -352,18 +341,6 @@ static void syntra_string_registry_maybe_grow_locked(void) {
     g_syntra_string_registry_cap = new_cap;
 }
 
-static void syntra_string_registry_insert_locked(syntra_str_hdr_t* hdr) {
-    char* value = (char*)(hdr + 1);
-    uintptr_t addr = (uintptr_t)value;
-    if (addr < g_gc_str_min_addr) g_gc_str_min_addr = addr;
-    if (addr > g_gc_str_max_addr) g_gc_str_max_addr = addr;
-    g_gc_str_hdr_count++;
-    syntra_string_registry_maybe_grow_locked();
-    size_t bucket = syntra_str_table_bucket(value);
-    hdr->registry_next = g_syntra_string_registry_table[bucket];
-    g_syntra_string_registry_table[bucket] = hdr;
-}
-
 static void syntra_string_registry_register(syntra_str_hdr_t* hdr) {
     hdr->flags &= ~SYNTRA_STR_FLAG_MARKED;
     const char* value = (const char*)(hdr + 1);
@@ -374,8 +351,14 @@ static void syntra_string_registry_register(syntra_str_hdr_t* hdr) {
     uintptr_t addr = (uintptr_t)value;
     if (addr < g_gc_str_min_addr) g_gc_str_min_addr = addr;
     if (addr > g_gc_str_max_addr) g_gc_str_max_addr = addr;
-    g_gc_str_hdr_count++;
-    if (__builtin_expect(g_gc_str_hdr_count > g_syntra_string_registry_cap * 2, 0)) {
+    size_t next_cnt;
+    if (__builtin_expect(syntra_is_multithreaded(), 0)) {
+        next_cnt = __atomic_add_fetch(&g_gc_str_hdr_count, 1, __ATOMIC_RELAXED);
+    } else {
+        next_cnt = g_gc_str_hdr_count + 1;
+        __atomic_store_n(&g_gc_str_hdr_count, next_cnt, __ATOMIC_RELAXED);
+    }
+    if (__builtin_expect(next_cnt > g_syntra_string_registry_cap * 2, 0)) {
         syntra_string_registry_maybe_grow_locked();
     }
     size_t tbl_bucket = mix & (g_syntra_string_registry_cap - 1);
@@ -398,14 +381,6 @@ static void syntra_string_registry_register(syntra_str_hdr_t* hdr) {
     syntra_gc_add_string_bytes(accounted);
 }
 
-static syntra_str_hdr_t* syntra_string_registry_find(const char* value) {
-    if (!value) return NULL;
-    SYNTRA_LOCK_IF_MT(&g_syntra_string_registry_lock);
-    syntra_str_hdr_t* hdr = *syntra_string_registry_link_locked(value);
-    SYNTRA_UNLOCK_IF_MT(&g_syntra_string_registry_lock);
-    return hdr;
-}
-
 static syntra_str_hdr_t* syntra_string_registry_take(const char* value) {
     if (!value) return NULL;
     size_t mix = syntra_ptr_hash_mix(value);
@@ -419,7 +394,13 @@ static syntra_str_hdr_t* syntra_string_registry_take(const char* value) {
     if (hdr) {
         *link = hdr->registry_next;
         hdr->registry_next = NULL;
-        if (g_gc_str_hdr_count > 0) g_gc_str_hdr_count--;
+        if (__builtin_expect(syntra_is_multithreaded(), 0)) {
+            if (__atomic_load_n(&g_gc_str_hdr_count, __ATOMIC_RELAXED) > 0) {
+                __atomic_sub_fetch(&g_gc_str_hdr_count, 1, __ATOMIC_RELAXED);
+            }
+        } else if (g_gc_str_hdr_count > 0) {
+            __atomic_store_n(&g_gc_str_hdr_count, g_gc_str_hdr_count - 1, __ATOMIC_RELAXED);
+        }
         if (tl_last_str_hdr == hdr) tl_last_str_hdr = NULL;
         syntra_string_registry_changed_bucket(mix & (SYNTRA_STRING_REGISTRY_BUCKETS - 1));
     }
@@ -456,7 +437,11 @@ static char* syntra_owned_string_register(char* value) {
     node->marked = 0;
     node->next = g_syntra_owned_strings[bucket];
     g_syntra_owned_strings[bucket] = node;
-    g_gc_owned_str_count++;
+    if (__builtin_expect(syntra_is_multithreaded(), 0)) {
+        __atomic_add_fetch(&g_gc_owned_str_count, 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&g_gc_owned_str_count, g_gc_owned_str_count + 1, __ATOMIC_RELAXED);
+    }
     uintptr_t oaddr = (uintptr_t)value;
     if (oaddr < g_gc_owned_min_addr) g_gc_owned_min_addr = oaddr;
     if (oaddr > g_gc_owned_max_addr) g_gc_owned_max_addr = oaddr;
@@ -475,7 +460,13 @@ static syntra_owned_string_node_t* syntra_owned_string_take(const void* value) {
     if (node) {
         *link = node->next;
         node->next = NULL;
-        if (g_gc_owned_str_count > 0) g_gc_owned_str_count--;
+        if (__builtin_expect(syntra_is_multithreaded(), 0)) {
+            if (__atomic_load_n(&g_gc_owned_str_count, __ATOMIC_RELAXED) > 0) {
+                __atomic_sub_fetch(&g_gc_owned_str_count, 1, __ATOMIC_RELAXED);
+            }
+        } else if (g_gc_owned_str_count > 0) {
+            __atomic_store_n(&g_gc_owned_str_count, g_gc_owned_str_count - 1, __ATOMIC_RELAXED);
+        }
     }
     SYNTRA_UNLOCK_IF_MT(&g_syntra_string_registry_lock);
     if (node) {
@@ -498,50 +489,6 @@ static int syntra_owned_string_forget(void* value) {
     if (!node) return 0;
     free(node);
     return 1;
-}
-
-static syntra_str_hdr_t* syntra_string_registry_realloc(
-    syntra_str_hdr_t* hdr,
-    size_t allocation_size
-) {
-    SYNTRA_LOCK_IF_MT(&g_syntra_string_registry_lock);
-    const char* old_value = (const char*)(hdr + 1);
-    size_t old_bucket = syntra_string_registry_bucket(old_value);
-    size_t old_cap = (size_t)hdr->cap;
-    syntra_str_hdr_t** link = syntra_string_registry_link_locked(old_value);
-    if (*link != hdr) {
-        SYNTRA_UNLOCK_IF_MT(&g_syntra_string_registry_lock);
-        return NULL;
-    }
-    *link = hdr->registry_next;
-    hdr->registry_next = NULL;
-    if (g_gc_str_hdr_count > 0) g_gc_str_hdr_count--;
-
-    syntra_str_hdr_t* resized = (syntra_str_hdr_t*)realloc(hdr, allocation_size);
-    if (resized) {
-        syntra_string_registry_insert_locked(resized);
-        syntra_string_registry_changed_bucket(old_bucket);
-        syntra_string_registry_changed((const char*)(resized + 1));
-        syntra_string_length_cache_publish_locked((const char*)(resized + 1), resized->len, 0);
-    } else {
-        syntra_string_registry_insert_locked(hdr);
-        syntra_string_registry_changed_bucket(old_bucket);
-        syntra_string_length_cache_publish_locked(
-            old_value,
-            hdr->len,
-            (hdr->flags & SYNTRA_STR_FLAG_ASCII) != 0
-        );
-    }
-    SYNTRA_UNLOCK_IF_MT(&g_syntra_string_registry_lock);
-    if (resized && allocation_size > sizeof(syntra_str_hdr_t) + old_cap) {
-        size_t delta = allocation_size - (sizeof(syntra_str_hdr_t) + old_cap);
-        if (syntra_is_multithreaded()) {
-            __atomic_add_fetch(&g_gc_string_bytes, delta, __ATOMIC_RELAXED);
-        } else {
-            g_gc_string_bytes += delta;
-        }
-    }
-    return resized;
 }
 
 static inline syntra_str_hdr_t* syntra_str_pool_pop(size_t needed) {
@@ -581,22 +528,49 @@ static inline int syntra_str_pool_push(syntra_str_hdr_t* hdr) {
     return 0;
 }
 
-static __thread char tl_int_ring[16][32];
-static __thread uint8_t tl_int_ring_len[16];
-static __thread unsigned int tl_int_ring_idx = 0;
+// Immutable static lookup table for integers 0..1023 (zero heap allocation, zero GC pressure, thread-safe).
+static char g_small_int_strs[1024][5];
+static uint8_t g_small_int_lens[1024];
+static pthread_once_t g_small_int_once = PTHREAD_ONCE_INIT;
+static int g_small_int_ready = 0;
 
-static inline int syntra_is_tl_int_buf(const char* ptr) {
-    uintptr_t address = (uintptr_t)ptr;
-    uintptr_t int_start = (uintptr_t)tl_int_ring;
-    return address >= int_start && address - int_start < sizeof(tl_int_ring);
+static void syntra_init_small_int_table(void) {
+    for (int i = 0; i < 1024; i++) {
+        int n = snprintf(g_small_int_strs[i], sizeof(g_small_int_strs[i]), "%d", i);
+        g_small_int_lens[i] = (uint8_t)(n > 0 ? n : 1);
+    }
+    __atomic_store_n(&g_small_int_ready, 1, __ATOMIC_RELEASE);
 }
 
-static inline size_t syntra_tl_int_buf_len(const char* ptr) {
-    uintptr_t off = (uintptr_t)ptr - (uintptr_t)tl_int_ring;
-    if ((off & 31u) == 0) {
-        return (size_t)tl_int_ring_len[off >> 5];
+static inline int syntra_is_small_int_str(const char* ptr) {
+    uintptr_t address = (uintptr_t)ptr;
+    uintptr_t int_start = (uintptr_t)g_small_int_strs;
+    return address >= int_start && address - int_start < sizeof(g_small_int_strs);
+}
+
+static inline size_t syntra_small_int_str_len(const char* ptr) {
+    uintptr_t off = (uintptr_t)ptr - (uintptr_t)g_small_int_strs;
+    size_t idx = (size_t)(off / 5u);
+    if (idx < 1024u && (off % 5u) == 0) {
+        return (size_t)g_small_int_lens[idx];
     }
     return strlen(ptr);
+}
+
+static syntra_str_hdr_t* syntra_alloc_str_hdr_bytes(size_t min_cap) {
+    syntra_gc_maybe_collect_for_pressure();
+    size_t cap = (min_cap < 64u) ? 64u : min_cap;
+    syntra_str_hdr_t* hdr = syntra_str_pool_pop(cap);
+    if (!hdr) {
+        hdr = (syntra_str_hdr_t*)malloc(sizeof(syntra_str_hdr_t) + cap);
+        if (!hdr) return NULL;
+        hdr->cap = (uint32_t)cap;
+    }
+    hdr->magic = SYNTRA_STR_MAGIC;
+    hdr->len = 0;
+    hdr->flags = 0;
+    hdr->registry_next = NULL;
+    return hdr;
 }
 
 static inline int syntra_string_length_cache_try_hit_ex(
@@ -666,7 +640,7 @@ static inline size_t syntra_fast_str_len(const char* s) {
     if (s[2] == '\0') return 2;
     if (s[3] == '\0') return 3;
     if (s[4] == '\0') return 4;
-    if (syntra_is_tl_int_buf(s)) return syntra_tl_int_buf_len(s);
+    if (syntra_is_small_int_str(s)) return syntra_small_int_str_len(s);
     size_t length = 0;
     if (syntra_string_length_cache_try_hit(s, &length)) return length;
     return strlen(s);
@@ -804,8 +778,8 @@ char* syntra_concat_str_n(const char* const* parts, const int64_t* known_lens, i
                 if ((last->flags & SYNTRA_STR_FLAG_ASCII) == 0) {
                     all_ascii_known = 0;
                 }
-            } else if (syntra_is_tl_int_buf(s)) {
-                len = syntra_tl_int_buf_len(s);
+            } else if (syntra_is_small_int_str(s)) {
+                len = syntra_small_int_str_len(s);
             } else {
                 int part_ascii = 0;
                 if (syntra_string_length_cache_try_hit_ex(s, &len, &part_ascii)) {
@@ -866,76 +840,8 @@ char* syntra_concat_str_n(const char* const* parts, const int64_t* known_lens, i
 }
 
 static char* syntra_concat_str_append_parts(const char* a, const char* const* tail, size_t count) {
-    size_t lens[3];
-    size_t add_total = 0;
-    for (size_t i = 0; i < count; i++) {
-        const char* s = tail[i] ? tail[i] : "";
-        size_t len = syntra_fast_str_len(s);
-        if (len >= UINT32_MAX || add_total > (size_t)UINT32_MAX - len - 1) {
-            syntra_set_error("string concatenation exceeds the supported string size");
-            return (char*)"";
-        }
-        lens[i] = len;
-        add_total += len;
-    }
-
-    syntra_str_hdr_t* hdr_a = syntra_tl_last_str_get(a);
-    if (!hdr_a) hdr_a = syntra_string_registry_find(a);
-    if (hdr_a) {
-        size_t la = (size_t)hdr_a->len;
-        if (la > (size_t)UINT32_MAX - add_total - 1) {
-            syntra_set_error("string concatenation exceeds the supported string size");
-            return (char*)"";
-        }
-        size_t needed = la + add_total + 1;
-        char* data = (char*)a;
-        int any_alias = 0;
-        uintptr_t a_start = (uintptr_t)a;
-        for (size_t i = 0; i < count; i++) {
-            const char* s = tail[i] ? tail[i] : "";
-            uintptr_t s_start = (uintptr_t)s;
-            if (s_start >= a_start && s_start - a_start <= la) {
-                any_alias = 1;
-                break;
-            }
-        }
-        if (!any_alias) {
-            if (needed > (size_t)hdr_a->cap) {
-                size_t new_cap = (needed < 1024) ? 1024 : (needed * 2);
-                if (new_cap < needed || new_cap > UINT32_MAX || new_cap > SIZE_MAX - sizeof(syntra_str_hdr_t)) {
-                    syntra_set_error("string concatenation exceeds the supported string size");
-                    return (char*)"";
-                }
-                syntra_str_hdr_t* new_hdr = syntra_string_registry_realloc(
-                    hdr_a,
-                    sizeof(syntra_str_hdr_t) + new_cap
-                );
-                if (__builtin_expect(!new_hdr, 0)) {
-                    syntra_set_error("string concatenation allocation failed");
-                    return (char*)"";
-                }
-                new_hdr->cap = (uint32_t)new_cap;
-                hdr_a = new_hdr;
-                syntra_tl_last_str_set(new_hdr);
-                data = (char*)(new_hdr + 1);
-            }
-            size_t offset = la;
-            for (size_t i = 0; i < count; i++) {
-                const char* s = tail[i] ? tail[i] : "";
-                size_t len = lens[i];
-                if (len > 0) {
-                    memcpy(data + offset, s, len);
-                    offset += len;
-                }
-            }
-            data[offset] = '\0';
-            hdr_a->len = (uint32_t)offset;
-            hdr_a->flags &= ~SYNTRA_STR_FLAG_ASCII;
-            syntra_string_registry_changed(data);
-            return data;
-        }
-    }
-
+    // Always allocate a fresh immutable string — never mutate or realloc 'a' in place,
+    // which would corrupt aliased references, arrays, or map key caches.
     const char* all[4];
     all[0] = a;
     for (size_t i = 0; i < count; i++) all[i + 1] = tail[i];
@@ -953,59 +859,6 @@ char* syntra_concat_str_append4(const char* a, const char* b, const char* c, con
 }
 
 char* syntra_concat_str(const char* a, const char* b) {
-    const char* sb = b ? b : "";
-    size_t lb = syntra_fast_str_len(sb);
-
-    // If 'a' is an unaliased Syntra dynamic string, append in-place with geometric growth
-    syntra_str_hdr_t* hdr_a = syntra_tl_last_str_get(a);
-    if (!hdr_a) hdr_a = syntra_string_registry_find(a);
-    if (hdr_a) {
-        size_t la = (size_t)hdr_a->len;
-        if (lb >= UINT32_MAX || la > (size_t)UINT32_MAX - lb - 1) {
-            syntra_set_error("string concatenation exceeds the supported string size");
-            return (char*)"";
-        }
-        size_t needed = la + lb + 1;
-        uintptr_t a_start = (uintptr_t)a;
-        uintptr_t b_start = (uintptr_t)sb;
-        size_t alias_offset = 0;
-        int source_aliases_a = b_start >= a_start && b_start - a_start <= la;
-        if (source_aliases_a) alias_offset = (size_t)(b_start - a_start);
-        if (needed <= (size_t)hdr_a->cap) {
-            if (source_aliases_a) {
-                memmove((char*)a + la, (char*)a + alias_offset, lb + 1);
-            } else {
-                memcpy((char*)a + la, sb, lb + 1);
-            }
-            hdr_a->len = (uint32_t)(la + lb);
-            hdr_a->flags &= ~SYNTRA_STR_FLAG_ASCII;
-            syntra_string_registry_changed(a);
-            return (char*)a;
-        }
-        size_t new_cap = (needed < 1024) ? 1024 : (needed * 2);
-        if (new_cap < needed || new_cap > UINT32_MAX || new_cap > SIZE_MAX - sizeof(syntra_str_hdr_t)) {
-            syntra_set_error("string concatenation exceeds the supported string size");
-            return (char*)"";
-        }
-        syntra_str_hdr_t* new_hdr = syntra_string_registry_realloc(
-            hdr_a,
-            sizeof(syntra_str_hdr_t) + new_cap
-        );
-        if (__builtin_expect(new_hdr != NULL, 1)) {
-            new_hdr->cap = (uint32_t)new_cap;
-            char* data = (char*)(new_hdr + 1);
-            if (source_aliases_a) {
-                memmove(data + la, data + alias_offset, lb + 1);
-            } else {
-                memcpy(data + la, sb, lb + 1);
-            }
-            new_hdr->len = (uint32_t)(la + lb);
-            new_hdr->flags &= ~SYNTRA_STR_FLAG_ASCII;
-            syntra_string_registry_changed(data);
-            return data;
-        }
-    }
-
     return syntra_concat_str_new(a, b);
 }
 
@@ -1017,89 +870,64 @@ static const char g_digits100[200] =
     "8081828384858687888990919293949596979899";
 
 char* syntra_int_to_str(int64_t v) {
-    unsigned int slot = tl_int_ring_idx & 15u;
-    tl_int_ring_idx = (slot + 1u) & 15u;
-    char* buf = tl_int_ring[slot];
-    if (v >= 0) {
-        if (v < 10) {
-            buf[0] = (char)('0' + v);
-            buf[1] = '\0';
-            tl_int_ring_len[slot] = 1;
-            return buf;
+    if (__builtin_expect(v >= 0 && v < 1024, 1)) {
+        if (__builtin_expect(!__atomic_load_n(&g_small_int_ready, __ATOMIC_ACQUIRE), 0)) {
+            pthread_once(&g_small_int_once, syntra_init_small_int_table);
         }
-        if (v < 100) {
-            const char* d = &g_digits100[v * 2];
-            buf[0] = d[0];
-            buf[1] = d[1];
-            buf[2] = '\0';
-            tl_int_ring_len[slot] = 2;
-            return buf;
-        }
-        if (v < 1000) {
-            buf[0] = (char)('0' + (v / 100));
-            const char* d = &g_digits100[(v % 100) * 2];
-            buf[1] = d[0];
-            buf[2] = d[1];
-            buf[3] = '\0';
-            tl_int_ring_len[slot] = 3;
-            return buf;
-        }
-        if (v < 10000) {
-            const char* d1 = &g_digits100[(v / 100) * 2];
-            const char* d2 = &g_digits100[(v % 100) * 2];
-            buf[0] = d1[0];
-            buf[1] = d1[1];
-            buf[2] = d2[0];
-            buf[3] = d2[1];
-            buf[4] = '\0';
-            tl_int_ring_len[slot] = 4;
-            return buf;
-        }
-        if (v < 100000) {
-            buf[0] = (char)('0' + (v / 10000));
-            const char* d1 = &g_digits100[((v / 100) % 100) * 2];
-            const char* d2 = &g_digits100[(v % 100) * 2];
-            buf[1] = d1[0];
-            buf[2] = d1[1];
-            buf[3] = d2[0];
-            buf[4] = d2[1];
-            buf[5] = '\0';
-            tl_int_ring_len[slot] = 5;
-            return buf;
-        }
-        if (v < 1000000) {
-            const char* d0 = &g_digits100[(v / 10000) * 2];
-            const char* d1 = &g_digits100[((v / 100) % 100) * 2];
-            const char* d2 = &g_digits100[(v % 100) * 2];
-            buf[0] = d0[0];
-            buf[1] = d0[1];
-            buf[2] = d1[0];
-            buf[3] = d1[1];
-            buf[4] = d2[0];
-            buf[5] = d2[1];
-            buf[6] = '\0';
-            tl_int_ring_len[slot] = 6;
-            return buf;
-        }
+        return g_small_int_strs[v];
     }
     char temp[32];
     int idx = 0;
-    if (v == 0) {
-        temp[idx++] = '0';
+    if (v >= 0 && v < 1000000) {
+        if (v < 10000) {
+            const char* d1 = &g_digits100[(v / 100) * 2];
+            const char* d2 = &g_digits100[(v % 100) * 2];
+            temp[0] = d1[0]; temp[1] = d1[1];
+            temp[2] = d2[0]; temp[3] = d2[1];
+            idx = 4;
+        } else if (v < 100000) {
+            temp[0] = (char)('0' + (v / 10000));
+            const char* d1 = &g_digits100[((v / 100) % 100) * 2];
+            const char* d2 = &g_digits100[(v % 100) * 2];
+            temp[1] = d1[0]; temp[2] = d1[1];
+            temp[3] = d2[0]; temp[4] = d2[1];
+            idx = 5;
+        } else {
+            const char* d0 = &g_digits100[(v / 10000) * 2];
+            const char* d1 = &g_digits100[((v / 100) % 100) * 2];
+            const char* d2 = &g_digits100[(v % 100) * 2];
+            temp[0] = d0[0]; temp[1] = d0[1];
+            temp[2] = d1[0]; temp[3] = d1[1];
+            temp[4] = d2[0]; temp[5] = d2[1];
+            idx = 6;
+        }
     } else {
+        char rev[32];
+        int ridx = 0;
         uint64_t n = v < 0 ? (uint64_t)(-(v + 1)) + 1u : (uint64_t)v;
         while (n > 0) {
-            temp[idx++] = (char)('0' + (n % 10u));
+            rev[ridx++] = (char)('0' + (n % 10u));
             n /= 10u;
         }
-        if (v < 0) temp[idx++] = '-';
+        if (v < 0) rev[ridx++] = '-';
+        for (int j = 0; j < ridx; j++) {
+            temp[j] = rev[ridx - 1 - j];
+        }
+        idx = ridx;
     }
-    for (int j = 0; j < idx; j++) {
-        buf[j] = temp[idx - 1 - j];
+    syntra_str_hdr_t* hdr = syntra_alloc_str_hdr_bytes((size_t)idx + 1u);
+    if (__builtin_expect(!hdr, 0)) {
+        syntra_set_error("integer formatting allocation failed");
+        return (char*)"";
     }
-    buf[idx] = '\0';
-    tl_int_ring_len[slot] = (uint8_t)idx;
-    return buf;
+    char* data = (char*)(hdr + 1);
+    memcpy(data, temp, (size_t)idx);
+    data[idx] = '\0';
+    hdr->len = (uint32_t)idx;
+    hdr->flags = SYNTRA_STR_FLAG_ASCII;
+    syntra_string_registry_register(hdr);
+    syntra_tl_last_str_set(hdr);
+    return data;
 }
 
 char* syntra_float_to_str(double x) {
@@ -1194,9 +1022,6 @@ static const char hex_pairs[512] =
     "e0e1e2e3e4e5e6e7e8e9eaebecedeeef"
     "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
 #endif
-
-static __thread char tl_sha_ring[4][65];
-static __thread int tl_sha_ring_idx = 0;
 
 static uint32_t syntra_sha256_rotr(uint32_t value, unsigned int count) {
     return (value >> count) | (value << (32 - count));
@@ -1302,7 +1127,12 @@ char* syntra_crypto_sha256(const char* input) {
         return (char*)"";
     }
 #endif
-    char* hex = tl_sha_ring[(tl_sha_ring_idx++) & 3];
+    syntra_str_hdr_t* hdr = syntra_alloc_str_hdr_bytes(65u);
+    if (__builtin_expect(!hdr, 0)) {
+        syntra_set_error("SHA-256 hex output allocation failed");
+        return (char*)"";
+    }
+    char* hex = (char*)(hdr + 1);
 
 #if defined(__SSSE3__)
     __m128i lut = _mm_setr_epi8('0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f');
@@ -1327,16 +1157,29 @@ char* syntra_crypto_sha256(const char* input) {
     }
 #endif
     hex[64] = '\0';
+    hdr->len = 64u;
+    hdr->flags = SYNTRA_STR_FLAG_ASCII;
+    syntra_string_registry_register(hdr);
+    syntra_tl_last_str_set(hdr);
     return hex;
 }
 
 // ─── Managed Heap & Garbage Collection Subsystem (Specification 02) ──────────
 
 #define SYNTRA_GC_MAGIC 0x53594E54 // "SYNT"
-#define SYNTRA_GC_FLAG_MARKED 0x01
-#define SYNTRA_GC_FLAG_ARRAY  0x02
+#define SYNTRA_GC_FLAG_MARKED  0x01
+#define SYNTRA_GC_FLAG_ARRAY   0x02
 #define SYNTRA_GC_FLAG_SCANNED 0x04
-#define SYNTRA_MAX_GC_ROOTS   8192
+#define SYNTRA_GC_FLAG_TASK    0x08
+#define SYNTRA_GC_FLAG_CHANNEL 0x10
+#define SYNTRA_GC_FLAG_ARENA   0x20
+#define SYNTRA_MAX_GC_ROOTS    8192
+
+static void syntra_json_array_meta_free_for_ptr(const void* arr_ptr);
+static void syntra_task_gc_finalize(void* task_ptr);
+static void syntra_channel_gc_finalize(void* ch_ptr);
+static void syntra_channel_gc_scan_children_locked(void* ch_ptr);
+static void syntra_arena_gc_finalize(void* arena_ptr);
 
 typedef struct syntra_gc_header {
     struct syntra_gc_header* next;
@@ -1417,8 +1260,11 @@ static inline void syntra_gc_threshold_store_locked(size_t val) {
 static void* g_stack_base = NULL;
 static pthread_t g_main_thread;
 static int g_main_thread_init = 0;
-static void** g_gc_roots[SYNTRA_MAX_GC_ROOTS];
-static size_t g_gc_root_count = 0;
+
+// Fallback shadow-root stack for threads before syntra_gc_thread_t registration
+static __thread void*** tl_fallback_roots = NULL;
+static __thread size_t tl_fallback_root_count = 0;
+static __thread size_t tl_fallback_root_cap = 0;
 
 // ─── Multithreaded Stop-The-World (STW) Thread Registry & Coordination ────────
 
@@ -1442,10 +1288,16 @@ typedef struct syntra_gc_thread {
     volatile int state;
     volatile int in_rt_lock;
     volatile int os_suspended;
-    jmp_buf saved_regs;
+    volatile int sig_deferred;
+    volatile int dead;
+    uintptr_t saved_regs_raw[16];
+    size_t saved_reg_count;
     uintptr_t os_regs[40];
     size_t os_reg_count;
     uintptr_t os_stack_low;
+    void*** shadow_roots;
+    size_t shadow_root_count;
+    size_t shadow_root_cap;
 } syntra_gc_thread_t;
 
 static pthread_mutex_t g_gc_thread_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1455,6 +1307,37 @@ static __thread syntra_gc_thread_t* tl_gc_thread = NULL;
 static pthread_mutex_t g_gc_stw_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_gc_stw_cond = PTHREAD_COND_INITIALIZER;
 static volatile int g_gc_stw_requested = 0;
+
+static void syntra_gc_drain_thread_local_pools(void);
+
+#if !defined(_WIN32)
+static pthread_once_t g_tls_cleanup_once = PTHREAD_ONCE_INIT;
+static pthread_key_t g_tls_cleanup_key;
+
+static void syntra_tls_thread_exit_destructor(void* arg) {
+    (void)arg;
+    syntra_gc_drain_thread_local_pools();
+    if (tl_fallback_roots) {
+        free(tl_fallback_roots);
+        tl_fallback_roots = NULL;
+        tl_fallback_root_count = 0;
+        tl_fallback_root_cap = 0;
+    }
+}
+
+static void syntra_tls_cleanup_init(void) {
+    pthread_key_create(&g_tls_cleanup_key, syntra_tls_thread_exit_destructor);
+}
+
+static void syntra_tls_arm_thread_cleanup(void) {
+    pthread_once(&g_tls_cleanup_once, syntra_tls_cleanup_init);
+    if (!pthread_getspecific(g_tls_cleanup_key)) {
+        pthread_setspecific(g_tls_cleanup_key, (void*)1);
+    }
+}
+#else
+static void syntra_tls_arm_thread_cleanup(void) {}
+#endif
 
 #if defined(__linux__)
 static pthread_once_t g_gc_sig_once = PTHREAD_ONCE_INIT;
@@ -1469,6 +1352,13 @@ static void syntra_gc_sigusr2_handler(int sig, siginfo_t* info, void* uctx_raw) 
     if (!t || !pthread_equal(t->pthread_id, pthread_self())) {
         return;
     }
+    if (__atomic_load_n(&t->in_rt_lock, __ATOMIC_ACQUIRE) > 0
+        || __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != SYNTRA_THREAD_RUNNING) {
+        __atomic_store_n(&t->sig_deferred, 1, __ATOMIC_RELEASE);
+        sem_post(&g_gc_sig_ack_sem);
+        return;
+    }
+    __atomic_store_n(&t->sig_deferred, 0, __ATOMIC_RELEASE);
     volatile uintptr_t sig_anchor = 0;
     t->os_stack_low = (uintptr_t)&sig_anchor;
     size_t nwords = 0;
@@ -1504,6 +1394,7 @@ static void syntra_gc_safepoint_park(void);
 
 static void syntra_gc_register_current_thread(void) {
     if (tl_gc_thread) return;
+    syntra_tls_arm_thread_cleanup();
 #if defined(__linux__)
     pthread_once(&g_gc_sig_once, syntra_gc_init_linux_signal);
 #endif
@@ -1514,6 +1405,16 @@ static void syntra_gc_register_current_thread(void) {
     t->state = SYNTRA_THREAD_RUNNING;
     t->in_rt_lock = 0;
     t->os_suspended = 0;
+    t->sig_deferred = 0;
+    t->dead = 0;
+    if (tl_fallback_root_count > 0 && tl_fallback_roots) {
+        t->shadow_roots = tl_fallback_roots;
+        t->shadow_root_count = tl_fallback_root_count;
+        t->shadow_root_cap = tl_fallback_root_cap;
+        tl_fallback_roots = NULL;
+        tl_fallback_root_count = 0;
+        tl_fallback_root_cap = 0;
+    }
 #if defined(__APPLE__)
     t->mach_thread = mach_thread_self();
 #elif defined(_WIN32)
@@ -1538,10 +1439,14 @@ static void syntra_gc_register_current_thread(void) {
 
 static void syntra_gc_unregister_current_thread(void) {
     syntra_gc_thread_t* t = tl_gc_thread;
-    if (!t) return;
-    if (__atomic_load_n(&g_gc_stw_requested, __ATOMIC_ACQUIRE) != 0) {
+    if (!t) {
+        syntra_gc_drain_thread_local_pools();
+        return;
+    }
+    if (__atomic_load_n(&g_gc_stw_requested, __ATOMIC_SEQ_CST) != 0) {
         syntra_gc_safepoint_park();
     }
+    __atomic_add_fetch(&t->in_rt_lock, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_lock(&g_gc_thread_lock);
     if (t->prev) {
         t->prev->next = t->next;
@@ -1555,6 +1460,12 @@ static void syntra_gc_unregister_current_thread(void) {
     t->next = NULL;
     tl_gc_thread = NULL;
     pthread_mutex_unlock(&g_gc_thread_lock);
+    __atomic_sub_fetch(&t->in_rt_lock, 1, __ATOMIC_SEQ_CST);
+    syntra_gc_drain_thread_local_pools();
+    if (t->shadow_roots) {
+        free(t->shadow_roots);
+        t->shadow_roots = NULL;
+    }
 #if defined(__APPLE__)
     if (t->mach_thread != MACH_PORT_NULL) {
         mach_port_deallocate(mach_task_self(), t->mach_thread);
@@ -1614,6 +1525,50 @@ static void syntra_gc_rt_lock_exit(void) {
 #define SYNTRA_NO_SANITIZE_THREAD
 #endif
 
+// Capture unmangled callee-saved registers without glibc setjmp PTR_MANGLE.
+SYNTRA_NOINLINE
+SYNTRA_NO_SANITIZE_ADDR
+static size_t syntra_capture_callee_regs(uintptr_t out[16]) {
+#if (defined(__clang__) || defined(__GNUC__)) && defined(__aarch64__)
+    __asm__ volatile(
+        "stp x19, x20, [%0, #0]\n\t"
+        "stp x21, x22, [%0, #16]\n\t"
+        "stp x23, x24, [%0, #32]\n\t"
+        "stp x25, x26, [%0, #48]\n\t"
+        "stp x27, x28, [%0, #64]\n\t"
+        "stp x29, x30, [%0, #80]\n\t"
+        "mov x9, sp\n\t"
+        "str x9, [%0, #96]\n\t"
+        :
+        : "r"(out)
+        : "x9", "memory"
+    );
+    return 13;
+#elif (defined(__clang__) || defined(__GNUC__)) && defined(__x86_64__)
+    __asm__ volatile(
+        "movq %%rbx, 0(%0)\n\t"
+        "movq %%rbp, 8(%0)\n\t"
+        "movq %%r12, 16(%0)\n\t"
+        "movq %%r13, 24(%0)\n\t"
+        "movq %%r14, 32(%0)\n\t"
+        "movq %%r15, 40(%0)\n\t"
+        "movq %%rsp, 48(%0)\n\t"
+        :
+        : "r"(out)
+        : "memory"
+    );
+    return 7;
+#else
+    jmp_buf jb;
+    (void)setjmp(jb);
+    size_t n = sizeof(jb) / sizeof(uintptr_t);
+    if (n > 16) n = 16;
+    const uintptr_t* words = (const uintptr_t*)(const void*)&jb;
+    for (size_t i = 0; i < n; i++) out[i] = words[i];
+    return n;
+#endif
+}
+
 SYNTRA_NOINLINE
 SYNTRA_NO_SANITIZE_ADDR
 static void syntra_gc_safepoint_park(void) {
@@ -1621,25 +1576,29 @@ static void syntra_gc_safepoint_park(void) {
     if (!t) return;
     if (__atomic_load_n(&t->in_rt_lock, __ATOMIC_ACQUIRE) > 0) return;
     volatile uintptr_t anchor = 0;
-    (void)setjmp(t->saved_regs);
+    t->saved_reg_count = syntra_capture_callee_regs(t->saved_regs_raw);
     __atomic_store_n(&t->safe_stack_low, (uintptr_t)&anchor, __ATOMIC_RELEASE);
+    // Mark PARKED BEFORE locking g_gc_stw_lock so GC cannot OS-suspend us while holding it.
+    __atomic_store_n(&t->state, SYNTRA_THREAD_PARKED, __ATOMIC_SEQ_CST);
     pthread_mutex_lock(&g_gc_stw_lock);
-    __atomic_store_n(&t->state, SYNTRA_THREAD_PARKED, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&g_gc_stw_cond);
-    while (__atomic_load_n(&g_gc_stw_requested, __ATOMIC_ACQUIRE) != 0) {
+    while (__atomic_load_n(&g_gc_stw_requested, __ATOMIC_SEQ_CST) != 0) {
         pthread_cond_wait(&g_gc_stw_cond, &g_gc_stw_lock);
     }
-    __atomic_store_n(&t->state, SYNTRA_THREAD_RUNNING, __ATOMIC_RELEASE);
+    // Hold in_rt_lock across state->RUNNING + unlock so OS-suspend cannot catch us holding g_gc_stw_lock.
+    __atomic_add_fetch(&t->in_rt_lock, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&t->state, SYNTRA_THREAD_RUNNING, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&g_gc_stw_lock);
+    __atomic_sub_fetch(&t->in_rt_lock, 1, __ATOMIC_SEQ_CST);
 }
 
 SYNTRA_NOINLINE
 SYNTRA_NO_SANITIZE_ADDR
 static void syntra_gc_safe_region_enter_impl(syntra_gc_thread_t* t) {
     volatile uintptr_t anchor = 0;
-    (void)setjmp(t->saved_regs);
+    t->saved_reg_count = syntra_capture_callee_regs(t->saved_regs_raw);
     __atomic_store_n(&t->safe_stack_low, (uintptr_t)&anchor, __ATOMIC_RELEASE);
-    __atomic_store_n(&t->state, SYNTRA_THREAD_SAFE, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->state, SYNTRA_THREAD_SAFE, __ATOMIC_SEQ_CST);
 }
 
 static inline void syntra_gc_safe_region_enter(void) {
@@ -1655,19 +1614,26 @@ static inline void syntra_gc_safe_region_exit(void) {
     if (__builtin_expect(syntra_is_multithreaded(), 0)) {
         syntra_gc_thread_t* t = tl_gc_thread;
         if (t && __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == SYNTRA_THREAD_SAFE) {
-            if (__builtin_expect(__atomic_load_n(&g_gc_stw_requested, __ATOMIC_ACQUIRE) != 0, 0)) {
+            // Dekker SeqCst protocol: publish RUNNING, fence, then observe g_gc_stw_requested.
+            __atomic_store_n(&t->state, SYNTRA_THREAD_RUNNING, __ATOMIC_SEQ_CST);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(__atomic_load_n(&g_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
+                __atomic_store_n(&t->state, SYNTRA_THREAD_SAFE, __ATOMIC_SEQ_CST);
                 pthread_mutex_lock(&g_gc_stw_lock);
-                while (__atomic_load_n(&g_gc_stw_requested, __ATOMIC_ACQUIRE) != 0) {
+                while (__atomic_load_n(&g_gc_stw_requested, __ATOMIC_SEQ_CST) != 0) {
                     pthread_cond_wait(&g_gc_stw_cond, &g_gc_stw_lock);
                 }
-                __atomic_store_n(&t->state, SYNTRA_THREAD_RUNNING, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&t->in_rt_lock, 1, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&t->state, SYNTRA_THREAD_RUNNING, __ATOMIC_SEQ_CST);
                 pthread_mutex_unlock(&g_gc_stw_lock);
-            } else {
-                __atomic_store_n(&t->state, SYNTRA_THREAD_RUNNING, __ATOMIC_RELEASE);
+                __atomic_sub_fetch(&t->in_rt_lock, 1, __ATOMIC_SEQ_CST);
             }
         }
     }
 }
+
+void syntra_gc_enter_safe_region(void) { syntra_gc_safe_region_enter(); }
+void syntra_gc_exit_safe_region(void) { syntra_gc_safe_region_exit(); }
 
 static void syntra_gc_cond_wait_safe(pthread_cond_t* cond, pthread_mutex_t* mtx) {
     if (__builtin_expect(syntra_is_multithreaded(), 0)) {
@@ -1730,13 +1696,22 @@ static int syntra_gc_os_suspend_thread(syntra_gc_thread_t* t) {
     return 0;
 #endif
 #elif defined(__linux__)
+    __atomic_store_n(&t->sig_deferred, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_gc_sig_target, t, __ATOMIC_RELEASE);
-    if (pthread_kill(t->pthread_id, SIGUSR2) != 0) {
+    int kr = pthread_kill(t->pthread_id, SIGUSR2);
+    if (kr != 0) {
         __atomic_store_n(&g_gc_sig_target, NULL, __ATOMIC_RELEASE);
+        if (kr == ESRCH) {
+            __atomic_store_n(&t->dead, 1, __ATOMIC_RELEASE);
+        }
         return 0;
     }
     while (sem_wait(&g_gc_sig_ack_sem) == -1 && errno == EINTR) {}
     __atomic_store_n(&g_gc_sig_target, NULL, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&t->sig_deferred, __ATOMIC_ACQUIRE) != 0) {
+        __atomic_store_n(&t->sig_deferred, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
     t->os_suspended = 1;
     return 1;
 #elif defined(_WIN32)
@@ -1773,9 +1748,18 @@ static int syntra_gc_os_suspend_thread(syntra_gc_thread_t* t) {
     t->os_regs[15] = (uintptr_t)ctx.R15;
     t->os_reg_count = 16;
     t->os_stack_low = (uintptr_t)ctx.Rsp;
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    for (int r = 0; r < 29; r++) {
+        t->os_regs[r] = (uintptr_t)ctx.X[r];
+    }
+    t->os_regs[29] = (uintptr_t)ctx.Fp;
+    t->os_regs[30] = (uintptr_t)ctx.Lr;
+    t->os_regs[31] = (uintptr_t)ctx.Sp;
+    t->os_reg_count = 32;
+    t->os_stack_low = (uintptr_t)ctx.Sp;
 #else
-    t->os_reg_count = 0;
-    t->os_stack_low = (uintptr_t)t->stack_top;
+    ResumeThread(t->win_handle);
+    return 0;
 #endif
     t->os_suspended = 1;
     return 1;
@@ -1784,6 +1768,7 @@ static int syntra_gc_os_suspend_thread(syntra_gc_thread_t* t) {
     return 0;
 #endif
 }
+
 
 static void syntra_gc_os_resume_thread(syntra_gc_thread_t* t) {
     if (!t->os_suspended) return;
@@ -1808,13 +1793,13 @@ static int syntra_gc_lock_acquire(int* out_parked_for_gc) {
     }
     syntra_gc_register_current_thread();
     for (;;) {
-        if (__atomic_load_n(&g_gc_stw_requested, __ATOMIC_ACQUIRE) != 0) {
+        if (__atomic_load_n(&g_gc_stw_requested, __ATOMIC_SEQ_CST) != 0) {
             syntra_gc_safepoint_park();
             if (out_parked_for_gc) *out_parked_for_gc = 1;
             continue;
         }
         if (pthread_mutex_trylock(&g_gc_lock) == 0) {
-            if (__atomic_load_n(&g_gc_stw_requested, __ATOMIC_ACQUIRE) != 0) {
+            if (__atomic_load_n(&g_gc_stw_requested, __ATOMIC_SEQ_CST) != 0) {
                 pthread_mutex_unlock(&g_gc_lock);
                 syntra_gc_safepoint_park();
                 if (out_parked_for_gc) *out_parked_for_gc = 1;
@@ -1823,7 +1808,7 @@ static int syntra_gc_lock_acquire(int* out_parked_for_gc) {
             syntra_gc_rt_lock_enter();
             return 1;
         }
-        if (__atomic_load_n(&g_gc_stw_requested, __ATOMIC_ACQUIRE) != 0) {
+        if (__atomic_load_n(&g_gc_stw_requested, __ATOMIC_SEQ_CST) != 0) {
             syntra_gc_safepoint_park();
             if (out_parked_for_gc) *out_parked_for_gc = 1;
         } else {
@@ -1851,16 +1836,17 @@ static void syntra_gc_stw_pause_all(void) {
     syntra_gc_thread_t* self = tl_gc_thread;
 
     pthread_mutex_lock(&g_gc_stw_lock);
-    __atomic_store_n(&g_gc_stw_requested, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gc_stw_requested, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&g_gc_stw_lock);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
     pthread_mutex_lock(&g_gc_thread_lock);
     for (int round = 0; ; round++) {
         int all_paused = 1;
         for (syntra_gc_thread_t* t = g_gc_threads; t; t = t->next) {
             if (t == self) continue;
-            if (t->os_suspended) continue;
-            int st = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+            if (t->os_suspended || __atomic_load_n(&t->dead, __ATOMIC_ACQUIRE) != 0) continue;
+            int st = __atomic_load_n(&t->state, __ATOMIC_SEQ_CST);
             if (st == SYNTRA_THREAD_PARKED || st == SYNTRA_THREAD_SAFE) {
                 continue;
             }
@@ -1891,7 +1877,7 @@ static void syntra_gc_stw_pause_all(void) {
 static void syntra_gc_stw_resume_all(void) {
     if (!syntra_is_multithreaded()) return;
     pthread_mutex_lock(&g_gc_stw_lock);
-    __atomic_store_n(&g_gc_stw_requested, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gc_stw_requested, 0, __ATOMIC_SEQ_CST);
     pthread_cond_broadcast(&g_gc_stw_cond);
     pthread_mutex_unlock(&g_gc_stw_lock);
 
@@ -1993,7 +1979,123 @@ static void syntra_gc_init_stack_base(void) {
     }
 }
 
-// ─── Zero-Allocation Tri-Color Iterative Unified Mark Worklist ──────────────
+// ─── Zero-Allocation Tri-Color Iterative Unified Mark Worklist & Span Table ─
+
+typedef enum {
+    SYNTRA_SPAN_OBJ = 1,
+    SYNTRA_SPAN_STR = 2,
+    SYNTRA_SPAN_OWNED_STR = 3,
+    SYNTRA_SPAN_MAP = 4
+} syntra_span_kind_t;
+
+typedef struct {
+    uintptr_t start;
+    uintptr_t end;   // exclusive
+    void* owner;     // base pointer of owning GC object / str_hdr / owned_node / map
+    uint8_t kind;
+} syntra_gc_span_t;
+
+static syntra_gc_span_t* g_gc_spans = NULL;
+static size_t g_gc_spans_len = 0;
+static size_t g_gc_spans_cap = 0;
+static uintptr_t g_gc_span_min_addr = UINTPTR_MAX;
+static uintptr_t g_gc_span_max_addr = 0;
+
+static void syntra_gc_collect_map_spans_locked(void);
+static void syntra_gc_drain_tl_map_pool(void);
+
+static void syntra_gc_span_push_locked(uintptr_t start, uintptr_t end, void* owner, uint8_t kind) {
+    if (start >= end || g_gc_spans_len >= g_gc_spans_cap) return;
+    g_gc_spans[g_gc_spans_len].start = start;
+    g_gc_spans[g_gc_spans_len].end = end;
+    g_gc_spans[g_gc_spans_len].owner = owner;
+    g_gc_spans[g_gc_spans_len].kind = kind;
+    g_gc_spans_len++;
+    if (start < g_gc_span_min_addr) g_gc_span_min_addr = start;
+    if (end > g_gc_span_max_addr) g_gc_span_max_addr = end;
+}
+
+static void syntra_gc_spans_sift_down(syntra_gc_span_t* a, size_t start, size_t end) {
+    size_t root = start;
+    while (root * 2 + 1 < end) {
+        size_t child = root * 2 + 1;
+        if (child + 1 < end && a[child].start < a[child + 1].start) {
+            child++;
+        }
+        if (a[root].start < a[child].start) {
+            syntra_gc_span_t tmp = a[root];
+            a[root] = a[child];
+            a[child] = tmp;
+            root = child;
+        } else {
+            return;
+        }
+    }
+}
+
+// Zero-allocation, zero-recursion iterative heapsort (safe inside STW).
+static void syntra_gc_spans_sort_locked(void) {
+    size_t n = g_gc_spans_len;
+    if (n < 2) return;
+    for (size_t i = n / 2; i > 0; i--) {
+        syntra_gc_spans_sift_down(g_gc_spans, i - 1, n);
+    }
+    for (size_t end = n - 1; end > 0; end--) {
+        syntra_gc_span_t tmp = g_gc_spans[0];
+        g_gc_spans[0] = g_gc_spans[end];
+        g_gc_spans[end] = tmp;
+        syntra_gc_spans_sift_down(g_gc_spans, 0, end);
+    }
+}
+
+static void syntra_gc_build_spans_locked(void) {
+    g_gc_spans_len = 0;
+    g_gc_span_min_addr = UINTPTR_MAX;
+    g_gc_span_max_addr = 0;
+    if (!g_gc_spans || g_gc_spans_cap == 0) return;
+
+    for (syntra_gc_header_t* h = g_gc_head; h; h = h->next) {
+        if (h->magic != SYNTRA_GC_MAGIC) continue;
+        uintptr_t base = (uintptr_t)(h + 1);
+        syntra_gc_span_push_locked(base, base + h->size, h, SYNTRA_SPAN_OBJ);
+        if (h->flags & SYNTRA_GC_FLAG_ARRAY) {
+            typedef struct {
+                int64_t length;
+                int64_t capacity;
+                int64_t* elements;
+            } temp_array_t;
+            temp_array_t* arr = (temp_array_t*)base;
+            if (arr->elements && arr->capacity > 0) {
+                uintptr_t es = (uintptr_t)arr->elements;
+                syntra_gc_span_push_locked(
+                    es,
+                    es + (size_t)arr->capacity * sizeof(int64_t),
+                    h,
+                    SYNTRA_SPAN_OBJ
+                );
+            }
+        }
+    }
+    for (size_t b = 0; b < g_syntra_string_registry_cap; b++) {
+        for (syntra_str_hdr_t* sh = g_syntra_string_registry_table[b]; sh; sh = sh->registry_next) {
+            if (sh->magic != SYNTRA_STR_MAGIC) continue;
+            uintptr_t base = (uintptr_t)(sh + 1);
+            syntra_gc_span_push_locked(base, base + (size_t)sh->cap, sh, SYNTRA_SPAN_STR);
+        }
+    }
+    if (g_gc_owned_str_count > 0) {
+        for (size_t b = 0; b < SYNTRA_OWNED_STRING_BUCKETS; b++) {
+            for (syntra_owned_string_node_t* node = g_syntra_owned_strings[b]; node; node = node->next) {
+                if (node->value && node->byte_size > 0) {
+                    uintptr_t base = (uintptr_t)node->value;
+                    syntra_gc_span_push_locked(base, base + node->byte_size, node, SYNTRA_SPAN_OWNED_STR);
+                }
+            }
+        }
+    }
+    syntra_gc_collect_map_spans_locked();
+    syntra_gc_spans_sort_locked();
+}
 
 #define SYNTRA_GC_MARK_QUEUE_CAP 4096
 static uintptr_t g_gc_mark_queue[SYNTRA_GC_MARK_QUEUE_CAP];
@@ -2034,48 +2136,97 @@ static void syntra_gc_scan_object_children_locked(syntra_gc_header_t* curr) {
                 syntra_gc_mark_one_ptr_locked((uintptr_t)arr->elements[i]);
             }
         }
+    } else if (curr->flags & SYNTRA_GC_FLAG_CHANNEL) {
+        syntra_channel_gc_scan_children_locked((void*)obj_start);
     }
 }
 
 static void syntra_gc_mark_one_ptr_locked(uintptr_t ptr) {
-    if (ptr < 4096 || (ptr & 7u) != 0) return;
+    if (ptr < 4096) return;
 
-    // 1. Managed GC objects & arrays (white -> gray, push once)
-    if (g_gc_live_obj_count > 0 && ptr >= g_gc_obj_min_addr && ptr <= g_gc_obj_max_addr) {
-        syntra_gc_header_t* curr = *syntra_gc_registry_link_locked((const void*)ptr);
-        if (curr && curr->magic == SYNTRA_GC_MAGIC) {
-            if (!(curr->flags & SYNTRA_GC_FLAG_MARKED)) {
-                curr->flags |= SYNTRA_GC_FLAG_MARKED;
-                syntra_gc_push_gray_locked(ptr);
+    // Fast path for 8-byte-aligned exact base pointers (O(1) hash lookup).
+    if ((ptr & 7u) == 0) {
+        // 1. Managed GC objects & arrays (white -> gray, push once)
+        if (g_gc_live_obj_count > 0 && ptr >= g_gc_obj_min_addr && ptr <= g_gc_obj_max_addr) {
+            syntra_gc_header_t* curr = *syntra_gc_registry_link_locked((const void*)ptr);
+            if (curr && curr->magic == SYNTRA_GC_MAGIC) {
+                if (!(curr->flags & SYNTRA_GC_FLAG_MARKED)) {
+                    curr->flags |= SYNTRA_GC_FLAG_MARKED;
+                    syntra_gc_push_gray_locked(ptr);
+                }
+                return;
             }
-            return;
         }
-    }
 
-    // 2. Pooled/dynamic Syntra heap strings (leaf: mark in-place, never queued)
-    if (g_gc_str_hdr_count > 0 && ptr >= g_gc_str_min_addr && ptr <= g_gc_str_max_addr) {
-        syntra_str_hdr_t* str_hdr = *syntra_string_registry_link_locked((const char*)ptr);
-        if (str_hdr && str_hdr->magic == SYNTRA_STR_MAGIC) {
-            str_hdr->flags |= SYNTRA_STR_FLAG_MARKED;
-            return;
+        // 2. Pooled/dynamic Syntra heap strings (leaf: mark in-place, never queued)
+        if (g_gc_str_hdr_count > 0 && ptr >= g_gc_str_min_addr && ptr <= g_gc_str_max_addr) {
+            syntra_str_hdr_t* str_hdr = *syntra_string_registry_link_locked((const char*)ptr);
+            if (str_hdr && str_hdr->magic == SYNTRA_STR_MAGIC) {
+                str_hdr->flags |= SYNTRA_STR_FLAG_MARKED;
+                return;
+            }
         }
-    }
 
-    // 3. Owned C heap strings (leaf: mark in-place, never queued)
-    if (g_gc_owned_str_count > 0 && ptr >= g_gc_owned_min_addr && ptr <= g_gc_owned_max_addr) {
-        size_t ob = syntra_string_registry_bucket((const char*)ptr);
-        for (syntra_owned_string_node_t* node = g_syntra_owned_strings[ob]; node; node = node->next) {
-            if (node->value == (char*)ptr) {
-                node->marked = 1;
+        // 3. Owned C heap strings (leaf: mark in-place, never queued)
+        if (g_gc_owned_str_count > 0 && ptr >= g_gc_owned_min_addr && ptr <= g_gc_owned_max_addr) {
+            size_t ob = syntra_string_registry_bucket((const char*)ptr);
+            for (syntra_owned_string_node_t* node = g_syntra_owned_strings[ob]; node; node = node->next) {
+                if (node->value == (char*)ptr) {
+                    node->marked = 1;
+                    return;
+                }
+            }
+        }
+
+        // 4. Managed Maps (white -> gray, push once)
+        if (g_gc_live_map_count > 0 && ptr >= g_gc_map_min_addr && ptr <= g_gc_map_max_addr) {
+            int mr = syntra_gc_try_mark_map_locked(ptr);
+            if (mr == 2) {
+                syntra_gc_push_gray_locked(ptr);
+                return;
+            } else if (mr == 1) {
                 return;
             }
         }
     }
 
-    // 4. Managed Maps (white -> gray, push once)
-    if (g_gc_live_map_count > 0 && ptr >= g_gc_map_min_addr && ptr <= g_gc_map_max_addr) {
-        if (syntra_gc_try_mark_map_locked(ptr) == 2) {
-            syntra_gc_push_gray_locked(ptr);
+    // 5. Interior-pointer fallback (O(log N) binary search over sorted live spans).
+    // Protects LLVM/Cranelift LSR/GVN/LICM interior pointers (obj+off, arr->elements+off, str+off).
+    if (g_gc_spans_len > 0 && ptr >= g_gc_span_min_addr && ptr < g_gc_span_max_addr) {
+        size_t lo = 0;
+        size_t hi = g_gc_spans_len;
+        while (lo < hi) {
+            size_t mid = lo + ((hi - lo) >> 1);
+            if (g_gc_spans[mid].start <= ptr) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo > 0) {
+            const syntra_gc_span_t* sp = &g_gc_spans[lo - 1];
+            if (ptr >= sp->start && ptr < sp->end) {
+                if (sp->kind == SYNTRA_SPAN_OBJ) {
+                    syntra_gc_header_t* curr = (syntra_gc_header_t*)sp->owner;
+                    if (curr && curr->magic == SYNTRA_GC_MAGIC && !(curr->flags & SYNTRA_GC_FLAG_MARKED)) {
+                        curr->flags |= SYNTRA_GC_FLAG_MARKED;
+                        syntra_gc_push_gray_locked((uintptr_t)(curr + 1));
+                    }
+                } else if (sp->kind == SYNTRA_SPAN_STR) {
+                    syntra_str_hdr_t* sh = (syntra_str_hdr_t*)sp->owner;
+                    if (sh && sh->magic == SYNTRA_STR_MAGIC) {
+                        sh->flags |= SYNTRA_STR_FLAG_MARKED;
+                    }
+                } else if (sp->kind == SYNTRA_SPAN_OWNED_STR) {
+                    syntra_owned_string_node_t* node = (syntra_owned_string_node_t*)sp->owner;
+                    if (node) node->marked = 1;
+                } else if (sp->kind == SYNTRA_SPAN_MAP) {
+                    uintptr_t mptr = (uintptr_t)sp->owner;
+                    if (syntra_gc_try_mark_map_locked(mptr) == 2) {
+                        syntra_gc_push_gray_locked(mptr);
+                    }
+                }
+            }
         }
     }
 }
@@ -2169,6 +2320,70 @@ static inline int syntra_gc_obj_pool_push(syntra_gc_header_t* hdr, size_t alloc_
     return 1;
 }
 
+static void syntra_gc_drain_thread_local_pools(void) {
+    while (tl_str_pool_count > 0) {
+        syntra_str_hdr_t* sh = tl_str_pool[--tl_str_pool_count];
+        tl_str_pool[tl_str_pool_count] = NULL;
+        if (sh) {
+            sh->magic = 0;
+            free(sh);
+        }
+    }
+    tl_last_str_hdr = NULL;
+    for (int cls = 0; cls < SYNTRA_OBJ_POOL_CLASSES; cls++) {
+        while (tl_gc_obj_pool_len[cls] > 0) {
+            uint32_t idx = --tl_gc_obj_pool_len[cls];
+            syntra_gc_header_t* h = tl_gc_obj_pool[cls][idx];
+            tl_gc_obj_pool[cls][idx] = NULL;
+            if (h) free(h);
+        }
+    }
+    syntra_gc_drain_tl_map_pool();
+}
+
+static pthread_mutex_t g_static_slots_lock = PTHREAD_MUTEX_INITIALIZER;
+static int64_t* g_static_slots = NULL;
+static size_t g_static_slots_cap = 0;
+
+static void syntra_gc_mark_static_slots_locked(void) {
+    for (size_t i = 0; i < g_static_slots_cap; i++) {
+        syntra_gc_mark_one_ptr_locked((uintptr_t)g_static_slots[i]);
+    }
+}
+
+int64_t syntra_static_get(int64_t slot_id) {
+    if (slot_id < 0) return 0;
+    size_t idx = (size_t)slot_id;
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_static_slots_lock);
+    int64_t val = (idx < g_static_slots_cap) ? g_static_slots[idx] : 0;
+    pthread_mutex_unlock(&g_static_slots_lock);
+    syntra_gc_rt_lock_exit();
+    return val;
+}
+
+void syntra_static_set(int64_t slot_id, int64_t val) {
+    if (slot_id < 0 || slot_id > 1048576) return;
+    size_t idx = (size_t)slot_id;
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_static_slots_lock);
+    if (idx >= g_static_slots_cap) {
+        size_t new_cap = g_static_slots_cap ? g_static_slots_cap : 32;
+        while (new_cap <= idx) new_cap *= 2;
+        int64_t* grown = (int64_t*)realloc(g_static_slots, new_cap * sizeof(int64_t));
+        if (grown) {
+            memset(grown + g_static_slots_cap, 0, (new_cap - g_static_slots_cap) * sizeof(int64_t));
+            g_static_slots = grown;
+            g_static_slots_cap = new_cap;
+        }
+    }
+    if (idx < g_static_slots_cap) {
+        g_static_slots[idx] = val;
+    }
+    pthread_mutex_unlock(&g_static_slots_lock);
+    syntra_gc_rt_lock_exit();
+}
+
 SYNTRA_NOINLINE
 SYNTRA_NO_SANITIZE_ADDR
 static void syntra_gc_collect_with_regs(const volatile uintptr_t* reg_words, size_t reg_word_count) {
@@ -2180,8 +2395,26 @@ static void syntra_gc_collect_with_regs(const volatile uintptr_t* reg_words, siz
     syntra_owned_string_node_t* dead_owned = NULL;
     struct syntra_map* dead_maps = NULL;
 
-    // Acquire GC lock & pause all sibling threads (zero-cost no-op when single-threaded).
+    // Acquire GC lock. Pre-size interior-pointer span buffer BEFORE pausing sibling threads
+    // so zero malloc/realloc calls ever execute inside STW (eliminating malloc-lock deadlocks).
     syntra_gc_lock_acquire(NULL);
+    size_t est_spans = (__atomic_load_n(&g_gc_live_obj_count, __ATOMIC_RELAXED) * 2u)
+        + __atomic_load_n(&g_gc_str_hdr_count, __ATOMIC_RELAXED)
+        + __atomic_load_n(&g_gc_owned_str_count, __ATOMIC_RELAXED)
+        + (__atomic_load_n(&g_gc_live_map_count, __ATOMIC_RELAXED) * 2u)
+        + 512u;
+    if (est_spans > g_gc_spans_cap) {
+        size_t new_cap = (est_spans < 1024u) ? 1024u : (est_spans * 2u);
+        syntra_gc_span_t* grown = (syntra_gc_span_t*)realloc(
+            g_gc_spans,
+            new_cap * sizeof(syntra_gc_span_t)
+        );
+        if (grown) {
+            g_gc_spans = grown;
+            g_gc_spans_cap = new_cap;
+        }
+    }
+
     syntra_gc_stw_pause_all();
     int mt_stw = syntra_is_multithreaded();
     if (mt_stw) {
@@ -2191,11 +2424,20 @@ static void syntra_gc_collect_with_regs(const volatile uintptr_t* reg_words, siz
 
     g_gc_mark_q_len = 0;
     g_gc_mark_overflow = 0;
+    syntra_gc_build_spans_locked();
 
-    // 1. Mark shadow stack roots
-    for (size_t i = 0; i < g_gc_root_count; i++) {
-        if (g_gc_roots[i] && *g_gc_roots[i]) {
-            syntra_gc_mark_one_ptr_locked((uintptr_t)*g_gc_roots[i]);
+    // 1. Mark thread-local shadow stack roots (collecting thread + all paused siblings)
+    if (tl_gc_thread) {
+        for (size_t i = 0; i < tl_gc_thread->shadow_root_count; i++) {
+            if (tl_gc_thread->shadow_roots[i] && *tl_gc_thread->shadow_roots[i]) {
+                syntra_gc_mark_one_ptr_locked((uintptr_t)*tl_gc_thread->shadow_roots[i]);
+            }
+        }
+    } else if (tl_fallback_roots) {
+        for (size_t i = 0; i < tl_fallback_root_count; i++) {
+            if (tl_fallback_roots[i] && *tl_fallback_roots[i]) {
+                syntra_gc_mark_one_ptr_locked((uintptr_t)*tl_fallback_roots[i]);
+            }
         }
     }
 
@@ -2215,27 +2457,33 @@ static void syntra_gc_collect_with_regs(const volatile uintptr_t* reg_words, siz
     if (syntra_is_multithreaded()) {
         syntra_gc_thread_t* self = tl_gc_thread;
         for (syntra_gc_thread_t* t = g_gc_threads; t; t = t->next) {
-            if (t == self) continue;
+            if (t == self || __atomic_load_n(&t->dead, __ATOMIC_ACQUIRE) != 0) continue;
+            if (t->shadow_roots) {
+                for (size_t i = 0; i < t->shadow_root_count; i++) {
+                    if (t->shadow_roots[i] && *t->shadow_roots[i]) {
+                        syntra_gc_mark_one_ptr_locked((uintptr_t)*t->shadow_roots[i]);
+                    }
+                }
+            }
             if (t->os_suspended) {
                 for (size_t i = 0; i < t->os_reg_count; i++) {
                     syntra_gc_mark_one_ptr_locked(t->os_regs[i]);
                 }
                 syntra_gc_scan_stack_range_locked(t->os_stack_low, (uintptr_t)t->stack_top);
             } else {
-                const uintptr_t* rwords = (const uintptr_t*)(const void*)&t->saved_regs;
-                size_t rcount = sizeof(t->saved_regs) / (sizeof(uintptr_t));
-                for (size_t i = 0; i < rcount; i++) {
-                    syntra_gc_mark_one_ptr_locked(rwords[i]);
+                for (size_t i = 0; i < t->saved_reg_count; i++) {
+                    syntra_gc_mark_one_ptr_locked(t->saved_regs_raw[i]);
                 }
                 syntra_gc_scan_stack_range_locked(t->safe_stack_low, (uintptr_t)t->stack_top);
             }
         }
     }
 
-    // 4. Mark active arenas, active tasks, and queued channel values
+    // 4. Mark active arenas, active tasks, static fields, and queued channel values
     syntra_gc_mark_arenas_locked();
     syntra_gc_mark_active_tasks_locked();
     syntra_gc_mark_active_channels_locked();
+    syntra_gc_mark_static_slots_locked();
 
     // 5. Drain iterative mark worklist to full transitive closure
     syntra_gc_drain_worklist_locked();
@@ -2289,14 +2537,16 @@ static void syntra_gc_collect_with_regs(const volatile uintptr_t* reg_words, siz
         }
     }
     if (swept_hdr_count > 0) {
-        g_gc_str_hdr_count = (g_gc_str_hdr_count >= swept_hdr_count)
-            ? (g_gc_str_hdr_count - swept_hdr_count)
+        size_t cur_hdr_cnt = __atomic_load_n(&g_gc_str_hdr_count, __ATOMIC_RELAXED);
+        size_t next_hdr_cnt = (cur_hdr_cnt >= swept_hdr_count)
+            ? (cur_hdr_cnt - swept_hdr_count)
             : 0;
+        __atomic_store_n(&g_gc_str_hdr_count, next_hdr_cnt, __ATOMIC_RELAXED);
     }
 
     // 6c. Unlink unreachable owned C strings into dead_owned
     size_t swept_owned_count = 0;
-    if (g_gc_owned_str_count > 0) {
+    if (__atomic_load_n(&g_gc_owned_str_count, __ATOMIC_RELAXED) > 0) {
         for (size_t b = 0; b < SYNTRA_OWNED_STRING_BUCKETS; b++) {
             syntra_owned_string_node_t** olink = &g_syntra_owned_strings[b];
             int bucket_dirty = 0;
@@ -2319,9 +2569,11 @@ static void syntra_gc_collect_with_regs(const volatile uintptr_t* reg_words, siz
                 syntra_string_registry_changed_bucket(b);
             }
         }
-        g_gc_owned_str_count = (g_gc_owned_str_count >= swept_owned_count)
-            ? (g_gc_owned_str_count - swept_owned_count)
+        size_t cur_own_cnt = __atomic_load_n(&g_gc_owned_str_count, __ATOMIC_RELAXED);
+        size_t next_own_cnt = (cur_own_cnt >= swept_owned_count)
+            ? (cur_own_cnt - swept_owned_count)
             : 0;
+        __atomic_store_n(&g_gc_owned_str_count, next_own_cnt, __ATOMIC_RELAXED);
     }
 
     if (swept_str_count > 0) {
@@ -2383,10 +2635,17 @@ static void syntra_gc_collect_with_regs(const volatile uintptr_t* reg_words, siz
                 int64_t* elements;
             } temp_array_t;
             temp_array_t* arr = (temp_array_t*)(h + 1);
+            syntra_json_array_meta_free_for_ptr((const void*)arr);
             if (arr->elements) {
                 free(arr->elements);
                 arr->elements = NULL;
             }
+        } else if (h->flags & SYNTRA_GC_FLAG_TASK) {
+            syntra_task_gc_finalize((void*)(h + 1));
+        } else if (h->flags & SYNTRA_GC_FLAG_CHANNEL) {
+            syntra_channel_gc_finalize((void*)(h + 1));
+        } else if (h->flags & SYNTRA_GC_FLAG_ARENA) {
+            syntra_arena_gc_finalize((void*)(h + 1));
         }
         size_t obj_sz = h->size;
         h->magic = 0;
@@ -2418,12 +2677,9 @@ static void syntra_gc_collect_with_regs(const volatile uintptr_t* reg_words, siz
 SYNTRA_NOINLINE
 SYNTRA_NO_SANITIZE_ADDR
 static void syntra_gc_collect_internal(void) {
-    jmp_buf regs;
-    (void)setjmp(regs);
-    syntra_gc_collect_with_regs(
-        (const volatile uintptr_t*)(const void*)&regs,
-        sizeof(regs) / (sizeof(uintptr_t))
-    );
+    uintptr_t regs[16];
+    size_t reg_count = syntra_capture_callee_regs(regs);
+    syntra_gc_collect_with_regs((const volatile uintptr_t*)regs, reg_count);
 }
 
 void syntra_gc_collect(void) {
@@ -2523,10 +2779,8 @@ static int syntra_try_free_head_map_fast(void* ptr);
 void syntra_free(void* ptr) {
     if (!ptr) return;
     uintptr_t address = (uintptr_t)ptr;
-    uintptr_t sha_start = (uintptr_t)tl_sha_ring;
     uintptr_t ascii_start = (uintptr_t)s_ascii_table;
-    if ((address >= sha_start && address - sha_start < sizeof(tl_sha_ring))
-        || syntra_is_tl_int_buf((const char*)ptr)
+    if (syntra_is_small_int_str((const char*)ptr)
         || (address >= ascii_start && address - ascii_start < sizeof(s_ascii_table))) {
         return;
     }
@@ -2551,6 +2805,7 @@ void syntra_free(void* ptr) {
     }
     *registry_link = hdr->registry_next;
     hdr->registry_next = NULL;
+    if (g_gc_live_obj_count > 0) g_gc_live_obj_count--;
     if (hdr->prev) {
         hdr->prev->next = hdr->next;
     } else if (g_gc_head == hdr) {
@@ -2560,25 +2815,32 @@ void syntra_free(void* ptr) {
         hdr->next->prev = hdr->prev;
     }
 
-    if (hdr->flags & SYNTRA_GC_FLAG_ARRAY) {
-        typedef struct {
-            int64_t length;
-            int64_t capacity;
-            int64_t* elements;
-        } temp_array_t;
-        temp_array_t* arr = (temp_array_t*)(hdr + 1);
-        if (arr->elements) {
-            free(arr->elements);
-            arr->elements = NULL;
-        }
-    }
-
+    uint32_t freed_flags = hdr->flags;
     size_t total_freed = hdr->size + hdr->external_size;
     size_t obj_sz = hdr->size;
     syntra_gc_allocated_bytes_sub_locked(total_freed);
     g_gc_total_freed += total_freed;
     hdr->magic = 0;
     syntra_gc_lock_release();
+    if (freed_flags & SYNTRA_GC_FLAG_ARRAY) {
+        typedef struct {
+            int64_t length;
+            int64_t capacity;
+            int64_t* elements;
+        } temp_array_t;
+        temp_array_t* arr = (temp_array_t*)(hdr + 1);
+        syntra_json_array_meta_free_for_ptr((const void*)arr);
+        if (arr->elements) {
+            free(arr->elements);
+            arr->elements = NULL;
+        }
+    } else if (freed_flags & SYNTRA_GC_FLAG_TASK) {
+        syntra_task_gc_finalize((void*)(hdr + 1));
+    } else if (freed_flags & SYNTRA_GC_FLAG_CHANNEL) {
+        syntra_channel_gc_finalize((void*)(hdr + 1));
+    } else if (freed_flags & SYNTRA_GC_FLAG_ARENA) {
+        syntra_arena_gc_finalize((void*)(hdr + 1));
+    }
     if (!syntra_gc_obj_pool_push(hdr, obj_sz)) {
         free(hdr);
     }
@@ -2621,19 +2883,36 @@ int64_t syntra_gc_total_collections(void) {
 
 void syntra_gc_push_root(void** root_ptr) {
     if (!root_ptr) return;
-    syntra_gc_lock_acquire(NULL);
-    if (g_gc_root_count < SYNTRA_MAX_GC_ROOTS) {
-        g_gc_roots[g_gc_root_count++] = root_ptr;
+    syntra_gc_thread_t* t = tl_gc_thread;
+    if (t) {
+        if (t->shadow_root_count >= t->shadow_root_cap) {
+            size_t new_cap = t->shadow_root_cap ? (t->shadow_root_cap * 2u) : 64u;
+            void*** grown = (void***)realloc(t->shadow_roots, new_cap * sizeof(void**));
+            if (!grown) return;
+            t->shadow_roots = grown;
+            t->shadow_root_cap = new_cap;
+        }
+        t->shadow_roots[t->shadow_root_count++] = root_ptr;
+        return;
     }
-    syntra_gc_lock_release();
+    syntra_tls_arm_thread_cleanup();
+    if (tl_fallback_root_count >= tl_fallback_root_cap) {
+        size_t new_cap = tl_fallback_root_cap ? (tl_fallback_root_cap * 2u) : 64u;
+        void*** grown = (void***)realloc(tl_fallback_roots, new_cap * sizeof(void**));
+        if (!grown) return;
+        tl_fallback_roots = grown;
+        tl_fallback_root_cap = new_cap;
+    }
+    tl_fallback_roots[tl_fallback_root_count++] = root_ptr;
 }
 
 void syntra_gc_pop_root(void) {
-    syntra_gc_lock_acquire(NULL);
-    if (g_gc_root_count > 0) {
-        g_gc_root_count--;
+    syntra_gc_thread_t* t = tl_gc_thread;
+    if (t) {
+        if (t->shadow_root_count > 0) t->shadow_root_count--;
+        return;
     }
-    syntra_gc_lock_release();
+    if (tl_fallback_root_count > 0) tl_fallback_root_count--;
 }
 
 void syntra_gc_set_threshold(int64_t threshold_bytes) {
@@ -2681,83 +2960,7 @@ static void syntra_gc_mark_arenas_locked(void) {
     if (mt) pthread_mutex_unlock(&g_arena_lock);
 }
 
-void* syntra_arena_create(int64_t initial_capacity) {
-    if (initial_capacity <= 0) {
-        syntra_set_error("Arena capacity must be positive");
-        return NULL;
-    }
-    if ((uint64_t)initial_capacity > SYNTRA_MAX_ARENA_CAPACITY_BYTES) {
-        syntra_set_error("Arena capacity is out of range");
-        return NULL;
-    }
-    size_t cap = (size_t)initial_capacity;
-    syntra_arena_t* arena = (syntra_arena_t*)malloc(sizeof(syntra_arena_t));
-    if (!arena) {
-        syntra_set_error("Arena allocation failed");
-        return NULL;
-    }
-
-    syntra_arena_slab_t* slab = (syntra_arena_slab_t*)malloc(sizeof(syntra_arena_slab_t) + cap);
-    if (!slab) {
-        free(arena);
-        syntra_set_error("Arena slab allocation failed");
-        return NULL;
-    }
-    slab->capacity = cap;
-    slab->offset = 0;
-
-    arena->head = slab;
-    arena->max_capacity = cap;
-    arena->total_allocated = 0;
-    arena->is_destroyed = 0;
-
-    SYNTRA_LOCK_IF_MT(&g_arena_lock);
-    arena->registry_next = g_arena_registry;
-    g_arena_registry = arena;
-    SYNTRA_UNLOCK_IF_MT(&g_arena_lock);
-
-    return arena;
-}
-
-void* syntra_arena_alloc(void* arena_ptr, int64_t size) {
-    if (!arena_ptr) {
-        syntra_set_error("Arena is invalid or unavailable");
-        return NULL;
-    }
-    syntra_arena_t* arena = (syntra_arena_t*)arena_ptr;
-    if (arena->is_destroyed || !arena->head) {
-        syntra_set_error("Cannot allocate in destroyed Arena domain");
-        return NULL;
-    }
-    if (size > 0 && (uint64_t)size > SIZE_MAX - 7u) {
-        syntra_set_error("Arena allocation size overflow");
-        return NULL;
-    }
-    size_t raw_size = (size <= 0) ? 8u : (size_t)size;
-    size_t aligned_size = (raw_size + 7u) & ~(size_t)7u;
-
-    if (aligned_size > arena->max_capacity - arena->total_allocated) {
-        syntra_set_error("Arena capacity exceeded");
-        return NULL;
-    }
-
-    syntra_arena_slab_t* curr = arena->head;
-    void* ptr = (void*)(curr->data + curr->offset);
-    curr->offset += aligned_size;
-    arena->total_allocated += aligned_size;
-    memset(ptr, 0, aligned_size);
-    return ptr;
-}
-
-void syntra_arena_reset(void* arena_ptr) {
-    if (!arena_ptr) return;
-    syntra_arena_t* arena = (syntra_arena_t*)arena_ptr;
-    if (arena->is_destroyed || !arena->head) return;
-    arena->head->offset = 0;
-    arena->total_allocated = 0;
-}
-
-void syntra_arena_destroy(void* arena_ptr) {
+static void syntra_arena_gc_finalize(void* arena_ptr) {
     if (!arena_ptr) return;
     syntra_arena_t* arena = (syntra_arena_t*)arena_ptr;
     syntra_arena_slab_t* slab = NULL;
@@ -2780,11 +2983,105 @@ void syntra_arena_destroy(void* arena_ptr) {
     }
 }
 
+void* syntra_arena_create(int64_t initial_capacity) {
+    if (initial_capacity <= 0) {
+        syntra_set_error("Arena capacity must be positive");
+        return NULL;
+    }
+    if ((uint64_t)initial_capacity > SYNTRA_MAX_ARENA_CAPACITY_BYTES) {
+        syntra_set_error("Arena capacity is out of range");
+        return NULL;
+    }
+    size_t cap = (size_t)initial_capacity;
+    syntra_arena_t* arena = (syntra_arena_t*)syntra_alloc((int64_t)sizeof(syntra_arena_t));
+    if (!arena) {
+        syntra_set_error("Arena allocation failed");
+        return NULL;
+    }
+
+    syntra_arena_slab_t* slab = (syntra_arena_slab_t*)malloc(sizeof(syntra_arena_slab_t) + cap);
+    if (!slab) {
+        syntra_free(arena);
+        syntra_set_error("Arena slab allocation failed");
+        return NULL;
+    }
+    slab->capacity = cap;
+    slab->offset = 0;
+
+    arena->head = slab;
+    arena->max_capacity = cap;
+    arena->total_allocated = 0;
+    arena->is_destroyed = 0;
+
+    syntra_gc_header_t* hdr = ((syntra_gc_header_t*)arena) - 1;
+    syntra_gc_lock_acquire(NULL);
+    hdr->flags |= SYNTRA_GC_FLAG_ARENA;
+    syntra_gc_lock_release();
+
+    SYNTRA_LOCK_IF_MT(&g_arena_lock);
+    arena->registry_next = g_arena_registry;
+    g_arena_registry = arena;
+    SYNTRA_UNLOCK_IF_MT(&g_arena_lock);
+
+    return arena;
+}
+
+void* syntra_arena_alloc(void* arena_ptr, int64_t size) {
+    if (!arena_ptr) {
+        syntra_set_error("Arena is invalid or unavailable");
+        return NULL;
+    }
+    syntra_arena_t* arena = (syntra_arena_t*)arena_ptr;
+    if (size > 0 && (uint64_t)size > SIZE_MAX - 7u) {
+        syntra_set_error("Arena allocation size overflow");
+        return NULL;
+    }
+    size_t raw_size = (size <= 0) ? 8u : (size_t)size;
+    size_t aligned_size = (raw_size + 7u) & ~(size_t)7u;
+
+    SYNTRA_LOCK_IF_MT(&g_arena_lock);
+    if (arena->is_destroyed || !arena->head) {
+        SYNTRA_UNLOCK_IF_MT(&g_arena_lock);
+        syntra_set_error("Cannot allocate in destroyed Arena domain");
+        return NULL;
+    }
+    if (aligned_size > arena->max_capacity - arena->total_allocated) {
+        SYNTRA_UNLOCK_IF_MT(&g_arena_lock);
+        syntra_set_error("Arena capacity exceeded");
+        return NULL;
+    }
+
+    syntra_arena_slab_t* curr = arena->head;
+    void* ptr = (void*)(curr->data + curr->offset);
+    curr->offset += aligned_size;
+    arena->total_allocated += aligned_size;
+    memset(ptr, 0, aligned_size);
+    SYNTRA_UNLOCK_IF_MT(&g_arena_lock);
+    return ptr;
+}
+
+void syntra_arena_reset(void* arena_ptr) {
+    if (!arena_ptr) return;
+    syntra_arena_t* arena = (syntra_arena_t*)arena_ptr;
+    SYNTRA_LOCK_IF_MT(&g_arena_lock);
+    if (!arena->is_destroyed && arena->head) {
+        arena->head->offset = 0;
+        arena->total_allocated = 0;
+    }
+    SYNTRA_UNLOCK_IF_MT(&g_arena_lock);
+}
+
+void syntra_arena_destroy(void* arena_ptr) {
+    syntra_arena_gc_finalize(arena_ptr);
+}
+
 int64_t syntra_arena_bytes_allocated(void* arena_ptr) {
     if (!arena_ptr) return 0;
     syntra_arena_t* arena = (syntra_arena_t*)arena_ptr;
-    if (arena->is_destroyed) return 0;
-    return (int64_t)arena->total_allocated;
+    SYNTRA_LOCK_IF_MT(&g_arena_lock);
+    int64_t bytes = arena->is_destroyed ? 0 : (int64_t)arena->total_allocated;
+    SYNTRA_UNLOCK_IF_MT(&g_arena_lock);
+    return bytes;
 }
 
 // Array runtime representation
@@ -2847,6 +3144,7 @@ static int syntra_array_reserve(syntra_array_t* arr, int64_t required) {
         syntra_gc_maybe_collect_for_pressure();
     }
 
+    syntra_gc_rt_lock_enter();
 #ifdef SYNTRA_TESTING
     int64_t* elements = g_syntra_force_array_realloc_fail
         ? NULL
@@ -2858,6 +3156,7 @@ static int syntra_array_reserve(syntra_array_t* arr, int64_t required) {
     );
 #endif
     if (!elements) {
+        syntra_gc_rt_lock_exit();
         syntra_set_error("array allocation failed");
         return 0;
     }
@@ -2870,6 +3169,7 @@ static int syntra_array_reserve(syntra_array_t* arr, int64_t required) {
     }
     arr->elements = elements;
     arr->capacity = new_capacity;
+    syntra_gc_rt_lock_exit();
     if (delta_bytes > 0) {
         syntra_gc_header_t* hdr = ((syntra_gc_header_t*)arr) - 1;
         syntra_gc_lock_acquire(NULL);
@@ -2957,14 +3257,17 @@ void syntra_array_set(void* array_ptr, int64_t index, int64_t val) {
         return;
     }
     syntra_array_t* arr = (syntra_array_t*)array_ptr;
-    if (index < 0) return;
-    if (index >= SYNTRA_ARRAY_MAX_ELEMENTS) {
-        syntra_set_error("array index exceeds the supported element limit");
+    if (index < 0 || index >= arr->length || !arr->elements) {
+        char message[160];
+        snprintf(
+            message,
+            sizeof(message),
+            "array index %lld is outside length %lld",
+            (long long)index,
+            (long long)arr->length
+        );
+        syntra_set_error(message);
         return;
-    }
-    if (!syntra_array_reserve(arr, index + 1)) return;
-    if (index >= arr->length) {
-        arr->length = index + 1;
     }
     arr->elements[index] = val;
 }
@@ -3057,11 +3360,15 @@ int64_t syntra_math_pow(int64_t base, int64_t exp) {
 
 int64_t syntra_math_sqrt(int64_t x) {
     if (x <= 0) return 0;
-    int64_t r = 0;
-    while ((r + 1) * (r + 1) <= x) {
+    uint64_t ux = (uint64_t)x;
+    uint64_t r = (uint64_t)sqrt((double)ux);
+    while (r > 0 && r > ux / r) {
+        r--;
+    }
+    while ((r + 1u) <= ux / (r + 1u)) {
         r++;
     }
-    return r;
+    return (int64_t)r;
 }
 
 double syntra_array_min_f64(void* array_ptr) {
@@ -3208,39 +3515,35 @@ static int syntra_utf8_scalar_bounds(const char* text, int64_t index, size_t* st
     size_t offset = 0;
     int64_t scalar_index = 0;
     int best_slot = -1;
-    if (!syntra_is_tl_int_buf(text)) {
-        for (int i = 0; i < 4; i++) {
-            syntra_utf8_cursor_cache_t* c = &tl_utf8_cursors[i];
-            if (c->text == text
-                && c->bytes == bytes
-                && c->bucket_gen == bucket_gen
-                && c->scalar_index <= index
-                && c->offset <= bytes
-                && (best_slot < 0 || c->scalar_index > tl_utf8_cursors[best_slot].scalar_index)) {
-                best_slot = i;
-            }
+    for (int i = 0; i < 4; i++) {
+        syntra_utf8_cursor_cache_t* c = &tl_utf8_cursors[i];
+        if (c->text == text
+            && c->bytes == bytes
+            && c->bucket_gen == bucket_gen
+            && c->scalar_index <= index
+            && c->offset <= bytes
+            && (best_slot < 0 || c->scalar_index > tl_utf8_cursors[best_slot].scalar_index)) {
+            best_slot = i;
         }
-        if (best_slot >= 0) {
-            offset = tl_utf8_cursors[best_slot].offset;
-            scalar_index = tl_utf8_cursors[best_slot].scalar_index;
-        }
+    }
+    if (best_slot >= 0) {
+        offset = tl_utf8_cursors[best_slot].offset;
+        scalar_index = tl_utf8_cursors[best_slot].scalar_index;
     }
     while (offset < bytes) {
         size_t scalar_width = syntra_utf8_scalar_width((const unsigned char*)text + offset, bytes - offset);
         if (scalar_width == 0) return 0;
         if (scalar_index == index) {
-            if (!syntra_is_tl_int_buf(text)) {
-                int target_slot = best_slot;
-                if (target_slot < 0) {
-                    target_slot = tl_utf8_cursor_next;
-                    tl_utf8_cursor_next = (tl_utf8_cursor_next + 1) & 3;
-                }
-                tl_utf8_cursors[target_slot].text = text;
-                tl_utf8_cursors[target_slot].bytes = bytes;
-                tl_utf8_cursors[target_slot].bucket_gen = bucket_gen;
-                tl_utf8_cursors[target_slot].scalar_index = scalar_index;
-                tl_utf8_cursors[target_slot].offset = offset;
+            int target_slot = best_slot;
+            if (target_slot < 0) {
+                target_slot = tl_utf8_cursor_next;
+                tl_utf8_cursor_next = (tl_utf8_cursor_next + 1) & 3;
             }
+            tl_utf8_cursors[target_slot].text = text;
+            tl_utf8_cursors[target_slot].bytes = bytes;
+            tl_utf8_cursors[target_slot].bucket_gen = bucket_gen;
+            tl_utf8_cursors[target_slot].scalar_index = scalar_index;
+            tl_utf8_cursors[target_slot].offset = offset;
             *start = offset;
             *width = scalar_width;
             return 1;
@@ -3274,8 +3577,8 @@ int64_t syntra_str_byte_len(const char* s) {
     if (last) {
         return (int64_t)last->len;
     }
-    if (syntra_is_tl_int_buf(s)) {
-        return (int64_t)syntra_tl_int_buf_len(s);
+    if (syntra_is_small_int_str(s)) {
+        return (int64_t)syntra_small_int_str_len(s);
     }
     size_t cached = 0;
     if (syntra_string_length_cache_try_hit(s, &cached)) {
@@ -4623,10 +4926,8 @@ static __thread syntra_utf8_cache_entry_t tl_utf8_cache[4];
 static __thread unsigned int tl_utf8_cache_idx = 0;
 
 static inline int syntra_is_ephemeral_str_buf(const char* s) {
-    uintptr_t addr = (uintptr_t)s;
-    uintptr_t sha_start = (uintptr_t)tl_sha_ring;
-    return syntra_is_tl_int_buf(s)
-        || (addr >= sha_start && addr - sha_start < sizeof(tl_sha_ring));
+    (void)s;
+    return 0;
 }
 
 static int syntra_utf8_probe_ascii(const char* s, size_t* out_byte_len) {
@@ -4824,19 +5125,103 @@ int64_t syntra_str_char_code_at(const char* s, int64_t index) {
 
 int64_t syntra_str_eq(const char* a, const char* b) {
     if (a == b) return 1;
-    if (__builtin_expect(!a || !b, 0)) return 0;
+    if (__builtin_expect((uintptr_t)a < 4096u || (uintptr_t)b < 4096u, 0)) return 0;
     if (a[0] != b[0]) return 0;
     return strcmp(a, b) == 0 ? 1 : 0;
+}
+
+int64_t syntra_any_str_eq(const char* s, int64_t other) {
+    uintptr_t u = (uintptr_t)other;
+    if (u < 4096u) return 0;
+    if ((const char*)u == s) return 1;
+    // Reject non-string GC objects/arrays/maps so comparing `str == any_obj` never reads object memory as C string.
+    int is_gc_obj = 0;
+    syntra_gc_lock_acquire(NULL);
+    if (g_gc_live_obj_count > 0 && u >= g_gc_obj_min_addr && u <= g_gc_obj_max_addr) {
+        syntra_gc_header_t** link = syntra_gc_registry_link_locked((void*)u);
+        if (link && *link && (*link)->magic == SYNTRA_GC_MAGIC) {
+            is_gc_obj = 1;
+        }
+    }
+    syntra_gc_lock_release();
+    if (is_gc_obj) return 0;
+    return syntra_str_eq(s, (const char*)u);
+}
+
+void* syntra_str_to_chars(const char* s) {
+    if (!s || s[0] == '\0') return syntra_alloc_array(0);
+    size_t byte_len = strlen(s);
+    size_t scalar_count = 0;
+    size_t off = 0;
+    while (off < byte_len) {
+        size_t w = syntra_utf8_scalar_width((const unsigned char*)s + off, byte_len - off);
+        if (w == 0) w = 1;
+        off += w;
+        scalar_count++;
+    }
+    syntra_array_t* arr = (syntra_array_t*)syntra_alloc_array((int64_t)scalar_count);
+    if (!arr || !arr->elements) return arr;
+    pthread_once(&s_ascii_table_once, syntra_init_ascii_table);
+    off = 0;
+    size_t idx = 0;
+    while (off < byte_len && idx < scalar_count) {
+        size_t w = syntra_utf8_scalar_width((const unsigned char*)s + off, byte_len - off);
+        if (w == 0) w = 1;
+        if (w == 1) {
+            arr->elements[idx++] = (int64_t)(uintptr_t)s_ascii_table[(unsigned char)s[off]];
+        } else {
+            arr->elements[idx++] = (int64_t)(uintptr_t)syntra_str_copy_scalar(s + off, w);
+        }
+        off += w;
+    }
+    return arr;
+}
+
+char* syntra_readln(void) {
+    size_t cap = 128;
+    size_t len = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) {
+        syntra_set_error("readln allocation failed");
+        return (char*)"";
+    }
+    int ch;
+    while ((ch = fgetc(stdin)) != EOF) {
+        if (ch == '\n') break;
+        if (len + 2 >= cap) {
+            if (cap > (size_t)(64u * 1024u * 1024u)) {
+                free(buf);
+                syntra_set_error("readln line exceeds maximum supported length");
+                return (char*)"";
+            }
+            size_t next_cap = cap * 2;
+            char* grown = (char*)realloc(buf, next_cap);
+            if (!grown) {
+                free(buf);
+                syntra_set_error("readln allocation failed");
+                return (char*)"";
+            }
+            buf = grown;
+            cap = next_cap;
+        }
+        buf[len++] = (char)ch;
+    }
+    if (len > 0 && buf[len - 1] == '\r') {
+        len--;
+    }
+    buf[len] = '\0';
+    return syntra_owned_string_register(buf);
 }
 
 char* syntra_str_replace(const char* s, const char* target, const char* repl) {
     if (!s) return syntra_owned_string_register(strdup(""));
     if (!target || *target == '\0') return syntra_owned_string_register(strdup(s));
     const char* r = repl ? repl : "";
+    size_t s_len = strlen(s);
     size_t target_len = strlen(target);
     size_t repl_len = strlen(r);
 
-    int count = 0;
+    size_t count = 0;
     const char* p = s;
     while ((p = strstr(p, target)) != NULL) {
         count++;
@@ -4844,45 +5229,79 @@ char* syntra_str_replace(const char* s, const char* target, const char* repl) {
     }
     if (count == 0) return syntra_owned_string_register(strdup(s));
 
-    size_t new_len = strlen(s) + count * (repl_len - target_len);
-    char* result = (char*)malloc(new_len + 1);
-    if (!result) return syntra_owned_string_register(strdup(s));
+    size_t new_len = s_len;
+    if (repl_len >= target_len) {
+        size_t diff = repl_len - target_len;
+        if (diff > 0 && count > (SIZE_MAX - s_len - 1u) / diff) {
+            syntra_set_error("string replace result exceeds maximum supported size");
+            return (char*)"";
+        }
+        new_len = s_len + count * diff;
+    } else {
+        size_t diff = target_len - repl_len;
+        new_len = s_len - count * diff;
+    }
+    char* result = (char*)malloc(new_len + 1u);
+    if (!result) {
+        syntra_set_error("string replace allocation failed");
+        return (char*)"";
+    }
 
     char* out = result;
     p = s;
     const char* match;
     while ((match = strstr(p, target)) != NULL) {
         size_t chunk = (size_t)(match - p);
-        memcpy(out, p, chunk);
-        out += chunk;
-        memcpy(out, r, repl_len);
-        out += repl_len;
+        if (chunk > 0) {
+            memcpy(out, p, chunk);
+            out += chunk;
+        }
+        if (repl_len > 0) {
+            memcpy(out, r, repl_len);
+            out += repl_len;
+        }
         p = match + target_len;
     }
-    strcpy(out, p);
+    size_t tail_len = strlen(p);
+    memcpy(out, p, tail_len + 1u);
     return syntra_owned_string_register(result);
 }
 
 void* syntra_str_split(const char* s, const char* delim) {
     if (!s) return syntra_alloc_array(0);
     if (!delim || *delim == '\0') {
-        size_t len = strlen(s);
-        syntra_array_t* arr = (syntra_array_t*)syntra_alloc_array((int64_t)len);
-        for (size_t i = 0; i < len; i++) {
-            char* c_str = (char*)malloc(2);
+        // Match interpreter semantics: split into Unicode scalar strings.
+        size_t byte_len = strlen(s);
+        size_t scalar_count = 0;
+        size_t off = 0;
+        while (off < byte_len) {
+            size_t w = syntra_utf8_scalar_width((const unsigned char*)s + off, byte_len - off);
+            if (w == 0) w = 1;
+            off += w;
+            scalar_count++;
+        }
+        syntra_array_t* arr = (syntra_array_t*)syntra_alloc_array((int64_t)scalar_count);
+        if (!arr || !arr->elements) return arr;
+        off = 0;
+        size_t idx = 0;
+        while (off < byte_len && idx < scalar_count) {
+            size_t w = syntra_utf8_scalar_width((const unsigned char*)s + off, byte_len - off);
+            if (w == 0) w = 1;
+            char* c_str = (char*)malloc(w + 1u);
             if (!c_str) {
                 syntra_set_error("string split allocation failed");
                 return arr;
             }
-            c_str[0] = s[i];
-            c_str[1] = '\0';
-            arr->elements[i] = (int64_t)syntra_owned_string_register(c_str);
+            memcpy(c_str, s + off, w);
+            c_str[w] = '\0';
+            arr->elements[idx++] = (int64_t)syntra_owned_string_register(c_str);
+            off += w;
         }
         return arr;
     }
 
     size_t delim_len = strlen(delim);
-    int count = 1;
+    size_t count = 1;
     const char* p = s;
     while ((p = strstr(p, delim)) != NULL) {
         count++;
@@ -4890,35 +5309,44 @@ void* syntra_str_split(const char* s, const char* delim) {
     }
 
     syntra_array_t* arr = (syntra_array_t*)syntra_alloc_array((int64_t)count);
+    if (!arr || !arr->elements) return arr;
     p = s;
     const char* match;
-    int idx = 0;
+    size_t idx = 0;
     while ((match = strstr(p, delim)) != NULL) {
         size_t chunk = (size_t)(match - p);
-        char* token = (char*)malloc(chunk + 1);
+        char* token = (char*)malloc(chunk + 1u);
         if (!token) {
             syntra_set_error("string split allocation failed");
             return arr;
         }
-        memcpy(token, p, chunk);
+        if (chunk > 0) memcpy(token, p, chunk);
         token[chunk] = '\0';
         arr->elements[idx++] = (int64_t)syntra_owned_string_register(token);
         p = match + delim_len;
     }
     size_t tail_len = strlen(p);
-    char* tail = (char*)malloc(tail_len + 1);
+    char* tail = (char*)malloc(tail_len + 1u);
     if (!tail) {
         syntra_set_error("string split allocation failed");
         return arr;
     }
-    memcpy(tail, p, tail_len + 1);
+    memcpy(tail, p, tail_len + 1u);
     arr->elements[idx] = (int64_t)syntra_owned_string_register(tail);
     return arr;
 }
 
 int64_t syntra_str_to_int(const char* s) {
     if (!s) return 0;
-    return (int64_t)strtoll(s, NULL, 10);
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    if (*s == '\0') return 0;
+    errno = 0;
+    char* end = NULL;
+    long long v = strtoll(s, &end, 10);
+    if (end == s || errno == ERANGE) return 0;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+    if (*end != '\0') return 0;
+    return (int64_t)v;
 }
 
 char* syntra_array_join(void* array_ptr, const char* sep) {
@@ -5197,11 +5625,255 @@ void* syntra_file_read_lines(const char* path) {
     return arr;
 }
 
-// Built-in class File runtime bindings
+void* syntra_file_read_bytes(const char* path) {
+    if (!path || path[0] == '\0') {
+        syntra_set_error("File.readBytes requires a non-empty path");
+        return syntra_alloc_array(0);
+    }
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        syntra_set_error("File.readBytes failed to open file");
+        return syntra_alloc_array(0);
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        syntra_set_error("File.readBytes seek failed");
+        return syntra_alloc_array(0);
+    }
+    long sz = ftell(f);
+    if (sz < 0 || (uint64_t)sz > (uint64_t)(64u * 1024u * 1024u)) {
+        fclose(f);
+        syntra_set_error("File.readBytes exceeds 64 MiB limit or failed to determine size");
+        return syntra_alloc_array(0);
+    }
+    rewind(f);
+    size_t len = (size_t)sz;
+    unsigned char* buf = len > 0 ? (unsigned char*)malloc(len) : NULL;
+    if (len > 0 && !buf) {
+        fclose(f);
+        syntra_set_error("File.readBytes allocation failed");
+        return syntra_alloc_array(0);
+    }
+    size_t got = len > 0 ? fread(buf, 1, len, f) : 0;
+    int had_err = ferror(f);
+    fclose(f);
+    if (had_err || got != len) {
+        free(buf);
+        syntra_set_error("File.readBytes read failed");
+        return syntra_alloc_array(0);
+    }
+    syntra_array_t* arr = (syntra_array_t*)syntra_alloc_array((int64_t)len);
+    if (arr && arr->elements) {
+        for (size_t i = 0; i < len; i++) {
+            arr->elements[i] = (int64_t)buf[i];
+        }
+    }
+    free(buf);
+    return arr ? (void*)arr : syntra_alloc_array(0);
+}
+
+int64_t syntra_file_write_bytes(const char* path, void* arr_ptr) {
+    if (!path || path[0] == '\0' || !arr_ptr) {
+        syntra_set_error("File.writeBytes requires a valid path and byte array");
+        return 0;
+    }
+    syntra_array_t* arr = (syntra_array_t*)arr_ptr;
+    if (arr->length < 0 || (uint64_t)arr->length > (uint64_t)(64u * 1024u * 1024u)) {
+        syntra_set_error("File.writeBytes exceeds 64 MiB limit");
+        return 0;
+    }
+    size_t len = (size_t)arr->length;
+    unsigned char* buf = len > 0 ? (unsigned char*)malloc(len) : NULL;
+    if (len > 0 && !buf) {
+        syntra_set_error("File.writeBytes allocation failed");
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        buf[i] = (unsigned char)(arr->elements[i] & 0xFF);
+    }
+    FILE* f = fopen(path, "wb");
+    if (!f) {
+        free(buf);
+        syntra_set_error("File.writeBytes failed to open file");
+        return 0;
+    }
+    size_t wrote = len > 0 ? fwrite(buf, 1, len, f) : 0;
+    int close_rc = fclose(f);
+    free(buf);
+    if (wrote != len || close_rc != 0) {
+        syntra_set_error("File.writeBytes write failed");
+        return 0;
+    }
+    return 1;
+}
+
+int64_t syntra_file_is_file(const char* path) {
+    if (!path || path[0] == '\0') return 0;
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return S_ISREG(st.st_mode) ? 1 : 0;
+}
+
+int64_t syntra_file_is_dir(const char* path) {
+    if (!path || path[0] == '\0') return 0;
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return S_ISDIR(st.st_mode) ? 1 : 0;
+}
+
+int64_t syntra_file_modified_ms(const char* path) {
+    if (!path || path[0] == '\0') return -1;
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    return (int64_t)st.st_mtime * INT64_C(1000);
+}
+
+int64_t syntra_dir_exists(const char* path) {
+    return syntra_file_is_dir(path);
+}
+
+int64_t syntra_dir_create(const char* path) {
+    if (!path || path[0] == '\0') {
+        syntra_set_error("Dir.create requires a non-empty path");
+        return 0;
+    }
+    size_t len = strlen(path);
+    if (len >= 4096) {
+        syntra_set_error("Dir.create path too long");
+        return 0;
+    }
+    char tmp[4096];
+    memcpy(tmp, path, len + 1);
+    while (len > 1 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\')) {
+        tmp[--len] = '\0';
+    }
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\\') {
+            char saved = tmp[i];
+            tmp[i] = '\0';
+#ifdef _WIN32
+            (void)_mkdir(tmp);
+#else
+            (void)mkdir(tmp, 0755);
+#endif
+            tmp[i] = saved;
+        }
+    }
+#ifdef _WIN32
+    int rc = _mkdir(tmp);
+#else
+    int rc = mkdir(tmp, 0755);
+#endif
+    if (rc != 0 && errno != EEXIST) {
+        syntra_set_error("Dir.create failed");
+        return 0;
+    }
+    return syntra_file_is_dir(tmp);
+}
+
+static int syntra_cstr_cmp(const void* a, const void* b) {
+    const char* sa = *(const char* const*)a;
+    const char* sb = *(const char* const*)b;
+    return strcmp(sa, sb);
+}
+
+void* syntra_dir_list(const char* path) {
+    if (!path || path[0] == '\0') {
+        syntra_set_error("Dir.list requires a non-empty path");
+        return syntra_alloc_array(0);
+    }
+#ifdef _WIN32
+    syntra_set_error("Dir.list not implemented on Win32 yet");
+    return syntra_alloc_array(0);
+#else
+    DIR* dir = opendir(path);
+    if (!dir) {
+        syntra_set_error("Dir.list failed to open directory");
+        return syntra_alloc_array(0);
+    }
+    size_t cap = 32, count = 0;
+    char** names = (char**)malloc(cap * sizeof(char*));
+    if (!names) {
+        closedir(dir);
+        syntra_set_error("Dir.list allocation failed");
+        return syntra_alloc_array(0);
+    }
+    struct dirent* ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (count == cap) {
+            size_t next_cap = cap * 2u;
+            char** grown = (char**)realloc(names, next_cap * sizeof(char*));
+            if (!grown) break;
+            names = grown;
+            cap = next_cap;
+        }
+        char* copy = strdup(ent->d_name);
+        if (!copy) break;
+        names[count++] = copy;
+    }
+    closedir(dir);
+    if (count > 1) {
+        qsort(names, count, sizeof(char*), syntra_cstr_cmp);
+    }
+    syntra_array_t* arr = (syntra_array_t*)syntra_alloc_array((int64_t)count);
+    for (size_t i = 0; i < count; i++) {
+        if (arr && arr->elements) {
+            arr->elements[i] = (int64_t)(uintptr_t)syntra_owned_string_register(names[i]);
+        } else {
+            free(names[i]);
+        }
+    }
+    free(names);
+    return arr ? (void*)arr : syntra_alloc_array(0);
+#endif
+}
+
+int64_t syntra_dir_remove(const char* path) {
+    if (!path || path[0] == '\0') return 0;
+#ifdef _WIN32
+    return (_rmdir(path) == 0) ? 1 : 0;
+#else
+    return (rmdir(path) == 0) ? 1 : 0;
+#endif
+}
+
+static volatile sig_atomic_t g_syntra_shutdown_requested = 0;
+
+static void syntra_shutdown_signal_handler(int sig) {
+    (void)sig;
+    g_syntra_shutdown_requested = 1;
+}
+
+void syntra_signal_trap_shutdown(void) {
+#ifdef _WIN32
+    signal(SIGINT, syntra_shutdown_signal_handler);
+    signal(SIGTERM, syntra_shutdown_signal_handler);
+#else
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = syntra_shutdown_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+#endif
+}
+
+int64_t syntra_signal_should_shutdown(void) {
+    return g_syntra_shutdown_requested ? 1 : 0;
+}
+
+void syntra_signal_reset(void) {
+    g_syntra_shutdown_requested = 0;
+}
+
+// Built-in class File runtime bindings (GC-managed to prevent leaks)
 void* File_new(const char* path) {
-    char** obj = (char**)calloc(1, sizeof(char*));
+    char** obj = (char**)syntra_alloc((int64_t)sizeof(char*));
     if (obj) {
-        *obj = path ? strdup(path) : strdup("");
+        char* dup = path ? strdup(path) : strdup("");
+        *obj = dup ? syntra_owned_string_register(dup) : (char*)"";
     }
     return obj;
 }
@@ -5265,6 +5937,7 @@ __attribute__((constructor))
 static void syntra_capture_cli_args(int argc, char** argv) {
     g_syntra_argc = argc;
     g_syntra_argv = argv;
+    syntra_gc_init_stack_base();
 }
 
 void* syntra_system_args(void) {
@@ -5286,7 +5959,14 @@ void syntra_system_exit(int64_t code) {
 
 int64_t syntra_system_exec(const char* cmd) {
     if (!cmd) return -1;
+    syntra_gc_safe_region_enter();
     int status = system(cmd);
+    syntra_gc_safe_region_exit();
+    if (status == -1) return -1;
+#if !defined(_WIN32)
+    if (WIFEXITED(status)) return (int64_t)WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return (int64_t)(128 + WTERMSIG(status));
+#endif
     return (int64_t)status;
 }
 
@@ -5671,6 +6351,15 @@ static syntra_json_array_meta_t* syntra_json_array_meta_take(const syntra_array_
     return found;
 }
 
+static void syntra_json_array_meta_free_for_ptr(const void* arr_ptr) {
+    if (!arr_ptr) return;
+    syntra_json_array_meta_t* meta = syntra_json_array_meta_take((const syntra_array_t*)arr_ptr);
+    if (meta) {
+        free(meta->elem_types);
+        free(meta);
+    }
+}
+
 static int syntra_is_registered_map(const void* ptr, int* out_json_owned) {
     if (!ptr) return 0;
     SYNTRA_LOCK_IF_MT(&g_heap_map_registry_lock);
@@ -5712,6 +6401,33 @@ static int syntra_gc_scan_map_if_gray_locked(uintptr_t ptr) {
     if (!map || map->magic != SYNTRA_MAP_MAGIC || map->gc_marked != 1) return 0;
     syntra_gc_scan_map_entries_locked(map);
     return 1;
+}
+
+static void syntra_gc_collect_map_spans_locked(void) {
+    for (syntra_map_t* map = g_heap_map_registry; map; map = map->registry_next) {
+        if (map->magic != SYNTRA_MAP_MAGIC) continue;
+        uintptr_t base = (uintptr_t)map;
+        syntra_gc_span_push_locked(base, base + sizeof(syntra_map_t), map, SYNTRA_SPAN_MAP);
+        if (map->uses_heap_entries && map->entries && map->capacity > 0) {
+            uintptr_t es = (uintptr_t)map->entries;
+            syntra_gc_span_push_locked(
+                es,
+                es + (size_t)map->capacity * sizeof(syntra_map_entry_t),
+                map,
+                SYNTRA_SPAN_MAP
+            );
+        }
+    }
+}
+
+static void syntra_gc_drain_tl_map_pool(void) {
+    while (tl_map_pool_count > 0) {
+        syntra_map_t* m = tl_map_pool[--tl_map_pool_count];
+        tl_map_pool[tl_map_pool_count] = NULL;
+        if (m) free(m);
+    }
+    tl_last_map = NULL;
+    tl_last_map_key = NULL;
 }
 
 static void syntra_gc_rescan_gray_maps_locked(void) {
@@ -5952,11 +6668,11 @@ int syntra_try_free_pooled_map(void* ptr) {
 
 static inline void syntra_map_release_entry_value(const syntra_map_entry_t* e) {
     if (e->val_inline) return;
-    if (e->val_owned_dup) {
+    // Only free private val_owned_dup buffers that are never aliased by Syntra user variables.
+    // GC-managed strings, nested maps, and JSON arrays are reclaimed safely by GC sweep once unreachable.
+    if (e->val_owned_dup && e->value != 0) {
         free((void*)e->value);
-        return;
     }
-    syntra_map_release_owned_value(e->value, e->val_type);
 }
 
 static int syntra_map_rehash(syntra_map_t* map, int64_t new_cap) {
@@ -6002,14 +6718,17 @@ static int syntra_map_rehash(syntra_map_t* map, int64_t new_cap) {
         ? (size_t)old_cap * sizeof(syntra_map_entry_t)
         : 0;
     size_t new_heap_bytes = (size_t)new_cap * sizeof(syntra_map_entry_t);
-    if (map->uses_heap_entries) {
-        free(old_entries);
-    }
+    int had_heap_entries = map->uses_heap_entries;
+    syntra_gc_rt_lock_enter();
     map->entries = new_entries;
     map->capacity = new_cap;
     map->tombstones = 0;
     map->uses_heap_entries = 1;
     map->mutation_gen++;
+    syntra_gc_rt_lock_exit();
+    if (had_heap_entries) {
+        free(old_entries);
+    }
     if (new_heap_bytes > old_heap_bytes) {
         syntra_gc_add_map_bytes(new_heap_bytes - old_heap_bytes, 0);
     } else if (old_heap_bytes > new_heap_bytes) {
@@ -6100,23 +6819,26 @@ static void syntra_map_set_string_bytes(void* map_ptr, const char* key, const ch
     if (!map_ptr || !key) return;
     syntra_map_t* map = (syntra_map_t*)map_ptr;
     if (len < SYNTRA_MAP_SSO_VAL_LEN) {
+        // Copy into stack scratch first so self-aliasing (src pointing into e->value) cannot UAF.
+        char tmp_sso[SYNTRA_MAP_SSO_VAL_LEN];
+        if (len > 0 && src) {
+            memcpy(tmp_sso, src, len);
+        }
+        tmp_sso[len] = '\0';
         int existed = 0;
         syntra_map_entry_t* e = syntra_map_upsert_slot(map, key, &existed);
         if (!e) return;
         if (existed) {
             syntra_map_release_entry_value(e);
         }
-        if (len > 0 && src) {
-            memmove(e->inline_val, src, len);
-        }
-        e->inline_val[len] = '\0';
+        memcpy(e->inline_val, tmp_sso, len + 1u);
         e->value = (int64_t)e->inline_val;
         e->val_type = 1;
         e->val_inline = 1;
         e->val_owned_dup = 0;
         return;
     }
-    char* owned_value = (char*)malloc(len + 1);
+    char* owned_value = (char*)malloc(len + 1u);
     if (!owned_value) {
         syntra_set_error("map string value allocation failed");
         return;
@@ -6214,15 +6936,28 @@ int64_t syntra_map_get(void* map_ptr, const char* key) {
 }
 
 char* syntra_map_get_string(void* map_ptr, const char* key) {
-    const char* stored_value = (const char*)syntra_map_get(map_ptr, key);
-    if (!stored_value) return NULL;
-
-    char* owned_copy = strdup(stored_value);
-    if (!owned_copy) {
-        syntra_set_error("map string value copy failed");
-        return NULL;
+    if (!map_ptr || !key) return NULL;
+    syntra_map_t* map = (syntra_map_t*)map_ptr;
+    if (map->size == 0) return NULL;
+    size_t klen = 0;
+    uint64_t h = syntra_hash_str_len(key, &klen);
+    size_t mask = (size_t)(map->capacity - 1);
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+        const syntra_map_entry_t* e = &map->entries[idx];
+        if (e->state == SYNTRA_MAP_SLOT_EMPTY) return NULL;
+        if (e->state == SYNTRA_MAP_SLOT_OCCUPIED && syntra_map_key_equals(e, h, key, klen)) {
+            if (e->val_type != 1 || e->value == 0) return NULL;
+            const char* stored_value = (const char*)e->value;
+            char* owned_copy = strdup(stored_value);
+            if (!owned_copy) {
+                syntra_set_error("map string value copy failed");
+                return NULL;
+            }
+            return syntra_owned_string_register(owned_copy);
+        }
+        idx = (idx + 1) & mask;
     }
-    return syntra_owned_string_register(owned_copy);
 }
 
 double syntra_map_get_float(void* map_ptr, const char* key) {
@@ -6373,9 +7108,37 @@ void syntra_map_clear(void* map_ptr) {
 
 // JSON Subsystem
 #define SYNTRA_JSON_MAX_BYTES (16u * 1024u * 1024u)
-#define SYNTRA_JSON_MAX_DEPTH 64
-#define SYNTRA_JSON_MAX_VALUES 256u
-#define SYNTRA_JSON_MAX_KEY_BYTES 1024u
+#define SYNTRA_JSON_MAX_DEPTH 128
+#define SYNTRA_JSON_MAX_VALUES 262144u
+#define SYNTRA_JSON_MAX_KEY_BYTES 16384u
+
+#ifdef _WIN32
+static _locale_t g_syntra_c_locale = NULL;
+static int g_syntra_c_locale_ready = 0;
+static double syntra_json_parse_c_double(const char* str, char** endptr) {
+    if (!g_syntra_c_locale_ready) {
+        g_syntra_c_locale = _create_locale(LC_NUMERIC, "C");
+        g_syntra_c_locale_ready = 1;
+    }
+    if (g_syntra_c_locale) {
+        return _strtod_l(str, endptr, g_syntra_c_locale);
+    }
+    return strtod(str, endptr);
+}
+#else
+static locale_t g_syntra_c_locale = (locale_t)0;
+static pthread_once_t g_syntra_c_locale_once = PTHREAD_ONCE_INIT;
+static void syntra_init_c_locale(void) {
+    g_syntra_c_locale = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+}
+static double syntra_json_parse_c_double(const char* str, char** endptr) {
+    pthread_once(&g_syntra_c_locale_once, syntra_init_c_locale);
+    if (g_syntra_c_locale) {
+        return strtod_l(str, endptr, g_syntra_c_locale);
+    }
+    return strtod(str, endptr);
+}
+#endif
 
 typedef struct {
     const unsigned char* cursor;
@@ -6448,17 +7211,40 @@ static char* syntra_json_parse_string(syntra_json_parser_t* parser) {
         return NULL;
     }
     parser->cursor++;
-    size_t remaining = (size_t)(parser->end - parser->cursor);
-    char* result = (char*)malloc(remaining + 1);
+    size_t cap = 64u;
+    char* result = (char*)malloc(cap);
     if (!result) {
         syntra_json_fail(parser, "Json.parse string allocation failed");
         return NULL;
     }
     size_t output_length = 0;
     while (parser->cursor < parser->end) {
+        if (output_length + 8u >= cap) {
+            size_t next_cap = cap * 2u;
+            if (next_cap > SYNTRA_JSON_MAX_BYTES + 16u) {
+                next_cap = SYNTRA_JSON_MAX_BYTES + 16u;
+            }
+            if (output_length + 8u >= next_cap) {
+                free(result);
+                syntra_json_fail(parser, "Json.parse string exceeds maximum supported size");
+                return NULL;
+            }
+            char* grown = (char*)realloc(result, next_cap);
+            if (!grown) {
+                free(result);
+                syntra_json_fail(parser, "Json.parse string allocation failed");
+                return NULL;
+            }
+            result = grown;
+            cap = next_cap;
+        }
         unsigned char current = *parser->cursor++;
         if (current == '"') {
             result[output_length] = '\0';
+            if (cap > output_length + 64u) {
+                char* shrunk = (char*)realloc(result, output_length + 1u);
+                if (shrunk) result = shrunk;
+            }
             return result;
         }
         if (current < 0x20) {
@@ -6560,15 +7346,11 @@ static syntra_map_t* syntra_json_parse_object(syntra_json_parser_t* parser, size
     }
 
     while (!parser->failed) {
-        if (++parser->values > SYNTRA_JSON_MAX_VALUES) {
-            syntra_json_fail(parser, "Json.parse exceeds the value-count limit");
-            break;
-        }
         char* key = syntra_json_parse_string(parser);
         if (!key) break;
         if (strlen(key) > SYNTRA_JSON_MAX_KEY_BYTES) {
             free(key);
-            syntra_json_fail(parser, "Json.parse object key exceeds the 1024-byte limit");
+            syntra_json_fail(parser, "Json.parse object key exceeds the 16384-byte limit");
             break;
         }
         if (syntra_json_key_exists(map, key)) {
@@ -6711,7 +7493,7 @@ static int syntra_json_parse_value(
         char* string = syntra_json_parse_string(parser);
         if (!string) return 0;
         *value_type = 1;
-        *value = (int64_t)string;
+        *value = (int64_t)syntra_owned_string_register(string);
         return 1;
     }
     if (current == '{') {
@@ -6804,7 +7586,7 @@ static int syntra_json_parse_value(
         errno = 0;
         char* end = NULL;
         if (is_float) {
-            double parsed = strtod(number, &end);
+            double parsed = syntra_json_parse_c_double(number, &end);
             if (errno == ERANGE || end != number + length || !isfinite(parsed)) {
                 return syntra_json_fail(parser, "Json.parse float is outside the supported finite range");
             }
@@ -6815,6 +7597,19 @@ static int syntra_json_parse_value(
             return 1;
         }
         long long parsed = strtoll(number, &end, 10);
+        if (errno == ERANGE && end == number + length) {
+            errno = 0;
+            char* fend = NULL;
+            double fparsed = syntra_json_parse_c_double(number, &fend);
+            if (errno == ERANGE || fend != number + length || !isfinite(fparsed)) {
+                return syntra_json_fail(parser, "Json.parse integer is outside the supported range");
+            }
+            int64_t bits = 0;
+            memcpy(&bits, &fparsed, sizeof(fparsed));
+            *value_type = 5;
+            *value = bits;
+            return 1;
+        }
         if (errno == ERANGE || end != number + length) {
             return syntra_json_fail(parser, "Json.parse integer is outside the supported range");
         }
@@ -6838,7 +7633,7 @@ void* syntra_json_parse(const char* json_str) {
     syntra_json_parser_t parser = {
         (const unsigned char*)json_str,
         (const unsigned char*)json_str + length,
-        0,
+        1,
         0
     };
     syntra_json_skip_ws(&parser);
@@ -6853,6 +7648,90 @@ void* syntra_json_parse(const char* json_str) {
     return map;
 }
 
+void* syntra_json_parse_array_root(const char* json_str) {
+    if (!json_str) {
+        syntra_set_error("Json.parseArray requires a JSON array string");
+        return NULL;
+    }
+    size_t length = strlen(json_str);
+    if (length > SYNTRA_JSON_MAX_BYTES) {
+        syntra_set_error("Json.parseArray input exceeds the 16 MiB limit");
+        return NULL;
+    }
+    syntra_json_parser_t parser = {
+        (const unsigned char*)json_str,
+        (const unsigned char*)json_str + length,
+        1,
+        0
+    };
+    syntra_json_skip_ws(&parser);
+    syntra_array_t* arr = NULL;
+    uint8_t* elem_types = NULL;
+    size_t elem_count = 0;
+    if (!syntra_json_parse_array(&parser, 0, &arr, &elem_types, &elem_count)) {
+        return NULL;
+    }
+    syntra_json_skip_ws(&parser);
+    if (parser.failed || parser.cursor != parser.end) {
+        for (size_t i = 0; i < elem_count && arr->elements; i++) {
+            syntra_map_release_owned_value(arr->elements[i], (int)elem_types[i]);
+        }
+        free(elem_types);
+        syntra_free(arr);
+        syntra_set_error("Json.parseArray requires one complete JSON array with no trailing data");
+        return NULL;
+    }
+    syntra_json_array_meta_register(arr, elem_types, elem_count);
+    return arr;
+}
+
+void* syntra_json_parse_value_root(const char* json_str) {
+    if (!json_str) {
+        syntra_set_error("Json.parseValue requires a JSON string");
+        return NULL;
+    }
+    size_t length = strlen(json_str);
+    if (length > SYNTRA_JSON_MAX_BYTES) {
+        syntra_set_error("Json.parseValue input exceeds the 16 MiB limit");
+        return NULL;
+    }
+    syntra_json_parser_t parser = {
+        (const unsigned char*)json_str,
+        (const unsigned char*)json_str + length,
+        0,
+        0
+    };
+    syntra_json_skip_ws(&parser);
+    int value_type = 0;
+    int64_t value = 0;
+    if (!syntra_json_parse_value(&parser, 0, &value_type, &value)) {
+        return NULL;
+    }
+    syntra_json_skip_ws(&parser);
+    if (parser.failed || parser.cursor != parser.end) {
+        syntra_map_release_owned_value(value, value_type);
+        syntra_set_error("Json.parseValue requires one complete JSON value with no trailing data");
+        return NULL;
+    }
+    syntra_map_t* envelope = (syntra_map_t*)syntra_map_new();
+    if (!envelope) {
+        syntra_map_release_owned_value(value, value_type);
+        syntra_set_error("Json.parseValue could not allocate result envelope");
+        return NULL;
+    }
+    const char* kind = "null";
+    if (value_type == 0) kind = "int";
+    else if (value_type == 1) kind = "string";
+    else if (value_type == 2) kind = "object";
+    else if (value_type == 3) kind = "bool";
+    else if (value_type == 4) kind = "null";
+    else if (value_type == 5) kind = "float";
+    else if (value_type == 7) kind = "array";
+    syntra_map_set_string(envelope, "kind", kind);
+    syntra_map_set_typed(envelope, "value", value, value_type);
+    return envelope;
+}
+
 typedef struct {
     char* data;
     size_t length;
@@ -6865,7 +7744,7 @@ static int syntra_json_builder_reserve(syntra_json_builder_t* builder, size_t ex
     size_t required = builder->length + extra + 1;
     if (required <= builder->capacity) return 1;
 
-    size_t capacity = builder->capacity;
+    size_t capacity = builder->capacity ? builder->capacity : 64u;
     while (capacity < required) {
         if (capacity > SYNTRA_JSON_MAX_BYTES / 2) {
             capacity = SYNTRA_JSON_MAX_BYTES + 1;
@@ -7026,18 +7905,35 @@ static int syntra_json_append_typed_value(
         ancestors[depth] = (const void*)arr;
         SYNTRA_LOCK_IF_MT(&g_heap_map_registry_lock);
         const syntra_json_array_meta_t* meta = syntra_json_array_meta_find_locked(arr);
-        if (!meta || !meta->elem_types || arr->length < 0 || (size_t)arr->length > meta->count) {
+        if (!meta || !meta->elem_types || arr->length < 0 || (size_t)arr->length > SYNTRA_JSON_MAX_VALUES) {
             SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
             return 0;
         }
         size_t len = (size_t)arr->length;
+        size_t meta_count = meta->count;
         uint8_t* elem_types_copy = len > 0 ? (uint8_t*)malloc(len) : NULL;
         if (len > 0 && !elem_types_copy) {
             SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
             return 0;
         }
-        if (len > 0) memcpy(elem_types_copy, meta->elem_types, len);
+        size_t copy_n = len < meta_count ? len : meta_count;
+        if (copy_n > 0) memcpy(elem_types_copy, meta->elem_types, copy_n);
+        uint8_t inferred_tail = 0;
+        if (len > meta_count && meta_count > 0) {
+            uint8_t first_t = meta->elem_types[0];
+            int all_same = 1;
+            for (size_t j = 1; j < meta_count; j++) {
+                if (meta->elem_types[j] != first_t) {
+                    all_same = 0;
+                    break;
+                }
+            }
+            if (all_same) inferred_tail = first_t;
+        }
         SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
+        for (size_t j = copy_n; j < len; j++) {
+            elem_types_copy[j] = inferred_tail;
+        }
 
         int ok = syntra_json_builder_char(builder, '[');
         for (size_t i = 0; ok && i < len; i++) {
@@ -7189,10 +8085,12 @@ static uint32_t syntra_class_layout_find_or_create_id_locked(const char* name) {
 
 void syntra_class_layout_register(const char* name, const char* spec) {
     if (!name || name[0] == '\0' || !spec) return;
+    syntra_gc_rt_lock_enter();
     pthread_mutex_lock(&g_class_layout_lock);
     uint32_t tid = syntra_class_layout_find_or_create_id_locked(name);
     if (tid == 0) {
         pthread_mutex_unlock(&g_class_layout_lock);
+        syntra_gc_rt_lock_exit();
         return;
     }
     SyntraClassLayoutDesc* desc = &g_class_layouts[tid - 1];
@@ -7241,6 +8139,7 @@ void syntra_class_layout_register(const char* name, const char* spec) {
         cur = semi + 1;
     }
     pthread_mutex_unlock(&g_class_layout_lock);
+    syntra_gc_rt_lock_exit();
 }
 
 // Thread-local cache mapping immutable class-name literal pointers to their append-only type_id.
@@ -7263,9 +8162,11 @@ void syntra_obj_set_type(void* obj, const char* class_name) {
         }
     }
     if (tid == 0) {
+        syntra_gc_rt_lock_enter();
         pthread_mutex_lock(&g_class_layout_lock);
         tid = syntra_class_layout_find_or_create_id_locked(class_name);
         pthread_mutex_unlock(&g_class_layout_lock);
+        syntra_gc_rt_lock_exit();
         if (tid == 0) return;
         uint32_t slot = tl_type_id_cache_next++ & (SYNTRA_TYPE_ID_CACHE_SIZE - 1u);
         tl_type_id_cache[slot].name_ptr = class_name;
@@ -7282,6 +8183,46 @@ void syntra_obj_set_type(void* obj, const char* class_name) {
         }
     }
     syntra_gc_lock_release();
+}
+
+const char* syntra_obj_get_type(void* obj) {
+    if (!obj || (uintptr_t)obj < 4096u) return "";
+    uint32_t tid = 0;
+    syntra_gc_lock_acquire(NULL);
+    uintptr_t addr = (uintptr_t)obj;
+    if (g_gc_live_obj_count > 0 && addr >= g_gc_obj_min_addr && addr <= g_gc_obj_max_addr) {
+        syntra_gc_header_t** link = syntra_gc_registry_link_locked(obj);
+        syntra_gc_header_t* hdr = *link;
+        if (hdr && hdr->magic == SYNTRA_GC_MAGIC) {
+            tid = hdr->type_id;
+        }
+    }
+    syntra_gc_lock_release();
+    if (tid == 0) return "";
+    const char* name = "";
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_class_layout_lock);
+    if ((int)tid <= g_class_layout_count && g_class_layouts[tid - 1].name) {
+        name = g_class_layouts[tid - 1].name;
+    }
+    pthread_mutex_unlock(&g_class_layout_lock);
+    syntra_gc_rt_lock_exit();
+    return name;
+}
+
+char* syntra_obj_to_str(void* obj) {
+    if (!obj) {
+        return syntra_owned_string_register(strdup("null"));
+    }
+    const char* ty = syntra_obj_get_type(obj);
+    if (ty && ty[0] != '\0') {
+        size_t n = strlen(ty) + 12;
+        char* buf = (char*)malloc(n);
+        if (!buf) return (char*)"[Object]";
+        snprintf(buf, n, "[Object %s]", ty);
+        return syntra_owned_string_register(buf);
+    }
+    return syntra_owned_string_register(strdup("[Object]"));
 }
 
 static int syntra_json_append_array_with_kind(
@@ -7354,9 +8295,11 @@ static int syntra_json_append_object_ref(
     }
     ancestors[depth] = obj;
 
+    syntra_gc_rt_lock_enter();
     pthread_mutex_lock(&g_class_layout_lock);
     if (type_id > (uint32_t)g_class_layout_count) {
         pthread_mutex_unlock(&g_class_layout_lock);
+        syntra_gc_rt_lock_exit();
         return 0;
     }
     const SyntraClassLayoutDesc* desc = &g_class_layouts[type_id - 1];
@@ -7366,6 +8309,7 @@ static int syntra_json_append_object_ref(
         : NULL;
     if (field_count > 0 && !fields_copy) {
         pthread_mutex_unlock(&g_class_layout_lock);
+        syntra_gc_rt_lock_exit();
         return 0;
     }
     for (int i = 0; i < field_count; i++) {
@@ -7375,6 +8319,7 @@ static int syntra_json_append_object_ref(
         fields_copy[i].offset = desc->fields[i].offset;
     }
     pthread_mutex_unlock(&g_class_layout_lock);
+    syntra_gc_rt_lock_exit();
 
     const char* bytes = (const char*)obj;
     int ok = syntra_json_builder_char(builder, '{');
@@ -7473,7 +8418,7 @@ char* syntra_json_stringify_object(void* obj_ptr) {
 }
 
 char* syntra_json_stringify(void* map_ptr) {
-    if (!map_ptr) return syntra_owned_string_register(strdup("{}"));
+    if (!map_ptr) return syntra_owned_string_register(strdup("null"));
     SYNTRA_LOCK_IF_MT(&g_heap_map_registry_lock);
     int is_json_arr = syntra_json_array_meta_find_locked((const syntra_array_t*)map_ptr) != NULL;
     SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
@@ -7571,9 +8516,10 @@ char* syntra_json_stringify_array(void* array_ptr, int64_t elem_kind) {
     SYNTRA_LOCK_IF_MT(&g_heap_map_registry_lock);
     const syntra_json_array_meta_t* meta = syntra_json_array_meta_find_locked(arr);
     int has_meta = (meta != NULL);
+    int mutated_grown = (meta != NULL && arr->length > (int64_t)meta->count);
     SYNTRA_UNLOCK_IF_MT(&g_heap_map_registry_lock);
 
-    if (has_meta) {
+    if (has_meta && !(mutated_grown && elem_kind >= 0)) {
         if (!syntra_json_append_typed_value(&builder, 7, (int64_t)arr, ancestors, 0)) {
             free(builder.data);
             syntra_set_error("Json.stringify encountered an unsupported value, invalid UTF-8, or limit");
@@ -7601,26 +8547,51 @@ typedef struct {
     char* schema_json;
 } SyntraSchemaEntry;
 
+static pthread_mutex_t g_syntra_schema_lock = PTHREAD_MUTEX_INITIALIZER;
 static SyntraSchemaEntry* g_syntra_schemas = NULL;
 static int g_syntra_schema_count = 0;
 
 void syntra_schema_register(const char* name, const char* schema_json) {
     if (!name || !schema_json) return;
-    g_syntra_schemas = (SyntraSchemaEntry*)realloc(g_syntra_schemas, sizeof(SyntraSchemaEntry) * (g_syntra_schema_count + 1));
-    g_syntra_schemas[g_syntra_schema_count].name = strdup(name);
-    g_syntra_schemas[g_syntra_schema_count].schema_json = strdup(schema_json);
+    SYNTRA_LOCK_IF_MT(&g_syntra_schema_lock);
+    SyntraSchemaEntry* grown = (SyntraSchemaEntry*)realloc(
+        g_syntra_schemas,
+        sizeof(SyntraSchemaEntry) * (size_t)(g_syntra_schema_count + 1)
+    );
+    if (!grown) {
+        SYNTRA_UNLOCK_IF_MT(&g_syntra_schema_lock);
+        syntra_set_error("schema registry allocation failed");
+        return;
+    }
+    g_syntra_schemas = grown;
+    char* name_dup = strdup(name);
+    char* json_dup = strdup(schema_json);
+    if (!name_dup || !json_dup) {
+        free(name_dup);
+        free(json_dup);
+        SYNTRA_UNLOCK_IF_MT(&g_syntra_schema_lock);
+        syntra_set_error("schema registry string allocation failed");
+        return;
+    }
+    g_syntra_schemas[g_syntra_schema_count].name = name_dup;
+    g_syntra_schemas[g_syntra_schema_count].schema_json = json_dup;
     g_syntra_schema_count++;
+    SYNTRA_UNLOCK_IF_MT(&g_syntra_schema_lock);
 }
 
 char* syntra_schema_describe(const char* name) {
     if (!name) {
         return syntra_owned_string_register(strdup("{\"type\":\"object\",\"properties\":{}}"));
     }
+    SYNTRA_LOCK_IF_MT(&g_syntra_schema_lock);
     for (int i = 0; i < g_syntra_schema_count; i++) {
         if (strcmp(g_syntra_schemas[i].name, name) == 0) {
-            return syntra_owned_string_register(strdup(g_syntra_schemas[i].schema_json));
+            char* copy = strdup(g_syntra_schemas[i].schema_json);
+            SYNTRA_UNLOCK_IF_MT(&g_syntra_schema_lock);
+            return syntra_owned_string_register(copy ? copy : strdup("{\"type\":\"object\",\"properties\":{}}"));
         }
     }
+    SYNTRA_UNLOCK_IF_MT(&g_syntra_schema_lock);
     return syntra_owned_string_register(strdup("{\"type\":\"object\",\"properties\":{}}"));
 }
 
@@ -7664,9 +8635,10 @@ void* syntra_closure_new(void* fn, void* env) {
     return c;
 }
 
-// Concurrency Subsystem: Tasks & Threads
+// Concurrency Subsystem: Tasks & Threads (GC-managed, zero leaks for fire-and-forget tasks)
 typedef struct syntra_task {
     pthread_t thread;
+    int has_thread;
     void* fn;
     void* arg;
     void* env;
@@ -7678,6 +8650,7 @@ typedef struct syntra_task {
     int joined;
     int completed;
     int gc_registered;
+    int sync_initialized;
     struct syntra_task* gc_prev;
     struct syntra_task* gc_next;
     pthread_mutex_t completion_lock;
@@ -7717,19 +8690,44 @@ static void syntra_task_gc_unregister(syntra_task_t* task) {
     SYNTRA_UNLOCK_IF_MT(&g_active_task_lock);
 }
 
+static void syntra_task_gc_finalize(void* task_ptr) {
+    if (!task_ptr) return;
+    syntra_task_t* task = (syntra_task_t*)task_ptr;
+    syntra_task_gc_unregister(task);
+    if (task->has_thread && !task->joined) {
+        pthread_detach(task->thread);
+        task->joined = 1;
+        task->has_thread = 0;
+    }
+    if (task->error_msg) {
+        free(task->error_msg);
+        task->error_msg = NULL;
+    }
+    if (task->sync_initialized) {
+        pthread_mutex_destroy(&task->completion_lock);
+        pthread_cond_destroy(&task->completion_cond);
+        task->sync_initialized = 0;
+    }
+}
+
 static void syntra_gc_mark_active_tasks_locked(void) {
     int mt = syntra_is_multithreaded();
     if (mt) pthread_mutex_lock(&g_active_task_lock);
     for (syntra_task_t* t = g_active_task_list; t; t = t->gc_next) {
-        if (t->env) syntra_gc_enqueue_ptr((uintptr_t)t->env);
-        if (t->arg) syntra_gc_enqueue_ptr((uintptr_t)t->arg);
-        int64_t n = t->argc;
-        if (n < 0) n = 0;
-        if (n > 8) n = 8;
-        for (int64_t i = 0; i < n; i++) {
-            syntra_gc_enqueue_ptr((uintptr_t)t->args[i]);
+        // Keep in-flight tasks (and their arguments/closures) rooted until worker completes.
+        // Once completed, unreachable fire-and-forget tasks are collected & finalized cleanly!
+        if (!__atomic_load_n(&t->completed, __ATOMIC_ACQUIRE)) {
+            syntra_gc_enqueue_ptr((uintptr_t)t);
+            if (t->env) syntra_gc_enqueue_ptr((uintptr_t)t->env);
+            if (t->arg) syntra_gc_enqueue_ptr((uintptr_t)t->arg);
+            int64_t n = t->argc;
+            if (n < 0) n = 0;
+            if (n > 8) n = 8;
+            for (int64_t i = 0; i < n; i++) {
+                syntra_gc_enqueue_ptr((uintptr_t)t->args[i]);
+            }
+            syntra_gc_enqueue_ptr((uintptr_t)t->result);
         }
-        syntra_gc_enqueue_ptr((uintptr_t)t->result);
     }
     if (mt) pthread_mutex_unlock(&g_active_task_lock);
 }
@@ -7810,10 +8808,12 @@ static void* syntra_task_runner(void* arg) {
         syntra_clear_error();
     }
     task->result = res;
+    syntra_gc_rt_lock_enter();
     pthread_mutex_lock(&task->completion_lock);
-    task->completed = 1;
+    __atomic_store_n(&task->completed, 1, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&task->completion_cond);
     pthread_mutex_unlock(&task->completion_lock);
+    syntra_gc_rt_lock_exit();
     return (void*)res;
 }
 
@@ -7914,13 +8914,80 @@ int64_t syntra_invoke_fn6(void* fn, int64_t a, int64_t b, int64_t d, int64_t e, 
     return f(a, b, d, e, g, h);
 }
 
-void* syntra_task_spawn_n(void* fn_ptr, int64_t argc, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5) {
-    if (!fn_ptr) return NULL;
-    syntra_task_t* task = (syntra_task_t*)malloc(sizeof(syntra_task_t));
-    if (!task) return NULL;
-    memset(task, 0, sizeof(syntra_task_t));
+int64_t syntra_invoke_fn_var(void* fn, void* args_arr) {
+    syntra_closure_t* c = syntra_unwrap_closure(fn);
+    if (!c) return 0;
+    syntra_array_t* arr = (syntra_array_t*)args_arr;
+    int64_t argc = arr ? arr->length : 0;
+    int64_t* a = (arr && arr->elements) ? arr->elements : NULL;
+    if (argc < 0 || argc > 16 || (argc > 0 && !a)) {
+        syntra_set_error("callable invocation supports at most 16 arguments");
+        return 0;
+    }
+    if (c->env) {
+        switch (argc) {
+            case 0: return ((int64_t (*)(void*))c->fn)(c->env);
+            case 1: return ((int64_t (*)(void*, int64_t))c->fn)(c->env, a[0]);
+            case 2: return ((int64_t (*)(void*, int64_t, int64_t))c->fn)(c->env, a[0], a[1]);
+            case 3: return ((int64_t (*)(void*, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2]);
+            case 4: return ((int64_t (*)(void*, int64_t, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2], a[3]);
+            case 5: return ((int64_t (*)(void*, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2], a[3], a[4]);
+            case 6: return ((int64_t (*)(void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2], a[3], a[4], a[5]);
+            case 7: return ((int64_t (*)(void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+            case 8: return ((int64_t (*)(void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+            case 9: return ((int64_t (*)(void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+            case 10: return ((int64_t (*)(void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]);
+            case 11: return ((int64_t (*)(void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
+            case 12: return ((int64_t (*)(void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+            case 13: return ((int64_t (*)(void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12]);
+            case 14: return ((int64_t (*)(void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+            case 15: return ((int64_t (*)(void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14]);
+            case 16: return ((int64_t (*)(void*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(c->env, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+            default: return 0;
+        }
+    }
+    switch (argc) {
+        case 0: return ((int64_t (*)(void))c->fn)();
+        case 1: return ((int64_t (*)(int64_t))c->fn)(a[0]);
+        case 2: return ((int64_t (*)(int64_t, int64_t))c->fn)(a[0], a[1]);
+        case 3: return ((int64_t (*)(int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2]);
+        case 4: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2], a[3]);
+        case 5: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2], a[3], a[4]);
+        case 6: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2], a[3], a[4], a[5]);
+        case 7: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+        case 8: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+        case 9: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]);
+        case 10: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]);
+        case 11: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
+        case 12: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+        case 13: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12]);
+        case 14: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+        case 15: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14]);
+        case 16: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))c->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+        default: return 0;
+    }
+}
+
+static syntra_task_t* syntra_task_alloc_new(void) {
+    syntra_task_t* task = (syntra_task_t*)syntra_alloc((int64_t)sizeof(syntra_task_t));
+    if (!task) {
+        syntra_set_error("task allocation failed");
+        return NULL;
+    }
     pthread_mutex_init(&task->completion_lock, NULL);
     pthread_cond_init(&task->completion_cond, NULL);
+    task->sync_initialized = 1;
+    syntra_gc_header_t* hdr = ((syntra_gc_header_t*)task) - 1;
+    syntra_gc_lock_acquire(NULL);
+    hdr->flags |= SYNTRA_GC_FLAG_TASK;
+    syntra_gc_lock_release();
+    return task;
+}
+
+void* syntra_task_spawn_n(void* fn_ptr, int64_t argc, int64_t a0, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5) {
+    if (!fn_ptr) return NULL;
+    syntra_task_t* task = syntra_task_alloc_new();
+    if (!task) return NULL;
     task->fn = fn_ptr;
     task->argc = argc;
     task->args[0] = a0;
@@ -7933,37 +9000,50 @@ void* syntra_task_spawn_n(void* fn_ptr, int64_t argc, int64_t a0, int64_t a1, in
     task->result = 0;
     task->joined = 0;
     task->completed = 0;
+    task->has_thread = 1;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
     syntra_task_gc_register(task);
     syntra_mark_multithreaded();
-    pthread_create(&task->thread, &attr, syntra_task_thread_entry, task);
+    int rc = pthread_create(&task->thread, &attr, syntra_task_thread_entry, task);
     pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        task->has_thread = 0;
+        __atomic_store_n(&task->completed, 1, __ATOMIC_RELEASE);
+        syntra_task_gc_unregister(task);
+        syntra_set_error("Task.spawn failed to create OS thread");
+        return NULL;
+    }
     return task;
 }
 
 void* syntra_task_spawn_closure(void* closure_ptr, int64_t has_arg, int64_t user_arg) {
     syntra_closure_t* c = syntra_unwrap_closure(closure_ptr);
     if (!c) return NULL;
-    syntra_task_t* task = (syntra_task_t*)malloc(sizeof(syntra_task_t));
+    syntra_task_t* task = syntra_task_alloc_new();
     if (!task) return NULL;
-    memset(task, 0, sizeof(syntra_task_t));
-    pthread_mutex_init(&task->completion_lock, NULL);
-    pthread_cond_init(&task->completion_cond, NULL);
     task->fn = c->fn;
     task->env = c->env;
     task->has_env = c->env != NULL ? 1 : 0;
     task->argc = has_arg ? 1 : 0;
     task->args[0] = user_arg;
     task->arg = (void*)user_arg;
+    task->has_thread = 1;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
     syntra_task_gc_register(task);
     syntra_mark_multithreaded();
-    pthread_create(&task->thread, &attr, syntra_task_thread_entry, task);
+    int rc = pthread_create(&task->thread, &attr, syntra_task_thread_entry, task);
     pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        task->has_thread = 0;
+        __atomic_store_n(&task->completed, 1, __ATOMIC_RELEASE);
+        syntra_task_gc_unregister(task);
+        syntra_set_error("Task.spawn failed to create OS thread");
+        return NULL;
+    }
     return task;
 }
 
@@ -7975,14 +9055,15 @@ int64_t syntra_task_join(void* task_ptr) {
     if (!task_ptr) return 0;
     syntra_task_t* task = (syntra_task_t*)task_ptr;
     if (!task->joined) {
-        if (task->thread != 0) {
+        if (task->has_thread) {
             syntra_gc_safe_region_enter();
             pthread_join(task->thread, NULL);
             syntra_gc_safe_region_exit();
+            task->has_thread = 0;
         } else {
             syntra_gc_rt_lock_enter();
             pthread_mutex_lock(&task->completion_lock);
-            while (!task->completed) {
+            while (!__atomic_load_n(&task->completed, __ATOMIC_ACQUIRE)) {
                 syntra_gc_cond_wait_safe(&task->completion_cond, &task->completion_lock);
             }
             pthread_mutex_unlock(&task->completion_lock);
@@ -8002,12 +9083,7 @@ int64_t syntra_task_join(void* task_ptr) {
 int64_t syntra_task_is_done(void* task_ptr) {
     if (!task_ptr) return 1;
     syntra_task_t* task = (syntra_task_t*)task_ptr;
-    syntra_gc_rt_lock_enter();
-    pthread_mutex_lock(&task->completion_lock);
-    int64_t d = task->completed;
-    pthread_mutex_unlock(&task->completion_lock);
-    syntra_gc_rt_lock_exit();
-    return d;
+    return __atomic_load_n(&task->completed, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 
 void syntra_task_sleep(int64_t ms) {
@@ -8027,7 +9103,7 @@ void syntra_task_sleep(int64_t ms) {
     syntra_gc_safe_region_exit();
 }
 
-// Thread Pool Subsystem
+// Thread Pool Subsystem (bounded queue with backpressure, GC-safe locking)
 typedef struct syntra_tp_job {
     syntra_task_t* task;
     struct syntra_tp_job* next;
@@ -8036,10 +9112,13 @@ typedef struct syntra_tp_job {
 typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t cond;
+    pthread_cond_t not_full;
     pthread_t* workers;
     int64_t worker_count;
     syntra_tp_job_t* job_head;
     syntra_tp_job_t* job_tail;
+    int64_t job_count;
+    int64_t max_queue;
     int shutdown;
 } syntra_threadpool_t;
 
@@ -8060,6 +9139,8 @@ static void* syntra_tp_worker_fn(void* arg) {
         syntra_tp_job_t* job = pool->job_head;
         pool->job_head = job->next;
         if (!pool->job_head) pool->job_tail = NULL;
+        if (pool->job_count > 0) pool->job_count--;
+        pthread_cond_signal(&pool->not_full);
         pthread_mutex_unlock(&pool->lock);
         syntra_gc_rt_lock_exit();
 
@@ -8074,19 +9155,83 @@ static void* syntra_tp_worker_fn(void* arg) {
 
 void* syntra_threadpool_new(int64_t workers) {
     if (workers <= 0) workers = 4;
-    syntra_threadpool_t* pool = (syntra_threadpool_t*)malloc(sizeof(syntra_threadpool_t));
+    if (workers > 256) workers = 256;
+    syntra_threadpool_t* pool = (syntra_threadpool_t*)calloc(1, sizeof(syntra_threadpool_t));
+    if (!pool) {
+        syntra_set_error("ThreadPool allocation failed");
+        return NULL;
+    }
     pthread_mutex_init(&pool->lock, NULL);
     pthread_cond_init(&pool->cond, NULL);
-    pool->worker_count = workers;
-    pool->job_head = NULL;
-    pool->job_tail = NULL;
-    pool->shutdown = 0;
-    pool->workers = (pthread_t*)malloc(sizeof(pthread_t) * (size_t)workers);
+    pthread_cond_init(&pool->not_full, NULL);
+    pool->max_queue = workers * 64;
+    if (pool->max_queue < 64) pool->max_queue = 64;
+    pool->workers = (pthread_t*)calloc((size_t)workers, sizeof(pthread_t));
+    if (!pool->workers) {
+        pthread_mutex_destroy(&pool->lock);
+        pthread_cond_destroy(&pool->cond);
+        pthread_cond_destroy(&pool->not_full);
+        free(pool);
+        syntra_set_error("ThreadPool worker array allocation failed");
+        return NULL;
+    }
     syntra_mark_multithreaded();
+    int64_t started = 0;
     for (int64_t i = 0; i < workers; i++) {
-        pthread_create(&pool->workers[i], NULL, syntra_tp_worker_fn, pool);
+        if (pthread_create(&pool->workers[i], NULL, syntra_tp_worker_fn, pool) != 0) {
+            break;
+        }
+        started++;
+    }
+    pool->worker_count = started;
+    if (started == 0) {
+        free(pool->workers);
+        pthread_mutex_destroy(&pool->lock);
+        pthread_cond_destroy(&pool->cond);
+        pthread_cond_destroy(&pool->not_full);
+        free(pool);
+        syntra_set_error("ThreadPool failed to create worker threads");
+        return NULL;
     }
     return pool;
+}
+
+static void* syntra_threadpool_enqueue_task(syntra_threadpool_t* pool, syntra_task_t* task) {
+    syntra_tp_job_t* job = (syntra_tp_job_t*)malloc(sizeof(syntra_tp_job_t));
+    if (!job) {
+        __atomic_store_n(&task->completed, 1, __ATOMIC_RELEASE);
+        syntra_set_error("ThreadPool job allocation failed");
+        return NULL;
+    }
+    job->task = task;
+    job->next = NULL;
+
+    syntra_task_gc_register(task);
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&pool->lock);
+    while (!pool->shutdown && pool->job_count >= pool->max_queue) {
+        syntra_gc_cond_wait_safe(&pool->not_full, &pool->lock);
+    }
+    if (pool->shutdown) {
+        pthread_mutex_unlock(&pool->lock);
+        syntra_gc_rt_lock_exit();
+        __atomic_store_n(&task->completed, 1, __ATOMIC_RELEASE);
+        syntra_task_gc_unregister(task);
+        free(job);
+        return NULL;
+    }
+    if (pool->job_tail) {
+        pool->job_tail->next = job;
+        pool->job_tail = job;
+    } else {
+        pool->job_head = job;
+        pool->job_tail = job;
+    }
+    pool->job_count++;
+    pthread_cond_signal(&pool->cond);
+    pthread_mutex_unlock(&pool->lock);
+    syntra_gc_rt_lock_exit();
+    return task;
 }
 
 void* syntra_threadpool_submit_closure(void* pool_ptr, void* closure_ptr, int64_t has_arg, int64_t user_arg) {
@@ -8094,12 +9239,72 @@ void* syntra_threadpool_submit_closure(void* pool_ptr, void* closure_ptr, int64_
     syntra_closure_t* c = syntra_unwrap_closure(closure_ptr);
     if (!c) return NULL;
     syntra_threadpool_t* pool = (syntra_threadpool_t*)pool_ptr;
-    syntra_task_t* task = (syntra_task_t*)malloc(sizeof(syntra_task_t));
+    syntra_task_t* task = syntra_task_alloc_new();
     if (!task) return NULL;
-    memset(task, 0, sizeof(syntra_task_t));
-    pthread_mutex_init(&task->completion_lock, NULL);
-    pthread_cond_init(&task->completion_cond, NULL);
-    task->thread = 0;
+    task->has_thread = 0;
+    task->fn = c->fn;
+    task->env = c->env;
+    task->has_env = c->env != NULL ? 1 : 0;
+    task->arg = (void*)user_arg;
+    task->argc = has_arg ? 1 : 0;
+    task->args[0] = user_arg;
+    return syntra_threadpool_enqueue_task(pool, task);
+}
+
+void* syntra_threadpool_submit(void* pool_ptr, void* fn_ptr, void* arg) {
+    if (!pool_ptr || !fn_ptr) return NULL;
+    syntra_threadpool_t* pool = (syntra_threadpool_t*)pool_ptr;
+    syntra_task_t* task = syntra_task_alloc_new();
+    if (!task) return NULL;
+    task->has_thread = 0;
+    task->fn = (void* (*)(void*))fn_ptr;
+    task->arg = arg;
+    task->argc = 1;
+    task->args[0] = (int64_t)arg;
+    return syntra_threadpool_enqueue_task(pool, task);
+}
+
+void syntra_threadpool_shutdown(void* pool_ptr) {
+    if (!pool_ptr) return;
+    syntra_threadpool_t* pool = (syntra_threadpool_t*)pool_ptr;
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&pool->lock);
+    pool->shutdown = 1;
+    pthread_cond_broadcast(&pool->cond);
+    pthread_cond_broadcast(&pool->not_full);
+    pthread_mutex_unlock(&pool->lock);
+    syntra_gc_rt_lock_exit();
+    for (int64_t i = 0; i < pool->worker_count; i++) {
+        syntra_gc_safe_region_enter();
+        pthread_join(pool->workers[i], NULL);
+        syntra_gc_safe_region_exit();
+    }
+    free(pool->workers);
+    pthread_mutex_destroy(&pool->lock);
+    pthread_cond_destroy(&pool->cond);
+    pthread_cond_destroy(&pool->not_full);
+    free(pool);
+}
+
+int64_t syntra_threadpool_workers(void* pool_ptr) {
+    if (!pool_ptr) return 0;
+    syntra_threadpool_t* pool = (syntra_threadpool_t*)pool_ptr;
+    return pool->worker_count;
+}
+
+int64_t syntra_threadpool_try_submit_closure(
+    void* pool_ptr,
+    void* closure_ptr,
+    int64_t has_arg,
+    int64_t user_arg
+) {
+    if (!pool_ptr) return 0;
+    syntra_closure_t* c = syntra_unwrap_closure(closure_ptr);
+    if (!c) return 0;
+    syntra_threadpool_t* pool = (syntra_threadpool_t*)pool_ptr;
+    syntra_task_t* task = syntra_task_alloc_new();
+    if (!task) return 0;
+    task->has_thread = 0;
     task->fn = c->fn;
     task->env = c->env;
     task->has_env = c->env != NULL ? 1 : 0;
@@ -8109,20 +9314,22 @@ void* syntra_threadpool_submit_closure(void* pool_ptr, void* closure_ptr, int64_
 
     syntra_tp_job_t* job = (syntra_tp_job_t*)malloc(sizeof(syntra_tp_job_t));
     if (!job) {
-        free(task);
-        return NULL;
+        __atomic_store_n(&task->completed, 1, __ATOMIC_RELEASE);
+        return 0;
     }
     job->task = task;
     job->next = NULL;
 
     syntra_task_gc_register(task);
+    syntra_gc_rt_lock_enter();
     pthread_mutex_lock(&pool->lock);
-    if (pool->shutdown) {
+    if (pool->shutdown || pool->job_count >= pool->max_queue) {
         pthread_mutex_unlock(&pool->lock);
+        syntra_gc_rt_lock_exit();
+        __atomic_store_n(&task->completed, 1, __ATOMIC_RELEASE);
         syntra_task_gc_unregister(task);
         free(job);
-        free(task);
-        return NULL;
+        return 0;
     }
     if (pool->job_tail) {
         pool->job_tail->next = job;
@@ -8131,71 +9338,110 @@ void* syntra_threadpool_submit_closure(void* pool_ptr, void* closure_ptr, int64_
         pool->job_head = job;
         pool->job_tail = job;
     }
+    pool->job_count++;
     pthread_cond_signal(&pool->cond);
     pthread_mutex_unlock(&pool->lock);
-    return task;
+    syntra_gc_rt_lock_exit();
+    return 1;
 }
 
-void* syntra_threadpool_submit(void* pool_ptr, void* fn_ptr, void* arg) {
-    if (!pool_ptr || !fn_ptr) return NULL;
-    syntra_threadpool_t* pool = (syntra_threadpool_t*)pool_ptr;
-    syntra_task_t* task = (syntra_task_t*)malloc(sizeof(syntra_task_t));
-    memset(task, 0, sizeof(syntra_task_t));
-    pthread_mutex_init(&task->completion_lock, NULL);
-    pthread_cond_init(&task->completion_cond, NULL);
-    task->thread = 0;
-    task->fn = (void* (*)(void*))fn_ptr;
-    task->arg = arg;
-    task->argc = 1;
-    task->args[0] = (int64_t)arg;
-    task->result = 0;
-    task->joined = 0;
-    task->completed = 0;
+// ============================================================================
+// User-Facing Synchronization Primitives: Mutex & AtomicInt
+// ============================================================================
+typedef struct {
+    pthread_mutex_t lock;
+} syntra_user_mutex_t;
 
-    syntra_tp_job_t* job = (syntra_tp_job_t*)malloc(sizeof(syntra_tp_job_t));
-    job->task = task;
-    job->next = NULL;
-
-    syntra_task_gc_register(task);
-    pthread_mutex_lock(&pool->lock);
-    if (pool->shutdown) {
-        pthread_mutex_unlock(&pool->lock);
-        syntra_task_gc_unregister(task);
-        free(job);
-        free(task);
+void* syntra_mutex_new(void) {
+    syntra_user_mutex_t* m = (syntra_user_mutex_t*)calloc(1, sizeof(syntra_user_mutex_t));
+    if (!m) {
+        syntra_set_error("Mutex allocation failed");
         return NULL;
     }
-    if (pool->job_tail) {
-        pool->job_tail->next = job;
-        pool->job_tail = job;
-    } else {
-        pool->job_head = job;
-        pool->job_tail = job;
-    }
-    pthread_cond_signal(&pool->cond);
-    pthread_mutex_unlock(&pool->lock);
-    return task;
+    pthread_mutex_init(&m->lock, NULL);
+    syntra_mark_multithreaded();
+    return m;
 }
 
-void syntra_threadpool_shutdown(void* pool_ptr) {
-    if (!pool_ptr) return;
-    syntra_threadpool_t* pool = (syntra_threadpool_t*)pool_ptr;
-    pthread_mutex_lock(&pool->lock);
-    pool->shutdown = 1;
-    pthread_cond_broadcast(&pool->cond);
-    pthread_mutex_unlock(&pool->lock);
-    for (int64_t i = 0; i < pool->worker_count; i++) {
-        syntra_gc_safe_region_enter();
-        pthread_join(pool->workers[i], NULL);
-        syntra_gc_safe_region_exit();
+void syntra_mutex_lock(void* mtx_ptr) {
+    if (!mtx_ptr) {
+        syntra_set_error("Cannot lock null Mutex");
+        return;
     }
-    free(pool->workers);
-    pthread_mutex_destroy(&pool->lock);
-    pthread_cond_destroy(&pool->cond);
-    free(pool);
+    syntra_user_mutex_t* m = (syntra_user_mutex_t*)mtx_ptr;
+    syntra_gc_safe_region_enter();
+    pthread_mutex_lock(&m->lock);
+    syntra_gc_safe_region_exit();
 }
 
-// Concurrency Subsystem: Thread-Safe Channels
+void syntra_mutex_unlock(void* mtx_ptr) {
+    if (!mtx_ptr) {
+        syntra_set_error("Cannot unlock null Mutex");
+        return;
+    }
+    syntra_user_mutex_t* m = (syntra_user_mutex_t*)mtx_ptr;
+    pthread_mutex_unlock(&m->lock);
+}
+
+int64_t syntra_mutex_try_lock(void* mtx_ptr) {
+    if (!mtx_ptr) {
+        syntra_set_error("Cannot tryLock null Mutex");
+        return 0;
+    }
+    syntra_user_mutex_t* m = (syntra_user_mutex_t*)mtx_ptr;
+    return (pthread_mutex_trylock(&m->lock) == 0) ? 1 : 0;
+}
+
+void* syntra_atomic_new(int64_t initial) {
+    int64_t* cell = (int64_t*)syntra_alloc((int64_t)sizeof(int64_t));
+    if (!cell) return NULL;
+    __atomic_store_n(cell, initial, __ATOMIC_SEQ_CST);
+    return cell;
+}
+
+int64_t syntra_atomic_load(void* ptr) {
+    if (!ptr) {
+        syntra_set_error("Cannot load null AtomicInt");
+        return 0;
+    }
+    return __atomic_load_n((int64_t*)ptr, __ATOMIC_SEQ_CST);
+}
+
+void syntra_atomic_store(void* ptr, int64_t val) {
+    if (!ptr) {
+        syntra_set_error("Cannot store null AtomicInt");
+        return;
+    }
+    __atomic_store_n((int64_t*)ptr, val, __ATOMIC_SEQ_CST);
+}
+
+int64_t syntra_atomic_fetch_add(void* ptr, int64_t delta) {
+    if (!ptr) {
+        syntra_set_error("Cannot fetchAdd null AtomicInt");
+        return 0;
+    }
+    return __atomic_fetch_add((int64_t*)ptr, delta, __ATOMIC_SEQ_CST);
+}
+
+int64_t syntra_atomic_fetch_sub(void* ptr, int64_t delta) {
+    if (!ptr) {
+        syntra_set_error("Cannot fetchSub null AtomicInt");
+        return 0;
+    }
+    return __atomic_fetch_sub((int64_t*)ptr, delta, __ATOMIC_SEQ_CST);
+}
+
+int64_t syntra_atomic_compare_exchange(void* ptr, int64_t expected, int64_t desired) {
+    if (!ptr) {
+        syntra_set_error("Cannot compareExchange null AtomicInt");
+        return 0;
+    }
+    int64_t exp = expected;
+    return __atomic_compare_exchange_n(
+        (int64_t*)ptr, &exp, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
+}
+
+// Concurrency Subsystem: Thread-Safe GC-Managed Channels
 typedef struct syntra_chan_node {
     int64_t val;
     struct syntra_chan_node* next;
@@ -8210,39 +9456,67 @@ typedef struct syntra_channel {
     int64_t size;
     int64_t capacity; // 0 = unbounded
     int closed;
+    int sync_initialized;
     struct syntra_channel* gc_next;
 } syntra_channel_t;
 
-static pthread_mutex_t g_active_channel_lock = PTHREAD_MUTEX_INITIALIZER;
-static syntra_channel_t* g_active_channel_list = NULL;
+static void syntra_channel_gc_scan_children_locked(void* ch_ptr) {
+    if (!ch_ptr) return;
+    syntra_channel_t* ch = (syntra_channel_t*)ch_ptr;
+    int mt = syntra_is_multithreaded();
+    if (mt) pthread_mutex_lock(&ch->lock);
+    for (syntra_chan_node_t* n = ch->head; n; n = n->next) {
+        syntra_gc_enqueue_ptr((uintptr_t)n->val);
+    }
+    if (mt) pthread_mutex_unlock(&ch->lock);
+}
+
+static void syntra_channel_gc_finalize(void* ch_ptr) {
+    if (!ch_ptr) return;
+    syntra_channel_t* ch = (syntra_channel_t*)ch_ptr;
+    syntra_chan_node_t* cur = ch->head;
+    while (cur) {
+        syntra_chan_node_t* next = cur->next;
+        free(cur);
+        cur = next;
+    }
+    ch->head = NULL;
+    ch->tail = NULL;
+    ch->size = 0;
+    if (ch->sync_initialized) {
+        pthread_mutex_destroy(&ch->lock);
+        pthread_cond_destroy(&ch->not_empty);
+        pthread_cond_destroy(&ch->not_full);
+        ch->sync_initialized = 0;
+    }
+}
 
 static void syntra_gc_mark_active_channels_locked(void) {
-    int mt = syntra_is_multithreaded();
-    if (mt) pthread_mutex_lock(&g_active_channel_lock);
-    for (syntra_channel_t* ch = g_active_channel_list; ch; ch = ch->gc_next) {
-        if (mt) pthread_mutex_lock(&ch->lock);
-        for (syntra_chan_node_t* n = ch->head; n; n = n->next) {
-            syntra_gc_enqueue_ptr((uintptr_t)n->val);
-        }
-        if (mt) pthread_mutex_unlock(&ch->lock);
-    }
-    if (mt) pthread_mutex_unlock(&g_active_channel_lock);
+    // Reachable channels now mark their queued node payloads directly via
+    // syntra_channel_gc_scan_children_locked() during GC transitive graph traversal,
+    // allowing unreachable channels to be swept and finalized cleanly with zero leaks.
 }
 
 void* syntra_channel_new(int64_t capacity) {
-    syntra_channel_t* ch = (syntra_channel_t*)malloc(sizeof(syntra_channel_t));
+    if (capacity > 65536) capacity = 65536;
+    syntra_channel_t* ch = (syntra_channel_t*)syntra_alloc((int64_t)sizeof(syntra_channel_t));
+    if (!ch) {
+        syntra_set_error("Channel allocation failed");
+        return NULL;
+    }
     pthread_mutex_init(&ch->lock, NULL);
     pthread_cond_init(&ch->not_empty, NULL);
     pthread_cond_init(&ch->not_full, NULL);
+    ch->sync_initialized = 1;
     ch->head = NULL;
     ch->tail = NULL;
     ch->size = 0;
     ch->capacity = capacity > 0 ? capacity : 0;
     ch->closed = 0;
-    SYNTRA_LOCK_IF_MT(&g_active_channel_lock);
-    ch->gc_next = g_active_channel_list;
-    g_active_channel_list = ch;
-    SYNTRA_UNLOCK_IF_MT(&g_active_channel_lock);
+    syntra_gc_header_t* hdr = ((syntra_gc_header_t*)ch) - 1;
+    syntra_gc_lock_acquire(NULL);
+    hdr->flags |= SYNTRA_GC_FLAG_CHANNEL;
+    syntra_gc_lock_release();
     return ch;
 }
 
@@ -8265,6 +9539,12 @@ void syntra_channel_send(void* ch_ptr, int64_t val) {
         return;
     }
     syntra_chan_node_t* node = (syntra_chan_node_t*)malloc(sizeof(syntra_chan_node_t));
+    if (!node) {
+        pthread_mutex_unlock(&ch->lock);
+        syntra_gc_rt_lock_exit();
+        syntra_set_error("channel node allocation failed");
+        return;
+    }
     node->val = val;
     node->next = NULL;
     if (ch->tail) {
@@ -8308,28 +9588,34 @@ int64_t syntra_channel_recv(void* ch_ptr) {
 void syntra_channel_close(void* ch_ptr) {
     if (!ch_ptr) return;
     syntra_channel_t* ch = (syntra_channel_t*)ch_ptr;
+    syntra_gc_rt_lock_enter();
     pthread_mutex_lock(&ch->lock);
     ch->closed = 1;
     pthread_cond_broadcast(&ch->not_empty);
     pthread_cond_broadcast(&ch->not_full);
     pthread_mutex_unlock(&ch->lock);
+    syntra_gc_rt_lock_exit();
 }
 
 int64_t syntra_channel_len(void* ch_ptr) {
     if (!ch_ptr) return 0;
     syntra_channel_t* ch = (syntra_channel_t*)ch_ptr;
+    syntra_gc_rt_lock_enter();
     pthread_mutex_lock(&ch->lock);
     int64_t sz = ch->size;
     pthread_mutex_unlock(&ch->lock);
+    syntra_gc_rt_lock_exit();
     return sz;
 }
 
 int64_t syntra_channel_try_recv(void* ch_ptr) {
     if (!ch_ptr) return 0;
     syntra_channel_t* ch = (syntra_channel_t*)ch_ptr;
+    syntra_gc_rt_lock_enter();
     pthread_mutex_lock(&ch->lock);
     if (ch->size == 0) {
         pthread_mutex_unlock(&ch->lock);
+        syntra_gc_rt_lock_exit();
         return 0;
     }
     syntra_chan_node_t* node = ch->head;
@@ -8340,18 +9626,27 @@ int64_t syntra_channel_try_recv(void* ch_ptr) {
     free(node);
     pthread_cond_signal(&ch->not_full);
     pthread_mutex_unlock(&ch->lock);
+    syntra_gc_rt_lock_exit();
     return val;
 }
 
 int64_t syntra_channel_try_send(void* ch_ptr, int64_t val) {
     if (!ch_ptr) return 0;
     syntra_channel_t* ch = (syntra_channel_t*)ch_ptr;
+    syntra_gc_rt_lock_enter();
     pthread_mutex_lock(&ch->lock);
     if (ch->closed || (ch->capacity > 0 && ch->size >= ch->capacity)) {
         pthread_mutex_unlock(&ch->lock);
+        syntra_gc_rt_lock_exit();
         return 0;
     }
     syntra_chan_node_t* node = (syntra_chan_node_t*)malloc(sizeof(syntra_chan_node_t));
+    if (!node) {
+        pthread_mutex_unlock(&ch->lock);
+        syntra_gc_rt_lock_exit();
+        syntra_set_error("channel node allocation failed");
+        return 0;
+    }
     node->val = val;
     node->next = NULL;
     if (ch->tail) {
@@ -8364,6 +9659,7 @@ int64_t syntra_channel_try_send(void* ch_ptr, int64_t val) {
     ch->size++;
     pthread_cond_signal(&ch->not_empty);
     pthread_mutex_unlock(&ch->lock);
+    syntra_gc_rt_lock_exit();
     return 1;
 }
 
@@ -8376,18 +9672,23 @@ int64_t syntra_channel_select(void* array_ptr) {
         for (int64_t i = 0; i < arr->length; i++) {
             syntra_channel_t* ch = (syntra_channel_t*)arr->elements[i];
             if (!ch) continue;
+            syntra_gc_rt_lock_enter();
             pthread_mutex_lock(&ch->lock);
             if (ch->size > 0 || ch->closed) {
                 pthread_mutex_unlock(&ch->lock);
+                syntra_gc_rt_lock_exit();
                 return i;
             }
             pthread_mutex_unlock(&ch->lock);
+            syntra_gc_rt_lock_exit();
         }
+        syntra_gc_safe_region_enter();
 #ifdef _WIN32
         Sleep(1);
 #else
         usleep(1000);
 #endif
+        syntra_gc_safe_region_exit();
     }
     return -1;
 }
@@ -8443,15 +9744,31 @@ static void syntra_sock_set_timeout_ms(syntra_sock_t s, int opt, int ms) {
 static inline int syntra_net_ensure_init(void) { return 1; }
 #endif
 
+static inline void syntra_sock_shutdown_both(syntra_sock_t s) {
+#ifdef _WIN32
+    if (s != INVALID_SOCKET) (void)shutdown(s, SD_BOTH);
+#else
+    if (s >= 0) (void)shutdown(s, SHUT_RDWR);
+#endif
+}
+
 typedef struct {
     syntra_sock_t fd;
     int port;
     void* tls_server_ctx;
+    uint32_t gen;
+    int in_use;
+    int closing;
 } syntra_tcp_listener_t;
 
 typedef struct {
     syntra_sock_t fd;
     void* tls;
+    uint32_t gen;
+    int in_use;
+    int closing;
+    int last_read_timed_out;
+    pthread_mutex_t* io_write_lock;
 } syntra_tcp_stream_t;
 
 #ifdef SYNTRA_ENABLE_TLS
@@ -8494,6 +9811,288 @@ int syntra_tls_write(
 void syntra_tls_close(syntra_tls_conn_t* conn);
 #endif
 
+// Opaque, generation-checked, reference-pinned handle tables for TCP streams and listeners.
+// Eliminates double-free on repeated close() and UAF on concurrent read/write/close.
+static pthread_mutex_t g_net_table_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_net_table_cond = PTHREAD_COND_INITIALIZER;
+static syntra_tcp_stream_t* g_net_streams = NULL;
+static size_t g_net_streams_cap = 0;
+static syntra_tcp_listener_t* g_net_listeners = NULL;
+static size_t g_net_listeners_cap = 0;
+static uint32_t g_net_next_gen = 1;
+
+#define SYNTRA_NET_TAG_STREAM   UINT64_C(1)
+#define SYNTRA_NET_TAG_LISTENER UINT64_C(2)
+#define SYNTRA_NET_MAX_STREAMS  65536u
+#define SYNTRA_NET_MAX_LISTENERS 4096u
+
+static inline void* syntra_net_encode_handle(uint64_t tag, size_t idx, uint32_t gen) {
+    uint64_t h = ((uint64_t)gen << 24) | ((tag & 0xFu) << 20) | (((uint64_t)(idx + 1u) & 0x7FFFFu) << 1) | 1u;
+    return (void*)(uintptr_t)h;
+}
+
+static inline int syntra_net_decode_handle(const void* ptr, uint64_t expected_tag, size_t* out_idx, uint32_t* out_gen) {
+    uintptr_t raw = (uintptr_t)ptr;
+    if (raw == 0 || (raw & 1u) == 0) return 0;
+    uint64_t h = (uint64_t)raw;
+    uint64_t tag = (h >> 20) & 0xFu;
+    if (tag != expected_tag) return 0;
+    size_t enc_idx = (size_t)((h >> 1) & 0x7FFFFu);
+    uint32_t gen = (uint32_t)(h >> 24);
+    if (enc_idx == 0 || gen == 0) return 0;
+    *out_idx = enc_idx - 1u;
+    *out_gen = gen;
+    return 1;
+}
+
+static void* syntra_net_stream_alloc(syntra_sock_t fd, void* tls) {
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    size_t found = SIZE_MAX;
+    for (size_t i = 0; i < g_net_streams_cap; i++) {
+        if (g_net_streams[i].gen == 0 && g_net_streams[i].in_use == 0) {
+            found = i;
+            break;
+        }
+    }
+    if (found == SIZE_MAX) {
+        size_t new_cap = g_net_streams_cap ? (g_net_streams_cap * 2u) : 256u;
+        if (new_cap > SYNTRA_NET_MAX_STREAMS) new_cap = SYNTRA_NET_MAX_STREAMS;
+        if (new_cap > g_net_streams_cap) {
+            syntra_tcp_stream_t* grown = (syntra_tcp_stream_t*)realloc(
+                g_net_streams,
+                new_cap * sizeof(syntra_tcp_stream_t)
+            );
+            if (grown) {
+                memset(grown + g_net_streams_cap, 0, (new_cap - g_net_streams_cap) * sizeof(syntra_tcp_stream_t));
+                for (size_t i = g_net_streams_cap; i < new_cap; i++) {
+                    grown[i].fd = SYNTRA_INVALID_SOCK;
+                }
+                found = g_net_streams_cap;
+                g_net_streams = grown;
+                g_net_streams_cap = new_cap;
+            }
+        }
+    }
+    if (found == SIZE_MAX) {
+        pthread_mutex_unlock(&g_net_table_lock);
+        syntra_gc_rt_lock_exit();
+        return NULL;
+    }
+    uint32_t gen = g_net_next_gen++;
+    if (gen == 0) gen = g_net_next_gen++;
+    g_net_streams[found].fd = fd;
+    g_net_streams[found].tls = tls;
+    g_net_streams[found].gen = gen;
+    g_net_streams[found].in_use = 0;
+    g_net_streams[found].closing = 0;
+    g_net_streams[found].last_read_timed_out = 0;
+    pthread_mutex_t* wl = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
+    if (wl) {
+        pthread_mutex_init(wl, NULL);
+    }
+    g_net_streams[found].io_write_lock = wl;
+    void* handle = syntra_net_encode_handle(SYNTRA_NET_TAG_STREAM, found, gen);
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+    return handle;
+}
+
+#ifdef SYNTRA_TESTING
+void* syntra_tcp_test_wrap_fd(int fd) {
+    return syntra_net_stream_alloc((syntra_sock_t)fd, NULL);
+}
+#endif
+
+static int syntra_net_stream_pin(const void* ptr, size_t* out_idx, syntra_sock_t* out_fd, void** out_tls) {
+    size_t idx = 0;
+    uint32_t gen = 0;
+    if (!syntra_net_decode_handle(ptr, SYNTRA_NET_TAG_STREAM, &idx, &gen)) return 0;
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    if (idx >= g_net_streams_cap
+        || g_net_streams[idx].gen != gen
+        || g_net_streams[idx].closing
+        || !syntra_sock_valid(g_net_streams[idx].fd)) {
+        pthread_mutex_unlock(&g_net_table_lock);
+        syntra_gc_rt_lock_exit();
+        return 0;
+    }
+    g_net_streams[idx].in_use++;
+    if (out_idx) *out_idx = idx;
+    if (out_fd) *out_fd = g_net_streams[idx].fd;
+    if (out_tls) *out_tls = g_net_streams[idx].tls;
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+    return 1;
+}
+
+static void syntra_net_stream_unpin(size_t idx) {
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    if (idx < g_net_streams_cap && g_net_streams[idx].in_use > 0) {
+        g_net_streams[idx].in_use--;
+        if (g_net_streams[idx].in_use == 0) {
+            pthread_cond_broadcast(&g_net_table_cond);
+        }
+    }
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+}
+
+static void* syntra_net_listener_alloc(syntra_sock_t fd, int port, void* tls_server_ctx) {
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    size_t found = SIZE_MAX;
+    for (size_t i = 0; i < g_net_listeners_cap; i++) {
+        if (g_net_listeners[i].gen == 0 && g_net_listeners[i].in_use == 0) {
+            found = i;
+            break;
+        }
+    }
+    if (found == SIZE_MAX) {
+        size_t new_cap = g_net_listeners_cap ? (g_net_listeners_cap * 2u) : 64u;
+        if (new_cap > SYNTRA_NET_MAX_LISTENERS) new_cap = SYNTRA_NET_MAX_LISTENERS;
+        if (new_cap > g_net_listeners_cap) {
+            syntra_tcp_listener_t* grown = (syntra_tcp_listener_t*)realloc(
+                g_net_listeners,
+                new_cap * sizeof(syntra_tcp_listener_t)
+            );
+            if (grown) {
+                memset(grown + g_net_listeners_cap, 0, (new_cap - g_net_listeners_cap) * sizeof(syntra_tcp_listener_t));
+                for (size_t i = g_net_listeners_cap; i < new_cap; i++) {
+                    grown[i].fd = SYNTRA_INVALID_SOCK;
+                }
+                found = g_net_listeners_cap;
+                g_net_listeners = grown;
+                g_net_listeners_cap = new_cap;
+            }
+        }
+    }
+    if (found == SIZE_MAX) {
+        pthread_mutex_unlock(&g_net_table_lock);
+        syntra_gc_rt_lock_exit();
+        return NULL;
+    }
+    uint32_t gen = g_net_next_gen++;
+    if (gen == 0) gen = g_net_next_gen++;
+    g_net_listeners[found].fd = fd;
+    g_net_listeners[found].port = port;
+    g_net_listeners[found].tls_server_ctx = tls_server_ctx;
+    g_net_listeners[found].gen = gen;
+    g_net_listeners[found].in_use = 0;
+    g_net_listeners[found].closing = 0;
+    void* handle = syntra_net_encode_handle(SYNTRA_NET_TAG_LISTENER, found, gen);
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+    return handle;
+}
+
+static int syntra_net_listener_pin(const void* ptr, size_t* out_idx, syntra_sock_t* out_fd, int* out_port, void** out_tls_ctx) {
+    size_t idx = 0;
+    uint32_t gen = 0;
+    if (!syntra_net_decode_handle(ptr, SYNTRA_NET_TAG_LISTENER, &idx, &gen)) return 0;
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    if (idx >= g_net_listeners_cap
+        || g_net_listeners[idx].gen != gen
+        || g_net_listeners[idx].closing
+        || !syntra_sock_valid(g_net_listeners[idx].fd)) {
+        pthread_mutex_unlock(&g_net_table_lock);
+        syntra_gc_rt_lock_exit();
+        return 0;
+    }
+    g_net_listeners[idx].in_use++;
+    if (out_idx) *out_idx = idx;
+    if (out_fd) *out_fd = g_net_listeners[idx].fd;
+    if (out_port) *out_port = g_net_listeners[idx].port;
+    if (out_tls_ctx) *out_tls_ctx = g_net_listeners[idx].tls_server_ctx;
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+    return 1;
+}
+
+static void syntra_net_listener_unpin(size_t idx) {
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    if (idx < g_net_listeners_cap && g_net_listeners[idx].in_use > 0) {
+        g_net_listeners[idx].in_use--;
+        if (g_net_listeners[idx].in_use == 0) {
+            pthread_cond_broadcast(&g_net_table_cond);
+        }
+    }
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+}
+
+#ifdef SYNTRA_ENABLE_TLS
+// Cached server TLS contexts for syntra_tcp_accept_tls to avoid reloading PEM files per connection.
+#define SYNTRA_TLS_SCTX_CACHE_CAP 16
+typedef struct {
+    char* cert_path;
+    char* key_path;
+    syntra_tls_server_ctx_t* ctx;
+} syntra_tls_sctx_cache_entry_t;
+
+static syntra_tls_sctx_cache_entry_t g_tls_sctx_cache[SYNTRA_TLS_SCTX_CACHE_CAP];
+static size_t g_tls_sctx_cache_len = 0;
+
+static syntra_tls_server_ctx_t* syntra_tls_get_cached_server_ctx(
+    const char* cert_pem_path,
+    const char* key_pem_path,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!cert_pem_path || !key_pem_path) return NULL;
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    for (size_t i = 0; i < g_tls_sctx_cache_len; i++) {
+        if (strcmp(g_tls_sctx_cache[i].cert_path, cert_pem_path) == 0
+            && strcmp(g_tls_sctx_cache[i].key_path, key_pem_path) == 0) {
+            syntra_tls_server_ctx_t* found = g_tls_sctx_cache[i].ctx;
+            pthread_mutex_unlock(&g_net_table_lock);
+            syntra_gc_rt_lock_exit();
+            return found;
+        }
+    }
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+
+    syntra_tls_server_ctx_t* created =
+        syntra_tls_server_ctx_new(cert_pem_path, key_pem_path, err_buf, err_cap);
+    if (!created) return NULL;
+
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    for (size_t i = 0; i < g_tls_sctx_cache_len; i++) {
+        if (strcmp(g_tls_sctx_cache[i].cert_path, cert_pem_path) == 0
+            && strcmp(g_tls_sctx_cache[i].key_path, key_pem_path) == 0) {
+            syntra_tls_server_ctx_t* existing = g_tls_sctx_cache[i].ctx;
+            pthread_mutex_unlock(&g_net_table_lock);
+            syntra_gc_rt_lock_exit();
+            syntra_tls_server_ctx_free(created);
+            return existing;
+        }
+    }
+    if (g_tls_sctx_cache_len < SYNTRA_TLS_SCTX_CACHE_CAP) {
+        char* cp = strdup(cert_pem_path);
+        char* kp = strdup(key_pem_path);
+        if (cp && kp) {
+            g_tls_sctx_cache[g_tls_sctx_cache_len].cert_path = cp;
+            g_tls_sctx_cache[g_tls_sctx_cache_len].key_path = kp;
+            g_tls_sctx_cache[g_tls_sctx_cache_len].ctx = created;
+            g_tls_sctx_cache_len++;
+        } else {
+            free(cp);
+            free(kp);
+        }
+    }
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+    return created;
+}
+#endif
+
 static void syntra_tcp_configure_no_sigpipe(syntra_sock_t fd) {
 #if !defined(_WIN32) && defined(SO_NOSIGPIPE)
     int enabled = 1;
@@ -8503,7 +10102,7 @@ static void syntra_tcp_configure_no_sigpipe(syntra_sock_t fd) {
 #endif
 }
 
-static void* syntra_tcp_listen_internal(int64_t port, void* tls_server_ctx) {
+static void* syntra_tcp_bind_internal(const char* host, int64_t port, void* tls_server_ctx) {
     if (!syntra_net_ensure_init()) {
         syntra_set_error("network subsystem initialization failed");
         return NULL;
@@ -8512,60 +10111,80 @@ static void* syntra_tcp_listen_internal(int64_t port, void* tls_server_ctx) {
         syntra_set_error("TCP listener port must be between 0 and 65535");
         return NULL;
     }
-    syntra_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (!syntra_sock_valid(fd)) {
-        syntra_set_error("TCP listener socket creation failed");
+    const char* bind_host = (host && host[0] != '\0') ? host : "0.0.0.0";
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%lld", (long long)port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+
+    struct addrinfo* res = NULL;
+    if (getaddrinfo(bind_host, port_str, &hints, &res) != 0 || !res) {
+        syntra_set_error("TCP bind address resolution failed");
         return NULL;
     }
-    int opt = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+
+    syntra_sock_t fd = SYNTRA_INVALID_SOCK;
+    for (struct addrinfo* p = res; p != NULL; p = p->ai_next) {
+        syntra_sock_t s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (!syntra_sock_valid(s)) continue;
+        int opt = 1;
+        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
 #if !defined(_WIN32) && defined(SO_REUSEPORT)
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (const char*)&opt, sizeof(opt));
+        (void)setsockopt(s, SOL_SOCKET, SO_REUSEPORT, (const char*)&opt, sizeof(opt));
 #endif
+        if (p->ai_family == AF_INET6 && strcmp(bind_host, "::") == 0) {
+            int v6only = 0;
+            (void)setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&v6only, sizeof(v6only));
+        }
+        int buf_size = 131072;
+        (void)setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*)&buf_size, sizeof(buf_size));
+        (void)setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*)&buf_size, sizeof(buf_size));
 
-    int buf_size = 131072;
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const char*)&buf_size, sizeof(buf_size));
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const char*)&buf_size, sizeof(buf_size));
+        if (bind(s, p->ai_addr, (socklen_t)p->ai_addrlen) == 0 && listen(s, 4096) == 0) {
+            fd = s;
+            break;
+        }
+        syntra_sock_close(s);
+    }
+    freeaddrinfo(res);
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons((uint16_t)port);
-
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-        syntra_sock_close(fd);
-        syntra_set_error("TCP listener bind failed");
+    if (!syntra_sock_valid(fd)) {
+        syntra_set_error("TCP listener bind/listen failed");
         return NULL;
     }
-    if (listen(fd, 4096) != 0) {
-        syntra_sock_close(fd);
-        syntra_set_error("TCP listen failed");
-        return NULL;
+
+    struct sockaddr_storage ss;
+    socklen_t sslen = (socklen_t)sizeof(ss);
+    if (getsockname(fd, (struct sockaddr*)&ss, &sslen) == 0) {
+        if (ss.ss_family == AF_INET) {
+            port = ntohs(((struct sockaddr_in*)&ss)->sin_port);
+        } else if (ss.ss_family == AF_INET6) {
+            port = ntohs(((struct sockaddr_in6*)&ss)->sin6_port);
+        }
     }
 
-    socklen_t len = (socklen_t)sizeof(addr);
-    if (getsockname(fd, (struct sockaddr*)&addr, &len) == 0) {
-        port = ntohs(addr.sin_port);
-    }
-
-    syntra_tcp_listener_t* listener = (syntra_tcp_listener_t*)malloc(sizeof(syntra_tcp_listener_t));
+    void* listener = syntra_net_listener_alloc(fd, (int)port, tls_server_ctx);
     if (!listener) {
         syntra_sock_close(fd);
-        syntra_set_error("TCP listener allocation failed");
+        syntra_set_error("TCP listener handle table limit reached");
         return NULL;
     }
-    listener->fd = fd;
-    listener->port = (int)port;
-    listener->tls_server_ctx = tls_server_ctx;
     return listener;
 }
 
 void* syntra_tcp_listen(int64_t port) {
-    return syntra_tcp_listen_internal(port, NULL);
+    return syntra_tcp_bind_internal("0.0.0.0", port, NULL);
 }
 
-void* syntra_tcp_listen_tls(int64_t port, const char* cert_pem_path, const char* key_pem_path) {
+void* syntra_tcp_bind(const char* host, int64_t port) {
+    return syntra_tcp_bind_internal(host, port, NULL);
+}
+
+void* syntra_tcp_bind_tls(const char* host, int64_t port, const char* cert_pem_path, const char* key_pem_path) {
 #ifdef SYNTRA_ENABLE_TLS
     if (!cert_pem_path || cert_pem_path[0] == '\0' || !key_pem_path || key_pem_path[0] == '\0') {
         syntra_set_error("TLS listener requires non-empty certificate and private key PEM paths");
@@ -8578,33 +10197,38 @@ void* syntra_tcp_listen_tls(int64_t port, const char* cert_pem_path, const char*
         syntra_set_error(tls_err[0] ? tls_err : "failed to initialize TLS server context");
         return NULL;
     }
-    void* listener = syntra_tcp_listen_internal(port, sctx);
+    void* listener = syntra_tcp_bind_internal(host, port, sctx);
     if (!listener) {
         syntra_tls_server_ctx_free(sctx);
         return NULL;
     }
     return listener;
 #else
-    (void)port;
-    (void)cert_pem_path;
-    (void)key_pem_path;
+    (void)host; (void)port; (void)cert_pem_path; (void)key_pem_path;
     syntra_set_error("TLS server transport is unavailable in this build configuration");
     return NULL;
 #endif
 }
 
-void* syntra_tcp_accept(void* listener_ptr) {
-    if (!listener_ptr) {
-        syntra_set_error("cannot accept from a null TCP listener");
+void* syntra_tcp_listen_tls(int64_t port, const char* cert_pem_path, const char* key_pem_path) {
+    return syntra_tcp_bind_tls("0.0.0.0", port, cert_pem_path, key_pem_path);
+}
+
+static void* syntra_tcp_accept_internal(void* listener_ptr, int perform_tls) {
+    size_t lidx = 0;
+    syntra_sock_t lfd = SYNTRA_INVALID_SOCK;
+    void* tls_server_ctx = NULL;
+    if (!syntra_net_listener_pin(listener_ptr, &lidx, &lfd, NULL, &tls_server_ctx)) {
+        syntra_set_error("cannot accept from a null or closed TCP listener");
         return NULL;
     }
-    syntra_tcp_listener_t* listener = (syntra_tcp_listener_t*)listener_ptr;
-    struct sockaddr_in client_addr;
+    struct sockaddr_storage client_addr;
     socklen_t client_len = (socklen_t)sizeof(client_addr);
     syntra_gc_safe_region_enter();
-    syntra_sock_t client_fd = accept(listener->fd, (struct sockaddr*)&client_addr, &client_len);
+    syntra_sock_t client_fd = accept(lfd, (struct sockaddr*)&client_addr, &client_len);
     syntra_gc_safe_region_exit();
     if (!syntra_sock_valid(client_fd)) {
+        syntra_net_listener_unpin(lidx);
         syntra_set_error("TCP accept failed");
         return NULL;
     }
@@ -8619,70 +10243,183 @@ void* syntra_tcp_accept(void* listener_ptr) {
 
     void* tls_conn = NULL;
 #ifdef SYNTRA_ENABLE_TLS
-    if (listener->tls_server_ctx) {
+    if (perform_tls && tls_server_ctx) {
         syntra_sock_set_timeout_ms(client_fd, SO_RCVTIMEO, 10000);
         syntra_sock_set_timeout_ms(client_fd, SO_SNDTIMEO, 10000);
         char tls_err[512] = {0};
         syntra_gc_safe_region_enter();
         tls_conn = syntra_tls_accept_fd(
-            (syntra_tls_server_ctx_t*)listener->tls_server_ctx,
+            (syntra_tls_server_ctx_t*)tls_server_ctx,
             (intptr_t)client_fd,
             tls_err,
             sizeof(tls_err)
         );
         syntra_gc_safe_region_exit();
         if (!tls_conn) {
+            syntra_net_listener_unpin(lidx);
             syntra_sock_close(client_fd);
             syntra_set_error(tls_err[0] ? tls_err : "TLS server handshake failed");
             return NULL;
         }
     }
+#else
+    (void)perform_tls;
 #endif
+    syntra_net_listener_unpin(lidx);
 
     syntra_sock_set_timeout_ms(client_fd, SO_RCVTIMEO, 2000);
+    syntra_sock_set_timeout_ms(client_fd, SO_SNDTIMEO, 5000);
 
-    syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)calloc(1, sizeof(syntra_tcp_stream_t));
+    void* stream = syntra_net_stream_alloc(client_fd, tls_conn);
     if (!stream) {
 #ifdef SYNTRA_ENABLE_TLS
         if (tls_conn) syntra_tls_close((syntra_tls_conn_t*)tls_conn);
 #endif
         syntra_sock_close(client_fd);
-        syntra_set_error("TCP stream allocation failed");
+        syntra_set_error("TCP stream handle table limit reached");
         return NULL;
     }
-    stream->fd = client_fd;
-    stream->tls = tls_conn;
     return stream;
 }
 
-char* syntra_tcp_read(void* stream_ptr, int64_t max_len) {
-    if (!stream_ptr) {
-        syntra_set_error("cannot read from a null TCP stream");
+void* syntra_tcp_accept(void* listener_ptr) {
+    return syntra_tcp_accept_internal(listener_ptr, 1);
+}
+
+void* syntra_tcp_accept_raw(void* listener_ptr) {
+    return syntra_tcp_accept_internal(listener_ptr, 0);
+}
+
+void syntra_tcp_set_read_timeout(void* stream_ptr, int64_t ms) {
+    if (ms < 0 || ms > INT64_C(86400000)) {
+        syntra_set_error("TCP read timeout must be between 0 and 86400000 ms");
+        return;
+    }
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, NULL)) {
+        syntra_set_error("cannot set read timeout on a null or closed TCP stream");
+        return;
+    }
+    syntra_sock_set_timeout_ms(sfd, SO_RCVTIMEO, (int)ms);
+    syntra_net_stream_unpin(sidx);
+}
+
+void syntra_tcp_set_write_timeout(void* stream_ptr, int64_t ms) {
+    if (ms < 0 || ms > INT64_C(86400000)) {
+        syntra_set_error("TCP write timeout must be between 0 and 86400000 ms");
+        return;
+    }
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, NULL)) {
+        syntra_set_error("cannot set write timeout on a null or closed TCP stream");
+        return;
+    }
+    syntra_sock_set_timeout_ms(sfd, SO_SNDTIMEO, (int)ms);
+    syntra_net_stream_unpin(sidx);
+}
+
+static char* syntra_tcp_format_sockaddr(const struct sockaddr_storage* ss) {
+    char ip[INET6_ADDRSTRLEN] = {0};
+    char out[INET6_ADDRSTRLEN + 16] = {0};
+    if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in* s4 = (const struct sockaddr_in*)ss;
+        if (inet_ntop(AF_INET, &s4->sin_addr, ip, sizeof(ip))) {
+            snprintf(out, sizeof(out), "%s:%u", ip, (unsigned)ntohs(s4->sin_port));
+        }
+    } else if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6* s6 = (const struct sockaddr_in6*)ss;
+        if (inet_ntop(AF_INET6, &s6->sin6_addr, ip, sizeof(ip))) {
+            snprintf(out, sizeof(out), "[%s]:%u", ip, (unsigned)ntohs(s6->sin6_port));
+        }
+    }
+    return syntra_owned_string_register(strdup(out));
+}
+
+char* syntra_tcp_peer_addr(void* stream_ptr) {
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, NULL)) {
         return syntra_owned_string_register(strdup(""));
     }
-    syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)stream_ptr;
-    if (!syntra_sock_valid(stream->fd)) {
+    struct sockaddr_storage ss;
+    socklen_t len = (socklen_t)sizeof(ss);
+    int rc = getpeername(sfd, (struct sockaddr*)&ss, &len);
+    syntra_net_stream_unpin(sidx);
+    if (rc != 0) return syntra_owned_string_register(strdup(""));
+    return syntra_tcp_format_sockaddr(&ss);
+}
+
+char* syntra_tcp_local_addr(void* stream_ptr) {
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, NULL)) {
+        return syntra_owned_string_register(strdup(""));
+    }
+    struct sockaddr_storage ss;
+    socklen_t len = (socklen_t)sizeof(ss);
+    int rc = getsockname(sfd, (struct sockaddr*)&ss, &len);
+    syntra_net_stream_unpin(sidx);
+    if (rc != 0) return syntra_owned_string_register(strdup(""));
+    return syntra_tcp_format_sockaddr(&ss);
+}
+
+int64_t syntra_tcp_last_read_timed_out(void* stream_ptr) {
+    size_t idx = 0;
+    uint32_t gen = 0;
+    if (!syntra_net_decode_handle(stream_ptr, SYNTRA_NET_TAG_STREAM, &idx, &gen)) return 0;
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    int flag = 0;
+    if (idx < g_net_streams_cap && g_net_streams[idx].gen == gen) {
+        flag = g_net_streams[idx].last_read_timed_out;
+    }
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+    return flag ? 1 : 0;
+}
+
+static void syntra_net_stream_set_timed_out(size_t idx, int flag) {
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    if (idx < g_net_streams_cap) {
+        g_net_streams[idx].last_read_timed_out = flag ? 1 : 0;
+    }
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+}
+
+char* syntra_tcp_read(void* stream_ptr, int64_t max_len) {
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    void* stls = NULL;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, &stls)) {
+        syntra_set_error("cannot read from a null or closed TCP stream");
         return syntra_owned_string_register(strdup(""));
     }
     if (max_len <= 0) max_len = 65536;
     if (max_len > INT64_C(16777216)) max_len = INT64_C(16777216);
     char* buf = (char*)malloc((size_t)max_len + 1);
     if (!buf) {
+        syntra_net_stream_unpin(sidx);
         syntra_set_error("TCP read buffer allocation failed");
         return syntra_owned_string_register(strdup(""));
     }
 #ifdef SYNTRA_ENABLE_TLS
-    if (stream->tls) {
+    if (stls) {
         char tls_err[256] = {0};
         syntra_gc_safe_region_enter();
         int tn = syntra_tls_read(
-            (syntra_tls_conn_t*)stream->tls,
+            (syntra_tls_conn_t*)stls,
             buf,
             (size_t)max_len,
             tls_err,
             sizeof(tls_err)
         );
         syntra_gc_safe_region_exit();
+        syntra_net_stream_set_timed_out(sidx, tn == -2 ? 1 : 0);
+        syntra_net_stream_unpin(sidx);
         if (tn == -2) {
             free(buf);
             return syntra_owned_string_register(strdup(""));
@@ -8701,13 +10438,15 @@ char* syntra_tcp_read(void* stream_ptr, int64_t max_len) {
     do {
 #ifdef _WIN32
         int req = (max_len > INT_MAX) ? INT_MAX : (int)max_len;
-        n = (int64_t)recv(stream->fd, buf, req, 0);
+        n = (int64_t)recv(sfd, buf, req, 0);
 #else
-        n = (int64_t)recv(stream->fd, buf, (size_t)max_len, 0);
+        n = (int64_t)recv(sfd, buf, (size_t)max_len, 0);
 #endif
     } while (n < 0 && syntra_sock_is_eintr());
     int is_timeout = (n < 0 && syntra_sock_is_wouldblock());
     syntra_gc_safe_region_exit();
+    syntra_net_stream_set_timed_out(sidx, is_timeout ? 1 : 0);
+    syntra_net_stream_unpin(sidx);
     if (n < 0 && !is_timeout) {
         free(buf);
         syntra_set_error("TCP read failed");
@@ -8719,32 +10458,36 @@ char* syntra_tcp_read(void* stream_ptr, int64_t max_len) {
 }
 
 int64_t syntra_tcp_write(void* stream_ptr, const char* data) {
-    if (!stream_ptr || !data) {
-        syntra_set_error("cannot write through a null TCP stream or data pointer");
+    if (!data) {
+        syntra_set_error("cannot write through a null data pointer");
         return 0;
     }
-    syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)stream_ptr;
-    if (!syntra_sock_valid(stream->fd)) {
-        syntra_set_error("cannot write to a closed TCP stream");
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    void* stls = NULL;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, &stls)) {
+        syntra_set_error("cannot write to a null or closed TCP stream");
         return 0;
     }
     size_t len = strlen(data);
     if (len > (size_t)INT64_C(16777216)) {
+        syntra_net_stream_unpin(sidx);
         syntra_set_error("TCP write exceeds the 16 MiB per-call limit");
         return 0;
     }
 #ifdef SYNTRA_ENABLE_TLS
-    if (stream->tls) {
+    if (stls) {
         char tls_err[256] = {0};
         syntra_gc_safe_region_enter();
         int written = syntra_tls_write(
-            (syntra_tls_conn_t*)stream->tls,
+            (syntra_tls_conn_t*)stls,
             data,
             len,
             tls_err,
             sizeof(tls_err)
         );
         syntra_gc_safe_region_exit();
+        syntra_net_stream_unpin(sidx);
         if (written == -2) {
             syntra_set_error(tls_err[0] ? tls_err : "TLS write timed out");
             return 0;
@@ -8766,58 +10509,275 @@ int64_t syntra_tcp_write(void* stream_ptr, const char* data) {
 #ifdef _WIN32
         size_t rem = len - sent;
         int chunk = (rem > (size_t)INT_MAX) ? INT_MAX : (int)rem;
-        int64_t n = (int64_t)send(stream->fd, data + sent, chunk, flags);
+        int64_t n = (int64_t)send(sfd, data + sent, chunk, flags);
 #else
-        int64_t n = (int64_t)send(stream->fd, data + sent, len - sent, flags);
+        int64_t n = (int64_t)send(sfd, data + sent, len - sent, flags);
 #endif
         if (n < 0 && syntra_sock_is_eintr()) continue;
         if (n <= 0) {
             syntra_gc_safe_region_exit();
+            syntra_net_stream_unpin(sidx);
             syntra_set_error("TCP write failed");
             return 0;
         }
         sent += (size_t)n;
     }
     syntra_gc_safe_region_exit();
+    syntra_net_stream_unpin(sidx);
+    return (int64_t)sent;
+}
+
+void* syntra_tcp_read_bytes(void* stream_ptr, int64_t max_len) {
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    void* stls = NULL;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, &stls)) {
+        syntra_set_error("cannot read from a null or closed TCP stream");
+        return syntra_alloc_array(0);
+    }
+    if (max_len <= 0) max_len = 65536;
+    if (max_len > INT64_C(16777216)) max_len = INT64_C(16777216);
+    unsigned char* buf = (unsigned char*)malloc((size_t)max_len);
+    if (!buf) {
+        syntra_net_stream_unpin(sidx);
+        syntra_set_error("TCP readBytes buffer allocation failed");
+        return syntra_alloc_array(0);
+    }
+    int64_t n = 0;
+#ifdef SYNTRA_ENABLE_TLS
+    if (stls) {
+        char tls_err[256] = {0};
+        syntra_gc_safe_region_enter();
+        int got = syntra_tls_read(
+            (syntra_tls_conn_t*)stls,
+            (char*)buf,
+            (size_t)max_len,
+            tls_err,
+            sizeof(tls_err)
+        );
+        syntra_gc_safe_region_exit();
+        syntra_net_stream_set_timed_out(sidx, got == -2 ? 1 : 0);
+        syntra_net_stream_unpin(sidx);
+        if (got == -2) {
+            free(buf);
+            return syntra_alloc_array(0);
+        }
+        if (got < 0) {
+            free(buf);
+            syntra_set_error(tls_err[0] ? tls_err : "TLS readBytes failed");
+            return syntra_alloc_array(0);
+        }
+        n = (int64_t)got;
+    } else
+#endif
+    {
+        syntra_gc_safe_region_enter();
+        do {
+#ifdef _WIN32
+            int chunk = (max_len > (int64_t)INT_MAX) ? INT_MAX : (int)max_len;
+            n = (int64_t)recv(sfd, (char*)buf, chunk, 0);
+#else
+            n = (int64_t)recv(sfd, buf, (size_t)max_len, 0);
+#endif
+        } while (n < 0 && syntra_sock_is_eintr());
+        int is_timeout = (n < 0 && syntra_sock_is_wouldblock());
+        syntra_gc_safe_region_exit();
+        syntra_net_stream_set_timed_out(sidx, is_timeout ? 1 : 0);
+        syntra_net_stream_unpin(sidx);
+        if (n < 0 && !is_timeout) {
+            free(buf);
+            syntra_set_error("TCP readBytes failed");
+            return syntra_alloc_array(0);
+        }
+        if (n < 0) n = 0;
+    }
+
+    syntra_array_t* arr = (syntra_array_t*)syntra_alloc_array(n);
+    if (arr && arr->elements) {
+        for (int64_t i = 0; i < n; i++) {
+            arr->elements[i] = (int64_t)buf[i];
+        }
+    }
+    free(buf);
+    return arr ? (void*)arr : syntra_alloc_array(0);
+}
+
+int64_t syntra_tcp_write_bytes(void* stream_ptr, void* array_ptr) {
+    if (!array_ptr) {
+        syntra_set_error("cannot writeBytes through a null byte array");
+        return 0;
+    }
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    void* stls = NULL;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, &stls)) {
+        syntra_set_error("cannot writeBytes to a null or closed TCP stream");
+        return 0;
+    }
+    syntra_array_t* arr = (syntra_array_t*)array_ptr;
+    if (arr->length <= 0) {
+        syntra_net_stream_unpin(sidx);
+        return 0;
+    }
+    if (arr->length > INT64_C(16777216)) {
+        syntra_net_stream_unpin(sidx);
+        syntra_set_error("TCP writeBytes exceeds the 16 MiB per-call limit");
+        return 0;
+    }
+    size_t len = (size_t)arr->length;
+    unsigned char* raw = (unsigned char*)malloc(len);
+    if (!raw) {
+        syntra_net_stream_unpin(sidx);
+        syntra_set_error("TCP writeBytes buffer allocation failed");
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        raw[i] = (unsigned char)(arr->elements[i] & 0xFF);
+    }
+#ifdef SYNTRA_ENABLE_TLS
+    if (stls) {
+        char tls_err[256] = {0};
+        syntra_gc_safe_region_enter();
+        int written = syntra_tls_write(
+            (syntra_tls_conn_t*)stls,
+            (const char*)raw,
+            len,
+            tls_err,
+            sizeof(tls_err)
+        );
+        syntra_gc_safe_region_exit();
+        syntra_net_stream_unpin(sidx);
+        free(raw);
+        if (written < 0) {
+            syntra_set_error(tls_err[0] ? tls_err : "TLS writeBytes failed");
+            return 0;
+        }
+        return (int64_t)written;
+    }
+#endif
+    size_t sent = 0;
+    int flags = 0;
+#if !defined(_WIN32) && defined(MSG_NOSIGNAL)
+    flags |= MSG_NOSIGNAL;
+#endif
+    syntra_gc_safe_region_enter();
+    while (sent < len) {
+#ifdef _WIN32
+        size_t rem = len - sent;
+        int chunk = (rem > (size_t)INT_MAX) ? INT_MAX : (int)rem;
+        int64_t n = (int64_t)send(sfd, (const char*)(raw + sent), chunk, flags);
+#else
+        int64_t n = (int64_t)send(sfd, raw + sent, len - sent, flags);
+#endif
+        if (n < 0 && syntra_sock_is_eintr()) continue;
+        if (n <= 0) {
+            syntra_gc_safe_region_exit();
+            syntra_net_stream_unpin(sidx);
+            free(raw);
+            syntra_set_error("TCP writeBytes failed");
+            return 0;
+        }
+        sent += (size_t)n;
+    }
+    syntra_gc_safe_region_exit();
+    syntra_net_stream_unpin(sidx);
+    free(raw);
     return (int64_t)sent;
 }
 
 int64_t syntra_tcp_listener_port(void* listener_ptr) {
-    if (!listener_ptr) return 0;
-    syntra_tcp_listener_t* listener = (syntra_tcp_listener_t*)listener_ptr;
-    return (int64_t)listener->port;
+    size_t lidx = 0;
+    int port = 0;
+    if (!syntra_net_listener_pin(listener_ptr, &lidx, NULL, &port, NULL)) return 0;
+    syntra_net_listener_unpin(lidx);
+    return (int64_t)port;
 }
 
 void syntra_tcp_close(void* ptr) {
-    if (!ptr) return;
-    syntra_tcp_stream_t* s = (syntra_tcp_stream_t*)ptr;
+    size_t idx = 0;
+    uint32_t gen = 0;
+    if (!syntra_net_decode_handle(ptr, SYNTRA_NET_TAG_STREAM, &idx, &gen)) return;
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    if (idx >= g_net_streams_cap || g_net_streams[idx].gen != gen || g_net_streams[idx].closing) {
+        pthread_mutex_unlock(&g_net_table_lock);
+        syntra_gc_rt_lock_exit();
+        return; // Safe idempotent double-close
+    }
+    g_net_streams[idx].closing = 1;
+    syntra_sock_t wake_fd = g_net_streams[idx].fd;
+    if (syntra_sock_valid(wake_fd)) {
+        syntra_sock_shutdown_both(wake_fd);
+    }
+    while (g_net_streams[idx].in_use > 0) {
+        syntra_gc_cond_wait_safe(&g_net_table_cond, &g_net_table_lock);
+    }
+    void* tls = g_net_streams[idx].tls;
+    syntra_sock_t fd = g_net_streams[idx].fd;
+    pthread_mutex_t* wl = g_net_streams[idx].io_write_lock;
+    g_net_streams[idx].tls = NULL;
+    g_net_streams[idx].fd = SYNTRA_INVALID_SOCK;
+    g_net_streams[idx].io_write_lock = NULL;
+    g_net_streams[idx].last_read_timed_out = 0;
+    g_net_streams[idx].gen = 0;
+    g_net_streams[idx].closing = 0;
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+    if (wl) {
+        pthread_mutex_destroy(wl);
+        free(wl);
+    }
+
 #ifdef SYNTRA_ENABLE_TLS
-    if (s->tls) {
-        syntra_tls_close((syntra_tls_conn_t*)s->tls);
-        s->tls = NULL;
+    if (tls) {
+        syntra_tls_close((syntra_tls_conn_t*)tls);
     }
+#else
+    (void)tls;
 #endif
-    if (syntra_sock_valid(s->fd)) {
-        syntra_sock_close(s->fd);
-        s->fd = SYNTRA_INVALID_SOCK;
+    if (syntra_sock_valid(fd)) {
+        syntra_sock_close(fd);
     }
-    free(ptr);
 }
 
 void syntra_tcp_listener_close(void* ptr) {
-    if (!ptr) return;
-    syntra_tcp_listener_t* listener = (syntra_tcp_listener_t*)ptr;
+    size_t idx = 0;
+    uint32_t gen = 0;
+    if (!syntra_net_decode_handle(ptr, SYNTRA_NET_TAG_LISTENER, &idx, &gen)) return;
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    if (idx >= g_net_listeners_cap || g_net_listeners[idx].gen != gen || g_net_listeners[idx].closing) {
+        pthread_mutex_unlock(&g_net_table_lock);
+        syntra_gc_rt_lock_exit();
+        return; // Safe idempotent double-close
+    }
+    g_net_listeners[idx].closing = 1;
+    syntra_sock_t wake_fd = g_net_listeners[idx].fd;
+    if (syntra_sock_valid(wake_fd)) {
+        syntra_sock_shutdown_both(wake_fd);
+    }
+    while (g_net_listeners[idx].in_use > 0) {
+        syntra_gc_cond_wait_safe(&g_net_table_cond, &g_net_table_lock);
+    }
+    void* sctx = g_net_listeners[idx].tls_server_ctx;
+    syntra_sock_t fd = g_net_listeners[idx].fd;
+    g_net_listeners[idx].tls_server_ctx = NULL;
+    g_net_listeners[idx].fd = SYNTRA_INVALID_SOCK;
+    g_net_listeners[idx].gen = 0;
+    g_net_listeners[idx].closing = 0;
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+
 #ifdef SYNTRA_ENABLE_TLS
-    if (listener->tls_server_ctx) {
-        syntra_tls_server_ctx_free((syntra_tls_server_ctx_t*)listener->tls_server_ctx);
-        listener->tls_server_ctx = NULL;
+    if (sctx) {
+        syntra_tls_server_ctx_free((syntra_tls_server_ctx_t*)sctx);
     }
+#else
+    (void)sctx;
 #endif
-    if (syntra_sock_valid(listener->fd)) {
-        syntra_sock_close(listener->fd);
-        listener->fd = SYNTRA_INVALID_SOCK;
+    if (syntra_sock_valid(fd)) {
+        syntra_sock_close(fd);
     }
-    free(ptr);
 }
 
 static syntra_sock_t syntra_tcp_open_connected_fd(const char* host, int64_t port) {
@@ -8877,13 +10837,12 @@ static syntra_sock_t syntra_tcp_open_connected_fd(const char* host, int64_t port
 void* syntra_tcp_connect(const char* host, int64_t port) {
     syntra_sock_t fd = syntra_tcp_open_connected_fd(host ? host : "127.0.0.1", port);
     if (!syntra_sock_valid(fd)) return NULL;
-    syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)calloc(1, sizeof(syntra_tcp_stream_t));
+    void* stream = syntra_net_stream_alloc(fd, NULL);
     if (!stream) {
         syntra_sock_close(fd);
-        syntra_set_error("TCP stream allocation failed");
+        syntra_set_error("TCP stream handle table limit reached");
         return NULL;
     }
-    stream->fd = fd;
     return stream;
 }
 
@@ -8911,15 +10870,13 @@ void* syntra_tcp_connect_tls_ca(const char* host, int64_t port, const char* ca_p
         return NULL;
     }
 
-    syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)calloc(1, sizeof(syntra_tcp_stream_t));
+    void* stream = syntra_net_stream_alloc(fd, tls);
     if (!stream) {
         syntra_tls_close(tls);
         syntra_sock_close(fd);
-        syntra_set_error("TLS stream allocation failed");
+        syntra_set_error("TLS stream handle table limit reached");
         return NULL;
     }
-    stream->fd = fd;
-    stream->tls = tls;
     return stream;
 #else
     (void)host;
@@ -8936,43 +10893,46 @@ void* syntra_tcp_connect_tls(const char* host, int64_t port) {
 
 void syntra_tcp_start_tls_ca(void* stream_ptr, const char* host, const char* ca_pem_path) {
 #ifdef SYNTRA_ENABLE_TLS
-    if (!stream_ptr) {
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    void* stls = NULL;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, &stls)) {
         syntra_set_error("TcpStream.startTls called on closed stream");
         return;
     }
-    syntra_tcp_stream_t* s = (syntra_tcp_stream_t*)stream_ptr;
-    if (!syntra_sock_valid(s->fd)) {
-        syntra_set_error("TcpStream.startTls called on closed socket");
-        return;
-    }
-    if (s->tls) {
+    if (stls) {
+        syntra_net_stream_unpin(sidx);
         syntra_set_error("TcpStream is already upgraded to TLS");
         return;
     }
     if (!host || host[0] == '\0') {
-        syntra_sock_close(s->fd);
-        s->fd = SYNTRA_INVALID_SOCK;
+        syntra_net_stream_unpin(sidx);
+        syntra_tcp_close(stream_ptr);
         syntra_set_error("verified TLS requires a non-empty hostname");
         return;
     }
 
-    syntra_sock_set_timeout_ms(s->fd, SO_RCVTIMEO, 15000);
-    syntra_sock_set_timeout_ms(s->fd, SO_SNDTIMEO, 15000);
+    syntra_sock_set_timeout_ms(sfd, SO_RCVTIMEO, 15000);
+    syntra_sock_set_timeout_ms(sfd, SO_SNDTIMEO, 15000);
 
     char tls_err[512] = {0};
     const char* ca_opt = (ca_pem_path && ca_pem_path[0] != '\0') ? ca_pem_path : NULL;
     syntra_gc_safe_region_enter();
     syntra_tls_conn_t* tls =
-        syntra_tls_connect_fd((intptr_t)s->fd, host, ca_opt, tls_err, sizeof(tls_err));
+        syntra_tls_connect_fd((intptr_t)sfd, host, ca_opt, tls_err, sizeof(tls_err));
     syntra_gc_safe_region_exit();
     if (!tls) {
-        /* Fail closed: invalidate underlying fd so callers cannot fall back to plaintext. */
-        syntra_sock_close(s->fd);
-        s->fd = SYNTRA_INVALID_SOCK;
+        syntra_net_stream_unpin(sidx);
+        syntra_tcp_close(stream_ptr);
         syntra_set_error(tls_err[0] ? tls_err : "TLS certificate or hostname verification failed");
         return;
     }
-    s->tls = tls;
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    g_net_streams[sidx].tls = tls;
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+    syntra_net_stream_unpin(sidx);
 #else
     (void)stream_ptr;
     (void)host;
@@ -8987,43 +10947,47 @@ void syntra_tcp_start_tls(void* stream_ptr, const char* host) {
 
 void syntra_tcp_accept_tls(void* stream_ptr, const char* cert_pem_path, const char* key_pem_path) {
 #ifdef SYNTRA_ENABLE_TLS
-    if (!stream_ptr) {
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    void* stls = NULL;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, &stls)) {
         syntra_set_error("TcpStream.acceptTls called on closed stream");
         return;
     }
-    syntra_tcp_stream_t* s = (syntra_tcp_stream_t*)stream_ptr;
-    if (!syntra_sock_valid(s->fd)) {
-        syntra_set_error("TcpStream.acceptTls called on closed socket");
-        return;
-    }
-    if (s->tls) {
+    if (stls) {
+        syntra_net_stream_unpin(sidx);
         syntra_set_error("TcpStream is already upgraded to TLS");
         return;
     }
     char tls_err[512] = {0};
     syntra_tls_server_ctx_t* sctx =
-        syntra_tls_server_ctx_new(cert_pem_path, key_pem_path, tls_err, sizeof(tls_err));
+        syntra_tls_get_cached_server_ctx(cert_pem_path, key_pem_path, tls_err, sizeof(tls_err));
     if (!sctx) {
-        syntra_sock_close(s->fd);
-        s->fd = SYNTRA_INVALID_SOCK;
+        syntra_net_stream_unpin(sidx);
+        syntra_tcp_close(stream_ptr);
         syntra_set_error(tls_err[0] ? tls_err : "failed to initialize TLS server context");
         return;
     }
-    syntra_sock_set_timeout_ms(s->fd, SO_RCVTIMEO, 10000);
-    syntra_sock_set_timeout_ms(s->fd, SO_SNDTIMEO, 10000);
+    syntra_sock_set_timeout_ms(sfd, SO_RCVTIMEO, 10000);
+    syntra_sock_set_timeout_ms(sfd, SO_SNDTIMEO, 10000);
     syntra_gc_safe_region_enter();
     syntra_tls_conn_t* tls =
-        syntra_tls_accept_fd(sctx, (intptr_t)s->fd, tls_err, sizeof(tls_err));
+        syntra_tls_accept_fd(sctx, (intptr_t)sfd, tls_err, sizeof(tls_err));
     syntra_gc_safe_region_exit();
-    syntra_tls_server_ctx_free(sctx);
     if (!tls) {
-        syntra_sock_close(s->fd);
-        s->fd = SYNTRA_INVALID_SOCK;
+        syntra_net_stream_unpin(sidx);
+        syntra_tcp_close(stream_ptr);
         syntra_set_error(tls_err[0] ? tls_err : "TLS server handshake failed");
         return;
     }
-    syntra_sock_set_timeout_ms(s->fd, SO_RCVTIMEO, 2000);
-    s->tls = tls;
+    syntra_sock_set_timeout_ms(sfd, SO_RCVTIMEO, 2000);
+    syntra_sock_set_timeout_ms(sfd, SO_SNDTIMEO, 5000);
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    g_net_streams[sidx].tls = tls;
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+    syntra_net_stream_unpin(sidx);
 #else
     (void)stream_ptr;
     (void)cert_pem_path;
@@ -9034,17 +10998,17 @@ void syntra_tcp_accept_tls(void* stream_ptr, const char* cert_pem_path, const ch
 
 // ─── RFC 6455 WebSocket Native Protocols & Cryptography ───────────────────────
 
-static int syntra_stream_recv_exact(syntra_tcp_stream_t* stream, uint8_t* buf, size_t len) {
-    if (!stream || !syntra_sock_valid(stream->fd)) return 0;
+static int syntra_stream_recv_exact(syntra_sock_t sfd, void* stls, uint8_t* buf, size_t len) {
+    if (!syntra_sock_valid(sfd)) return 0;
     size_t total = 0;
 #ifdef SYNTRA_ENABLE_TLS
-    if (stream->tls) {
+    if (stls) {
         char tls_err[256];
         while (total < len) {
             tls_err[0] = '\0';
             syntra_gc_safe_region_enter();
             int n = syntra_tls_read(
-                (syntra_tls_conn_t*)stream->tls,
+                (syntra_tls_conn_t*)stls,
                 (char*)(buf + total),
                 len - total,
                 tls_err,
@@ -9063,15 +11027,17 @@ static int syntra_stream_recv_exact(syntra_tcp_stream_t* stream, uint8_t* buf, s
         }
         return 1;
     }
+#else
+    (void)stls;
 #endif
     syntra_gc_safe_region_enter();
     while (total < len) {
 #ifdef _WIN32
         size_t rem = len - total;
         int chunk = (rem > (size_t)INT_MAX) ? INT_MAX : (int)rem;
-        int64_t n = (int64_t)recv(stream->fd, (char*)(buf + total), chunk, 0);
+        int64_t n = (int64_t)recv(sfd, (char*)(buf + total), chunk, 0);
 #else
-        int64_t n = (int64_t)recv(stream->fd, buf + total, len - total, 0);
+        int64_t n = (int64_t)recv(sfd, buf + total, len - total, 0);
 #endif
         if (n < 0 && syntra_sock_is_eintr()) continue;
         if (n <= 0) {
@@ -9084,17 +11050,17 @@ static int syntra_stream_recv_exact(syntra_tcp_stream_t* stream, uint8_t* buf, s
     return 1;
 }
 
-static int syntra_stream_send_exact(syntra_tcp_stream_t* stream, const uint8_t* buf, size_t len) {
-    if (!stream || !syntra_sock_valid(stream->fd)) return 0;
+static int syntra_stream_send_exact(syntra_sock_t sfd, void* stls, const uint8_t* buf, size_t len) {
+    if (!syntra_sock_valid(sfd)) return 0;
     size_t total = 0;
 #ifdef SYNTRA_ENABLE_TLS
-    if (stream->tls) {
+    if (stls) {
         char tls_err[256];
         while (total < len) {
             tls_err[0] = '\0';
             syntra_gc_safe_region_enter();
             int n = syntra_tls_write(
-                (syntra_tls_conn_t*)stream->tls,
+                (syntra_tls_conn_t*)stls,
                 (const char*)(buf + total),
                 len - total,
                 tls_err,
@@ -9109,6 +11075,8 @@ static int syntra_stream_send_exact(syntra_tcp_stream_t* stream, const uint8_t* 
         }
         return 1;
     }
+#else
+    (void)stls;
 #endif
     int flags = 0;
 #if !defined(_WIN32) && defined(MSG_NOSIGNAL)
@@ -9119,9 +11087,9 @@ static int syntra_stream_send_exact(syntra_tcp_stream_t* stream, const uint8_t* 
 #ifdef _WIN32
         size_t rem = len - total;
         int chunk = (rem > (size_t)INT_MAX) ? INT_MAX : (int)rem;
-        int64_t n = (int64_t)send(stream->fd, (const char*)(buf + total), chunk, flags);
+        int64_t n = (int64_t)send(sfd, (const char*)(buf + total), chunk, flags);
 #else
-        int64_t n = (int64_t)send(stream->fd, buf + total, len - total, flags);
+        int64_t n = (int64_t)send(sfd, buf + total, len - total, flags);
 #endif
         if (n < 0 && syntra_sock_is_eintr()) continue;
         if (n <= 0) {
@@ -9139,6 +11107,7 @@ static inline uint32_t syntra_rol32(uint32_t val, int bits) {
 }
 
 static void syntra_sha1(const uint8_t* data, size_t len, uint8_t hash[20]) {
+    memset(hash, 0, 20);
     uint32_t h0 = 0x67452301;
     uint32_t h1 = 0xEFCDAB89;
     uint32_t h2 = 0x98BADCFE;
@@ -9364,6 +11333,17 @@ static int syntra_ws_secure_random(uint8_t* output, size_t length) {
 }
 #endif
 
+static void syntra_rt_zeroize_mem(void* ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t* p = (volatile uint8_t*)ptr;
+    for (size_t i = 0; i < len; i++) {
+        p[i] = 0;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#endif
+}
+
 void* syntra_crypto_secure_random(int64_t count) {
     const int64_t max_bytes = INT64_C(1048576);
     if (count < 0 || count > max_bytes) {
@@ -9380,7 +11360,7 @@ void* syntra_crypto_secure_random(int64_t count) {
             ? (count - offset)
             : (int64_t)sizeof(random_block));
         if (!syntra_ws_secure_random(random_block, chunk)) {
-            memset(random_block, 0, sizeof(random_block));
+            syntra_rt_zeroize_mem(random_block, sizeof(random_block));
             syntra_set_error("operating system random source failed");
             return NULL;
         }
@@ -9389,471 +11369,609 @@ void* syntra_crypto_secure_random(int64_t count) {
         }
         offset += (int64_t)chunk;
     }
-    memset(random_block, 0, sizeof(random_block));
+    syntra_rt_zeroize_mem(random_block, sizeof(random_block));
     return result;
 }
 
-char* syntra_tcp_read_ws_frame(void* stream_ptr) {
-    if (!stream_ptr) return syntra_owned_string_register(strdup(""));
-    syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)stream_ptr;
-    if (!syntra_sock_valid(stream->fd)) return syntra_owned_string_register(strdup(""));
+char* syntra_crypto_secure_random_hex(int64_t count) {
+    const int64_t max_bytes = INT64_C(1048576);
+    if (count < 0 || count > max_bytes) {
+        syntra_set_error("SecureRandom byte count must be between 0 and 1048576");
+        return NULL;
+    }
+    size_t hex_len = (size_t)count * 2u;
+    syntra_str_hdr_t* hdr = syntra_alloc_str_hdr_bytes(hex_len + 1u);
+    if (!hdr) {
+        syntra_set_error("out of memory allocating SecureRandom hex string");
+        return NULL;
+    }
+    char* out = (char*)(hdr + 1);
+    static const char hex_chars[16] = "0123456789abcdef";
+    uint8_t random_block[4096];
+    int64_t offset = 0;
+    while (offset < count) {
+        size_t chunk = (size_t)((count - offset) < (int64_t)sizeof(random_block)
+            ? (count - offset)
+            : (int64_t)sizeof(random_block));
+        if (!syntra_ws_secure_random(random_block, chunk)) {
+            syntra_rt_zeroize_mem(random_block, sizeof(random_block));
+            free(hdr);
+            syntra_set_error("operating system random source failed");
+            return NULL;
+        }
+        size_t dst = (size_t)offset * 2u;
+        for (size_t i = 0; i < chunk; i++) {
+            out[dst + i * 2u] = hex_chars[random_block[i] >> 4];
+            out[dst + i * 2u + 1u] = hex_chars[random_block[i] & 0x0F];
+        }
+        offset += (int64_t)chunk;
+    }
+    syntra_rt_zeroize_mem(random_block, sizeof(random_block));
+    out[hex_len] = '\0';
+    hdr->len = (uint32_t)hex_len;
+    hdr->flags = SYNTRA_STR_FLAG_ASCII;
+    syntra_string_registry_register(hdr);
+    syntra_tl_last_str_set(hdr);
+    return out;
+}
+
+static pthread_mutex_t* syntra_ws_acquire_write_lock(size_t sidx) {
+    pthread_mutex_t* wl = NULL;
+    syntra_gc_rt_lock_enter();
+    pthread_mutex_lock(&g_net_table_lock);
+    if (sidx < g_net_streams_cap) {
+        wl = g_net_streams[sidx].io_write_lock;
+    }
+    pthread_mutex_unlock(&g_net_table_lock);
+    syntra_gc_rt_lock_exit();
+    if (wl) {
+        syntra_gc_safe_region_enter();
+        pthread_mutex_lock(wl);
+        syntra_gc_safe_region_exit();
+    }
+    return wl;
+}
+
+static int64_t syntra_ws_send_raw_frame(
+    size_t sidx,
+    syntra_sock_t sfd,
+    void* stls,
+    uint8_t opcode,
+    int masked,
+    const uint8_t* data,
+    size_t len
+) {
+    if (len > SYNTRA_WS_MAX_MESSAGE_SIZE) {
+        syntra_set_error("WebSocket outbound frame exceeds 16 MiB limit");
+        return 0;
+    }
+    uint8_t hdr[14];
+    size_t hdr_len = 0;
+    hdr[0] = (uint8_t)(0x80u | (opcode & 0x0Fu));
+    uint8_t mask_bit = masked ? 0x80u : 0x00u;
+    if (len < 126u) {
+        hdr[1] = (uint8_t)(mask_bit | (uint8_t)len);
+        hdr_len = 2;
+    } else if (len <= 0xFFFFu) {
+        hdr[1] = (uint8_t)(mask_bit | 126u);
+        hdr[2] = (uint8_t)(len >> 8);
+        hdr[3] = (uint8_t)(len & 0xFFu);
+        hdr_len = 4;
+    } else {
+        hdr[1] = (uint8_t)(mask_bit | 127u);
+        for (int i = 0; i < 8; i++) {
+            hdr[2 + i] = (uint8_t)(len >> (56 - i * 8));
+        }
+        hdr_len = 10;
+    }
+
+    uint8_t mask[4] = {0, 0, 0, 0};
+    if (masked) {
+        if (!syntra_ws_secure_random(mask, sizeof(mask))) {
+            syntra_set_error("WebSocket CSPRNG mask generation failed");
+            return 0;
+        }
+        memcpy(hdr + hdr_len, mask, 4u);
+        hdr_len += 4u;
+    }
+
+    pthread_mutex_t* wl = syntra_ws_acquire_write_lock(sidx);
+    int ok = syntra_stream_send_exact(sfd, stls, hdr, hdr_len);
+    if (ok && len > 0 && data) {
+        if (!masked) {
+            size_t off = 0;
+            while (off < len) {
+                size_t chunk = len - off;
+                if (chunk > 8192u) chunk = 8192u;
+                if (!syntra_stream_send_exact(sfd, stls, data + off, chunk)) {
+                    ok = 0;
+                    break;
+                }
+                off += chunk;
+            }
+        } else {
+            uint8_t masked_chunk[8192];
+            size_t off = 0;
+            while (off < len) {
+                size_t chunk = len - off;
+                if (chunk > sizeof(masked_chunk)) chunk = sizeof(masked_chunk);
+                for (size_t i = 0; i < chunk; i++) {
+                    masked_chunk[i] = (uint8_t)(data[off + i] ^ mask[(off + i) % 4u]);
+                }
+                if (!syntra_stream_send_exact(sfd, stls, masked_chunk, chunk)) {
+                    ok = 0;
+                    break;
+                }
+                off += chunk;
+            }
+        }
+    }
+    if (wl) pthread_mutex_unlock(wl);
+    return ok ? (int64_t)(hdr_len + len) : 0;
+}
+
+static void syntra_ws_send_error_close(size_t sidx, syntra_sock_t sfd, void* stls, uint16_t code, int client_mode) {
+    uint8_t body[2];
+    body[0] = (uint8_t)(code >> 8);
+    body[1] = (uint8_t)(code & 0xFFu);
+    (void)syntra_ws_send_raw_frame(sidx, sfd, stls, 0x08u, client_mode, body, 2u);
+}
+
+// Returns: 1 on complete message (*out_data allocated), 0 on clean close/EOF, -1 on protocol error (error set).
+static int syntra_ws_read_message_internal(
+    void* stream_ptr,
+    int expect_masked,
+    int expect_binary,
+    uint8_t** out_data,
+    size_t* out_len
+) {
+    *out_data = NULL;
+    *out_len = 0;
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    void* stls = NULL;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, &stls)) {
+        return 0;
+    }
+
+    int client_mode = expect_masked ? 0 : 1;
+    int control_frames = 0;
+    uint8_t* frag_buf = NULL;
+    size_t frag_len = 0;
+    size_t frag_cap = 0;
+    uint8_t frag_opcode = 0;
 
     while (1) {
         uint8_t header[2];
-        if (!syntra_stream_recv_exact(stream, header, 2)) {
-            return syntra_owned_string_register(strdup(""));
+        if (!syntra_stream_recv_exact(sfd, stls, header, 2)) {
+            free(frag_buf);
+            syntra_net_stream_unpin(sidx);
+            return 0;
         }
 
         int fin = (header[0] & 0x80) != 0;
         uint8_t opcode = header[0] & 0x0F;
-        if ((header[0] & 0x70) != 0) return syntra_owned_string_register(strdup(""));
+        if ((header[0] & 0x70) != 0) {
+            free(frag_buf);
+            syntra_ws_send_error_close(sidx, sfd, stls, 1002u, client_mode);
+            syntra_net_stream_unpin(sidx);
+            syntra_set_error("WebSocket RSV bits require an unnegotiated extension");
+            return -1;
+        }
         int masked = (header[1] & 0x80) != 0;
-        if (!masked) return syntra_owned_string_register(strdup("")); // This reader accepts client-to-server frames.
-        uint64_t payload_len = header[1] & 0x7F;
+        if (expect_masked && !masked) {
+            free(frag_buf);
+            syntra_ws_send_error_close(sidx, sfd, stls, 1002u, client_mode);
+            syntra_net_stream_unpin(sidx);
+            syntra_set_error("incoming client WebSocket frames must be masked");
+            return -1;
+        }
+        if (!expect_masked && masked) {
+            free(frag_buf);
+            syntra_ws_send_error_close(sidx, sfd, stls, 1002u, client_mode);
+            syntra_net_stream_unpin(sidx);
+            syntra_set_error("incoming server WebSocket frames must not be masked");
+            return -1;
+        }
 
+        uint64_t payload_len = header[1] & 0x7F;
         if (payload_len == 126) {
             uint8_t ext[2];
-            if (!syntra_stream_recv_exact(stream, ext, 2)) return syntra_owned_string_register(strdup(""));
+            if (!syntra_stream_recv_exact(sfd, stls, ext, 2)) {
+                free(frag_buf);
+                syntra_net_stream_unpin(sidx);
+                return 0;
+            }
             payload_len = ((uint64_t)ext[0] << 8) | ext[1];
-            if (payload_len < 126) return syntra_owned_string_register(strdup(""));
+            if (payload_len < 126) {
+                free(frag_buf);
+                syntra_ws_send_error_close(sidx, sfd, stls, 1002u, client_mode);
+                syntra_net_stream_unpin(sidx);
+                syntra_set_error("non-canonical WebSocket payload length");
+                return -1;
+            }
         } else if (payload_len == 127) {
             uint8_t ext[8];
-            if (!syntra_stream_recv_exact(stream, ext, 8)) return syntra_owned_string_register(strdup(""));
+            if (!syntra_stream_recv_exact(sfd, stls, ext, 8)) {
+                free(frag_buf);
+                syntra_net_stream_unpin(sidx);
+                return 0;
+            }
             payload_len = 0;
             for (int i = 0; i < 8; i++) {
                 payload_len = (payload_len << 8) | ext[i];
             }
             if ((payload_len & (UINT64_C(1) << 63)) != 0 || payload_len < 65536) {
-                return syntra_owned_string_register(strdup(""));
+                free(frag_buf);
+                syntra_ws_send_error_close(sidx, sfd, stls, 1002u, client_mode);
+                syntra_net_stream_unpin(sidx);
+                syntra_set_error("invalid or non-canonical 64-bit WebSocket payload length");
+                return -1;
             }
         }
 
-        if (payload_len > SYNTRA_WS_MAX_MESSAGE_SIZE || payload_len > SIZE_MAX - 1) {
-            return syntra_owned_string_register(strdup(""));
+        if (payload_len > SYNTRA_WS_MAX_MESSAGE_SIZE || payload_len > SIZE_MAX - 1u) {
+            free(frag_buf);
+            syntra_ws_send_error_close(sidx, sfd, stls, 1009u, client_mode);
+            syntra_net_stream_unpin(sidx);
+            syntra_set_error("WebSocket frame exceeds 16 MiB limit");
+            return -1;
         }
         int is_control = (opcode & 0x08) != 0;
-        if (is_control && (!fin || payload_len > 125)) return syntra_owned_string_register(strdup(""));
-        if (opcode != 0x01 && opcode != 0x08 && opcode != 0x09 && opcode != 0x0A) {
-            // This API returns one complete text message and does not expose binary frames.
-            return syntra_owned_string_register(strdup(""));
+        if (is_control && (!fin || payload_len > 125)) {
+            free(frag_buf);
+            syntra_ws_send_error_close(sidx, sfd, stls, 1002u, client_mode);
+            syntra_net_stream_unpin(sidx);
+            syntra_set_error("WebSocket control frames must be final and <= 125 bytes");
+            return -1;
         }
-        if (opcode == 0x01 && !fin) {
-            // Fragment assembly is not exposed by this C ABI; reject instead of truncating.
-            return syntra_owned_string_register(strdup(""));
+        if (opcode != 0x00 && opcode != 0x01 && opcode != 0x02 &&
+            opcode != 0x08 && opcode != 0x09 && opcode != 0x0A) {
+            free(frag_buf);
+            syntra_ws_send_error_close(sidx, sfd, stls, 1002u, client_mode);
+            syntra_net_stream_unpin(sidx);
+            syntra_set_error("unknown WebSocket opcode");
+            return -1;
         }
-        if (opcode == 0x08 && payload_len == 1) return syntra_owned_string_register(strdup(""));
+        if (opcode == 0x08 && payload_len == 1) {
+            free(frag_buf);
+            syntra_ws_send_error_close(sidx, sfd, stls, 1002u, client_mode);
+            syntra_net_stream_unpin(sidx);
+            syntra_set_error("WebSocket close payload cannot be 1 byte");
+            return -1;
+        }
 
         uint8_t mask[4] = {0, 0, 0, 0};
-        if (!syntra_stream_recv_exact(stream, mask, 4)) return syntra_owned_string_register(strdup(""));
-
-        uint8_t* payload = (uint8_t*)malloc(payload_len + 1);
-        if (!payload) return syntra_owned_string_register(strdup(""));
-        if (payload_len > 0) {
-            if (!syntra_stream_recv_exact(stream, payload, payload_len)) {
-                free(payload);
-                return syntra_owned_string_register(strdup(""));
-            }
-        }
-
         if (masked) {
-            for (size_t i = 0; i < payload_len; i++) {
-                payload[i] ^= mask[i % 4];
+            if (!syntra_stream_recv_exact(sfd, stls, mask, 4)) {
+                free(frag_buf);
+                syntra_net_stream_unpin(sidx);
+                return 0;
             }
         }
 
-        if (opcode == 0x09) { // Ping -> Reply with Pong
-            uint8_t pong_hdr[2] = {0x8A, (uint8_t)payload_len};
-            if (!syntra_stream_send_exact(stream, pong_hdr, 2) ||
-                (payload_len > 0 && !syntra_stream_send_exact(stream, payload, (size_t)payload_len))) {
+        uint8_t* payload = (uint8_t*)malloc((size_t)payload_len + 1u);
+        if (!payload) {
+            free(frag_buf);
+            syntra_net_stream_unpin(sidx);
+            syntra_set_error("WebSocket payload allocation failed");
+            return -1;
+        }
+        if (payload_len > 0) {
+            if (!syntra_stream_recv_exact(sfd, stls, payload, (size_t)payload_len)) {
                 free(payload);
-                return syntra_owned_string_register(strdup(""));
+                free(frag_buf);
+                syntra_net_stream_unpin(sidx);
+                return 0;
             }
+        }
+        if (masked) {
+            for (size_t i = 0; i < (size_t)payload_len; i++) {
+                payload[i] ^= mask[i % 4u];
+            }
+        }
+
+        if (opcode == 0x09) { // Ping -> Auto-Pong under write lock
+            if (++control_frames > 16) {
+                free(payload);
+                free(frag_buf);
+                syntra_ws_send_error_close(sidx, sfd, stls, 1002u, client_mode);
+                syntra_net_stream_unpin(sidx);
+                syntra_set_error("WebSocket control frame flood limit exceeded");
+                return -1;
+            }
+            (void)syntra_ws_send_raw_frame(sidx, sfd, stls, 0x0Au, client_mode, payload, (size_t)payload_len);
             free(payload);
             continue;
         } else if (opcode == 0x0A) { // Pong
             free(payload);
+            if (++control_frames > 16) {
+                free(frag_buf);
+                syntra_ws_send_error_close(sidx, sfd, stls, 1002u, client_mode);
+                syntra_net_stream_unpin(sidx);
+                syntra_set_error("WebSocket control frame flood limit exceeded");
+                return -1;
+            }
             continue;
         } else if (opcode == 0x08) { // Close
             if (payload_len >= 2) {
                 uint16_t close_status = (uint16_t)(((uint16_t)payload[0] << 8) | payload[1]);
                 if (!syntra_ws_valid_close_status(close_status) ||
-                    !syntra_ws_valid_utf8(payload + 2, (size_t)payload_len - 2)) {
+                    !syntra_ws_valid_utf8(payload + 2, (size_t)payload_len - 2u)) {
                     free(payload);
+                    free(frag_buf);
+                    syntra_ws_send_error_close(sidx, sfd, stls, 1002u, client_mode);
+                    syntra_net_stream_unpin(sidx);
                     syntra_set_error("invalid WebSocket close status or UTF-8 reason");
-                    return syntra_owned_string_register(strdup(""));
+                    return -1;
                 }
             }
-            uint8_t close_ack[2] = {0x88, (uint8_t)payload_len};
-            if (!syntra_stream_send_exact(stream, close_ack, 2) ||
-                (payload_len > 0 && !syntra_stream_send_exact(stream, payload, (size_t)payload_len))) {
+            (void)syntra_ws_send_raw_frame(sidx, sfd, stls, 0x08u, client_mode, payload, (size_t)payload_len);
+            free(payload);
+            free(frag_buf);
+            syntra_net_stream_unpin(sidx);
+            return 0;
+        }
+
+        // Data frame: reset consecutive control counter
+        control_frames = 0;
+
+        if (opcode == 0x01 || opcode == 0x02) {
+            if (frag_opcode != 0) {
                 free(payload);
-                return syntra_owned_string_register(strdup(""));
+                free(frag_buf);
+                syntra_ws_send_error_close(sidx, sfd, stls, 1002u, client_mode);
+                syntra_net_stream_unpin(sidx);
+                syntra_set_error("new WebSocket data frame arrived before fragmented message completed");
+                return -1;
+            }
+            if ((expect_binary && opcode != 0x02) || (!expect_binary && opcode != 0x01)) {
+                free(payload);
+                free(frag_buf);
+                syntra_ws_send_error_close(sidx, sfd, stls, 1003u, client_mode);
+                syntra_net_stream_unpin(sidx);
+                syntra_set_error(expect_binary
+                    ? "expected binary WebSocket frame"
+                    : "binary WebSocket messages are not supported by the text API");
+                return -1;
+            }
+            if (fin) {
+                if (!expect_binary && !syntra_ws_valid_utf8(payload, (size_t)payload_len)) {
+                    free(payload);
+                    syntra_ws_send_error_close(sidx, sfd, stls, 1007u, client_mode);
+                    syntra_net_stream_unpin(sidx);
+                    syntra_set_error("WebSocket text payload is not valid UTF-8");
+                    return -1;
+                }
+                payload[payload_len] = '\0';
+                *out_data = payload;
+                *out_len = (size_t)payload_len;
+                syntra_net_stream_unpin(sidx);
+                return 1;
+            }
+            frag_opcode = opcode;
+            frag_buf = payload;
+            frag_len = (size_t)payload_len;
+            frag_cap = (size_t)payload_len + 1u;
+        } else if (opcode == 0x00) { // Continuation
+            if (frag_opcode == 0) {
+                free(payload);
+                syntra_ws_send_error_close(sidx, sfd, stls, 1002u, client_mode);
+                syntra_net_stream_unpin(sidx);
+                syntra_set_error("WebSocket continuation frame has no initial data frame");
+                return -1;
+            }
+            if (payload_len > SYNTRA_WS_MAX_MESSAGE_SIZE - frag_len) {
+                free(payload);
+                free(frag_buf);
+                syntra_ws_send_error_close(sidx, sfd, stls, 1009u, client_mode);
+                syntra_net_stream_unpin(sidx);
+                syntra_set_error("fragmented WebSocket message exceeds 16 MiB limit");
+                return -1;
+            }
+            size_t needed = frag_len + (size_t)payload_len + 1u;
+            if (needed > frag_cap) {
+                size_t new_cap = frag_cap ? (frag_cap * 2u) : 256u;
+                while (new_cap < needed) new_cap *= 2u;
+                uint8_t* grown = (uint8_t*)realloc(frag_buf, new_cap);
+                if (!grown) {
+                    free(payload);
+                    free(frag_buf);
+                    syntra_net_stream_unpin(sidx);
+                    syntra_set_error("fragmented WebSocket message allocation failed");
+                    return -1;
+                }
+                frag_buf = grown;
+                frag_cap = new_cap;
+            }
+            if (payload_len > 0) {
+                memcpy(frag_buf + frag_len, payload, (size_t)payload_len);
+                frag_len += (size_t)payload_len;
             }
             free(payload);
-            return syntra_owned_string_register(strdup(""));
-        } else { // Complete, unfragmented text frame
-            payload[payload_len] = '\0';
-            if (!syntra_ws_valid_utf8(payload, (size_t)payload_len)) {
-                free(payload);
-                syntra_set_error("WebSocket text payload is not valid UTF-8");
-                return syntra_owned_string_register(strdup(""));
+            if (fin) {
+                if (!expect_binary && !syntra_ws_valid_utf8(frag_buf, frag_len)) {
+                    free(frag_buf);
+                    syntra_ws_send_error_close(sidx, sfd, stls, 1007u, client_mode);
+                    syntra_net_stream_unpin(sidx);
+                    syntra_set_error("WebSocket text payload is not valid UTF-8");
+                    return -1;
+                }
+                frag_buf[frag_len] = '\0';
+                *out_data = frag_buf;
+                *out_len = frag_len;
+                syntra_net_stream_unpin(sidx);
+                return 1;
             }
-            return syntra_owned_string_register((char*)payload);
         }
     }
+}
+
+char* syntra_tcp_read_ws_frame(void* stream_ptr) {
+    uint8_t* data = NULL;
+    size_t len = 0;
+    int rc = syntra_ws_read_message_internal(stream_ptr, 1, 0, &data, &len);
+    if (rc == 1 && data) {
+        return syntra_owned_string_register((char*)data);
+    }
+    return syntra_owned_string_register(strdup(""));
+}
+
+char* syntra_tcp_read_ws_client_frame(void* stream_ptr) {
+    uint8_t* data = NULL;
+    size_t len = 0;
+    int rc = syntra_ws_read_message_internal(stream_ptr, 0, 0, &data, &len);
+    if (rc == 1 && data) {
+        return syntra_owned_string_register((char*)data);
+    }
+    return syntra_owned_string_register(strdup(""));
+}
+
+void* syntra_tcp_read_ws_binary_frame(void* stream_ptr) {
+    uint8_t* data = NULL;
+    size_t len = 0;
+    int rc = syntra_ws_read_message_internal(stream_ptr, 1, 1, &data, &len);
+    if (rc != 1 || !data) {
+        return syntra_alloc_array(0);
+    }
+    syntra_array_t* arr = (syntra_array_t*)syntra_alloc_array((int64_t)len);
+    if (arr && arr->elements) {
+        for (size_t i = 0; i < len; i++) {
+            arr->elements[i] = (int64_t)data[i];
+        }
+    }
+    free(data);
+    return arr ? (void*)arr : syntra_alloc_array(0);
+}
+
+void* syntra_tcp_read_ws_client_binary_frame(void* stream_ptr) {
+    uint8_t* data = NULL;
+    size_t len = 0;
+    int rc = syntra_ws_read_message_internal(stream_ptr, 0, 1, &data, &len);
+    if (rc != 1 || !data) {
+        return syntra_alloc_array(0);
+    }
+    syntra_array_t* arr = (syntra_array_t*)syntra_alloc_array((int64_t)len);
+    if (arr && arr->elements) {
+        for (size_t i = 0; i < len; i++) {
+            arr->elements[i] = (int64_t)data[i];
+        }
+    }
+    free(data);
+    return arr ? (void*)arr : syntra_alloc_array(0);
 }
 
 int64_t syntra_tcp_write_ws_frame(void* stream_ptr, const char* data) {
-    if (!stream_ptr || !data) return 0;
-    syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)stream_ptr;
-    if (!syntra_sock_valid(stream->fd)) return 0;
-
-    size_t len = strlen(data);
-    if (len > SYNTRA_WS_MAX_MESSAGE_SIZE) return 0;
-    uint8_t hdr[10];
-    size_t hdr_len = 0;
-    hdr[0] = 0x81; // FIN=1, Opcode=0x1 (Text)
-
-    if (len < 126) {
-        hdr[1] = (uint8_t)len;
-        hdr_len = 2;
-    } else if (len <= 0xFFFF) {
-        hdr[1] = 126;
-        hdr[2] = (uint8_t)(len >> 8);
-        hdr[3] = (uint8_t)(len & 0xFF);
-        hdr_len = 4;
-    } else {
-        hdr[1] = 127;
-        for (int i = 0; i < 8; i++) {
-            hdr[2 + i] = (uint8_t)(len >> (56 - i * 8));
-        }
-        hdr_len = 10;
-    }
-
-    if (!syntra_stream_send_exact(stream, hdr, hdr_len)) return 0;
-    size_t offset = 0;
-    while (offset < len) {
-        size_t chunk_len = len - offset;
-        if (chunk_len > 8192) chunk_len = 8192;
-        if (!syntra_stream_send_exact(stream, (const uint8_t*)data + offset, chunk_len)) return 0;
-        offset += chunk_len;
-    }
-    return (int64_t)(hdr_len + len);
+    if (!data) return 0;
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    void* stls = NULL;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, &stls)) return 0;
+    int64_t n = syntra_ws_send_raw_frame(sidx, sfd, stls, 0x01u, 0, (const uint8_t*)data, strlen(data));
+    syntra_net_stream_unpin(sidx);
+    return n;
 }
 
 int64_t syntra_tcp_write_ws_client_frame(void* stream_ptr, const char* data) {
-    if (!stream_ptr || !data) return 0;
-    syntra_tcp_stream_t* stream = (syntra_tcp_stream_t*)stream_ptr;
-    if (!syntra_sock_valid(stream->fd)) return 0;
-
-    size_t len = strlen(data);
-    if (len > SYNTRA_WS_MAX_MESSAGE_SIZE) return 0;
-    uint8_t hdr[14];
-    size_t hdr_len = 0;
-    hdr[0] = 0x81; // FIN=1, Opcode=0x1 (Text)
-
-    if (len < 126) {
-        hdr[1] = 0x80 | (uint8_t)len;
-        hdr_len = 2;
-    } else if (len <= 0xFFFF) {
-        hdr[1] = 0x80 | 126;
-        hdr[2] = (uint8_t)(len >> 8);
-        hdr[3] = (uint8_t)(len & 0xFF);
-        hdr_len = 4;
-    } else {
-        hdr[1] = 0x80 | 127;
-        for (int i = 0; i < 8; i++) {
-            hdr[2 + i] = (uint8_t)(len >> (56 - i * 8));
-        }
-        hdr_len = 10;
-    }
-
-    uint8_t mask[4];
-    if (!syntra_ws_secure_random(mask, sizeof(mask))) return 0;
-    hdr[hdr_len] = mask[0];
-    hdr[hdr_len + 1] = mask[1];
-    hdr[hdr_len + 2] = mask[2];
-    hdr[hdr_len + 3] = mask[3];
-    hdr_len += 4;
-
-    if (!syntra_stream_send_exact(stream, hdr, hdr_len)) return 0;
-
-    uint8_t masked_chunk[8192];
-    size_t offset = 0;
-    while (offset < len) {
-        size_t chunk_len = len - offset;
-        if (chunk_len > sizeof(masked_chunk)) chunk_len = sizeof(masked_chunk);
-        for (size_t i = 0; i < chunk_len; i++) {
-            masked_chunk[i] = ((uint8_t)data[offset + i]) ^ mask[(offset + i) % 4];
-        }
-        if (!syntra_stream_send_exact(stream, masked_chunk, chunk_len)) return 0;
-        offset += chunk_len;
-    }
-    return (int64_t)(hdr_len + len);
+    if (!data) return 0;
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    void* stls = NULL;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, &stls)) return 0;
+    int64_t n = syntra_ws_send_raw_frame(sidx, sfd, stls, 0x01u, 1, (const uint8_t*)data, strlen(data));
+    syntra_net_stream_unpin(sidx);
+    return n;
 }
 
-// ─── Native High-Performance Multi-Core HTTP Reactor ─────────────────────────
-
-#define SYN_REACTOR_MAX_EVENTS 1024
-#define SYN_REACTOR_BUFFER_SIZE 65536
-#define SYN_REACTOR_MAX_BATCH 64
-
-static const char SYN_HTTP_RESP[] =
-    "HTTP/1.1 200 OK\r\n"
-    "Content-Type: application/json\r\n"
-    "Content-Length: 13\r\n"
-    "Connection: keep-alive\r\n"
-    "\r\n"
-    "{\"pong\":true}";
-static const size_t SYN_HTTP_RESP_LEN = sizeof(SYN_HTTP_RESP) - 1;
-
-static char syn_batch_resp[SYN_REACTOR_MAX_BATCH + 1][SYN_REACTOR_BUFFER_SIZE];
-static size_t syn_batch_lens[SYN_REACTOR_MAX_BATCH + 1];
-static pthread_once_t syn_batch_once = PTHREAD_ONCE_INIT;
-
-static void syn_init_batch_resp_impl(void) {
-    for (int i = 1; i <= SYN_REACTOR_MAX_BATCH; i++) {
-        size_t offset = 0;
-        for (int j = 0; j < i; j++) {
-            if (offset + SYN_HTTP_RESP_LEN < SYN_REACTOR_BUFFER_SIZE) {
-                memcpy(syn_batch_resp[i] + offset, SYN_HTTP_RESP, SYN_HTTP_RESP_LEN);
-                offset += SYN_HTTP_RESP_LEN;
-            }
-        }
-        syn_batch_lens[i] = offset;
+static int64_t syntra_tcp_write_ws_binary_common(void* stream_ptr, void* arr_ptr, int masked) {
+    if (!arr_ptr) return 0;
+    syntra_array_t* arr = (syntra_array_t*)arr_ptr;
+    if (arr->length < 0 || (uint64_t)arr->length > (uint64_t)SYNTRA_WS_MAX_MESSAGE_SIZE) {
+        syntra_set_error("WebSocket binary frame length out of bounds");
+        return 0;
     }
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    void* stls = NULL;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, &stls)) return 0;
+    size_t len = (size_t)arr->length;
+    uint8_t* raw = len > 0 ? (uint8_t*)malloc(len) : NULL;
+    if (len > 0 && !raw) {
+        syntra_net_stream_unpin(sidx);
+        syntra_set_error("WebSocket binary frame allocation failed");
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        raw[i] = (uint8_t)(arr->elements[i] & 0xFF);
+    }
+    int64_t n = syntra_ws_send_raw_frame(sidx, sfd, stls, 0x02u, masked, raw, len);
+    free(raw);
+    syntra_net_stream_unpin(sidx);
+    return n;
 }
 
-static void syn_init_batch_resp(void) {
-    pthread_once(&syn_batch_once, syn_init_batch_resp_impl);
+int64_t syntra_tcp_write_ws_binary_frame(void* stream_ptr, void* arr_ptr) {
+    return syntra_tcp_write_ws_binary_common(stream_ptr, arr_ptr, 0);
 }
 
-typedef struct {
-    int port;
-    int worker_id;
-} syn_reactor_worker_args_t;
-
-static void syn_set_nonblocking(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    }
+int64_t syntra_tcp_write_ws_client_binary_frame(void* stream_ptr, void* arr_ptr) {
+    return syntra_tcp_write_ws_binary_common(stream_ptr, arr_ptr, 1);
 }
 
-static void syn_configure_client_socket(int client_fd, int buf_size) {
-    syn_set_nonblocking(client_fd);
-    syntra_tcp_configure_no_sigpipe(client_fd);
-    int nodelay = 1;
-    setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
-    setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size));
+int64_t syntra_tcp_write_ws_ping(void* stream_ptr, const char* data) {
+    const char* payload = data ? data : "";
+    size_t len = strlen(payload);
+    if (len > 125u) {
+        syntra_set_error("WebSocket ping payload must be <= 125 bytes");
+        return 0;
+    }
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    void* stls = NULL;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, &stls)) return 0;
+    int64_t n = syntra_ws_send_raw_frame(sidx, sfd, stls, 0x09u, 0, (const uint8_t*)payload, len);
+    syntra_net_stream_unpin(sidx);
+    return n;
 }
 
-static int syn_reactor_handle_read(int fd, char* read_buf, size_t read_buf_cap) {
-    ssize_t n = recv(fd, read_buf, read_buf_cap - 1, 0);
-    if (n <= 0) {
-        if (n < 0 && errno == EINTR) return 1;
-        if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
-            return 0;
-        }
-        return 1;
+int64_t syntra_tcp_write_ws_pong(void* stream_ptr, const char* data) {
+    const char* payload = data ? data : "";
+    size_t len = strlen(payload);
+    if (len > 125u) {
+        syntra_set_error("WebSocket pong payload must be <= 125 bytes");
+        return 0;
     }
-    read_buf[n] = '\0';
-
-    int req_count = 0;
-    const char* p = read_buf;
-    while ((p = strstr(p, "\r\n\r\n")) != NULL) {
-        req_count++;
-        p += 4;
-    }
-    if (req_count == 0) req_count = 1;
-    if (req_count > SYN_REACTOR_MAX_BATCH) req_count = SYN_REACTOR_MAX_BATCH;
-
-    const char* send_data = syn_batch_resp[req_count];
-    size_t send_len = syn_batch_lens[req_count];
-
-    int send_flags = 0;
-#ifdef MSG_NOSIGNAL
-    send_flags |= MSG_NOSIGNAL;
-#endif
-    size_t total_sent = 0;
-    while (total_sent < send_len) {
-        ssize_t sent = send(fd, send_data + total_sent, send_len - total_sent, send_flags);
-        if (sent < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            return 0;
-        }
-        if (sent == 0) return 0;
-        total_sent += (size_t)sent;
-    }
-    return 1;
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    void* stls = NULL;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, &stls)) return 0;
+    int64_t n = syntra_ws_send_raw_frame(sidx, sfd, stls, 0x0Au, 0, (const uint8_t*)payload, len);
+    syntra_net_stream_unpin(sidx);
+    return n;
 }
 
-static void* syn_reactor_worker_fn(void* arg) {
-#ifdef __APPLE__
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-#endif
-
-    syn_reactor_worker_args_t* args = (syn_reactor_worker_args_t*)arg;
-    int port = args->port;
-
-    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd < 0) return NULL;
-
-    int opt = 1;
-    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-#ifdef SO_REUSEPORT
-    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
-#endif
-
-    int buf_size = 524288;
-    setsockopt(listen_fd, SOL_SOCKET, SO_RCVBUF, &buf_size, sizeof(buf_size));
-    setsockopt(listen_fd, SOL_SOCKET, SO_SNDBUF, &buf_size, sizeof(buf_size));
-
-    syn_set_nonblocking(listen_fd);
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons((uint16_t)port);
-
-    if (bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        close(listen_fd);
-        return NULL;
+int64_t syntra_tcp_write_ws_close(void* stream_ptr, int64_t code, const char* reason) {
+    if (code < 1000 || code > 4999 || !syntra_ws_valid_close_status((uint16_t)code)) {
+        syntra_set_error("invalid WebSocket close status code");
+        return 0;
     }
-
-    if (listen(listen_fd, 8192) < 0) {
-        close(listen_fd);
-        return NULL;
-    }
-
-#ifdef __APPLE__
-    int kq = kqueue();
-    if (kq < 0) {
-        close(listen_fd);
-        return NULL;
-    }
-
-    struct kevent change;
-    EV_SET(&change, listen_fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, NULL);
-    if (kevent(kq, &change, 1, NULL, 0, NULL) < 0) {
-        close(kq);
-        close(listen_fd);
-        return NULL;
-    }
-
-    struct kevent events[SYN_REACTOR_MAX_EVENTS];
-    char read_buf[SYN_REACTOR_BUFFER_SIZE];
-
-    while (1) {
-        int nev = kevent(kq, NULL, 0, events, SYN_REACTOR_MAX_EVENTS, NULL);
-        if (nev < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-
-        for (int i = 0; i < nev; i++) {
-            int fd = (int)events[i].ident;
-
-            if (fd == listen_fd) {
-                while (1) {
-                    struct sockaddr_in client_addr;
-                    socklen_t client_len = sizeof(client_addr);
-                    int client_fd = accept(listen_fd, (struct sockaddr*)&client_addr, &client_len);
-                    if (client_fd < 0) break;
-
-                    syn_configure_client_socket(client_fd, buf_size);
-
-                    struct kevent client_change;
-                    EV_SET(&client_change, client_fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, NULL);
-                    if (kevent(kq, &client_change, 1, NULL, 0, NULL) < 0) {
-                        close(client_fd);
-                    }
-                }
-            } else {
-                if (events[i].filter == EVFILT_READ) {
-                    if (!syn_reactor_handle_read(fd, read_buf, sizeof(read_buf))) {
-                        close(fd);
-                        continue;
-                    }
-                }
-                if (events[i].flags & (EV_EOF | EV_ERROR)) {
-                    close(fd);
-                }
-            }
-        }
-    }
-    close(listen_fd);
-    close(kq);
-#elif defined(__linux__)
-    int epfd = epoll_create1(EPOLL_CLOEXEC);
-    if (epfd < 0) {
-        close(listen_fd);
-        return NULL;
-    }
-
-    struct epoll_event listen_ev;
-    memset(&listen_ev, 0, sizeof(listen_ev));
-    listen_ev.events = EPOLLIN;
-    listen_ev.data.fd = listen_fd;
-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &listen_ev) < 0) {
-        close(epfd);
-        close(listen_fd);
-        return NULL;
-    }
-
-    struct epoll_event events[SYN_REACTOR_MAX_EVENTS];
-    char read_buf[SYN_REACTOR_BUFFER_SIZE];
-
-    while (1) {
-        int nev = epoll_wait(epfd, events, SYN_REACTOR_MAX_EVENTS, -1);
-        if (nev < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-
-        for (int i = 0; i < nev; i++) {
-            int fd = events[i].data.fd;
-
-            if (fd == listen_fd) {
-                while (1) {
-                    struct sockaddr_in client_addr;
-                    socklen_t client_len = sizeof(client_addr);
-                    int client_fd = accept(listen_fd, (struct sockaddr*)&client_addr, &client_len);
-                    if (client_fd < 0) break;
-
-                    syn_configure_client_socket(client_fd, buf_size);
-
-                    struct epoll_event client_ev;
-                    memset(&client_ev, 0, sizeof(client_ev));
-                    client_ev.events = EPOLLIN;
-                    client_ev.data.fd = client_fd;
-                    if (epoll_ctl(epfd, EPOLL_CTL_ADD, client_fd, &client_ev) < 0) {
-                        close(client_fd);
-                    }
-                }
-            } else {
-                if (events[i].events & EPOLLIN) {
-                    if (!syn_reactor_handle_read(fd, read_buf, sizeof(read_buf))) {
-                        epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
-                        close(fd);
-                        continue;
-                    }
-                }
-                if (events[i].events & (EPOLLERR | EPOLLHUP)) {
-                    epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
-                    close(fd);
-                }
-            }
-        }
-    }
-    close(listen_fd);
-    close(epfd);
-#endif
-    return NULL;
+    const char* r = reason ? reason : "";
+    size_t rlen = strlen(r);
+    if (rlen > 123u) rlen = 123u;
+    uint8_t body[125];
+    body[0] = (uint8_t)((code >> 8) & 0xFF);
+    body[1] = (uint8_t)(code & 0xFF);
+    if (rlen > 0) memcpy(body + 2, r, rlen);
+    size_t sidx = 0;
+    syntra_sock_t sfd = SYNTRA_INVALID_SOCK;
+    void* stls = NULL;
+    if (!syntra_net_stream_pin(stream_ptr, &sidx, &sfd, &stls)) return 0;
+    int64_t n = syntra_ws_send_raw_frame(sidx, sfd, stls, 0x08u, 0, body, 2u + rlen);
+    syntra_net_stream_unpin(sidx);
+    return n;
 }
+
+// ─── Native HTTP Reactor (Fail-Closed Until Callback Dispatch Exists) ─────────
 
 int64_t syntra_http_serve_reactor(int64_t port, int64_t workers) {
 #if (!defined(__APPLE__) && !defined(__linux__)) || defined(SYNTRA_FORCE_NO_HTTP_REACTOR)
@@ -9866,45 +11984,924 @@ int64_t syntra_http_serve_reactor(int64_t port, int64_t workers) {
         syntra_set_error("HTTP reactor requires a valid port and between 1 and 64 workers");
         return -1;
     }
-    syn_init_batch_resp();
-    int num_workers = (int)workers;
-
-    pthread_t* threads = (pthread_t*)calloc((size_t)num_workers, sizeof(pthread_t));
-    syn_reactor_worker_args_t* args = (syn_reactor_worker_args_t*)calloc(
-        (size_t)num_workers,
-        sizeof(syn_reactor_worker_args_t)
-    );
-    if (!threads || !args) {
-        free(threads);
-        free(args);
-        syntra_set_error("HTTP reactor worker allocation failed");
-        return -1;
-    }
-
-    syntra_mark_multithreaded();
-    int created = 0;
-    for (int i = 0; i < num_workers; i++) {
-        args[i].port = (int)port;
-        args[i].worker_id = i;
-        if (pthread_create(&threads[i], NULL, syn_reactor_worker_fn, &args[i]) != 0) {
-            break;
-        }
-        created++;
-    }
-
-    for (int i = 0; i < created; i++) {
-        pthread_join(threads[i], NULL);
-    }
-
-    free(threads);
-    free(args);
-    if (created == 0) {
-        syntra_set_error("HTTP reactor worker creation failed");
-        return -1;
-    }
-    return 0;
+    syntra_set_error("TcpListener.serveReactor is disabled because it lacks user handler dispatch; use App.listenConcurrent instead");
+    return -1;
 #endif
 }
+
+// =========================================================================
+// Safe Bounded C FFI Runtime Bridge (SYNTRA_ENABLE_FFI)
+// =========================================================================
+char* syntra_ffi_cstr_to_string(const char* s) {
+    if (!s) return syntra_owned_string_register(strdup(""));
+    char* copy = strdup(s);
+    if (!copy) {
+        syntra_set_error("FFI string copy allocation failed");
+        return syntra_owned_string_register(strdup(""));
+    }
+    return syntra_owned_string_register(copy);
+}
+
+#ifdef SYNTRA_ENABLE_FFI
+extern void* syntra_ffi_resolve_symbol(
+    const char* library,
+    const char* symbol,
+    char* err_buf,
+    size_t err_cap
+);
+extern int syntra_ffi_invoke_raw(
+    void* fn_ptr,
+    int argc,
+    uint32_t f64_mask,
+    int ret_kind,
+    const int64_t* i_args,
+    const double* f_args,
+    int64_t* out_i64,
+    double* out_f64,
+    char* err_buf,
+    size_t err_cap
+);
+
+static int syntra_ffi_dispatch_common(
+    const char* lib,
+    const char* sym,
+    int64_t argc,
+    int64_t f64_mask,
+    int ret_kind,
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+    int64_t a4, int64_t a5, int64_t a6, int64_t a7,
+    int64_t* out_i64,
+    double* out_f64
+) {
+    char err_buf[512];
+    err_buf[0] = '\0';
+    void* fn_ptr = syntra_ffi_resolve_symbol(lib, sym, err_buf, sizeof(err_buf));
+    if (!fn_ptr) {
+        syntra_set_error(err_buf[0] ? err_buf : "FFI symbol resolution failed");
+        return 0;
+    }
+    int64_t i_args[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
+    double f_args[8] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    uint32_t mask = (uint32_t)f64_mask;
+    for (int i = 0; i < 8; i++) {
+        if ((mask & (1u << i)) != 0) {
+            memcpy(&f_args[i], &i_args[i], sizeof(double));
+        }
+    }
+    syntra_gc_safe_region_enter();
+    int ok = syntra_ffi_invoke_raw(
+        fn_ptr,
+        (int)argc,
+        mask,
+        ret_kind,
+        i_args,
+        f_args,
+        out_i64,
+        out_f64,
+        err_buf,
+        sizeof(err_buf)
+    );
+    syntra_gc_safe_region_exit();
+    if (!ok) {
+        syntra_set_error(err_buf[0] ? err_buf : "FFI call failed");
+        return 0;
+    }
+    return 1;
+}
+
+int64_t syntra_ffi_call_i64(
+    const char* lib, const char* sym, int64_t argc, int64_t f64_mask,
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+    int64_t a4, int64_t a5, int64_t a6, int64_t a7
+) {
+    int64_t res = 0;
+    (void)syntra_ffi_dispatch_common(
+        lib, sym, argc, f64_mask, 1, a0, a1, a2, a3, a4, a5, a6, a7, &res, NULL
+    );
+    return res;
+}
+
+double syntra_ffi_call_f64(
+    const char* lib, const char* sym, int64_t argc, int64_t f64_mask,
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+    int64_t a4, int64_t a5, int64_t a6, int64_t a7
+) {
+    double res = 0.0;
+    (void)syntra_ffi_dispatch_common(
+        lib, sym, argc, f64_mask, 2, a0, a1, a2, a3, a4, a5, a6, a7, NULL, &res
+    );
+    return res;
+}
+
+char* syntra_ffi_call_str(
+    const char* lib, const char* sym, int64_t argc, int64_t f64_mask,
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+    int64_t a4, int64_t a5, int64_t a6, int64_t a7
+) {
+    int64_t raw = 0;
+    if (!syntra_ffi_dispatch_common(
+            lib, sym, argc, f64_mask, 6, a0, a1, a2, a3, a4, a5, a6, a7, &raw, NULL)) {
+        return syntra_owned_string_register(strdup(""));
+    }
+    return syntra_ffi_cstr_to_string((const char*)(uintptr_t)raw);
+}
+
+int64_t syntra_ffi_call_bool(
+    const char* lib, const char* sym, int64_t argc, int64_t f64_mask,
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+    int64_t a4, int64_t a5, int64_t a6, int64_t a7
+) {
+    int64_t raw = 0;
+    if (!syntra_ffi_dispatch_common(
+            lib, sym, argc, f64_mask, 5, a0, a1, a2, a3, a4, a5, a6, a7, &raw, NULL)) {
+        return 0;
+    }
+    return raw ? 1 : 0;
+}
+
+int64_t syntra_ffi_call_i32(
+    const char* lib, const char* sym, int64_t argc, int64_t f64_mask,
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+    int64_t a4, int64_t a5, int64_t a6, int64_t a7
+) {
+    int64_t res = 0;
+    (void)syntra_ffi_dispatch_common(
+        lib, sym, argc, f64_mask, 3, a0, a1, a2, a3, a4, a5, a6, a7, &res, NULL
+    );
+    return res;
+}
+
+int64_t syntra_ffi_call_u32(
+    const char* lib, const char* sym, int64_t argc, int64_t f64_mask,
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+    int64_t a4, int64_t a5, int64_t a6, int64_t a7
+) {
+    int64_t res = 0;
+    (void)syntra_ffi_dispatch_common(
+        lib, sym, argc, f64_mask, 4, a0, a1, a2, a3, a4, a5, a6, a7, &res, NULL
+    );
+    return res;
+}
+
+double syntra_ffi_call_f32(
+    const char* lib, const char* sym, int64_t argc, int64_t f64_mask,
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+    int64_t a4, int64_t a5, int64_t a6, int64_t a7
+) {
+    double res = 0.0;
+    (void)syntra_ffi_dispatch_common(
+        lib, sym, argc, f64_mask, 7, a0, a1, a2, a3, a4, a5, a6, a7, NULL, &res
+    );
+    return res;
+}
+
+void syntra_ffi_call_void(
+    const char* lib, const char* sym, int64_t argc, int64_t f64_mask,
+    int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+    int64_t a4, int64_t a5, int64_t a6, int64_t a7
+) {
+    (void)syntra_ffi_dispatch_common(
+        lib, sym, argc, f64_mask, 0, a0, a1, a2, a3, a4, a5, a6, a7, NULL, NULL
+    );
+}
+#endif
+
+// =========================================================================
+// Native SQLite3 Database Driver Bridge (SYNTRA_ENABLE_DB)
+// =========================================================================
+#ifdef SYNTRA_ENABLE_DB
+extern void syntra_db_sqlite_free_buf(void* p);
+extern int64_t syntra_db_sqlite_open_raw(const char* path, char* err_buf, size_t err_cap);
+extern int syntra_db_sqlite_close_raw(int64_t conn_h, char* err_buf, size_t err_cap);
+extern int syntra_db_sqlite_exec_raw(int64_t conn_h, const char* sql, char* err_buf, size_t err_cap);
+extern int64_t syntra_db_sqlite_changes_raw(int64_t conn_h, char* err_buf, size_t err_cap);
+extern int64_t syntra_db_sqlite_last_insert_rowid_ex_raw(int64_t conn_h, int* out_ok, char* err_buf, size_t err_cap);
+extern int64_t syntra_db_sqlite_prepare_raw(int64_t conn_h, const char* sql, char* err_buf, size_t err_cap);
+extern int syntra_db_sqlite_bind_int_raw(int64_t stmt_h, int64_t idx, int64_t val, char* err_buf, size_t err_cap);
+extern int syntra_db_sqlite_bind_float_raw(int64_t stmt_h, int64_t idx, double val, char* err_buf, size_t err_cap);
+extern int syntra_db_sqlite_bind_text_raw(int64_t stmt_h, int64_t idx, const char* val, char* err_buf, size_t err_cap);
+extern int syntra_db_sqlite_bind_blob_raw(int64_t stmt_h, int64_t idx, const uint8_t* data, size_t len, char* err_buf, size_t err_cap);
+extern int syntra_db_sqlite_bind_null_raw(int64_t stmt_h, int64_t idx, char* err_buf, size_t err_cap);
+extern int64_t syntra_db_sqlite_step_raw(int64_t stmt_h, char* err_buf, size_t err_cap);
+extern int64_t syntra_db_sqlite_column_count_raw(int64_t stmt_h);
+extern char* syntra_db_sqlite_column_name_dup_raw(int64_t stmt_h, int64_t col);
+extern int64_t syntra_db_sqlite_column_type_raw(int64_t stmt_h, int64_t col);
+extern int64_t syntra_db_sqlite_column_int_raw(int64_t stmt_h, int64_t col);
+extern double syntra_db_sqlite_column_float_raw(int64_t stmt_h, int64_t col);
+extern char* syntra_db_sqlite_column_text_dup_raw(int64_t stmt_h, int64_t col, size_t* out_len);
+extern uint8_t* syntra_db_sqlite_column_blob_dup_raw(int64_t stmt_h, int64_t col, size_t* out_len);
+extern void syntra_db_sqlite_free_buf(void* p);
+extern int syntra_db_sqlite_reset_raw(int64_t stmt_h, char* err_buf, size_t err_cap);
+extern int syntra_db_sqlite_finalize_raw(int64_t stmt_h, char* err_buf, size_t err_cap);
+
+int64_t syntra_sqlite_open(const char* path) {
+    char err[512];
+    err[0] = '\0';
+    syntra_gc_safe_region_enter();
+    int64_t h = syntra_db_sqlite_open_raw(path, err, sizeof(err));
+    syntra_gc_safe_region_exit();
+    if (h < 0) {
+        syntra_set_error(err[0] ? err : "SQLite open failed");
+    }
+    return h;
+}
+
+void syntra_sqlite_close(int64_t conn_h) {
+    char err[512];
+    err[0] = '\0';
+    syntra_gc_safe_region_enter();
+    int ok = syntra_db_sqlite_close_raw(conn_h, err, sizeof(err));
+    syntra_gc_safe_region_exit();
+    if (!ok) {
+        syntra_set_error(err[0] ? err : "SQLite close failed");
+    }
+}
+
+void syntra_sqlite_exec(int64_t conn_h, const char* sql) {
+    char err[512];
+    err[0] = '\0';
+    syntra_gc_safe_region_enter();
+    int ok = syntra_db_sqlite_exec_raw(conn_h, sql, err, sizeof(err));
+    syntra_gc_safe_region_exit();
+    if (!ok) {
+        syntra_set_error(err[0] ? err : "SQLite exec failed");
+    }
+}
+
+int64_t syntra_sqlite_changes(int64_t conn_h) {
+    char err[512];
+    err[0] = '\0';
+    int64_t n = syntra_db_sqlite_changes_raw(conn_h, err, sizeof(err));
+    if (n < 0) {
+        syntra_set_error(err[0] ? err : "SQLite changes failed");
+        return 0;
+    }
+    return n;
+}
+
+int64_t syntra_sqlite_last_insert_rowid(int64_t conn_h) {
+    char err[512];
+    err[0] = '\0';
+    int ok = 0;
+    int64_t id = syntra_db_sqlite_last_insert_rowid_ex_raw(conn_h, &ok, err, sizeof(err));
+    if (!ok) {
+        syntra_set_error(err[0] ? err : "SQLite last_insert_rowid failed");
+        return 0;
+    }
+    return id;
+}
+
+int64_t syntra_sqlite_prepare(int64_t conn_h, const char* sql) {
+    char err[512];
+    err[0] = '\0';
+    syntra_gc_safe_region_enter();
+    int64_t sh = syntra_db_sqlite_prepare_raw(conn_h, sql, err, sizeof(err));
+    syntra_gc_safe_region_exit();
+    if (sh < 0) {
+        syntra_set_error(err[0] ? err : "SQLite prepare failed");
+    }
+    return sh;
+}
+
+void syntra_sqlite_bind_int(int64_t stmt_h, int64_t idx, int64_t val) {
+    char err[512];
+    err[0] = '\0';
+    if (!syntra_db_sqlite_bind_int_raw(stmt_h, idx, val, err, sizeof(err))) {
+        syntra_set_error(err[0] ? err : "SQLite bindInt failed");
+    }
+}
+
+void syntra_sqlite_bind_float(int64_t stmt_h, int64_t idx, double val) {
+    char err[512];
+    err[0] = '\0';
+    if (!syntra_db_sqlite_bind_float_raw(stmt_h, idx, val, err, sizeof(err))) {
+        syntra_set_error(err[0] ? err : "SQLite bindFloat failed");
+    }
+}
+
+void syntra_sqlite_bind_text(int64_t stmt_h, int64_t idx, const char* val) {
+    char err[512];
+    err[0] = '\0';
+    if (!syntra_db_sqlite_bind_text_raw(stmt_h, idx, val, err, sizeof(err))) {
+        syntra_set_error(err[0] ? err : "SQLite bindText failed");
+    }
+}
+
+void syntra_sqlite_bind_blob(int64_t stmt_h, int64_t idx, void* arr_ptr) {
+    char err[512];
+    err[0] = '\0';
+    if (!arr_ptr) {
+        syntra_set_error("SQLite bindBlob requires a non-null int[] array");
+        return;
+    }
+    syntra_array_t* arr = (syntra_array_t*)arr_ptr;
+    if (arr->length < 0 || (uint64_t)arr->length > (uint64_t)(64u * 1024u * 1024u)) {
+        syntra_set_error("SQLite bindBlob array length out of bounds");
+        return;
+    }
+    size_t len = (size_t)arr->length;
+    uint8_t* raw = len > 0 ? (uint8_t*)malloc(len) : NULL;
+    if (len > 0 && !raw) {
+        syntra_set_error("SQLite bindBlob buffer allocation failed");
+        return;
+    }
+    for (size_t i = 0; i < len; i++) {
+        raw[i] = (uint8_t)(arr->elements[i] & 0xFF);
+    }
+    int ok = syntra_db_sqlite_bind_blob_raw(stmt_h, idx, raw, len, err, sizeof(err));
+    free(raw);
+    if (!ok) {
+        syntra_set_error(err[0] ? err : "SQLite bindBlob failed");
+    }
+}
+
+void syntra_sqlite_bind_null(int64_t stmt_h, int64_t idx) {
+    char err[512];
+    err[0] = '\0';
+    if (!syntra_db_sqlite_bind_null_raw(stmt_h, idx, err, sizeof(err))) {
+        syntra_set_error(err[0] ? err : "SQLite bindNull failed");
+    }
+}
+
+int64_t syntra_sqlite_step(int64_t stmt_h) {
+    char err[512];
+    err[0] = '\0';
+    syntra_gc_safe_region_enter();
+    int64_t r = syntra_db_sqlite_step_raw(stmt_h, err, sizeof(err));
+    syntra_gc_safe_region_exit();
+    if (r < 0) {
+        syntra_set_error(err[0] ? err : "SQLite step failed");
+    }
+    return r;
+}
+
+int64_t syntra_sqlite_column_count(int64_t stmt_h) {
+    return syntra_db_sqlite_column_count_raw(stmt_h);
+}
+
+char* syntra_sqlite_column_name(int64_t stmt_h, int64_t col) {
+    char* dup = syntra_db_sqlite_column_name_dup_raw(stmt_h, col);
+    if (!dup) return syntra_owned_string_register(strdup(""));
+    return syntra_owned_string_register(dup);
+}
+
+int64_t syntra_sqlite_column_type(int64_t stmt_h, int64_t col) {
+    return syntra_db_sqlite_column_type_raw(stmt_h, col);
+}
+
+int64_t syntra_sqlite_column_int(int64_t stmt_h, int64_t col) {
+    return syntra_db_sqlite_column_int_raw(stmt_h, col);
+}
+
+double syntra_sqlite_column_float(int64_t stmt_h, int64_t col) {
+    return syntra_db_sqlite_column_float_raw(stmt_h, col);
+}
+
+char* syntra_sqlite_column_text(int64_t stmt_h, int64_t col) {
+    size_t len = 0;
+    char* dup = syntra_db_sqlite_column_text_dup_raw(stmt_h, col, &len);
+    if (!dup) return syntra_owned_string_register(strdup(""));
+    return syntra_owned_string_register(dup);
+}
+
+void* syntra_sqlite_column_blob(int64_t stmt_h, int64_t col) {
+    size_t len = 0;
+    uint8_t* raw = syntra_db_sqlite_column_blob_dup_raw(stmt_h, col, &len);
+    if (!raw || len == 0) {
+        if (raw) syntra_db_sqlite_free_buf(raw);
+        return syntra_alloc_array(0);
+    }
+    syntra_array_t* arr = (syntra_array_t*)syntra_alloc_array((int64_t)len);
+    if (arr && arr->elements) {
+        for (size_t i = 0; i < len; i++) {
+            arr->elements[i] = (int64_t)raw[i];
+        }
+    }
+    syntra_db_sqlite_free_buf(raw);
+    return arr ? (void*)arr : syntra_alloc_array(0);
+}
+
+void syntra_sqlite_reset(int64_t stmt_h) {
+    char err[512];
+    err[0] = '\0';
+    if (!syntra_db_sqlite_reset_raw(stmt_h, err, sizeof(err))) {
+        syntra_set_error(err[0] ? err : "SQLite reset failed");
+    }
+}
+
+void syntra_sqlite_finalize(int64_t stmt_h) {
+    char err[512];
+    err[0] = '\0';
+    syntra_gc_safe_region_enter();
+    int ok = syntra_db_sqlite_finalize_raw(stmt_h, err, sizeof(err));
+    syntra_gc_safe_region_exit();
+    if (!ok) {
+        syntra_set_error(err[0] ? err : "SQLite finalize failed");
+    }
+}
+#endif
+
+// ============================================================================
+// Native Constant-Time Cryptographic Bridge (SYNTRA_ENABLE_CRYPTO)
+// ============================================================================
+#ifdef SYNTRA_ENABLE_CRYPTO
+extern void syntra_crypto_zeroize_buf(void* ptr, size_t len);
+extern int syntra_crypto_ct_memeq(const uint8_t* a, size_t a_len, const uint8_t* b, size_t b_len);
+extern int64_t syntra_crypto_ct_select_i64(int64_t cond, int64_t if_true, int64_t if_false);
+extern void syntra_crypto_sha256_raw(const uint8_t* data, size_t len, uint8_t out32[32]);
+extern void syntra_crypto_sha512_raw(const uint8_t* data, size_t len, uint8_t out64[64]);
+extern void syntra_crypto_hmac_sha256_raw(
+    const uint8_t* key, size_t key_len,
+    const uint8_t* msg, size_t msg_len,
+    uint8_t out32[32]);
+extern int syntra_crypto_pbkdf2_hmac_sha256_raw(
+    const uint8_t* password, size_t password_len,
+    const uint8_t* salt, size_t salt_len,
+    uint32_t iterations,
+    uint8_t* out, size_t dk_len);
+extern void syntra_crypto_hkdf_extract_raw(
+    const uint8_t* salt, size_t salt_len,
+    const uint8_t* ikm, size_t ikm_len,
+    uint8_t prk32[32]);
+extern int syntra_crypto_hkdf_expand_raw(
+    const uint8_t* prk, size_t prk_len,
+    const uint8_t* info, size_t info_len,
+    uint8_t* okm, size_t okm_len);
+extern int syntra_crypto_chacha20poly1305_seal_raw(
+    const uint8_t key32[32], const uint8_t nonce12[12],
+    const uint8_t* aad, size_t aad_len,
+    const uint8_t* pt, size_t pt_len,
+    uint8_t* ct_out, uint8_t tag16_out[16]);
+extern int syntra_crypto_chacha20poly1305_open_raw(
+    const uint8_t key32[32], const uint8_t nonce12[12],
+    const uint8_t* aad, size_t aad_len,
+    const uint8_t* ct, size_t ct_len,
+    const uint8_t tag16[16], uint8_t* pt_out);
+extern int syntra_crypto_aes256gcm_seal_raw(
+    const uint8_t key32[32], const uint8_t nonce12[12],
+    const uint8_t* aad, size_t aad_len,
+    const uint8_t* pt, size_t pt_len,
+    uint8_t* ct_out, uint8_t tag16_out[16]);
+extern int syntra_crypto_aes256gcm_open_raw(
+    const uint8_t key32[32], const uint8_t nonce12[12],
+    const uint8_t* aad, size_t aad_len,
+    const uint8_t* ct, size_t ct_len,
+    const uint8_t tag16[16], uint8_t* pt_out);
+extern int syntra_crypto_ed25519_public_key_raw(const uint8_t seed32[32], uint8_t pub32_out[32]);
+extern int syntra_crypto_ed25519_sign_raw(
+    const uint8_t seed32[32], const uint8_t* msg, size_t msg_len, uint8_t sig64_out[64]);
+extern int syntra_crypto_ed25519_verify_raw(
+    const uint8_t pub32[32], const uint8_t* msg, size_t msg_len, const uint8_t sig64[64]);
+
+static int syntra_crypto_extract_bytes(
+    void* arr_ptr,
+    uint8_t** out_buf,
+    size_t* out_len,
+    size_t max_len,
+    const char* err_ctx
+) {
+    *out_buf = NULL;
+    *out_len = 0;
+    if (!arr_ptr) {
+        syntra_set_error(err_ctx ? err_ctx : "Crypto byte array is null");
+        return 0;
+    }
+    syntra_array_t* arr = (syntra_array_t*)arr_ptr;
+    if (arr->length < 0 || (uint64_t)arr->length > (uint64_t)max_len) {
+        syntra_set_error(err_ctx ? err_ctx : "Crypto byte array length out of bounds");
+        return 0;
+    }
+    size_t len = (size_t)arr->length;
+    *out_len = len;
+    if (len == 0) return 1;
+    uint8_t* buf = (uint8_t*)malloc(len);
+    if (!buf) {
+        syntra_set_error("Crypto buffer allocation failed");
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        buf[i] = (uint8_t)(arr->elements[i] & 0xFF);
+    }
+    *out_buf = buf;
+    return 1;
+}
+
+static void* syntra_crypto_bytes_to_array(const uint8_t* data, size_t len) {
+    syntra_array_t* arr = (syntra_array_t*)syntra_alloc_array((int64_t)len);
+    if (!arr) return NULL;
+    for (size_t i = 0; i < len; i++) {
+        arr->elements[i] = (int64_t)data[i];
+    }
+    return arr;
+}
+
+int64_t syntra_crypto_ct_eq(void* a_ptr, void* b_ptr) {
+    uint8_t* a = NULL; size_t a_len = 0;
+    uint8_t* b = NULL; size_t b_len = 0;
+    if (!syntra_crypto_extract_bytes(a_ptr, &a, &a_len, 16u * 1024u * 1024u, "ConstantTime.equals: null/oversized left array")) {
+        return 0;
+    }
+    if (!syntra_crypto_extract_bytes(b_ptr, &b, &b_len, 16u * 1024u * 1024u, "ConstantTime.equals: null/oversized right array")) {
+        if (a) { syntra_crypto_zeroize_buf(a, a_len); free(a); }
+        return 0;
+    }
+    int eq = syntra_crypto_ct_memeq(a, a_len, b, b_len);
+    if (a) { syntra_crypto_zeroize_buf(a, a_len); free(a); }
+    if (b) { syntra_crypto_zeroize_buf(b, b_len); free(b); }
+    return eq ? 1 : 0;
+}
+
+int64_t syntra_crypto_ct_eq_str(const char* a, const char* b) {
+    if (!a || !b) return (!a && !b) ? 1 : 0;
+    size_t a_len = strlen(a);
+    size_t b_len = strlen(b);
+    return syntra_crypto_ct_memeq((const uint8_t*)a, a_len, (const uint8_t*)b, b_len) ? 1 : 0;
+}
+
+int64_t syntra_crypto_ct_select(int64_t cond, int64_t if_true, int64_t if_false) {
+    return syntra_crypto_ct_select_i64(cond, if_true, if_false);
+}
+
+void syntra_crypto_zeroize(void* arr_ptr) {
+    if (!arr_ptr) return;
+    syntra_array_t* arr = (syntra_array_t*)arr_ptr;
+    if (arr->elements && arr->length > 0) {
+        syntra_crypto_zeroize_buf(arr->elements, (size_t)arr->length * sizeof(int64_t));
+    }
+}
+
+void* syntra_crypto_sha256_bytes(void* data_ptr) {
+    uint8_t* data = NULL; size_t len = 0;
+    if (!syntra_crypto_extract_bytes(data_ptr, &data, &len, 64u * 1024u * 1024u, "Sha256.digest: invalid input")) {
+        return NULL;
+    }
+    uint8_t out[32];
+    syntra_crypto_sha256_raw(data, len, out);
+    if (data) { syntra_crypto_zeroize_buf(data, len); free(data); }
+    void* res = syntra_crypto_bytes_to_array(out, 32u);
+    syntra_crypto_zeroize_buf(out, sizeof(out));
+    return res;
+}
+
+void* syntra_crypto_sha512_bytes(void* data_ptr) {
+    uint8_t* data = NULL; size_t len = 0;
+    if (!syntra_crypto_extract_bytes(data_ptr, &data, &len, 64u * 1024u * 1024u, "Sha512.digest: invalid input")) {
+        return NULL;
+    }
+    uint8_t out[64];
+    syntra_crypto_sha512_raw(data, len, out);
+    if (data) { syntra_crypto_zeroize_buf(data, len); free(data); }
+    void* res = syntra_crypto_bytes_to_array(out, 64u);
+    syntra_crypto_zeroize_buf(out, sizeof(out));
+    return res;
+}
+
+char* syntra_crypto_sha512_str(const char* input) {
+    if (!input) input = "";
+    size_t len = strlen(input);
+    uint8_t out[64];
+    syntra_crypto_sha512_raw((const uint8_t*)input, len, out);
+    static const char hex[16] = "0123456789abcdef";
+    syntra_str_hdr_t* hdr = syntra_alloc_str_hdr_bytes(129u);
+    if (!hdr) {
+        syntra_crypto_zeroize_buf(out, sizeof(out));
+        syntra_set_error("out of memory allocating SHA-512 hex string");
+        return NULL;
+    }
+    char* s = (char*)(hdr + 1);
+    for (size_t i = 0; i < 64u; i++) {
+        s[i * 2u] = hex[out[i] >> 4];
+        s[i * 2u + 1u] = hex[out[i] & 0x0Fu];
+    }
+    s[128] = '\0';
+    hdr->len = 128u;
+    hdr->flags = SYNTRA_STR_FLAG_ASCII;
+    syntra_crypto_zeroize_buf(out, sizeof(out));
+    syntra_string_registry_register(hdr);
+    syntra_tl_last_str_set(hdr);
+    return s;
+}
+
+void* syntra_crypto_hmac_sha256(void* key_ptr, void* msg_ptr) {
+    uint8_t* key = NULL; size_t key_len = 0;
+    uint8_t* msg = NULL; size_t msg_len = 0;
+    if (!syntra_crypto_extract_bytes(key_ptr, &key, &key_len, 16u * 1024u * 1024u, "HmacSha256: invalid key")) {
+        return NULL;
+    }
+    if (!syntra_crypto_extract_bytes(msg_ptr, &msg, &msg_len, 64u * 1024u * 1024u, "HmacSha256: invalid message")) {
+        if (key) { syntra_crypto_zeroize_buf(key, key_len); free(key); }
+        return NULL;
+    }
+    uint8_t out[32];
+    syntra_crypto_hmac_sha256_raw(key, key_len, msg, msg_len, out);
+    if (key) { syntra_crypto_zeroize_buf(key, key_len); free(key); }
+    if (msg) { syntra_crypto_zeroize_buf(msg, msg_len); free(msg); }
+    void* res = syntra_crypto_bytes_to_array(out, 32u);
+    syntra_crypto_zeroize_buf(out, sizeof(out));
+    return res;
+}
+
+void* syntra_crypto_pbkdf2_sha256(void* pw_ptr, void* salt_ptr, int64_t iterations, int64_t dk_len) {
+    if (iterations < 1 || iterations > 10000000) {
+        syntra_set_error("PBKDF2 iterations must be in 1..=10000000");
+        return NULL;
+    }
+    if (dk_len < 1 || dk_len > 1048576) {
+        syntra_set_error("PBKDF2 dkLen must be in 1..=1048576");
+        return NULL;
+    }
+    uint8_t* pw = NULL; size_t pw_len = 0;
+    uint8_t* salt = NULL; size_t salt_len = 0;
+    if (!syntra_crypto_extract_bytes(pw_ptr, &pw, &pw_len, 1048576u, "PBKDF2: invalid password")) {
+        return NULL;
+    }
+    if (!syntra_crypto_extract_bytes(salt_ptr, &salt, &salt_len, 1048576u, "PBKDF2: invalid salt")) {
+        if (pw) { syntra_crypto_zeroize_buf(pw, pw_len); free(pw); }
+        return NULL;
+    }
+    uint8_t* out = (uint8_t*)malloc((size_t)dk_len);
+    if (!out) {
+        if (pw) { syntra_crypto_zeroize_buf(pw, pw_len); free(pw); }
+        if (salt) { syntra_crypto_zeroize_buf(salt, salt_len); free(salt); }
+        syntra_set_error("PBKDF2 output allocation failed");
+        return NULL;
+    }
+    syntra_gc_safe_region_enter();
+    int rc = syntra_crypto_pbkdf2_hmac_sha256_raw(
+        pw, pw_len, salt, salt_len, (uint32_t)iterations, out, (size_t)dk_len);
+    syntra_gc_safe_region_exit();
+    if (pw) { syntra_crypto_zeroize_buf(pw, pw_len); free(pw); }
+    if (salt) { syntra_crypto_zeroize_buf(salt, salt_len); free(salt); }
+    if (rc != 0) {
+        syntra_crypto_zeroize_buf(out, (size_t)dk_len);
+        free(out);
+        syntra_set_error("PBKDF2-HMAC-SHA256 derivation failed");
+        return NULL;
+    }
+    void* res = syntra_crypto_bytes_to_array(out, (size_t)dk_len);
+    syntra_crypto_zeroize_buf(out, (size_t)dk_len);
+    free(out);
+    return res;
+}
+
+void* syntra_crypto_hkdf_extract(void* salt_ptr, void* ikm_ptr) {
+    uint8_t* salt = NULL; size_t salt_len = 0;
+    uint8_t* ikm = NULL; size_t ikm_len = 0;
+    if (!syntra_crypto_extract_bytes(salt_ptr, &salt, &salt_len, 1048576u, "HKDF extract: invalid salt")) {
+        return NULL;
+    }
+    if (!syntra_crypto_extract_bytes(ikm_ptr, &ikm, &ikm_len, 1048576u, "HKDF extract: invalid ikm")) {
+        if (salt) { syntra_crypto_zeroize_buf(salt, salt_len); free(salt); }
+        return NULL;
+    }
+    uint8_t prk[32];
+    syntra_crypto_hkdf_extract_raw(salt, salt_len, ikm, ikm_len, prk);
+    if (salt) { syntra_crypto_zeroize_buf(salt, salt_len); free(salt); }
+    if (ikm) { syntra_crypto_zeroize_buf(ikm, ikm_len); free(ikm); }
+    void* res = syntra_crypto_bytes_to_array(prk, 32u);
+    syntra_crypto_zeroize_buf(prk, sizeof(prk));
+    return res;
+}
+
+void* syntra_crypto_hkdf_expand(void* prk_ptr, void* info_ptr, int64_t okm_len) {
+    if (okm_len < 1 || okm_len > 255 * 32) {
+        syntra_set_error("HKDF output length must be in 1..=8160");
+        return NULL;
+    }
+    uint8_t* prk = NULL; size_t prk_len = 0;
+    uint8_t* info = NULL; size_t info_len = 0;
+    if (!syntra_crypto_extract_bytes(prk_ptr, &prk, &prk_len, 1048576u, "HKDF expand: invalid prk")) {
+        return NULL;
+    }
+    if (prk_len < 32u) {
+        if (prk) { syntra_crypto_zeroize_buf(prk, prk_len); free(prk); }
+        syntra_set_error("HKDF PRK must be at least 32 bytes");
+        return NULL;
+    }
+    if (!syntra_crypto_extract_bytes(info_ptr, &info, &info_len, 1048576u, "HKDF expand: invalid info")) {
+        syntra_crypto_zeroize_buf(prk, prk_len); free(prk);
+        return NULL;
+    }
+    uint8_t* out = (uint8_t*)malloc((size_t)okm_len);
+    if (!out) {
+        syntra_crypto_zeroize_buf(prk, prk_len); free(prk);
+        if (info) { syntra_crypto_zeroize_buf(info, info_len); free(info); }
+        syntra_set_error("HKDF output allocation failed");
+        return NULL;
+    }
+    int rc = syntra_crypto_hkdf_expand_raw(prk, prk_len, info, info_len, out, (size_t)okm_len);
+    syntra_crypto_zeroize_buf(prk, prk_len); free(prk);
+    if (info) { syntra_crypto_zeroize_buf(info, info_len); free(info); }
+    if (rc != 0) {
+        syntra_crypto_zeroize_buf(out, (size_t)okm_len); free(out);
+        syntra_set_error("HKDF-SHA256 expand failed");
+        return NULL;
+    }
+    void* res = syntra_crypto_bytes_to_array(out, (size_t)okm_len);
+    syntra_crypto_zeroize_buf(out, (size_t)okm_len); free(out);
+    return res;
+}
+
+static void* syntra_crypto_aead_seal_common(
+    int is_aes, void* key_ptr, void* nonce_ptr, void* aad_ptr, void* pt_ptr
+) {
+    uint8_t *key = NULL, *nonce = NULL, *aad = NULL, *pt = NULL;
+    size_t key_len = 0, nonce_len = 0, aad_len = 0, pt_len = 0;
+    const char* name = is_aes ? "AES-256-GCM" : "ChaCha20-Poly1305";
+    if (!syntra_crypto_extract_bytes(key_ptr, &key, &key_len, 64u, "AEAD invalid key") || key_len != 32u) {
+        if (key) { syntra_crypto_zeroize_buf(key, key_len); free(key); }
+        syntra_set_error(is_aes ? "AES-256-GCM key must be 32 bytes" : "ChaCha20-Poly1305 key must be 32 bytes");
+        return NULL;
+    }
+    if (!syntra_crypto_extract_bytes(nonce_ptr, &nonce, &nonce_len, 64u, "AEAD invalid nonce") || nonce_len != 12u) {
+        syntra_crypto_zeroize_buf(key, key_len); free(key);
+        if (nonce) { syntra_crypto_zeroize_buf(nonce, nonce_len); free(nonce); }
+        syntra_set_error(is_aes ? "AES-256-GCM nonce must be 12 bytes" : "ChaCha20-Poly1305 nonce must be 12 bytes");
+        return NULL;
+    }
+    if (!syntra_crypto_extract_bytes(aad_ptr, &aad, &aad_len, 16u * 1024u * 1024u, "AEAD invalid aad") ||
+        !syntra_crypto_extract_bytes(pt_ptr, &pt, &pt_len, 64u * 1024u * 1024u, "AEAD invalid plaintext")) {
+        syntra_crypto_zeroize_buf(key, key_len); free(key);
+        syntra_crypto_zeroize_buf(nonce, nonce_len); free(nonce);
+        if (aad) { syntra_crypto_zeroize_buf(aad, aad_len); free(aad); }
+        if (pt) { syntra_crypto_zeroize_buf(pt, pt_len); free(pt); }
+        return NULL;
+    }
+    uint8_t* out = (uint8_t*)malloc(pt_len + 16u);
+    if (!out) {
+        syntra_crypto_zeroize_buf(key, key_len); free(key);
+        syntra_crypto_zeroize_buf(nonce, nonce_len); free(nonce);
+        if (aad) { syntra_crypto_zeroize_buf(aad, aad_len); free(aad); }
+        if (pt) { syntra_crypto_zeroize_buf(pt, pt_len); free(pt); }
+        syntra_set_error("AEAD output allocation failed");
+        return NULL;
+    }
+    int rc = is_aes
+        ? syntra_crypto_aes256gcm_seal_raw(key, nonce, aad, aad_len, pt, pt_len, out, out + pt_len)
+        : syntra_crypto_chacha20poly1305_seal_raw(key, nonce, aad, aad_len, pt, pt_len, out, out + pt_len);
+    syntra_crypto_zeroize_buf(key, key_len); free(key);
+    syntra_crypto_zeroize_buf(nonce, nonce_len); free(nonce);
+    if (aad) { syntra_crypto_zeroize_buf(aad, aad_len); free(aad); }
+    if (pt) { syntra_crypto_zeroize_buf(pt, pt_len); free(pt); }
+    if (rc != 0) {
+        syntra_crypto_zeroize_buf(out, pt_len + 16u); free(out);
+        syntra_set_error(name);
+        return NULL;
+    }
+    void* res = syntra_crypto_bytes_to_array(out, pt_len + 16u);
+    syntra_crypto_zeroize_buf(out, pt_len + 16u); free(out);
+    return res;
+}
+
+static void* syntra_crypto_aead_open_common(
+    int is_aes, void* key_ptr, void* nonce_ptr, void* aad_ptr, void* ct_tag_ptr
+) {
+    uint8_t *key = NULL, *nonce = NULL, *aad = NULL, *ct_tag = NULL;
+    size_t key_len = 0, nonce_len = 0, aad_len = 0, ct_tag_len = 0;
+    if (!syntra_crypto_extract_bytes(key_ptr, &key, &key_len, 64u, "AEAD invalid key") || key_len != 32u) {
+        if (key) { syntra_crypto_zeroize_buf(key, key_len); free(key); }
+        syntra_set_error(is_aes ? "AES-256-GCM key must be 32 bytes" : "ChaCha20-Poly1305 key must be 32 bytes");
+        return NULL;
+    }
+    if (!syntra_crypto_extract_bytes(nonce_ptr, &nonce, &nonce_len, 64u, "AEAD invalid nonce") || nonce_len != 12u) {
+        syntra_crypto_zeroize_buf(key, key_len); free(key);
+        if (nonce) { syntra_crypto_zeroize_buf(nonce, nonce_len); free(nonce); }
+        syntra_set_error(is_aes ? "AES-256-GCM nonce must be 12 bytes" : "ChaCha20-Poly1305 nonce must be 12 bytes");
+        return NULL;
+    }
+    if (!syntra_crypto_extract_bytes(aad_ptr, &aad, &aad_len, 16u * 1024u * 1024u, "AEAD invalid aad") ||
+        !syntra_crypto_extract_bytes(ct_tag_ptr, &ct_tag, &ct_tag_len, 64u * 1024u * 1024u + 16u, "AEAD invalid ciphertext")) {
+        syntra_crypto_zeroize_buf(key, key_len); free(key);
+        syntra_crypto_zeroize_buf(nonce, nonce_len); free(nonce);
+        if (aad) { syntra_crypto_zeroize_buf(aad, aad_len); free(aad); }
+        if (ct_tag) { syntra_crypto_zeroize_buf(ct_tag, ct_tag_len); free(ct_tag); }
+        return NULL;
+    }
+    if (ct_tag_len < 16u) {
+        syntra_crypto_zeroize_buf(key, key_len); free(key);
+        syntra_crypto_zeroize_buf(nonce, nonce_len); free(nonce);
+        if (aad) { syntra_crypto_zeroize_buf(aad, aad_len); free(aad); }
+        if (ct_tag) { syntra_crypto_zeroize_buf(ct_tag, ct_tag_len); free(ct_tag); }
+        syntra_set_error("AEAD ciphertext too short (missing 16-byte tag)");
+        return NULL;
+    }
+    size_t ct_len = ct_tag_len - 16u;
+    uint8_t* pt = ct_len > 0 ? (uint8_t*)malloc(ct_len) : NULL;
+    if (ct_len > 0 && !pt) {
+        syntra_crypto_zeroize_buf(key, key_len); free(key);
+        syntra_crypto_zeroize_buf(nonce, nonce_len); free(nonce);
+        if (aad) { syntra_crypto_zeroize_buf(aad, aad_len); free(aad); }
+        syntra_crypto_zeroize_buf(ct_tag, ct_tag_len); free(ct_tag);
+        syntra_set_error("AEAD plaintext allocation failed");
+        return NULL;
+    }
+    int rc = is_aes
+        ? syntra_crypto_aes256gcm_open_raw(key, nonce, aad, aad_len, ct_tag, ct_len, ct_tag + ct_len, pt)
+        : syntra_crypto_chacha20poly1305_open_raw(key, nonce, aad, aad_len, ct_tag, ct_len, ct_tag + ct_len, pt);
+    syntra_crypto_zeroize_buf(key, key_len); free(key);
+    syntra_crypto_zeroize_buf(nonce, nonce_len); free(nonce);
+    if (aad) { syntra_crypto_zeroize_buf(aad, aad_len); free(aad); }
+    syntra_crypto_zeroize_buf(ct_tag, ct_tag_len); free(ct_tag);
+    if (rc != 0) {
+        if (pt) { syntra_crypto_zeroize_buf(pt, ct_len); free(pt); }
+        syntra_set_error(is_aes
+            ? "AES-256-GCM authentication tag verification failed"
+            : "ChaCha20-Poly1305 authentication tag verification failed");
+        return NULL;
+    }
+    void* res = syntra_crypto_bytes_to_array(pt, ct_len);
+    if (pt) { syntra_crypto_zeroize_buf(pt, ct_len); free(pt); }
+    return res;
+}
+
+void* syntra_crypto_chacha20poly1305_seal(void* key_ptr, void* nonce_ptr, void* aad_ptr, void* pt_ptr) {
+    return syntra_crypto_aead_seal_common(0, key_ptr, nonce_ptr, aad_ptr, pt_ptr);
+}
+
+void* syntra_crypto_chacha20poly1305_open(void* key_ptr, void* nonce_ptr, void* aad_ptr, void* ct_tag_ptr) {
+    return syntra_crypto_aead_open_common(0, key_ptr, nonce_ptr, aad_ptr, ct_tag_ptr);
+}
+
+void* syntra_crypto_aes256gcm_seal(void* key_ptr, void* nonce_ptr, void* aad_ptr, void* pt_ptr) {
+    return syntra_crypto_aead_seal_common(1, key_ptr, nonce_ptr, aad_ptr, pt_ptr);
+}
+
+void* syntra_crypto_aes256gcm_open(void* key_ptr, void* nonce_ptr, void* aad_ptr, void* ct_tag_ptr) {
+    return syntra_crypto_aead_open_common(1, key_ptr, nonce_ptr, aad_ptr, ct_tag_ptr);
+}
+
+void* syntra_crypto_ed25519_public_key(void* seed_ptr) {
+    uint8_t* seed = NULL; size_t seed_len = 0;
+    if (!syntra_crypto_extract_bytes(seed_ptr, &seed, &seed_len, 64u, "Ed25519 invalid seed") || seed_len != 32u) {
+        if (seed) { syntra_crypto_zeroize_buf(seed, seed_len); free(seed); }
+        syntra_set_error("Ed25519 seed must be 32 bytes");
+        return NULL;
+    }
+    uint8_t pub[32];
+    int rc = syntra_crypto_ed25519_public_key_raw(seed, pub);
+    syntra_crypto_zeroize_buf(seed, seed_len); free(seed);
+    if (rc != 0) {
+        syntra_set_error("Ed25519 public key derivation failed");
+        return NULL;
+    }
+    void* res = syntra_crypto_bytes_to_array(pub, 32u);
+    syntra_crypto_zeroize_buf(pub, sizeof(pub));
+    return res;
+}
+
+void* syntra_crypto_ed25519_sign(void* seed_ptr, void* msg_ptr) {
+    uint8_t* seed = NULL; size_t seed_len = 0;
+    uint8_t* msg = NULL; size_t msg_len = 0;
+    if (!syntra_crypto_extract_bytes(seed_ptr, &seed, &seed_len, 64u, "Ed25519 invalid seed") || seed_len != 32u) {
+        if (seed) { syntra_crypto_zeroize_buf(seed, seed_len); free(seed); }
+        syntra_set_error("Ed25519 seed must be 32 bytes");
+        return NULL;
+    }
+    if (!syntra_crypto_extract_bytes(msg_ptr, &msg, &msg_len, 64u * 1024u * 1024u, "Ed25519 invalid message")) {
+        syntra_crypto_zeroize_buf(seed, seed_len); free(seed);
+        return NULL;
+    }
+    uint8_t sig[64];
+    int rc = syntra_crypto_ed25519_sign_raw(seed, msg, msg_len, sig);
+    syntra_crypto_zeroize_buf(seed, seed_len); free(seed);
+    if (msg) { syntra_crypto_zeroize_buf(msg, msg_len); free(msg); }
+    if (rc != 0) {
+        syntra_set_error("Ed25519 signing failed");
+        return NULL;
+    }
+    void* res = syntra_crypto_bytes_to_array(sig, 64u);
+    syntra_crypto_zeroize_buf(sig, sizeof(sig));
+    return res;
+}
+
+int64_t syntra_crypto_ed25519_verify(void* pub_ptr, void* msg_ptr, void* sig_ptr) {
+    uint8_t* pub = NULL; size_t pub_len = 0;
+    uint8_t* msg = NULL; size_t msg_len = 0;
+    uint8_t* sig = NULL; size_t sig_len = 0;
+    if (!syntra_crypto_extract_bytes(pub_ptr, &pub, &pub_len, 64u, "Ed25519 invalid public key") || pub_len != 32u) {
+        if (pub) { syntra_crypto_zeroize_buf(pub, pub_len); free(pub); }
+        syntra_set_error("Ed25519 public key must be 32 bytes");
+        return 0;
+    }
+    if (!syntra_crypto_extract_bytes(msg_ptr, &msg, &msg_len, 64u * 1024u * 1024u, "Ed25519 invalid message")) {
+        syntra_crypto_zeroize_buf(pub, pub_len); free(pub);
+        return 0;
+    }
+    if (!syntra_crypto_extract_bytes(sig_ptr, &sig, &sig_len, 128u, "Ed25519 invalid signature") || sig_len != 64u) {
+        syntra_crypto_zeroize_buf(pub, pub_len); free(pub);
+        if (msg) { syntra_crypto_zeroize_buf(msg, msg_len); free(msg); }
+        if (sig) { syntra_crypto_zeroize_buf(sig, sig_len); free(sig); }
+        syntra_set_error("Ed25519 signature must be 64 bytes");
+        return 0;
+    }
+    int ok = syntra_crypto_ed25519_verify_raw(pub, msg, msg_len, sig);
+    syntra_crypto_zeroize_buf(pub, pub_len); free(pub);
+    if (msg) { syntra_crypto_zeroize_buf(msg, msg_len); free(msg); }
+    syntra_crypto_zeroize_buf(sig, sig_len); free(sig);
+    return ok ? 1 : 0;
+}
+#endif
+
 
 
 

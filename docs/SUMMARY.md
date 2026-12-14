@@ -3,6 +3,10 @@
 # Syntra Documentation Book
 
 - [Welcome](index.md)
+- [Production Deployment Guide](PRODUCTION_GUIDE.md)
+- [v1.0.0 Stability Policy](STABILITY.md)
+- [Security Policy](../SECURITY.md)
+- [Changelog](../CHANGELOG.md)
 
 ## Getting Started
 - [Installation Guide](getting-started/installation.md)
@@ -24,7 +28,7 @@
 - [System & I/O](stdlib/system-and-io.md)
 - [Math & File Operations](stdlib/math-and-file.md)
 - [Collections & JSON](stdlib/collections-and-json.md)
-- [Networking & WebSockets](stdlib/networking-and-websockets.md)
+- [Networking, TLS & WebSockets](stdlib/networking-and-websockets.md)
 - [Concurrency Primitives](stdlib/concurrency-primitives.md)
 
 ## Toolchain & Package Manager

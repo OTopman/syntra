@@ -27,16 +27,50 @@ pub fn format_stdin() -> Result<(), String> {
         .map_err(|error| format!("Failed to write formatted source: {error}"))
 }
 
-/// Canonical Syntra source code formatter
+/// Canonical Syntra source code formatter.
+/// Properly tracks string literals (with `\\` escape pairs), interpolated strings (`$"...{expr}..."`),
+/// line comments (`//`), and nested block comments (`/* ... */`) so indentation and token spacing
+/// never corrupt code, strings, comments, `} else {`, `}}`, `({`, or `[{`.
 pub fn format_source(source: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(source.len());
     let mut indent_level: usize = 0;
-    let mut consecutive_blank_lines = 0;
+    let mut consecutive_blank_lines = 0usize;
+    let mut block_comment_depth: usize = 0;
 
-    for line in source.lines() {
-        let trimmed = line.trim();
+    for raw_line in source.lines() {
+        let trimmed_end = raw_line.trim_end();
+        let trimmed = trimmed_end.trim_start();
 
-        // Handle blank lines: allow at most one consecutive blank line
+        if block_comment_depth > 0 {
+            if trimmed.is_empty() {
+                out.push('\n');
+            } else {
+                append_indent(&mut out, indent_level);
+                if trimmed.starts_with('*') {
+                    out.push(' ');
+                }
+                out.push_str(trimmed);
+                out.push('\n');
+            }
+            // Scan only for nested `/*` and `*/` to track block comment termination.
+            let chars: Vec<char> = trimmed.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
+                    block_comment_depth += 1;
+                    i += 2;
+                } else if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '/' {
+                    block_comment_depth = block_comment_depth.saturating_sub(1);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            consecutive_blank_lines = 0;
+            continue;
+        }
+
+        // Handle blank lines: allow at most one consecutive blank line.
         if trimmed.is_empty() {
             if consecutive_blank_lines == 0 && !out.is_empty() {
                 out.push('\n');
@@ -46,7 +80,7 @@ pub fn format_source(source: &str) -> String {
         }
         consecutive_blank_lines = 0;
 
-        // Preserve comments with proper indentation
+        // Pure line comment: preserve text verbatim with current indentation.
         if trimmed.starts_with("//") {
             append_indent(&mut out, indent_level);
             out.push_str(trimmed);
@@ -54,27 +88,21 @@ pub fn format_source(source: &str) -> String {
             continue;
         }
 
-        // Adjust indent for closing brace before writing line
-        let starts_with_close = trimmed.starts_with('}') || trimmed.starts_with(']');
-        if starts_with_close && indent_level > 0 {
-            indent_level -= 1;
-        }
+        let scan = format_and_scan_line(trimmed, &mut block_comment_depth);
+
+        // Dedent for all leading closing braces/brackets before emitting this line
+        // (handles `}`, `}}`, `} else {`, `} catch (e) {`, `} finally {`, `]`, `]);`).
+        indent_level = indent_level.saturating_sub(scan.leading_closers);
 
         append_indent(&mut out, indent_level);
-
-        // Format the line tokens with proper spacing
-        let formatted_line = format_line(trimmed);
-        out.push_str(&formatted_line);
+        out.push_str(&scan.formatted);
         out.push('\n');
 
-        // Check if line opens a block without closing it on the same line
-        let opens = count_char(trimmed, '{');
-        let closes = count_char(trimmed, '}');
-        if opens > closes {
-            indent_level += opens - closes;
-        } else if closes > opens && !starts_with_close {
-            indent_level = indent_level.saturating_sub(closes - opens);
-        }
+        // Apply net remaining open/close delta from the rest of the line.
+        let remaining_closes = scan.total_closes.saturating_sub(scan.leading_closers);
+        indent_level = indent_level
+            .saturating_add(scan.total_opens)
+            .saturating_sub(remaining_closes);
     }
 
     out
@@ -86,62 +114,225 @@ fn append_indent(buf: &mut String, level: usize) {
     }
 }
 
-fn count_char(s: &str, ch: char) -> usize {
-    s.chars().filter(|&c| c == ch).count()
+struct LineScanResult {
+    formatted: String,
+    leading_closers: usize,
+    total_opens: usize,
+    total_closes: usize,
 }
 
-/// Formats a single line of Syntra code ensuring canonical spacing
-fn format_line(line: &str) -> String {
-    let mut res = String::new();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanStringMode {
+    None,
+    Regular,
+    Interpolated { brace_depth: usize },
+}
+
+/// Formats a single trimmed line while strictly respecting strings, interpolated strings,
+/// line comments, and nested block comments.
+fn format_and_scan_line(line: &str, block_comment_depth: &mut usize) -> LineScanResult {
+    let mut res = String::with_capacity(line.len() + 8);
     let chars: Vec<char> = line.chars().collect();
     let len = chars.len();
-    let mut i = 0;
-    let mut in_string = false;
+    let mut i = 0usize;
+    let mut str_mode = ScanStringMode::None;
+    let mut in_interp_expr_string = false;
+
+    let mut at_line_start = true;
+    let mut leading_closers = 0usize;
+    let mut total_opens = 0usize;
+    let mut total_closes = 0usize;
 
     while i < len {
         let ch = chars[i];
 
-        if ch == '"' && (i == 0 || chars[i - 1] != '\\') {
-            in_string = !in_string;
+        // Inside a block comment started on this line.
+        if *block_comment_depth > 0 {
+            if i + 1 < len && ch == '/' && chars[i + 1] == '*' {
+                *block_comment_depth += 1;
+                res.push('/');
+                res.push('*');
+                i += 2;
+            } else if i + 1 < len && ch == '*' && chars[i + 1] == '/' {
+                *block_comment_depth -= 1;
+                res.push('*');
+                res.push('/');
+                i += 2;
+            } else {
+                res.push(ch);
+                i += 1;
+            }
+            continue;
+        }
+
+        match str_mode {
+            ScanStringMode::Regular => {
+                if ch == '\\' && i + 1 < len {
+                    res.push(ch);
+                    res.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    str_mode = ScanStringMode::None;
+                }
+                res.push(ch);
+                i += 1;
+                continue;
+            }
+            ScanStringMode::Interpolated { brace_depth } => {
+                if brace_depth == 0 {
+                    if ch == '\\' && i + 1 < len {
+                        res.push(ch);
+                        res.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                    if ch == '{' && i + 1 < len && chars[i + 1] == '{' {
+                        res.push('{');
+                        res.push('{');
+                        i += 2;
+                        continue;
+                    }
+                    if ch == '}' && i + 1 < len && chars[i + 1] == '}' {
+                        res.push('}');
+                        res.push('}');
+                        i += 2;
+                        continue;
+                    }
+                    if ch == '{' {
+                        str_mode = ScanStringMode::Interpolated { brace_depth: 1 };
+                        res.push(ch);
+                        i += 1;
+                        continue;
+                    }
+                    if ch == '"' {
+                        str_mode = ScanStringMode::None;
+                    }
+                    res.push(ch);
+                    i += 1;
+                    continue;
+                } else {
+                    if in_interp_expr_string {
+                        if ch == '\\' && i + 1 < len {
+                            res.push(ch);
+                            res.push(chars[i + 1]);
+                            i += 2;
+                            continue;
+                        }
+                        if ch == '"' {
+                            in_interp_expr_string = false;
+                        }
+                        res.push(ch);
+                        i += 1;
+                        continue;
+                    }
+                    if ch == '"' {
+                        in_interp_expr_string = true;
+                        res.push(ch);
+                        i += 1;
+                        continue;
+                    }
+                    if ch == '{' {
+                        str_mode = ScanStringMode::Interpolated {
+                            brace_depth: brace_depth + 1,
+                        };
+                    } else if ch == '}' {
+                        str_mode = ScanStringMode::Interpolated {
+                            brace_depth: brace_depth - 1,
+                        };
+                    }
+                    res.push(ch);
+                    i += 1;
+                    continue;
+                }
+            }
+            ScanStringMode::None => {}
+        }
+
+        // Start of line comment: emit remainder verbatim.
+        if i + 1 < len && ch == '/' && chars[i + 1] == '/' {
+            for &c in &chars[i..] {
+                res.push(c);
+            }
+            break;
+        }
+
+        // Start of block comment.
+        if i + 1 < len && ch == '/' && chars[i + 1] == '*' {
+            at_line_start = false;
+            *block_comment_depth += 1;
+            res.push('/');
+            res.push('*');
+            i += 2;
+            continue;
+        }
+
+        // Start of interpolated string `$"..."`.
+        if i + 1 < len && ch == '$' && chars[i + 1] == '"' {
+            at_line_start = false;
+            str_mode = ScanStringMode::Interpolated { brace_depth: 0 };
+            res.push('$');
+            res.push('"');
+            i += 2;
+            continue;
+        }
+
+        // Start of regular string `"..."`.
+        if ch == '"' {
+            at_line_start = false;
+            str_mode = ScanStringMode::Regular;
+            res.push('"');
+            i += 1;
+            continue;
+        }
+
+        // Track leading closers vs interior opens/closes.
+        if ch == '}' || ch == ']' {
+            total_closes += 1;
+            if at_line_start {
+                leading_closers += 1;
+            }
             res.push(ch);
             i += 1;
             continue;
         }
 
-        if in_string {
+        if ch == '{' || ch == '[' {
+            at_line_start = false;
+            total_opens += 1;
+            if ch == '{' {
+                if let Some(prev) = res.chars().last() {
+                    if !matches!(prev, ' ' | '\t' | '(' | '[' | '{' | '!') {
+                        res.push(' ');
+                    }
+                }
+            }
             res.push(ch);
             i += 1;
             continue;
         }
 
-        // Commas: ensure comma is followed by space
+        if !ch.is_whitespace() {
+            at_line_start = false;
+        }
+
+        // Commas: ensure comma is followed by a single space unless followed by closer/newline.
         if ch == ',' {
             res.push(',');
-            if i + 1 < len && chars[i + 1] != ' ' && chars[i + 1] != '\n' {
+            if i + 1 < len && !matches!(chars[i + 1], ' ' | '\t' | '\n' | ')' | ']' | '}') {
                 res.push(' ');
             }
             i += 1;
             continue;
         }
 
-        // Semicolons: no space before semicolon
+        // Semicolons: no space immediately before semicolon.
         if ch == ';' {
-            let trimmed_end = res.trim_end();
-            let trailing = res.len() - trimmed_end.len();
-            for _ in 0..trailing {
+            while res.ends_with(' ') {
                 res.pop();
             }
             res.push(';');
-            i += 1;
-            continue;
-        }
-
-        // Opening brace '{': ensure preceded by space if not at start
-        if ch == '{' {
-            if !res.is_empty() && !res.ends_with(' ') {
-                res.push(' ');
-            }
-            res.push('{');
             i += 1;
             continue;
         }
@@ -150,7 +341,12 @@ fn format_line(line: &str) -> String {
         i += 1;
     }
 
-    res
+    LineScanResult {
+        formatted: res.trim_end().to_string(),
+        leading_closers,
+        total_opens,
+        total_closes,
+    }
 }
 
 /// Recursively formats a file or all .syn files in the project

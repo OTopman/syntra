@@ -343,6 +343,21 @@ impl TlsTcpStream {
         ))
     }
 
+    pub fn try_clone_raw(&self) -> Option<TcpStream> {
+        #[cfg(any(unix, windows))]
+        {
+            match &self.backing {
+                TlsSocketBacking::Tcp(tcp) => tcp.try_clone().ok(),
+                #[cfg(unix)]
+                TlsSocketBacking::Owned(_) => None,
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            None
+        }
+    }
+
     pub fn shutdown(&mut self) {
         #[cfg(any(unix, windows))]
         {

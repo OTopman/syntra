@@ -748,8 +748,25 @@ impl VersionedModelRegistry {
     }
 
     pub fn load_registry_manifest(path: &Path) -> Result<Self, String> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read registry manifest {}: {}", path.display(), e))?;
+        use std::io::Read as _;
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("Failed to open registry manifest {}: {e}", path.display()))?;
+        let mut raw = Vec::new();
+        file.take((MAX_REGISTRY_MANIFEST_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("Failed to read registry manifest {}: {e}", path.display()))?;
+        if raw.len() > MAX_REGISTRY_MANIFEST_BYTES {
+            return Err(format!(
+                "Registry manifest {} exceeds maximum permitted size ({MAX_REGISTRY_MANIFEST_BYTES} bytes)",
+                path.display()
+            ));
+        }
+        let content = String::from_utf8(raw).map_err(|_| {
+            format!(
+                "Registry manifest {} contains invalid UTF-8",
+                path.display()
+            )
+        })?;
         let mut top = parse_json_object(&content, MAX_REGISTRY_MANIFEST_BYTES, 8)
             .ok_or_else(|| format!("Malformed registry manifest JSON at {}", path.display()))?;
 

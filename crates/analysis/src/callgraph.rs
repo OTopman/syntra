@@ -47,6 +47,9 @@ impl CallGraph {
                         Op::FuncAddr { func_name } => {
                             callees.insert(func_name.clone());
                         }
+                        Op::NewObject { class_name, .. } => {
+                            callees.insert(format!("{class_name}_new"));
+                        }
                         _ => {}
                     }
                 }
@@ -66,6 +69,85 @@ impl CallGraph {
             if let Some(node) = nodes.get_mut(&func.name) {
                 node.is_leaf = callees.is_empty();
                 node.callees = callees;
+            }
+        }
+
+        // 3. Detect mutual recursion via Tarjan's Strongly Connected Components (SCC)
+        struct TarjanState {
+            index_counter: usize,
+            stack: Vec<String>,
+            on_stack: HashSet<String>,
+            indices: HashMap<String, usize>,
+            lowlink: HashMap<String, usize>,
+            sccs: Vec<Vec<String>>,
+        }
+
+        fn strongconnect(v: &str, nodes: &HashMap<String, CallNode>, state: &mut TarjanState) {
+            let idx = state.index_counter;
+            state.index_counter += 1;
+            state.indices.insert(v.to_string(), idx);
+            state.lowlink.insert(v.to_string(), idx);
+            state.stack.push(v.to_string());
+            state.on_stack.insert(v.to_string());
+
+            if let Some(node) = nodes.get(v) {
+                for w in &node.callees {
+                    if !nodes.contains_key(w) {
+                        continue;
+                    }
+                    if !state.indices.contains_key(w) {
+                        strongconnect(w, nodes, state);
+                        let lw = state.lowlink[w];
+                        let lv = state.lowlink[v];
+                        if lw < lv {
+                            state.lowlink.insert(v.to_string(), lw);
+                        }
+                    } else if state.on_stack.contains(w) {
+                        let iw = state.indices[w];
+                        let lv = state.lowlink[v];
+                        if iw < lv {
+                            state.lowlink.insert(v.to_string(), iw);
+                        }
+                    }
+                }
+            }
+
+            if state.lowlink[v] == state.indices[v] {
+                let mut component = Vec::new();
+                while let Some(w) = state.stack.pop() {
+                    state.on_stack.remove(&w);
+                    let done = w == v;
+                    component.push(w);
+                    if done {
+                        break;
+                    }
+                }
+                state.sccs.push(component);
+            }
+        }
+
+        let mut tarjan = TarjanState {
+            index_counter: 0,
+            stack: Vec::new(),
+            on_stack: HashSet::new(),
+            indices: HashMap::new(),
+            lowlink: HashMap::new(),
+            sccs: Vec::new(),
+        };
+
+        let all_names: Vec<String> = nodes.keys().cloned().collect();
+        for name in &all_names {
+            if !tarjan.indices.contains_key(name) {
+                strongconnect(name, &nodes, &mut tarjan);
+            }
+        }
+        for scc in tarjan.sccs {
+            if scc.len() > 1 {
+                for member in scc {
+                    if let Some(node) = nodes.get_mut(&member) {
+                        node.is_recursive = true;
+                    }
+                }
             }
         }
 

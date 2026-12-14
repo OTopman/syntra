@@ -5,10 +5,24 @@ use syntra_syntax::ast::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ValueOrigin {
     General,
-    ArenaHandle,
-    ArenaAlloc { arena_var: String },
-    ScopedArenaAlloc { scope_depth: usize },
-    OwnedHandle(&'static str),
+    ArenaHandle {
+        id: u64,
+    },
+    ArenaAlloc {
+        arena_id: u64,
+        arena_var: String,
+    },
+    ScopedArenaAlloc {
+        scope_depth: usize,
+    },
+    OwnedHandle {
+        kind: &'static str,
+        id: u64,
+    },
+    /// Closure value that captured one or more non-Send values (arenas, arena refs, or owned handles).
+    ClosureCaptures {
+        non_send_vars: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,8 +35,9 @@ enum VarState {
 struct ScopeEnv {
     vars: HashMap<String, VarState>,
     decl_depth: HashMap<String, usize>,
+    arena_decl_depth: HashMap<u64, usize>,
     scope_depth: usize,
-    scoped_arena_params: HashMap<String, usize>,
+    scoped_arena_params: HashMap<u64, usize>,
     concurrent_capture_forbidden: bool,
 }
 
@@ -31,6 +46,7 @@ impl ScopeEnv {
         Self {
             vars: HashMap::new(),
             decl_depth: HashMap::new(),
+            arena_decl_depth: HashMap::new(),
             scope_depth: 0,
             scoped_arena_params: HashMap::new(),
             concurrent_capture_forbidden: false,
@@ -38,12 +54,29 @@ impl ScopeEnv {
     }
 
     fn declare(&mut self, name: String, state: VarState) {
+        if let VarState::Live(ValueOrigin::ArenaHandle { id }) = &state {
+            self.arena_decl_depth.entry(*id).or_insert(self.scope_depth);
+        }
         self.decl_depth.insert(name.clone(), self.scope_depth);
         self.vars.insert(name, state);
     }
 
+    fn arena_depth(&self, arena_id: u64, arena_var: &str) -> usize {
+        self.arena_decl_depth
+            .get(&arena_id)
+            .copied()
+            .or_else(|| self.decl_depth.get(arena_var).copied())
+            .unwrap_or(0)
+    }
+
     fn merge_branches(before: &Self, a: &Self, b: &Self) -> Self {
         let mut merged = before.clone();
+        for (id, depth) in &a.arena_decl_depth {
+            merged.arena_decl_depth.entry(*id).or_insert(*depth);
+        }
+        for (id, depth) in &b.arena_decl_depth {
+            merged.arena_decl_depth.entry(*id).or_insert(*depth);
+        }
         for key in before.vars.keys() {
             let sa = a.vars.get(key);
             let sb = b.vars.get(key);
@@ -51,15 +84,7 @@ impl ScopeEnv {
                 (Some(VarState::Invalidated(r)), _) => VarState::Invalidated(r.clone()),
                 (_, Some(VarState::Invalidated(r))) => VarState::Invalidated(r.clone()),
                 (Some(VarState::Live(oa)), Some(VarState::Live(ob))) => {
-                    if oa == ob
-                        || matches!(oa, ValueOrigin::ScopedArenaAlloc { .. })
-                        || (matches!(oa, ValueOrigin::ArenaAlloc { .. })
-                            && !matches!(ob, ValueOrigin::ScopedArenaAlloc { .. }))
-                    {
-                        VarState::Live(oa.clone())
-                    } else {
-                        VarState::Live(ob.clone())
-                    }
+                    VarState::Live(combine_origin(oa, ob, &merged))
                 }
                 (Some(s), None) | (None, Some(s)) => s.clone(),
                 (None, None) => VarState::Live(ValueOrigin::General),
@@ -70,59 +95,235 @@ impl ScopeEnv {
     }
 }
 
+fn origin_priority(origin: &ValueOrigin, env: &ScopeEnv) -> (u8, usize) {
+    match origin {
+        ValueOrigin::ScopedArenaAlloc { scope_depth } => (4, *scope_depth),
+        ValueOrigin::ArenaAlloc {
+            arena_id,
+            arena_var,
+        } => (3, env.arena_depth(*arena_id, arena_var)),
+        ValueOrigin::ClosureCaptures { non_send_vars } if !non_send_vars.is_empty() => (2, 0),
+        ValueOrigin::ArenaHandle { .. } | ValueOrigin::OwnedHandle { .. } => (1, 0),
+        ValueOrigin::ClosureCaptures { .. } | ValueOrigin::General => (0, 0),
+    }
+}
+
+fn combine_origin(a: &ValueOrigin, b: &ValueOrigin, env: &ScopeEnv) -> ValueOrigin {
+    if a == b {
+        return a.clone();
+    }
+    if let (
+        ValueOrigin::ClosureCaptures { non_send_vars: va },
+        ValueOrigin::ClosureCaptures { non_send_vars: vb },
+    ) = (a, b)
+    {
+        let mut merged = va.clone();
+        for v in vb {
+            if !merged.contains(v) {
+                merged.push(v.clone());
+            }
+        }
+        return ValueOrigin::ClosureCaptures {
+            non_send_vars: merged,
+        };
+    }
+    if origin_priority(a, env) >= origin_priority(b, env) {
+        a.clone()
+    } else {
+        b.clone()
+    }
+}
+
+fn combine_arena_taint<'a>(
+    origins: impl IntoIterator<Item = &'a ValueOrigin>,
+    env: &ScopeEnv,
+) -> ValueOrigin {
+    let mut best = ValueOrigin::General;
+    for origin in origins {
+        if matches!(
+            origin,
+            ValueOrigin::ArenaAlloc { .. } | ValueOrigin::ScopedArenaAlloc { .. }
+        ) {
+            best = combine_origin(&best, origin, env);
+        }
+    }
+    best
+}
+
+fn is_primitive_type_ref(ty: &TypeRef) -> bool {
+    !ty.is_array
+        && ty.array_dims == 0
+        && ty.fn_params.is_none()
+        && matches!(
+            ty.name.as_str(),
+            "int"
+                | "float"
+                | "bool"
+                | "void"
+                | "i32"
+                | "u32"
+                | "f32"
+                | "c_int"
+                | "c_uint"
+                | "c_bool"
+        )
+}
+
 struct DomainVerifier {
     diagnostics: Vec<Diagnostic>,
+    emitted_keys: HashSet<(&'static str, usize, usize, String)>,
+    next_handle_id: u64,
+    /// Functions whose declared return type is a pure primitive (cannot carry an arena object ref).
+    primitive_return_fns: HashSet<String>,
+    /// Method names known to ALWAYS return a primitive across all declarations in the program.
+    primitive_return_methods: HashMap<String, bool>,
 }
 
 impl DomainVerifier {
     fn new() -> Self {
         Self {
             diagnostics: Vec::new(),
+            emitted_keys: HashSet::new(),
+            next_handle_id: 1,
+            primitive_return_fns: HashSet::new(),
+            primitive_return_methods: HashMap::new(),
         }
     }
 
-    fn emit(&mut self, code: &'static str, message: impl Into<String>, span: Span) {
-        self.diagnostics
-            .push(Diagnostic::error(code, message, span));
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_handle_id;
+        self.next_handle_id += 1;
+        id
     }
 
-    fn verify_program(&mut self, program: &Program) {
-        for item in &program.items {
+    fn emit(&mut self, code: &'static str, message: impl Into<String>, span: Span) {
+        let msg = message.into();
+        let key = (code, span.start, span.end, msg.clone());
+        if self.emitted_keys.insert(key) {
+            self.diagnostics.push(Diagnostic::error(code, msg, span));
+        }
+    }
+
+    fn collect_signatures(&mut self, items: &[Item], ns_prefix: Option<&str>) {
+        for item in items {
             match item {
-                Item::Function(f) => self.verify_function(f, false),
-                Item::Namespace(ns) => {
-                    for sub in &ns.items {
-                        if let Item::Function(f) = sub {
-                            self.verify_function(f, false);
+                Item::Function(f) => {
+                    let is_prim = f
+                        .return_type
+                        .as_ref()
+                        .map(is_primitive_type_ref)
+                        .unwrap_or(true);
+                    if is_prim {
+                        let full = match ns_prefix {
+                            Some(p) => format!("{p}_{}", f.name),
+                            None => f.name.clone(),
+                        };
+                        self.primitive_return_fns.insert(full);
+                    }
+                }
+                Item::Class(cls) => {
+                    for member in &cls.members {
+                        if let ClassMember::Method(m) = member {
+                            let is_prim = m
+                                .func
+                                .return_type
+                                .as_ref()
+                                .map(is_primitive_type_ref)
+                                .unwrap_or(true);
+                            self.primitive_return_methods
+                                .entry(m.func.name.clone())
+                                .and_modify(|prev| *prev = *prev && is_prim)
+                                .or_insert(is_prim);
                         }
                     }
                 }
+                Item::Namespace(ns) => {
+                    let next = match ns_prefix {
+                        Some(p) => format!("{p}_{}", ns.name),
+                        None => ns.name.clone(),
+                    };
+                    self.collect_signatures(&ns.items, Some(&next));
+                }
+                Item::Import(_) | Item::Interface(_) | Item::ExternFunc(_) => {}
+            }
+        }
+    }
+
+    fn verify_program(&mut self, program: &Program) {
+        self.collect_signatures(&program.items, None);
+        self.verify_items(&program.items);
+    }
+
+    fn verify_items(&mut self, items: &[Item]) {
+        for item in items {
+            match item {
+                Item::Function(f) => self.verify_function(f, false),
+                Item::Namespace(ns) => self.verify_items(&ns.items),
                 Item::Class(cls) => {
                     for member in &cls.members {
                         match member {
                             ClassMember::Constructor(ctor) => {
                                 let mut env = ScopeEnv::new();
                                 for p in &ctor.params {
-                                    env.declare(p.name.clone(), Self::param_state(&p.ty));
+                                    let st = self.param_state(&p.ty);
+                                    env.declare(p.name.clone(), st);
                                 }
                                 self.verify_block(&ctor.body, &mut env);
                             }
                             ClassMember::Method(m) => self.verify_function(&m.func, true),
-                            ClassMember::Field(_) => {}
+                            ClassMember::Field(f) => {
+                                if let Some(init) = &f.init {
+                                    let mut env = ScopeEnv::new();
+                                    let origin = self.verify_expr(init, &mut env);
+                                    if matches!(
+                                        origin,
+                                        ValueOrigin::ArenaAlloc { .. }
+                                            | ValueOrigin::ScopedArenaAlloc { .. }
+                                    ) {
+                                        self.emit(
+                                            "MEM-023",
+                                            format!(
+                                                "Arena-allocated value cannot initialize escaping field '{}'",
+                                                f.name
+                                            ),
+                                            f.span,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                Item::Import(_) | Item::Interface(_) => {}
+                Item::Import(_) | Item::Interface(_) | Item::ExternFunc(_) => {}
             }
         }
     }
 
-    fn param_state(ty: &TypeRef) -> VarState {
+    fn param_state(&mut self, ty: &TypeRef) -> VarState {
         match ty.name.as_str() {
-            "Arena" => VarState::Live(ValueOrigin::ArenaHandle),
-            "TcpStream" => VarState::Live(ValueOrigin::OwnedHandle("TcpStream")),
-            "TcpListener" => VarState::Live(ValueOrigin::OwnedHandle("TcpListener")),
-            "File" => VarState::Live(ValueOrigin::OwnedHandle("File")),
+            "Arena" if !ty.is_array && ty.array_dims == 0 => {
+                VarState::Live(ValueOrigin::ArenaHandle {
+                    id: self.alloc_id(),
+                })
+            }
+            "TcpStream" if !ty.is_array && ty.array_dims == 0 => {
+                VarState::Live(ValueOrigin::OwnedHandle {
+                    kind: "TcpStream",
+                    id: self.alloc_id(),
+                })
+            }
+            "TcpListener" if !ty.is_array && ty.array_dims == 0 => {
+                VarState::Live(ValueOrigin::OwnedHandle {
+                    kind: "TcpListener",
+                    id: self.alloc_id(),
+                })
+            }
+            "File" if !ty.is_array && ty.array_dims == 0 => {
+                VarState::Live(ValueOrigin::OwnedHandle {
+                    kind: "File",
+                    id: self.alloc_id(),
+                })
+            }
             _ => VarState::Live(ValueOrigin::General),
         }
     }
@@ -131,7 +332,8 @@ impl DomainVerifier {
         let mut env = ScopeEnv::new();
         env.concurrent_capture_forbidden = func.is_async;
         for p in &func.params {
-            env.declare(p.name.clone(), Self::param_state(&p.ty));
+            let st = self.param_state(&p.ty);
+            env.declare(p.name.clone(), st);
         }
         self.verify_block(&func.body, &mut env);
     }
@@ -147,17 +349,82 @@ impl DomainVerifier {
         env.decl_depth.retain(|k, _| saved_keys.contains(k));
     }
 
-    fn invalidate_arena_allocations(&mut self, env: &mut ScopeEnv, arena_var: &str, reason: &str) {
+    fn invalidate_arena_allocations(&mut self, env: &mut ScopeEnv, arena_id: u64, reason: &str) {
         let keys: Vec<String> = env.vars.keys().cloned().collect();
         for key in keys {
-            if let Some(VarState::Live(ValueOrigin::ArenaAlloc { arena_var: ref a })) =
+            if let Some(VarState::Live(ValueOrigin::ArenaAlloc { arena_id: aid, .. })) =
                 env.vars.get(&key)
             {
-                if a == arena_var {
+                if *aid == arena_id {
                     env.vars
                         .insert(key, VarState::Invalidated(reason.to_string()));
                 }
             }
+        }
+    }
+
+    fn invalidate_arena_handle_aliases(&mut self, env: &mut ScopeEnv, arena_id: u64, reason: &str) {
+        let keys: Vec<String> = env.vars.keys().cloned().collect();
+        for key in keys {
+            if let Some(VarState::Live(ValueOrigin::ArenaHandle { id })) = env.vars.get(&key) {
+                if *id == arena_id {
+                    env.vars
+                        .insert(key, VarState::Invalidated(reason.to_string()));
+                }
+            }
+        }
+    }
+
+    fn invalidate_owned_handle_aliases(
+        &mut self,
+        env: &mut ScopeEnv,
+        handle_id: u64,
+        reason: &str,
+    ) {
+        let keys: Vec<String> = env.vars.keys().cloned().collect();
+        for key in keys {
+            if let Some(VarState::Live(ValueOrigin::OwnedHandle { id, .. })) = env.vars.get(&key) {
+                if *id == handle_id {
+                    env.vars
+                        .insert(key, VarState::Invalidated(reason.to_string()));
+                }
+            }
+        }
+    }
+
+    fn check_concurrent_origin(&mut self, origin: &ValueOrigin, label: &str, span: Span) {
+        match origin {
+            ValueOrigin::ArenaHandle { .. }
+            | ValueOrigin::ArenaAlloc { .. }
+            | ValueOrigin::ScopedArenaAlloc { .. } => {
+                self.emit(
+                    "MEM-002",
+                    format!(
+                        "Arena or arena-allocated reference cannot cross asynchronous or channel boundary via '{label}' under strict memory domains"
+                    ),
+                    span,
+                );
+            }
+            ValueOrigin::OwnedHandle { kind, .. } => {
+                self.emit(
+                    "MEM-002",
+                    format!(
+                        "Owned {kind} handle cannot cross asynchronous or channel boundary via '{label}' under strict memory domains"
+                    ),
+                    span,
+                );
+            }
+            ValueOrigin::ClosureCaptures { non_send_vars } if !non_send_vars.is_empty() => {
+                self.emit(
+                    "MEM-002",
+                    format!(
+                        "Closure capturing non-thread-safe reference(s) [{}] cannot cross asynchronous or channel boundary via '{label}' under strict memory domains",
+                        non_send_vars.join(", ")
+                    ),
+                    span,
+                );
+            }
+            _ => {}
         }
     }
 
@@ -171,9 +438,17 @@ impl DomainVerifier {
                 is_const: _,
             } => {
                 let mut init_origin = self.verify_expr(init, env);
-                if ty.name == "Arena" && matches!(init_origin, ValueOrigin::General) {
-                    init_origin = ValueOrigin::ArenaHandle;
+                if ty.name == "Arena"
+                    && !ty.is_array
+                    && ty.array_dims == 0
+                    && matches!(init_origin, ValueOrigin::General)
+                {
+                    init_origin = ValueOrigin::ArenaHandle {
+                        id: self.alloc_id(),
+                    };
                 } else if matches!(ty.name.as_str(), "TcpStream" | "TcpListener" | "File")
+                    && !ty.is_array
+                    && ty.array_dims == 0
                     && matches!(init_origin, ValueOrigin::General)
                 {
                     let kind = match ty.name.as_str() {
@@ -181,7 +456,10 @@ impl DomainVerifier {
                         "TcpListener" => "TcpListener",
                         _ => "File",
                     };
-                    init_origin = ValueOrigin::OwnedHandle(kind);
+                    init_origin = ValueOrigin::OwnedHandle {
+                        kind,
+                        id: self.alloc_id(),
+                    };
                 }
                 if matches!(init_origin, ValueOrigin::ScopedArenaAlloc { .. })
                     && env.scoped_arena_params.is_empty()
@@ -211,13 +489,17 @@ impl DomainVerifier {
                             {
                                 self.emit(
                                     "MEM-023",
-                                    format!("Scoped arena allocation cannot escape into outer variable '{name}'"),
+                                    format!(
+                                        "Scoped arena allocation cannot escape into outer variable '{name}'"
+                                    ),
                                     *span,
                                 );
                             }
-                            ValueOrigin::ArenaAlloc { arena_var } => {
-                                let arena_depth =
-                                    env.decl_depth.get(arena_var).copied().unwrap_or(0);
+                            ValueOrigin::ArenaAlloc {
+                                arena_id,
+                                arena_var,
+                            } => {
+                                let arena_depth = env.arena_depth(*arena_id, arena_var);
                                 if outer_depth < arena_depth {
                                     self.emit(
                                         "MEM-023",
@@ -266,21 +548,21 @@ impl DomainVerifier {
                                     {
                                         self.emit(
                                             "MEM-023",
-                                            format!("Scoped arena allocation cannot be stored into outer container '{arr_name}'"),
+                                            format!(
+                                                "Scoped arena allocation cannot be stored into outer container '{arr_name}'"
+                                            ),
                                             *span,
                                         );
                                     }
-                                    ValueOrigin::ArenaAlloc { arena_var }
-                                        if arr_depth
-                                            < env
-                                                .decl_depth
-                                                .get(arena_var)
-                                                .copied()
-                                                .unwrap_or(0) =>
-                                    {
+                                    ValueOrigin::ArenaAlloc {
+                                        arena_id,
+                                        arena_var,
+                                    } if arr_depth < env.arena_depth(*arena_id, arena_var) => {
                                         self.emit(
                                             "MEM-023",
-                                            format!("Allocation from '{arena_var}' cannot be stored into longer-lived container '{arr_name}'"),
+                                            format!(
+                                                "Allocation from '{arena_var}' cannot be stored into longer-lived container '{arr_name}'"
+                                            ),
                                             *span,
                                         );
                                     }
@@ -294,6 +576,11 @@ impl DomainVerifier {
                     }
                 }
             }
+            Stmt::CompoundAssign { target, value, .. } => {
+                let _ = self.verify_expr(target, env);
+                let _ = self.verify_expr(value, env);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::If {
                 condition,
                 then_branch,
@@ -315,10 +602,20 @@ impl DomainVerifier {
             Stmt::While {
                 condition, body, ..
             } => {
+                // 2-pass fixpoint analysis: detects cross-iteration use-after-reset/destroy/close.
                 let _ = self.verify_expr(condition, env);
-                let mut loop_env = env.clone();
-                self.verify_block(body, &mut loop_env);
-                *env = ScopeEnv::merge_branches(env, &loop_env, env);
+                let before = env.clone();
+                let mut iter1_env = before.clone();
+                self.verify_block(body, &mut iter1_env);
+                let merged1 = ScopeEnv::merge_branches(&before, &iter1_env, &before);
+                if merged1.vars != before.vars {
+                    let mut iter2_env = merged1.clone();
+                    let _ = self.verify_expr(condition, &mut iter2_env);
+                    self.verify_block(body, &mut iter2_env);
+                    *env = ScopeEnv::merge_branches(&before, &iter2_env, &merged1);
+                } else {
+                    *env = merged1;
+                }
             }
             Stmt::For {
                 init,
@@ -336,12 +633,25 @@ impl DomainVerifier {
                     let _ = self.verify_expr(c, env);
                 }
                 let before = env.clone();
-                let mut body_env = env.clone();
-                self.verify_block(body, &mut body_env);
+                let mut iter1_env = before.clone();
+                self.verify_block(body, &mut iter1_env);
                 if let Some(u) = update {
-                    self.verify_stmt(u, &mut body_env);
+                    self.verify_stmt(u, &mut iter1_env);
                 }
-                *env = ScopeEnv::merge_branches(&before, &body_env, &before);
+                let merged1 = ScopeEnv::merge_branches(&before, &iter1_env, &before);
+                if merged1.vars != before.vars {
+                    let mut iter2_env = merged1.clone();
+                    if let Some(c) = condition {
+                        let _ = self.verify_expr(c, &mut iter2_env);
+                    }
+                    self.verify_block(body, &mut iter2_env);
+                    if let Some(u) = update {
+                        self.verify_stmt(u, &mut iter2_env);
+                    }
+                    *env = ScopeEnv::merge_branches(&before, &iter2_env, &merged1);
+                } else {
+                    *env = merged1;
+                }
                 env.scope_depth -= 1;
                 env.vars.retain(|k, _| saved_keys.contains(k));
                 env.decl_depth.retain(|k, _| saved_keys.contains(k));
@@ -352,13 +662,27 @@ impl DomainVerifier {
                 body,
                 ..
             } => {
-                let _ = self.verify_expr(iterable, env);
+                let iter_origin = self.verify_expr(iterable, env);
                 let saved_keys: HashSet<String> = env.vars.keys().cloned().collect();
                 env.scope_depth += 1;
-                env.declare(item_name.clone(), VarState::Live(ValueOrigin::General));
-                let mut body_env = env.clone();
-                self.verify_block(body, &mut body_env);
-                *env = ScopeEnv::merge_branches(env, &body_env, env);
+                let item_origin = match iter_origin {
+                    ValueOrigin::ArenaAlloc { .. } | ValueOrigin::ScopedArenaAlloc { .. } => {
+                        iter_origin
+                    }
+                    _ => ValueOrigin::General,
+                };
+                env.declare(item_name.clone(), VarState::Live(item_origin));
+                let before = env.clone();
+                let mut iter1_env = before.clone();
+                self.verify_block(body, &mut iter1_env);
+                let merged1 = ScopeEnv::merge_branches(&before, &iter1_env, &before);
+                if merged1.vars != before.vars {
+                    let mut iter2_env = merged1.clone();
+                    self.verify_block(body, &mut iter2_env);
+                    *env = ScopeEnv::merge_branches(&before, &iter2_env, &merged1);
+                } else {
+                    *env = merged1;
+                }
                 env.scope_depth -= 1;
                 env.vars.retain(|k, _| saved_keys.contains(k));
                 env.decl_depth.retain(|k, _| saved_keys.contains(k));
@@ -414,7 +738,8 @@ impl DomainVerifier {
             | Expr::Float(_, _)
             | Expr::StringLit(_, _)
             | Expr::BoolLit(_, _)
-            | Expr::This(_) => ValueOrigin::General,
+            | Expr::This(_)
+            | Expr::Super(_) => ValueOrigin::General,
             Expr::Variable(name, span) => match env.vars.get(name).cloned() {
                 Some(VarState::Invalidated(reason)) => {
                     self.emit(
@@ -441,15 +766,23 @@ impl DomainVerifier {
                 ValueOrigin::General
             }
             Expr::ArrayLit { elements, .. } => {
-                for el in elements {
-                    let _ = self.verify_expr(el, env);
-                }
-                ValueOrigin::General
+                let origins: Vec<ValueOrigin> = elements
+                    .iter()
+                    .map(|el| self.verify_expr(el, env))
+                    .collect();
+                combine_arena_taint(origins.iter(), env)
             }
             Expr::Index { array, index, .. } => {
-                let _ = self.verify_expr(array, env);
+                let arr_origin = self.verify_expr(array, env);
                 let _ = self.verify_expr(index, env);
-                ValueOrigin::General
+                if matches!(
+                    arr_origin,
+                    ValueOrigin::ArenaAlloc { .. } | ValueOrigin::ScopedArenaAlloc { .. }
+                ) {
+                    arr_origin
+                } else {
+                    ValueOrigin::General
+                }
             }
             Expr::Await { expr: inner, .. } => {
                 let _ = self.verify_expr(inner, env);
@@ -458,15 +791,25 @@ impl DomainVerifier {
             Expr::New {
                 class_name, args, ..
             } => {
-                for a in args {
-                    let _ = self.verify_expr(a, env);
-                }
+                let arg_origins: Vec<ValueOrigin> =
+                    args.iter().map(|a| self.verify_expr(a, env)).collect();
                 match class_name.as_str() {
-                    "Arena" => ValueOrigin::ArenaHandle,
-                    "TcpStream" => ValueOrigin::OwnedHandle("TcpStream"),
-                    "TcpListener" => ValueOrigin::OwnedHandle("TcpListener"),
-                    "File" => ValueOrigin::OwnedHandle("File"),
-                    _ => ValueOrigin::General,
+                    "Arena" => ValueOrigin::ArenaHandle {
+                        id: self.alloc_id(),
+                    },
+                    "TcpStream" => ValueOrigin::OwnedHandle {
+                        kind: "TcpStream",
+                        id: self.alloc_id(),
+                    },
+                    "TcpListener" => ValueOrigin::OwnedHandle {
+                        kind: "TcpListener",
+                        id: self.alloc_id(),
+                    },
+                    "File" => ValueOrigin::OwnedHandle {
+                        kind: "File",
+                        id: self.alloc_id(),
+                    },
+                    _ => combine_arena_taint(arg_origins.iter(), env),
                 }
             }
             Expr::Lambda {
@@ -474,27 +817,26 @@ impl DomainVerifier {
                 body_expr,
                 body_block,
                 span,
-            } => {
-                self.verify_lambda(
-                    params,
-                    body_expr.as_deref(),
-                    body_block.as_ref(),
-                    env,
-                    false,
-                    None,
-                    *span,
-                );
-                ValueOrigin::General
-            }
+            } => self.verify_lambda(
+                params,
+                body_expr.as_deref(),
+                body_block.as_ref(),
+                env,
+                false,
+                None,
+                *span,
+            ),
             Expr::Call { callee, args, span } => {
-                // Static Arena.create / Arena.scoped / TcpStream.connect* / TcpListener.listen
+                // Static Arena.create / Arena.scoped / Task.spawn* / TcpStream.connect* / TcpListener.listen
                 if let Expr::MemberAccess { object, member, .. } = callee.as_ref() {
                     if let Expr::Variable(cls, _) = object.as_ref() {
                         if cls == "Arena" && member == "create" {
                             for a in args {
                                 let _ = self.verify_expr(a, env);
                             }
-                            return ValueOrigin::ArenaHandle;
+                            return ValueOrigin::ArenaHandle {
+                                id: self.alloc_id(),
+                            };
                         }
                         if cls == "Arena" && member == "scoped" {
                             if let Some(Expr::Lambda {
@@ -505,7 +847,7 @@ impl DomainVerifier {
                             }) = args.first()
                             {
                                 let arena_param = params.first().map(|p| p.name.clone());
-                                self.verify_lambda(
+                                let _ = self.verify_lambda(
                                     params,
                                     body_expr.as_deref(),
                                     body_block.as_ref(),
@@ -517,25 +859,36 @@ impl DomainVerifier {
                                 return ValueOrigin::General;
                             }
                         }
-                        if cls == "Task" && member == "spawn" {
-                            if let Some(Expr::Lambda {
-                                params,
-                                body_expr,
-                                body_block,
-                                span: lspan,
-                            }) = args.first()
-                            {
-                                self.verify_lambda(
-                                    params,
-                                    body_expr.as_deref(),
-                                    body_block.as_ref(),
-                                    env,
-                                    true,
-                                    None,
-                                    *lspan,
+                        if cls == "Task" && member.starts_with("spawn") {
+                            for (idx, a) in args.iter().enumerate() {
+                                if idx == 0 {
+                                    if let Expr::Lambda {
+                                        params,
+                                        body_expr,
+                                        body_block,
+                                        span: lspan,
+                                    } = a
+                                    {
+                                        let _ = self.verify_lambda(
+                                            params,
+                                            body_expr.as_deref(),
+                                            body_block.as_ref(),
+                                            env,
+                                            true,
+                                            None,
+                                            *lspan,
+                                        );
+                                        continue;
+                                    }
+                                }
+                                let ao = self.verify_expr(a, env);
+                                self.check_concurrent_origin(
+                                    &ao,
+                                    &format!("Task.{member}"),
+                                    a.span(),
                                 );
-                                return ValueOrigin::General;
                             }
+                            return ValueOrigin::General;
                         }
                         if cls == "TcpStream"
                             && matches!(
@@ -546,14 +899,20 @@ impl DomainVerifier {
                             for a in args {
                                 let _ = self.verify_expr(a, env);
                             }
-                            return ValueOrigin::OwnedHandle("TcpStream");
+                            return ValueOrigin::OwnedHandle {
+                                kind: "TcpStream",
+                                id: self.alloc_id(),
+                            };
                         }
                         if cls == "TcpListener" && matches!(member.as_str(), "listen" | "listenTls")
                         {
                             for a in args {
                                 let _ = self.verify_expr(a, env);
                             }
-                            return ValueOrigin::OwnedHandle("TcpListener");
+                            return ValueOrigin::OwnedHandle {
+                                kind: "TcpListener",
+                                id: self.alloc_id(),
+                            };
                         }
                     }
 
@@ -564,73 +923,87 @@ impl DomainVerifier {
                         None
                     };
                     let obj_origin = self.verify_expr(object, env);
+
+                    if member == "submit" {
+                        for (idx, a) in args.iter().enumerate() {
+                            if idx == 0 {
+                                if let Expr::Lambda {
+                                    params,
+                                    body_expr,
+                                    body_block,
+                                    span: lspan,
+                                } = a
+                                {
+                                    let _ = self.verify_lambda(
+                                        params,
+                                        body_expr.as_deref(),
+                                        body_block.as_ref(),
+                                        env,
+                                        true,
+                                        None,
+                                        *lspan,
+                                    );
+                                    continue;
+                                }
+                            }
+                            let ao = self.verify_expr(a, env);
+                            self.check_concurrent_origin(&ao, "ThreadPool.submit", a.span());
+                        }
+                        return ValueOrigin::General;
+                    }
+
                     let arg_origins: Vec<ValueOrigin> =
                         args.iter().map(|a| self.verify_expr(a, env)).collect();
 
-                    if member == "submit" {
-                        if let Some(Expr::Lambda {
-                            params,
-                            body_expr,
-                            body_block,
-                            span: lspan,
-                        }) = args.first()
-                        {
-                            self.verify_lambda(
-                                params,
-                                body_expr.as_deref(),
-                                body_block.as_ref(),
-                                env,
-                                true,
-                                None,
-                                *lspan,
+                    if matches!(member.as_str(), "send" | "trySend") {
+                        for (a, ao) in args.iter().zip(arg_origins.iter()) {
+                            self.check_concurrent_origin(
+                                ao,
+                                &format!("Channel.{member}"),
+                                a.span(),
                             );
                         }
                     }
 
-                    if matches!(member.as_str(), "alloc") {
-                        if let Some(ref arena_var) = obj_name {
-                            if let Some(&depth) = env.scoped_arena_params.get(arena_var) {
+                    if member == "alloc" {
+                        if let ValueOrigin::ArenaHandle { id } = obj_origin {
+                            if let Some(&depth) = env.scoped_arena_params.get(&id) {
                                 return ValueOrigin::ScopedArenaAlloc { scope_depth: depth };
                             }
-                            if matches!(obj_origin, ValueOrigin::ArenaHandle) {
-                                return ValueOrigin::ArenaAlloc {
-                                    arena_var: arena_var.clone(),
-                                };
-                            }
+                            return ValueOrigin::ArenaAlloc {
+                                arena_id: id,
+                                arena_var: obj_name.unwrap_or_else(|| "arena".to_string()),
+                            };
                         }
                     }
 
-                    if member == "reset" && matches!(obj_origin, ValueOrigin::ArenaHandle) {
-                        if let Some(ref arena_var) = obj_name {
+                    if member == "reset" {
+                        if let ValueOrigin::ArenaHandle { id } = obj_origin {
                             self.invalidate_arena_allocations(
                                 env,
-                                arena_var,
+                                id,
                                 "arena allocations were reset",
                             );
                         }
                     }
 
-                    if member == "destroy" && matches!(obj_origin, ValueOrigin::ArenaHandle) {
-                        if let Some(ref arena_var) = obj_name {
+                    if member == "destroy" {
+                        if let ValueOrigin::ArenaHandle { id } = obj_origin {
                             self.invalidate_arena_allocations(
                                 env,
-                                arena_var,
+                                id,
                                 "parent arena was destroyed",
                             );
-                            env.vars.insert(
-                                arena_var.clone(),
-                                VarState::Invalidated("arena was destroyed".to_string()),
-                            );
+                            self.invalidate_arena_handle_aliases(env, id, "arena was destroyed");
                         }
                     }
 
                     if member == "close" {
-                        if let (ValueOrigin::OwnedHandle(kind), Some(ref h_var)) =
-                            (&obj_origin, &obj_name)
-                        {
-                            env.vars.insert(
-                                h_var.clone(),
-                                VarState::Invalidated(format!("{kind} handle was closed")),
+                        if let ValueOrigin::OwnedHandle { kind, id } = obj_origin {
+                            self.invalidate_owned_handle_aliases(
+                                env,
+                                id,
+                                &format!("{kind} handle was closed"),
                             );
                         }
                     }
@@ -652,13 +1025,11 @@ impl DomainVerifier {
                                             *span,
                                         );
                                     }
-                                    ValueOrigin::ArenaAlloc { arena_var }
-                                        if container_depth
-                                            < env
-                                                .decl_depth
-                                                .get(arena_var)
-                                                .copied()
-                                                .unwrap_or(0) =>
+                                    ValueOrigin::ArenaAlloc {
+                                        arena_id,
+                                        arena_var,
+                                    } if container_depth
+                                        < env.arena_depth(*arena_id, arena_var) =>
                                     {
                                         self.emit(
                                             "MEM-023",
@@ -674,12 +1045,70 @@ impl DomainVerifier {
                         }
                     }
 
+                    // Built-in & known primitive-returning methods cannot return arena object refs.
+                    let is_known_primitive_method = matches!(
+                        member.as_str(),
+                        "allocatedBytes"
+                            | "length"
+                            | "len"
+                            | "size"
+                            | "isEmpty"
+                            | "has"
+                            | "contains"
+                            | "indexOf"
+                            | "startsWith"
+                            | "endsWith"
+                            | "charCodeAt"
+                            | "byteLength"
+                            | "toInt"
+                            | "push"
+                            | "set"
+                            | "reset"
+                            | "destroy"
+                            | "close"
+                            | "clear"
+                            | "write"
+                            | "writeBytes"
+                    ) || self
+                        .primitive_return_methods
+                        .get(member)
+                        .copied()
+                        .unwrap_or(false);
+
+                    if !is_known_primitive_method {
+                        let taint = combine_arena_taint(
+                            std::iter::once(&obj_origin).chain(arg_origins.iter()),
+                            env,
+                        );
+                        if !matches!(taint, ValueOrigin::General) {
+                            return taint;
+                        }
+                    }
+
                     return ValueOrigin::General;
                 }
 
-                let _ = self.verify_expr(callee, env);
-                for a in args {
-                    let _ = self.verify_expr(a, env);
+                let callee_origin = self.verify_expr(callee, env);
+                let arg_origins: Vec<ValueOrigin> =
+                    args.iter().map(|a| self.verify_expr(a, env)).collect();
+
+                let fn_is_primitive = if let Expr::Variable(fn_name, _) = callee.as_ref() {
+                    matches!(
+                        fn_name.as_str(),
+                        "println" | "print" | "abs" | "min" | "max"
+                    ) || self.primitive_return_fns.contains(fn_name)
+                } else {
+                    false
+                };
+
+                if !fn_is_primitive {
+                    let taint = combine_arena_taint(
+                        std::iter::once(&callee_origin).chain(arg_origins.iter()),
+                        env,
+                    );
+                    if !matches!(taint, ValueOrigin::General) {
+                        return taint;
+                    }
                 }
                 ValueOrigin::General
             }
@@ -696,39 +1125,38 @@ impl DomainVerifier {
         is_concurrent: bool,
         scoped_arena_param: Option<&str>,
         span: Span,
-    ) {
+    ) -> ValueOrigin {
         let mut lambda_env = outer_env.clone();
         lambda_env.scope_depth += 1;
         let closure_depth = lambda_env.scope_depth;
-        if let Some(ap) = scoped_arena_param {
-            lambda_env
-                .scoped_arena_params
-                .insert(ap.to_string(), closure_depth);
-        }
         for p in params {
             let st = if Some(p.name.as_str()) == scoped_arena_param {
-                VarState::Live(ValueOrigin::ArenaHandle)
+                let id = self.alloc_id();
+                lambda_env.scoped_arena_params.insert(id, closure_depth);
+                VarState::Live(ValueOrigin::ArenaHandle { id })
             } else {
-                Self::param_state(&p.ty)
+                self.param_state(&p.ty)
             };
             lambda_env.declare(p.name.clone(), st);
         }
 
-        if is_concurrent {
-            // MEM-002: Reject capturing non-thread-safe arenas or owned handles into Task.spawn/ThreadPool.
-            let mut free_vars = HashSet::new();
-            let bound: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
-            if let Some(e) = body_expr {
-                Self::collect_free_vars_expr(e, &bound, &mut free_vars);
-            }
-            if let Some(b) = body_block {
-                Self::collect_free_vars_block(b, &bound, &mut free_vars);
-            }
-            for fv in free_vars {
-                match outer_env.vars.get(&fv) {
-                    Some(VarState::Live(ValueOrigin::ArenaHandle))
-                    | Some(VarState::Live(ValueOrigin::ArenaAlloc { .. }))
-                    | Some(VarState::Live(ValueOrigin::ScopedArenaAlloc { .. })) => {
+        let mut free_vars = HashSet::new();
+        let bound: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+        if let Some(e) = body_expr {
+            Self::collect_free_vars_expr(e, &bound, &mut free_vars);
+        }
+        if let Some(b) = body_block {
+            Self::collect_free_vars_block(b, &bound, &mut free_vars);
+        }
+
+        let mut captured_non_send = Vec::new();
+        for fv in &free_vars {
+            match outer_env.vars.get(fv) {
+                Some(VarState::Live(ValueOrigin::ArenaHandle { .. }))
+                | Some(VarState::Live(ValueOrigin::ArenaAlloc { .. }))
+                | Some(VarState::Live(ValueOrigin::ScopedArenaAlloc { .. })) => {
+                    captured_non_send.push(fv.clone());
+                    if is_concurrent {
                         self.emit(
                             "MEM-002",
                             format!(
@@ -737,15 +1165,46 @@ impl DomainVerifier {
                             span,
                         );
                     }
-                    Some(VarState::Invalidated(reason)) => {
+                }
+                Some(VarState::Live(ValueOrigin::OwnedHandle { kind, .. })) => {
+                    captured_non_send.push(fv.clone());
+                    if is_concurrent {
                         self.emit(
-                            "MEM-014",
-                            format!("Cannot capture invalidated reference '{fv}' ({reason})"),
+                            "MEM-002",
+                            format!(
+                                "Owned {kind} handle '{fv}' cannot cross asynchronous task boundaries under strict memory domains"
+                            ),
                             span,
                         );
                     }
-                    _ => {}
                 }
+                Some(VarState::Live(ValueOrigin::ClosureCaptures { non_send_vars }))
+                    if !non_send_vars.is_empty() =>
+                {
+                    for inner in non_send_vars {
+                        if !captured_non_send.contains(inner) {
+                            captured_non_send.push(inner.clone());
+                        }
+                    }
+                    if is_concurrent {
+                        self.emit(
+                            "MEM-002",
+                            format!(
+                                "Closure '{fv}' capturing non-thread-safe reference(s) [{}] cannot cross asynchronous task boundaries under strict memory domains",
+                                non_send_vars.join(", ")
+                            ),
+                            span,
+                        );
+                    }
+                }
+                Some(VarState::Invalidated(reason)) if is_concurrent => {
+                    self.emit(
+                        "MEM-014",
+                        format!("Cannot capture invalidated reference '{fv}' ({reason})"),
+                        span,
+                    );
+                }
+                _ => {}
             }
         }
 
@@ -764,6 +1223,15 @@ impl DomainVerifier {
         }
         if let Some(b) = body_block {
             self.verify_block(b, &mut lambda_env);
+        }
+
+        if captured_non_send.is_empty() {
+            ValueOrigin::General
+        } else {
+            captured_non_send.sort();
+            ValueOrigin::ClosureCaptures {
+                non_send_vars: captured_non_send,
+            }
         }
     }
 
@@ -828,10 +1296,12 @@ impl DomainVerifier {
                     Self::collect_free_vars_expr(init, &local_bound, out);
                     local_bound.insert(name.clone());
                 }
-                Stmt::Assignment { target, value, .. } => {
+                Stmt::Assignment { target, value, .. }
+                | Stmt::CompoundAssign { target, value, .. } => {
                     Self::collect_free_vars_expr(target, &local_bound, out);
                     Self::collect_free_vars_expr(value, &local_bound, out);
                 }
+                Stmt::Break { .. } | Stmt::Continue { .. } => {}
                 Stmt::If {
                     condition,
                     then_branch,
@@ -859,18 +1329,33 @@ impl DomainVerifier {
                 } => {
                     let mut for_bound = local_bound.clone();
                     if let Some(i) = init {
-                        if let Stmt::VarDecl { name, init: ie, .. } = i.as_ref() {
-                            Self::collect_free_vars_expr(ie, &for_bound, out);
-                            for_bound.insert(name.clone());
+                        match i.as_ref() {
+                            Stmt::VarDecl { name, init: ie, .. } => {
+                                Self::collect_free_vars_expr(ie, &for_bound, out);
+                                for_bound.insert(name.clone());
+                            }
+                            Stmt::Assignment { target, value, .. }
+                            | Stmt::CompoundAssign { target, value, .. } => {
+                                Self::collect_free_vars_expr(target, &for_bound, out);
+                                Self::collect_free_vars_expr(value, &for_bound, out);
+                            }
+                            _ => {}
                         }
                     }
                     if let Some(c) = condition {
                         Self::collect_free_vars_expr(c, &for_bound, out);
                     }
                     if let Some(u) = update {
-                        if let Stmt::Assignment { target, value, .. } = u.as_ref() {
-                            Self::collect_free_vars_expr(target, &for_bound, out);
-                            Self::collect_free_vars_expr(value, &for_bound, out);
+                        match u.as_ref() {
+                            Stmt::Assignment { target, value, .. }
+                            | Stmt::CompoundAssign { target, value, .. } => {
+                                Self::collect_free_vars_expr(target, &for_bound, out);
+                                Self::collect_free_vars_expr(value, &for_bound, out);
+                            }
+                            Stmt::Expr { expr, .. } => {
+                                Self::collect_free_vars_expr(expr, &for_bound, out);
+                            }
+                            _ => {}
                         }
                     }
                     Self::collect_free_vars_block(body, &for_bound, out);
@@ -1053,5 +1538,93 @@ mod tests {
         let errs3 =
             verify_strict(thread_escape).expect_err("capturing arena in Task.spawn must fail");
         assert!(errs3.iter().any(|d| d.code == "MEM-002"));
+    }
+
+    #[test]
+    fn strict_domains_closes_alias_array_loop_and_stored_lambda_bypasses() {
+        // 1. Alias invalidation: Arena b = a; b.destroy(); use(n);
+        let alias_arena = r#"
+            class Node { public int id; new(int id) { this.id = id; } }
+            func main(): int {
+                Arena a = Arena.create(4096);
+                Arena b = a;
+                Node n = a.alloc(new Node(9));
+                b.destroy();
+                return n.id;
+            }
+        "#;
+        let errs1 = verify_strict(alias_arena).expect_err("alias destroy must invalidate alloc");
+        assert!(errs1.iter().any(|d| d.code == "MEM-014"));
+
+        // 2. Owned handle alias close: TcpStream s2 = s1; s1.close(); s2.read();
+        let alias_tcp = r#"
+            func main(): void {
+                TcpStream s1 = TcpStream.connect("127.0.0.1", 8080);
+                TcpStream s2 = s1;
+                s1.close();
+                s2.read();
+            }
+        "#;
+        let errs2 = verify_strict(alias_tcp).expect_err("alias close must invalidate handle");
+        assert!(errs2.iter().any(|d| d.code == "MEM-014"));
+
+        // 3. Array literal taint escape: return [n];
+        let array_escape = r#"
+            class Node { public int id; new(int id) { this.id = id; } }
+            func leak_arr(): Node[] {
+                Arena a = Arena.create(4096);
+                Node n = a.alloc(new Node(3));
+                return [n];
+            }
+        "#;
+        let errs3 = verify_strict(array_escape).expect_err("array literal escape must fail");
+        assert!(errs3.iter().any(|d| d.code == "MEM-023"));
+
+        // 4. Cross-iteration loop use-after-reset
+        let loop_uaf = r#"
+            class Node { public int id; new(int id) { this.id = id; } }
+            func loop_bad(bool cond): int {
+                Arena a = Arena.create(4096);
+                Node n = a.alloc(new Node(4));
+                int acc = 0;
+                while (cond) {
+                    acc = acc + n.id;
+                    a.reset();
+                }
+                return acc;
+            }
+        "#;
+        let errs4 = verify_strict(loop_uaf).expect_err("loop use-after-reset must fail");
+        assert!(errs4.iter().any(|d| d.code == "MEM-014"));
+
+        // 5. Stored lambda capturing OwnedHandle passed to Task.spawn
+        let stored_lambda_owned = r#"
+            func main(): void {
+                TcpStream s = TcpStream.connect("127.0.0.1", 8080);
+                any cb = () => s.read();
+                Task t = Task.spawn(cb);
+                t.join();
+            }
+        "#;
+        let errs5 =
+            verify_strict(stored_lambda_owned).expect_err("stored lambda owned handle must fail");
+        assert!(errs5.iter().any(|d| d.code == "MEM-002"));
+
+        // 6. Nested namespace class method verified
+        let nested_ns = r#"
+            namespace Outer {
+                namespace Inner {
+                    class Holder {
+                        public func bad(): int {
+                            Arena a = Arena.create(4096);
+                            a.destroy();
+                            return a.allocatedBytes();
+                        }
+                    }
+                }
+            }
+        "#;
+        let errs6 = verify_strict(nested_ns).expect_err("nested namespace class must be checked");
+        assert!(errs6.iter().any(|d| d.code == "MEM-014"));
     }
 }

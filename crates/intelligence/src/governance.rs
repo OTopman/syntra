@@ -187,11 +187,25 @@ impl GovernanceAuditLog {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        use std::io::Read as _;
+        const MAX_AUDIT_LOG_BYTES: usize = 32 * 1024 * 1024;
         if !path.exists() {
             return Ok(Self::new());
         }
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read audit log {}: {}", path.display(), e))?;
+        let file = fs::File::open(path)
+            .map_err(|e| format!("Failed to open audit log {}: {e}", path.display()))?;
+        let mut raw = Vec::new();
+        file.take((MAX_AUDIT_LOG_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("Failed to read audit log {}: {e}", path.display()))?;
+        if raw.len() > MAX_AUDIT_LOG_BYTES {
+            return Err(format!(
+                "Audit log {} exceeds maximum permitted size ({MAX_AUDIT_LOG_BYTES} bytes)",
+                path.display()
+            ));
+        }
+        let content = String::from_utf8(raw)
+            .map_err(|_| format!("Audit log {} contains invalid UTF-8", path.display()))?;
 
         let mut entries = Vec::new();
         for (idx, line) in content.lines().enumerate() {

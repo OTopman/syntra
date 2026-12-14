@@ -17,14 +17,14 @@
 ///
 /// @since v0.1.0
 namespace System {
-    /// Retrieves the array of command-line arguments passed to the program upon invocation.
+    /// Retrieves the array of user-supplied command-line arguments passed to the program.
     ///
-    /// The first entry typically represents the active binary or executed script path,
-    /// followed by any user-supplied flags, arguments, and switches.
+    /// Note: Unlike C `argv`, `System.args()` contains only the program arguments
+    /// (the executable/script name is excluded for cross-backend parity).
     ///
     /// ```syntra
     /// string[] args = System.args();
-    /// for arg in args {
+    /// for (arg in args) {
     ///     System.println("Arg: " + arg);
     /// }
     /// ```
@@ -165,6 +165,29 @@ namespace System {
     /// @since v0.1.0
     func execArgs(string program, string[] args): int {
         return System.execArgs(program, args);
+    }
+
+    /// Generates `len` cryptographically secure random bytes from the OS CSPRNG.
+    ///
+    /// @param len Number of random bytes to generate.
+    /// @return Byte array (`int[]` with values 0..255).
+    /// @since v1.0.0
+    func secureRandomBytes(int len): int[] {
+        return System.secureRandomBytes(len);
+    }
+
+    /// Installs an async-signal-safe handler for `SIGINT` and `SIGTERM`.
+    ///
+    /// @since v1.0.0
+    func trapShutdown(): void {
+        Signal.trapShutdown();
+    }
+
+    /// Lock-free check returning `true` once `SIGINT` or `SIGTERM` has been received.
+    ///
+    /// @since v1.0.0
+    func shouldShutdown(): bool {
+        return Signal.shouldShutdown();
     }
 
     /// Frees or recycles the allocated memory of an object or dynamic string.

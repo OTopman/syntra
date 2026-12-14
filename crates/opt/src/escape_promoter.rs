@@ -29,7 +29,29 @@ impl EscapePromotionPass {
         let escape_report = EscapeAnalyzer::analyze_module(module);
         let mut total_promoted = 0;
 
-        // 1. Direct acyclic stack promotion for Op::Alloc and Op::NewObject.
+        const MAX_STACK_PROMOTE_BYTES: usize = 256;
+        let non_trivial_ctors: HashSet<String> = module
+            .functions
+            .iter()
+            .filter(|f| f.name.ends_with("_new"))
+            .filter(|f| {
+                // Any constructor with >1 block or any SetField/Call (besides syntra_obj_set_type)
+                // has side effects or field initializers that must NOT be silently dropped.
+                f.blocks.len() > 1
+                    || f.blocks[0].instructions.iter().any(|inst| match &inst.op {
+                        Op::SetField { .. }
+                        | Op::Store { .. }
+                        | Op::SetIndex { .. }
+                        | Op::NewObject { .. } => true,
+                        Op::Call { func_name, .. } => func_name != "syntra_obj_set_type",
+                        _ => false,
+                    })
+            })
+            .map(|f| f.name.clone())
+            .collect();
+        let class_sizes = module.class_sizes.clone();
+
+        // 1. Direct acyclic stack promotion for Op::Alloc and side-effect-free Op::NewObject.
         for func in &mut module.functions {
             let promotable_ids: HashSet<_> = escape_report
                 .facts
@@ -42,13 +64,19 @@ impl EscapePromotionPass {
                 continue;
             }
 
-            total_promoted += Self::run_on_function(func, &promotable_ids);
+            total_promoted += Self::run_on_function_checked(
+                func,
+                &promotable_ids,
+                &class_sizes,
+                &non_trivial_ctors,
+                MAX_STACK_PROMOTE_BYTES,
+            );
         }
 
         // 2. Stack-inline non-escaping trivial `Class_new` constructors so short-lived
         //    objects (including iteration-local objects inside hot loops) allocate on
-        //    the stack and can be completely scalar-replaced into registers by LLVM SROA.
-        let trivial_ctors = Self::collect_trivial_constructors(module);
+        //    the stack (hoisted to entry block) and can be scalar-replaced by LLVM SROA.
+        let trivial_ctors = Self::collect_trivial_constructors(module, MAX_STACK_PROMOTE_BYTES);
         if !trivial_ctors.is_empty() {
             let no_escape_by_fn: HashMap<String, HashMap<ValueId, bool>> = {
                 let mut map: HashMap<String, HashMap<ValueId, bool>> = HashMap::new();
@@ -66,8 +94,12 @@ impl EscapePromotionPass {
                 let Some(candidates) = no_escape_by_fn.get(&func.name) else {
                     continue;
                 };
-                total_promoted +=
-                    Self::inline_non_escaping_constructors(func, &trivial_ctors, candidates);
+                total_promoted += Self::inline_non_escaping_constructors(
+                    func,
+                    &trivial_ctors,
+                    &class_sizes,
+                    candidates,
+                );
             }
         }
 
@@ -75,6 +107,16 @@ impl EscapePromotionPass {
     }
 
     pub fn run_on_function(func: &mut SirFunction, promotable_ids: &HashSet<ValueId>) -> usize {
+        Self::run_on_function_checked(func, promotable_ids, &HashMap::new(), &HashSet::new(), 256)
+    }
+
+    fn run_on_function_checked(
+        func: &mut SirFunction,
+        promotable_ids: &HashSet<ValueId>,
+        class_sizes: &HashMap<String, usize>,
+        non_trivial_ctors: &HashSet<String>,
+        max_bytes: usize,
+    ) -> usize {
         let mut promoted = 0;
 
         for block in &mut func.blocks {
@@ -83,21 +125,34 @@ impl EscapePromotionPass {
                     continue;
                 }
                 match &mut inst.op {
-                    Op::Alloc { domain, .. } if *domain != MemoryDomain::Stack => {
-                        *domain = MemoryDomain::Stack;
-                        promoted += 1;
+                    Op::Alloc { domain, ty } if *domain != MemoryDomain::Stack => {
+                        let size_ok = match ty {
+                            Type::Class(c) | Type::GenericInstance(c, _) => {
+                                class_sizes.get(c).copied().unwrap_or(8) <= max_bytes
+                            }
+                            _ => true,
+                        };
+                        if size_ok {
+                            *domain = MemoryDomain::Stack;
+                            promoted += 1;
+                        }
                     }
                     Op::NewObject {
                         class_name,
                         domain,
                         args,
                     } if *domain != MemoryDomain::Stack && args.is_empty() => {
-                        let ty = Type::Class(class_name.clone());
-                        inst.op = Op::Alloc {
-                            domain: MemoryDomain::Stack,
-                            ty,
-                        };
-                        promoted += 1;
+                        let ctor_name = format!("{class_name}_new");
+                        let size_ok =
+                            class_sizes.get(class_name).copied().unwrap_or(8) <= max_bytes;
+                        if size_ok && !non_trivial_ctors.contains(&ctor_name) {
+                            let ty = Type::Class(class_name.clone());
+                            inst.op = Op::Alloc {
+                                domain: MemoryDomain::Stack,
+                                ty,
+                            };
+                            promoted += 1;
+                        }
                     }
                     _ => {}
                 }
@@ -107,7 +162,10 @@ impl EscapePromotionPass {
         promoted
     }
 
-    fn collect_trivial_constructors(module: &SirModule) -> HashMap<String, TrivialCtor> {
+    fn collect_trivial_constructors(
+        module: &SirModule,
+        max_bytes: usize,
+    ) -> HashMap<String, TrivialCtor> {
         let mut ctors = HashMap::new();
         for func in &module.functions {
             if !func.name.ends_with("_new") || func.blocks.len() != 1 {
@@ -145,7 +203,10 @@ impl EscapePromotionPass {
             let Some((this_id, class_name)) = found_this else {
                 continue;
             };
-            if !valid || ret_val != this_id || !module.class_sizes.contains_key(&class_name) {
+            let Some(&cls_size) = module.class_sizes.get(&class_name) else {
+                continue;
+            };
+            if !valid || ret_val != this_id || cls_size > max_bytes {
                 continue;
             }
 
@@ -194,6 +255,7 @@ impl EscapePromotionPass {
     fn inline_non_escaping_constructors(
         func: &mut SirFunction,
         trivial_ctors: &HashMap<String, TrivialCtor>,
+        class_sizes: &HashMap<String, usize>,
         no_escape_candidates: &HashMap<ValueId, bool>,
     ) -> usize {
         // Reject functions using block params conservatively.
@@ -202,7 +264,7 @@ impl EscapePromotionPass {
         }
 
         // First identify which call sites in `func` are safe to stack-inline.
-        let mut sites: Vec<(BlockId, usize, String)> = Vec::new();
+        let mut sites: Vec<(BlockId, usize, String, bool)> = Vec::new();
         let mut dominators: Option<HashMap<BlockId, HashSet<BlockId>>> = None;
 
         for block in &func.blocks {
@@ -228,7 +290,7 @@ impl EscapePromotionPass {
                         continue;
                     }
                 }
-                sites.push((block.id, inst_idx, func_name.clone()));
+                sites.push((block.id, inst_idx, func_name.clone(), !is_acyclic));
             }
         }
 
@@ -238,11 +300,18 @@ impl EscapePromotionPass {
 
         let mut next_val_id = max_value_id(func) + 1;
         let mut promoted = 0;
+        let entry_block_id = func.entry_block;
+        // Hoist all loop-local stack allocations to the function entry block so the stack
+        // frame stays O(1) across arbitrarily many loop iterations!
+        let mut entry_hoisted_allocs: Vec<Instruction> = Vec::new();
 
         // Group sites by block and process each block once so indices stay valid.
-        let mut sites_by_block: HashMap<BlockId, HashMap<usize, String>> = HashMap::new();
-        for (bid, idx, name) in sites {
-            sites_by_block.entry(bid).or_default().insert(idx, name);
+        let mut sites_by_block: HashMap<BlockId, HashMap<usize, (String, bool)>> = HashMap::new();
+        for (bid, idx, name, in_loop) in sites {
+            sites_by_block
+                .entry(bid)
+                .or_default()
+                .insert(idx, (name, in_loop));
         }
 
         for block in &mut func.blocks {
@@ -253,7 +322,7 @@ impl EscapePromotionPass {
             let mut new_insts = Vec::with_capacity(old_insts.len() + block_sites.len() * 8);
 
             for (idx, inst) in old_insts.into_iter().enumerate() {
-                let Some(ctor_name) = block_sites.get(&idx) else {
+                let Some((ctor_name, in_loop)) = block_sites.get(&idx) else {
                     new_insts.push(inst);
                     continue;
                 };
@@ -269,13 +338,69 @@ impl EscapePromotionPass {
                 }
                 val_map.insert(ctor.this_id, inst.result);
 
-                // Emit the stack allocation for `this` first using `inst.result`, followed
-                // by all constructor body instructions (omitting `syntra_obj_set_type`).
+                // For loop-local objects, hoist the stack alloc to entry block and zero-init
+                // any unwritten 8-byte slots at each iteration before running the constructor body.
+                let hoisted = *in_loop && block.id != entry_block_id;
+                if hoisted {
+                    entry_hoisted_allocs.push(Instruction {
+                        result: inst.result,
+                        ty: inst.ty.clone(),
+                        op: Op::Alloc {
+                            domain: MemoryDomain::Stack,
+                            ty: Type::Class(ctor.class_name.clone()),
+                        },
+                        span: inst.span,
+                    });
+                    let set_offsets: HashSet<usize> = ctor
+                        .instructions
+                        .iter()
+                        .filter_map(|ci| match &ci.op {
+                            Op::SetField { object, offset, .. } if *object == ctor.this_id => {
+                                Some(*offset)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let cls_size = class_sizes.get(&ctor.class_name).copied().unwrap_or(8);
+                    let mut off = 0usize;
+                    while off < cls_size {
+                        if !set_offsets.contains(&off) {
+                            let z = ValueId(next_val_id);
+                            next_val_id += 1;
+                            new_insts.push(Instruction {
+                                result: z,
+                                ty: Type::Int,
+                                op: Op::ConstInt(0),
+                                span: inst.span,
+                            });
+                            let st = ValueId(next_val_id);
+                            next_val_id += 1;
+                            new_insts.push(Instruction {
+                                result: st,
+                                ty: Type::Void,
+                                op: Op::SetField {
+                                    object: inst.result,
+                                    field_name: format!("__zero_{off}"),
+                                    offset: off,
+                                    val: z,
+                                },
+                                span: inst.span,
+                            });
+                        }
+                        off += 8;
+                    }
+                }
+
+                // Emit constructor body instructions (hoisting internal stack allocs if in loop).
                 for c_inst in &ctor.instructions {
                     if let Op::Call { func_name, .. } = &c_inst.op {
                         if func_name == "syntra_obj_set_type" {
                             continue;
                         }
+                    }
+
+                    if c_inst.result == ctor.this_id && hoisted {
+                        continue;
                     }
 
                     let mapped_res = if c_inst.result == ctor.this_id {
@@ -302,17 +427,37 @@ impl EscapePromotionPass {
                         c_inst.ty.clone()
                     };
 
-                    new_insts.push(Instruction {
+                    let emitted = Instruction {
                         result: mapped_res,
                         ty: mapped_ty,
                         op: mapped_op,
                         span: inst.span,
-                    });
+                    };
+                    if hoisted
+                        && matches!(
+                            emitted.op,
+                            Op::Alloc {
+                                domain: MemoryDomain::Stack,
+                                ..
+                            }
+                        )
+                    {
+                        entry_hoisted_allocs.push(emitted);
+                    } else {
+                        new_insts.push(emitted);
+                    }
                 }
                 promoted += 1;
             }
 
             block.instructions = new_insts;
+        }
+
+        if !entry_hoisted_allocs.is_empty() {
+            if let Some(entry_bb) = func.blocks.iter_mut().find(|b| b.id == entry_block_id) {
+                entry_hoisted_allocs.append(&mut entry_bb.instructions);
+                entry_bb.instructions = entry_hoisted_allocs;
+            }
         }
 
         promoted
@@ -398,6 +543,7 @@ fn remap_op(op: &Op, map: &HashMap<ValueId, ValueId>) -> Op {
         Op::ArrayLength { array } => Op::ArrayLength {
             array: remap_val(*array, map),
         },
+        Op::IntToFloat(val) => Op::IntToFloat(remap_val(*val, map)),
         Op::Call { func_name, args } => Op::Call {
             func_name: func_name.clone(),
             args: args.iter().map(|a| remap_val(*a, map)).collect(),
@@ -439,6 +585,7 @@ fn op_operands(op: &Op) -> Vec<ValueId> {
         Op::GetIndex { array, index } => vec![*array, *index],
         Op::SetIndex { array, index, val } => vec![*array, *index, *val],
         Op::ArrayLength { array } => vec![*array],
+        Op::IntToFloat(val) => vec![*val],
         Op::Call { args, .. } | Op::NewObject { args, .. } => args.clone(),
         Op::Guard {
             cond, deopt_args, ..
@@ -489,6 +636,11 @@ fn compute_dominators(func: &SirFunction) -> HashMap<BlockId, HashSet<BlockId>> 
             } => {
                 preds.entry(*then_block).or_default().push(b.id);
                 preds.entry(*else_block).or_default().push(b.id);
+            }
+        }
+        for inst in &b.instructions {
+            if let Op::Guard { deopt_target, .. } = &inst.op {
+                preds.entry(*deopt_target).or_default().push(b.id);
             }
         }
     }

@@ -31,6 +31,12 @@ pub struct OptimizationConfig {
 pub struct BuildConfig {
     pub mode: Option<String>,
     pub memory_domains: Option<String>,
+    pub link_libs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecurityConfig {
+    pub allow_ffi: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,12 +52,17 @@ pub struct PackageManifest {
     pub dependencies: Vec<PackageDependency>,
     pub optimization: OptimizationConfig,
     pub build: BuildConfig,
+    pub security: SecurityConfig,
     pub network: NetworkConfig,
 }
 
 impl PackageManifest {
     pub fn strict_memory_domains(&self) -> bool {
         self.build.memory_domains.as_deref() == Some("strict")
+    }
+
+    pub fn allow_ffi(&self) -> bool {
+        self.security.allow_ffi
     }
 
     pub fn parse(content: &str) -> Self {
@@ -96,6 +107,7 @@ impl PackageManifest {
                 "dependencies",
                 "optimization",
                 "build",
+                "security",
                 "network",
             ],
             "manifest",
@@ -184,7 +196,7 @@ impl PackageManifest {
             let fields = value
                 .as_table()
                 .ok_or_else(|| vec!["[build] must be a TOML table".to_string()])?;
-            reject_toml_fields(fields, &["mode", "memory_domains"], "build")?;
+            reject_toml_fields(fields, &["mode", "memory_domains", "link_libs"], "build")?;
             manifest.build.mode = optional_toml_string(fields, "mode", "build")?;
             manifest.build.memory_domains =
                 optional_toml_string(fields, "memory_domains", "build")?;
@@ -194,6 +206,37 @@ impl PackageManifest {
                         "Unsupported build.memory_domains value '{domains}'; expected 'strict' or 'off'"
                     )]);
                 }
+            }
+            if let Some(libs_val) = fields.get("link_libs") {
+                let arr = libs_val.as_array().ok_or_else(|| {
+                    vec!["build.link_libs must be an array of library names".to_string()]
+                })?;
+                for elem in arr {
+                    let lib = elem.as_str().ok_or_else(|| {
+                        vec!["build.link_libs entries must be strings".to_string()]
+                    })?;
+                    if lib.is_empty()
+                        || !lib
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                    {
+                        return Err(vec![format!(
+                            "Invalid build.link_libs entry '{lib}': only [A-Za-z0-9_.-] allowed"
+                        )]);
+                    }
+                    manifest.build.link_libs.push(lib.to_string());
+                }
+            }
+        }
+        if let Some(value) = root.get("security") {
+            let fields = value
+                .as_table()
+                .ok_or_else(|| vec!["[security] must be a TOML table".to_string()])?;
+            reject_toml_fields(fields, &["allow_ffi"], "security")?;
+            if let Some(allow_val) = fields.get("allow_ffi") {
+                manifest.security.allow_ffi = allow_val.as_bool().ok_or_else(|| {
+                    vec!["security.allow_ffi must be a boolean (true or false)".to_string()]
+                })?;
             }
         }
         if let Some(value) = root.get("network") {
@@ -984,7 +1027,24 @@ impl Default for ModuleLoader {
 impl ModuleLoader {
     pub fn new() -> Self {
         let mut search_paths = vec![PathBuf::from("."), PathBuf::from("stdlib")];
+        if let Ok(env_dir) = std::env::var("SYNTRA_STDLIB_DIR") {
+            let p = PathBuf::from(env_dir);
+            if p.is_dir() && !search_paths.iter().any(|s| s == &p) {
+                search_paths.push(p);
+            }
+        }
         if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                for candidate in [
+                    exe_dir.join("stdlib"),
+                    exe_dir.join("../share/syntra/stdlib"),
+                    exe_dir.join("../stdlib"),
+                ] {
+                    if candidate.is_dir() && !search_paths.iter().any(|p| p == &candidate) {
+                        search_paths.push(candidate);
+                    }
+                }
+            }
             let mut cur = exe.parent();
             for _ in 0..4 {
                 if let Some(dir) = cur {
@@ -1274,6 +1334,23 @@ impl ModuleLoader {
 
     fn find_module_file(&self, import_path: &str, current_file: &Path) -> Option<PathBuf> {
         let parent_dir = current_file.parent().unwrap_or_else(|| Path::new("."));
+
+        // 0. Shorthand standard library imports: `import "std/http.syn"` or `import "std/sqlite"`
+        if let Some(std_rel) = import_path.strip_prefix("std/") {
+            let candidates = if std_rel.ends_with(".syn") {
+                vec![std_rel.to_string()]
+            } else {
+                vec![format!("{std_rel}.syn"), format!("{std_rel}/mod.syn")]
+            };
+            for sp in &self.search_paths {
+                for cand_rel in &candidates {
+                    let direct_sp = sp.join(cand_rel);
+                    if direct_sp.is_file() && self.is_within_allowed_roots(&direct_sp) {
+                        return Some(direct_sp);
+                    }
+                }
+            }
+        }
 
         // 1. If path is a direct file path ending in an extension or containing slashes
         if import_path.ends_with(".syn")

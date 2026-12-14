@@ -105,7 +105,7 @@ impl EscapeAnalyzer {
     fn compute_loop_blocks(func: &SirFunction) -> HashSet<BlockId> {
         let mut succs: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
         for block in &func.blocks {
-            let edges = match &block.terminator {
+            let mut edges = match &block.terminator {
                 Terminator::Return(_, _) => Vec::new(),
                 Terminator::Branch(target, _, _) => vec![*target],
                 Terminator::CondBranch {
@@ -114,6 +114,11 @@ impl EscapeAnalyzer {
                     ..
                 } => vec![*then_block, *else_block],
             };
+            for inst in &block.instructions {
+                if let Op::Guard { deopt_target, .. } = &inst.op {
+                    edges.push(*deopt_target);
+                }
+            }
             succs.insert(block.id, edges);
         }
 
@@ -144,7 +149,9 @@ impl EscapeAnalyzer {
 
     pub fn analyze_function(func: &SirFunction, _module: &SirModule) -> Vec<AllocationFact> {
         let mut facts = Vec::new();
-        let mut allocations: HashMap<ValueId, (Type, MemoryDomain, BlockId)> = HashMap::new();
+        // (ty, domain, alloc_block, is_explicit_arena_call)
+        let mut allocations: HashMap<ValueId, (Type, MemoryDomain, BlockId, bool)> = HashMap::new();
+        let mut local_stack_slots: HashSet<ValueId> = HashSet::new();
         let loop_blocks = Self::compute_loop_blocks(func);
         let block_params: HashMap<BlockId, Vec<ValueId>> = func
             .blocks
@@ -152,31 +159,42 @@ impl EscapeAnalyzer {
             .map(|b| (b.id, b.params.iter().map(|(id, _)| *id).collect()))
             .collect();
 
-        // 1. Collect all allocations in the function
+        // 1. Collect all allocations and local stack slots in the function
         for block in &func.blocks {
             for inst in &block.instructions {
                 match &inst.op {
+                    Op::Alloc {
+                        domain: MemoryDomain::Stack,
+                        ..
+                    } => {
+                        local_stack_slots.insert(inst.result);
+                    }
                     Op::Alloc { domain, ty } if *domain != MemoryDomain::Stack => {
-                        allocations.insert(inst.result, (ty.clone(), *domain, block.id));
+                        allocations.insert(inst.result, (ty.clone(), *domain, block.id, false));
                     }
                     Op::NewObject {
                         class_name, domain, ..
                     } if *domain != MemoryDomain::Stack => {
                         allocations.insert(
                             inst.result,
-                            (Type::Class(class_name.clone()), *domain, block.id),
+                            (Type::Class(class_name.clone()), *domain, block.id, false),
                         );
                     }
                     Op::Call { func_name, .. } if func_name == "syntra_arena_alloc" => {
                         allocations.insert(
                             inst.result,
-                            (inst.ty.clone(), MemoryDomain::Arena, block.id),
+                            (inst.ty.clone(), MemoryDomain::Arena, block.id, true),
                         );
                     }
                     Op::Call { func_name, .. } if func_name.ends_with("_new") => {
                         allocations.insert(
                             inst.result,
-                            (inst.ty.clone(), MemoryDomain::ReferenceCounted, block.id),
+                            (
+                                inst.ty.clone(),
+                                MemoryDomain::ReferenceCounted,
+                                block.id,
+                                false,
+                            ),
                         );
                     }
                     _ => {}
@@ -190,26 +208,45 @@ impl EscapeAnalyzer {
 
         // 2. Track alias set for each allocation
         // An alias is any ValueId derived from copying, loading, or passing the allocated value
-        for (alloc_val, (ty, domain, alloc_block)) in allocations {
+        for (alloc_val, (ty, domain, alloc_block, is_explicit_arena_call)) in allocations {
             let mut aliases = HashSet::new();
             aliases.insert(alloc_val);
+            let mut stored_to_nonlocal_ptr = false;
 
-            // Flow-sensitive alias propagation within function blocks and CFG block params
+            // Flow-sensitive alias propagation within function blocks, CFG block params, and Guard deopts
             let mut changed = true;
             while changed {
                 changed = false;
                 for block in &func.blocks {
                     for inst in &block.instructions {
                         match &inst.op {
-                            Op::Store { ptr, val }
-                                if aliases.contains(val) && aliases.insert(*ptr) =>
-                            {
-                                changed = true;
+                            Op::Store { ptr, val } if aliases.contains(val) => {
+                                if local_stack_slots.contains(ptr) {
+                                    if aliases.insert(*ptr) {
+                                        changed = true;
+                                    }
+                                } else {
+                                    // Storing into a parameter, heap, or non-local pointer escapes!
+                                    stored_to_nonlocal_ptr = true;
+                                }
                             }
                             Op::Load { ptr }
                                 if aliases.contains(ptr) && aliases.insert(inst.result) =>
                             {
                                 changed = true;
+                            }
+                            Op::Guard {
+                                deopt_target,
+                                deopt_args,
+                                ..
+                            } => {
+                                if let Some(params) = block_params.get(deopt_target) {
+                                    for (arg, param) in deopt_args.iter().zip(params.iter()) {
+                                        if aliases.contains(arg) && aliases.insert(*param) {
+                                            changed = true;
+                                        }
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -249,84 +286,99 @@ impl EscapeAnalyzer {
             }
 
             // 3. Check for escape conditions
-            let mut escape_reason = None;
+            let mut escape_reason = if stored_to_nonlocal_ptr {
+                Some(EscapeReason::StoredToHeap("nonlocal_ptr".to_string()))
+            } else {
+                None
+            };
 
-            for block in &func.blocks {
-                // Check block instructions
-                for inst in &block.instructions {
-                    match &inst.op {
-                        Op::SetField {
-                            object,
-                            val,
-                            field_name,
-                            ..
-                        } if aliases.contains(val) && !aliases.contains(object) => {
-                            escape_reason = Some(EscapeReason::StoredToHeap(field_name.clone()));
-                            break;
-                        }
-                        Op::SetIndex { array, val, .. }
-                            if aliases.contains(val) && !aliases.contains(array) =>
-                        {
-                            escape_reason = Some(EscapeReason::StoredToArray);
-                            break;
-                        }
-                        Op::Call { func_name, args } => {
-                            let mut passed_to_call = false;
-                            for arg in args {
-                                if aliases.contains(arg) {
-                                    passed_to_call = true;
-                                    break;
-                                }
-                            }
-
-                            if passed_to_call {
-                                if func_name == "syntra_task_spawn"
-                                    || func_name == "syntra_task_spawn_n"
-                                    || func_name == "syntra_threadpool_submit"
-                                    || func_name == "syntra_channel_send"
-                                {
-                                    escape_reason = Some(EscapeReason::ThreadEscape);
-                                    break;
-                                }
-                                if func_name == "syntra_closure_new" {
-                                    escape_reason =
-                                        Some(EscapeReason::StoredToHeap("closure_env".to_string()));
-                                    break;
-                                }
-                                // If calling print or safe local methods that don't leak, we don't treat it as escaping
-                                let is_safe_observer = func_name.starts_with("syntra_print")
-                                    || func_name == "syntra_int_to_str"
-                                    || func_name == "syntra_bool_to_str";
-
-                                if !is_safe_observer {
-                                    escape_reason =
-                                        Some(EscapeReason::PassedToCall(func_name.clone()));
-                                    break;
-                                }
-                            }
-                        }
-                        Op::NewObject {
-                            class_name, args, ..
-                        } => {
-                            if args.iter().any(|arg| aliases.contains(arg)) {
+            if escape_reason.is_none() {
+                for block in &func.blocks {
+                    // Check block instructions
+                    for inst in &block.instructions {
+                        match &inst.op {
+                            Op::SetField {
+                                object,
+                                val,
+                                field_name,
+                                ..
+                            } if aliases.contains(val) && !aliases.contains(object) => {
                                 escape_reason =
-                                    Some(EscapeReason::PassedToCall(format!("{class_name}_new")));
+                                    Some(EscapeReason::StoredToHeap(field_name.clone()));
                                 break;
                             }
+                            Op::SetIndex { array, val, .. }
+                                if aliases.contains(val) && !aliases.contains(array) =>
+                            {
+                                escape_reason = Some(EscapeReason::StoredToArray);
+                                break;
+                            }
+                            Op::Call { func_name, args } => {
+                                let mut passed_to_call = false;
+                                for arg in args {
+                                    if aliases.contains(arg) {
+                                        passed_to_call = true;
+                                        break;
+                                    }
+                                }
+
+                                if passed_to_call {
+                                    if matches!(
+                                        func_name.as_str(),
+                                        "syntra_task_spawn"
+                                            | "syntra_task_spawn_n"
+                                            | "syntra_task_spawn_closure"
+                                            | "syntra_threadpool_submit"
+                                            | "syntra_threadpool_submit_closure"
+                                            | "syntra_channel_send"
+                                            | "syntra_channel_try_send"
+                                    ) {
+                                        escape_reason = Some(EscapeReason::ThreadEscape);
+                                        break;
+                                    }
+                                    if func_name == "syntra_closure_new" {
+                                        escape_reason = Some(EscapeReason::StoredToHeap(
+                                            "closure_env".to_string(),
+                                        ));
+                                        break;
+                                    }
+                                    // If calling print or safe local observers that don't leak, we don't treat it as escaping
+                                    let is_safe_observer = func_name.starts_with("syntra_print")
+                                        || func_name == "syntra_int_to_str"
+                                        || func_name == "syntra_bool_to_str"
+                                        || func_name == "syntra_obj_set_type";
+
+                                    if !is_safe_observer {
+                                        escape_reason =
+                                            Some(EscapeReason::PassedToCall(func_name.clone()));
+                                        break;
+                                    }
+                                }
+                            }
+                            Op::NewObject {
+                                class_name, args, ..
+                            } => {
+                                if args.iter().any(|arg| aliases.contains(arg)) {
+                                    escape_reason = Some(EscapeReason::PassedToCall(format!(
+                                        "{class_name}_new"
+                                    )));
+                                    break;
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
 
-                if escape_reason.is_some() {
-                    break;
-                }
-
-                // Check terminator (e.g. Return)
-                if let Terminator::Return(Some(ret_val), _) = &block.terminator {
-                    if aliases.contains(ret_val) {
-                        escape_reason = Some(EscapeReason::Returned);
+                    if escape_reason.is_some() {
                         break;
+                    }
+
+                    // Check terminator (e.g. Return)
+                    if let Terminator::Return(Some(ret_val), _) = &block.terminator {
+                        if aliases.contains(ret_val) {
+                            escape_reason = Some(EscapeReason::Returned);
+                            break;
+                        }
                     }
                 }
             }
@@ -337,14 +389,16 @@ impl EscapeAnalyzer {
                 None => (EscapeState::NoEscape, !in_loop),
             };
 
+            let is_ctor_this = func.name.ends_with("_new") && !is_explicit_arena_call;
             let violates_arena = domain == MemoryDomain::Arena
-                && !func.name.ends_with("_new")
+                && !is_ctor_this
                 && matches!(
                     &escape_state,
                     EscapeState::Escaped(EscapeReason::Returned)
                         | EscapeState::Escaped(EscapeReason::ThreadEscape)
                         | EscapeState::Escaped(EscapeReason::StoredToHeap(_))
                         | EscapeState::Escaped(EscapeReason::StoredToArray)
+                        | EscapeState::Escaped(EscapeReason::PassedToCall(_))
                 );
 
             facts.push(AllocationFact {

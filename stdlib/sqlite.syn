@@ -1,0 +1,334 @@
+/// Production-grade native SQLite3 driver for Syntra.
+///
+/// Uses parameterized prepared statements (`?` / `?1`) to eliminate SQL injection,
+/// supports WAL mode, ACID transactions, foreign keys, busy timeouts, and
+/// catchable errors on double-close or invalid handles.
+
+/// A compiled SQLite3 prepared statement with typed positional parameter binding (1-based).
+class SqliteStmt {
+    public int handle;
+
+    public constructor(int handle) {
+        this.handle = handle;
+    }
+
+    /// Binds a 64-bit integer to 1-based parameter `index`.
+    public func bindInt(int index, int val): SqliteStmt {
+        Sqlite.bindInt(this.handle, index, val);
+        return this;
+    }
+
+    /// Binds a 64-bit IEEE-754 float to 1-based parameter `index`.
+    public func bindFloat(int index, float val): SqliteStmt {
+        Sqlite.bindFloat(this.handle, index, val);
+        return this;
+    }
+
+    /// Binds a UTF-8 text string to 1-based parameter `index`.
+    public func bindText(int index, string val): SqliteStmt {
+        Sqlite.bindText(this.handle, index, val);
+        return this;
+    }
+
+    /// Binds raw binary bytes (BLOB, embedded-NUL safe) to 1-based parameter `index`.
+    public func bindBlob(int index, int[] data): SqliteStmt {
+        Sqlite.bindBlob(this.handle, index, data);
+        return this;
+    }
+
+    /// Binds SQL `NULL` to 1-based parameter `index`.
+    public func bindNull(int index): SqliteStmt {
+        Sqlite.bindNull(this.handle, index);
+        return this;
+    }
+
+    /// Advances the statement by one row. Returns `true` if a row is available, `false` when done.
+    public func step(): bool {
+        return Sqlite.step(this.handle) == 1;
+    }
+
+    /// Executes a non-query statement (INSERT/UPDATE/DELETE) to completion.
+    public func run(): void {
+        while (Sqlite.step(this.handle) == 1) {
+        }
+    }
+
+    /// Returns the number of columns in the current result set.
+    public func columnCount(): int {
+        return Sqlite.columnCount(this.handle);
+    }
+
+    /// Returns the column name at 0-based index `col`.
+    public func columnName(int col): string {
+        return Sqlite.columnName(this.handle, col);
+    }
+
+    /// Returns SQLite column storage type (1=INT, 2=FLOAT, 3=TEXT, 4=BLOB, 5=NULL).
+    public func columnType(int col): int {
+        return Sqlite.columnType(this.handle, col);
+    }
+
+    /// Returns `true` if column `col` in the current row is SQL `NULL`.
+    public func isNull(int col): bool {
+        return Sqlite.columnType(this.handle, col) == 5;
+    }
+
+    /// Reads 0-based column `col` as a 64-bit integer.
+    public func getInt(int col): int {
+        return Sqlite.columnInt(this.handle, col);
+    }
+
+    /// Reads 0-based column `col` as a 64-bit float.
+    public func getFloat(int col): float {
+        return Sqlite.columnFloat(this.handle, col);
+    }
+
+    /// Reads 0-based column `col` as UTF-8 text (empty string for NULL).
+    public func getText(int col): string {
+        return Sqlite.columnText(this.handle, col);
+    }
+
+    /// Reads 0-based column `col` as raw binary bytes (BLOB).
+    public func getBlob(int col): int[] {
+        return Sqlite.columnBlob(this.handle, col);
+    }
+
+    /// Returns a map of column names to `true` when the column is SQL `NULL` in the current row.
+    public func rowNullFlags(): Map<string, bool> {
+        Map<string, bool> flags = new Map<string, bool>();
+        int cols = Sqlite.columnCount(this.handle);
+        int i = 0;
+        while (i < cols) {
+            string name = Sqlite.columnName(this.handle, i);
+            flags.set(name, Sqlite.columnType(this.handle, i) == 5);
+            i = i + 1;
+        }
+        return flags;
+    }
+
+    /// Reads the current row into a `Map<string, string>` keyed by column name.
+    public func rowMap(): Map<string, string> {
+        Map<string, string> row = new Map<string, string>();
+        int cols = Sqlite.columnCount(this.handle);
+        int i = 0;
+        while (i < cols) {
+            string name = Sqlite.columnName(this.handle, i);
+            if (Sqlite.columnType(this.handle, i) == 5) {
+                row.set(name, "");
+            } else {
+                row.set(name, Sqlite.columnText(this.handle, i));
+            }
+            i = i + 1;
+        }
+        return row;
+    }
+
+    /// Resets the statement and clears bindings so it can be re-executed.
+    public func reset(): SqliteStmt {
+        Sqlite.reset(this.handle);
+        return this;
+    }
+
+    /// Finalizes and releases the prepared statement handle.
+    public func close(): void {
+        Sqlite.finalize(this.handle);
+        this.handle = -1;
+    }
+}
+
+/// Typed parameter value for high-level parameterized SQLite queries (`queryTyped` / `executeTyped`).
+/// Supports SQL `NULL`, 64-bit `int`, `float`, UTF-8 `string`, and binary `BLOB` (`int[]`).
+class SqliteParam {
+    public string kind;
+    public int intVal;
+    public float floatVal;
+    public string textVal;
+    public int[] blobVal;
+
+    public constructor(string kind) {
+        this.kind = kind;
+        this.intVal = 0;
+        this.floatVal = 0.0;
+        this.textVal = "";
+        this.blobVal = [];
+    }
+
+    public static func ofInt(int v): SqliteParam {
+        SqliteParam p = new SqliteParam("int");
+        p.intVal = v;
+        return p;
+    }
+
+    public static func ofFloat(float v): SqliteParam {
+        SqliteParam p = new SqliteParam("float");
+        p.floatVal = v;
+        return p;
+    }
+
+    public static func ofText(string v): SqliteParam {
+        SqliteParam p = new SqliteParam("text");
+        p.textVal = v;
+        return p;
+    }
+
+    public static func ofBlob(int[] v): SqliteParam {
+        SqliteParam p = new SqliteParam("blob");
+        p.blobVal = v;
+        return p;
+    }
+
+    public static func ofNull(): SqliteParam {
+        return new SqliteParam("null");
+    }
+
+    public func bindTo(SqliteStmt stmt, int index): void {
+        if (this.kind == "null") {
+            stmt.bindNull(index);
+        } else if (this.kind == "int") {
+            stmt.bindInt(index, this.intVal);
+        } else if (this.kind == "float") {
+            stmt.bindFloat(index, this.floatVal);
+        } else if (this.kind == "blob") {
+            stmt.bindBlob(index, this.blobVal);
+        } else {
+            stmt.bindText(index, this.textVal);
+        }
+    }
+}
+
+/// A thread-safe SQLite3 database connection with WAL mode, transactions, and prepared queries.
+class SqliteDb {
+    public int handle;
+
+    public constructor(int handle) {
+        this.handle = handle;
+    }
+
+    /// Opens (or creates) a SQLite3 database at `path` in thread-safe serialized mode.
+    public static func open(string path): SqliteDb {
+        return new SqliteDb(Sqlite.open(path));
+    }
+
+    /// Opens an isolated in-memory SQLite3 database (`:memory:`).
+    public static func openMemory(): SqliteDb {
+        return new SqliteDb(Sqlite.open(":memory:"));
+    }
+
+    /// Executes one or more DDL or transaction SQL statements with no result rows.
+    public func exec(string sql): void {
+        Sqlite.exec(this.handle, sql);
+    }
+
+    /// Prepares a parameterized SQL statement for safe repeated execution.
+    public func prepare(string sql): SqliteStmt {
+        return new SqliteStmt(Sqlite.prepare(this.handle, sql));
+    }
+
+    /// Executes a parameterized SELECT query with string parameters and returns all rows.
+    /// Guarantees statement finalization even if binding or stepping throws.
+    public func query(string sql, string[] params): Map<string, string>[] {
+        SqliteStmt stmt = this.prepare(sql);
+        try {
+            int i = 0;
+            while (i < params.length()) {
+                stmt.bindText(i + 1, params[i]);
+                i = i + 1;
+            }
+            Map<string, string>[] rows = [];
+            while (stmt.step()) {
+                rows.push(stmt.rowMap());
+            }
+            return rows;
+        } finally {
+            stmt.close();
+        }
+    }
+
+    /// Executes a parameterized SELECT query with typed `SqliteParam` values (including SQL `NULL` and BLOB).
+    public func queryTyped(string sql, SqliteParam[] params): Map<string, string>[] {
+        SqliteStmt stmt = this.prepare(sql);
+        try {
+            int i = 0;
+            while (i < params.length()) {
+                params[i].bindTo(stmt, i + 1);
+                i = i + 1;
+            }
+            Map<string, string>[] rows = [];
+            while (stmt.step()) {
+                rows.push(stmt.rowMap());
+            }
+            return rows;
+        } finally {
+            stmt.close();
+        }
+    }
+
+    /// Executes a parameterized INSERT/UPDATE/DELETE statement with string parameters and returns affected rows.
+    /// Guarantees statement finalization even if execution throws.
+    public func executeParams(string sql, string[] params): int {
+        SqliteStmt stmt = this.prepare(sql);
+        try {
+            int i = 0;
+            while (i < params.length()) {
+                stmt.bindText(i + 1, params[i]);
+                i = i + 1;
+            }
+            stmt.run();
+            return Sqlite.changes(this.handle);
+        } finally {
+            stmt.close();
+        }
+    }
+
+    /// Executes a parameterized DML statement with typed `SqliteParam` values (including SQL `NULL` and BLOB).
+    public func executeTyped(string sql, SqliteParam[] params): int {
+        SqliteStmt stmt = this.prepare(sql);
+        try {
+            int i = 0;
+            while (i < params.length()) {
+                params[i].bindTo(stmt, i + 1);
+                i = i + 1;
+            }
+            stmt.run();
+            return Sqlite.changes(this.handle);
+        } finally {
+            stmt.close();
+        }
+    }
+
+    /// Enables Write-Ahead Logging (WAL) mode for high-concurrency read/write workloads.
+    public func enableWal(): void {
+        Sqlite.exec(this.handle, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+    }
+
+    /// Begins an ACID transaction.
+    public func begin(): void {
+        Sqlite.exec(this.handle, "BEGIN IMMEDIATE;");
+    }
+
+    /// Commits the active transaction.
+    public func commit(): void {
+        Sqlite.exec(this.handle, "COMMIT;");
+    }
+
+    /// Rolls back the active transaction.
+    public func rollback(): void {
+        Sqlite.exec(this.handle, "ROLLBACK;");
+    }
+
+    /// Returns the number of rows modified by the most recent DML statement.
+    public func changes(): int {
+        return Sqlite.changes(this.handle);
+    }
+
+    /// Returns the rowid of the most recent successful INSERT.
+    public func lastInsertRowId(): int {
+        return Sqlite.lastInsertRowId(this.handle);
+    }
+
+    /// Closes the connection and finalizes any remaining statements owned by it.
+    public func close(): void {
+        Sqlite.close(this.handle);
+        this.handle = -1;
+    }
+}

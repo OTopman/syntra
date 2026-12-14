@@ -37,10 +37,11 @@ fn validate_native_async_task_abi(program: &Program) -> Vec<Diagnostic> {
         use syntra_syntax::ast::Stmt;
         match stmt {
             Stmt::VarDecl { init, .. } => check_expr_spawns(init, fn_table, diagnostics),
-            Stmt::Assignment { target, value, .. } => {
+            Stmt::Assignment { target, value, .. } | Stmt::CompoundAssign { target, value, .. } => {
                 check_expr_spawns(target, fn_table, diagnostics);
                 check_expr_spawns(value, fn_table, diagnostics);
             }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Expr { expr, .. } | Stmt::Throw { expr, .. } => {
                 check_expr_spawns(expr, fn_table, diagnostics);
             }
@@ -206,7 +207,8 @@ fn validate_native_async_task_abi(program: &Program) -> Vec<Diagnostic> {
             | Expr::StringLit(_, _)
             | Expr::BoolLit(_, _)
             | Expr::Variable(_, _)
-            | Expr::This(_) => {}
+            | Expr::This(_)
+            | Expr::Super(_) => {}
         }
     }
 
@@ -237,7 +239,7 @@ fn validate_native_async_task_abi(program: &Program) -> Vec<Diagnostic> {
                     }
                 }
             }
-            Item::Import(_) | Item::Interface(_) => {}
+            Item::Import(_) | Item::Interface(_) | Item::ExternFunc(_) => {}
         }
     }
     diagnostics
@@ -262,7 +264,9 @@ pub fn lower_and_verify(program: &Program) -> Result<SirModule, Vec<Diagnostic>>
 
     let mut diagnostics = Vec::new();
     for func in &module.functions {
-        let verifier = SirVerifier::new(func);
+        let verifier = SirVerifier::new(func)
+            .with_module(&module)
+            .with_hierarchy(&lowerer.class_parents, &lowerer.interface_implementors);
         if let Err(errs) = verifier.verify() {
             diagnostics.extend(errs);
         }
@@ -287,7 +291,7 @@ pub fn lower_and_verify(program: &Program) -> Result<SirModule, Vec<Diagnostic>>
 pub fn verify_module(module: &SirModule) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for func in &module.functions {
-        let verifier = SirVerifier::new(func);
+        let verifier = SirVerifier::new(func).with_module(module);
         if let Err(errs) = verifier.verify() {
             diagnostics.extend(errs);
         }
@@ -1310,6 +1314,7 @@ mod tests {
             name: "sir_test_module".to_string(),
             functions: vec![func],
             class_sizes: std::collections::HashMap::new(),
+            extern_funcs: Vec::new(),
         };
 
         let printed = print_sir_module(&module);

@@ -54,18 +54,37 @@ func connect(string host, int port): TcpStream {
     return TcpStream.connect(host, port);
 }
 
-/// Runs the limited macOS native HTTP reactor demo. Other targets return an
-/// explicit unsupported-platform error; this is not a production HTTP server.
+/// Binds a TCP listener socket to a specific host (IPv4 or IPv6) and port.
 ///
-/// ```syntra
-/// // Run the macOS reactor demo on port 8080
-/// serveHttpReactor(8080, 4);
-/// ```
+/// @param host Local bind address (e.g. `"127.0.0.1"`, `"0.0.0.0"`, `"::1"`, `"::"`).
+/// @param port Local TCP port number to bind (0 for ephemeral, or 1-65535).
+/// @return A `TcpListener` instance bound to `host:port`.
+/// @since v0.3.0
+func bind(string host, int port): TcpListener {
+    return TcpListener.bind(host, port);
+}
+
+/// Binds a native TLS 1.2+ server listener socket on a specific host and port.
 ///
-/// @param port Port number to listen on.
-/// @param workers Number of dedicated reactor worker threads.
-/// @return Status return code (0 for normal exit).
-/// @throws NetworkException If the target is unsupported or the socket cannot be bound.
+/// @param host Local bind address (IPv4 or IPv6).
+/// @param port Local TCP port number to bind (0 for ephemeral, or 1-65535).
+/// @param certPemPath Path to the server X.509 certificate chain PEM file.
+/// @param keyPemPath Path to the matching private key PEM file.
+/// @return A TLS-enabled `TcpListener` handle.
+/// @since v0.3.0
+func bindTls(string host, int port, string certPemPath, string keyPemPath): TcpListener {
+    return TcpListener.bindTls(host, port, certPemPath, keyPemPath);
+}
+
+/// Explicitly fail-closed legacy reactor entry point.
+///
+/// Always returns an error because the raw C reactor lacks user handler dispatch.
+/// Use `App.listenConcurrent` or `App.listenTlsConcurrent` for production servers.
+///
+/// @param port Port number.
+/// @param workers Number of worker threads.
+/// @return Never succeeds; raises a runtime error.
+/// @throws NetworkException Always fails closed.
 /// @since v0.1.0
 func serveHttpReactor(int port, int workers): int {
     return TcpListener.serveReactor(port, workers);

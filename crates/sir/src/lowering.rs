@@ -11,26 +11,27 @@ pub fn build_class_schema(cls: &ClassDecl) -> String {
 
     for m in &cls.members {
         if let ClassMember::Field(f) = m {
-            let ty_schema = match f.ty.name.as_str() {
+            if f.is_static {
+                continue;
+            }
+            let scalar_schema = |name: &str| match name {
                 "int" => "{\"type\":\"integer\",\"format\":\"int64\"}".to_string(),
                 "float" => "{\"type\":\"number\",\"format\":\"double\"}".to_string(),
                 "bool" => "{\"type\":\"boolean\"}".to_string(),
                 "string" => "{\"type\":\"string\"}".to_string(),
-                other => {
-                    if f.ty.is_array {
-                        let item_ty = match other {
-                            "int" => "{\"type\":\"integer\"}".to_string(),
-                            "float" => "{\"type\":\"number\"}".to_string(),
-                            "bool" => "{\"type\":\"boolean\"}".to_string(),
-                            "string" => "{\"type\":\"string\"}".to_string(),
-                            custom => format!("{{\"$ref\":\"#/components/schemas/{custom}\"}}"),
-                        };
-                        format!("{{\"type\":\"array\",\"items\":{item_ty}}}")
-                    } else {
-                        format!("{{\"$ref\":\"#/components/schemas/{other}\"}}")
-                    }
-                }
+                custom => format!("{{\"$ref\":\"#/components/schemas/{custom}\"}}"),
             };
+            let dims = if f.ty.array_dims > 0 {
+                f.ty.array_dims
+            } else if f.ty.is_array {
+                1
+            } else {
+                0
+            };
+            let mut ty_schema = scalar_schema(f.ty.name.as_str());
+            for _ in 0..dims {
+                ty_schema = format!("{{\"type\":\"array\",\"items\":{ty_schema}}}");
+            }
 
             prop_entries.push(format!("\"{}\": {}", f.name, ty_schema));
             required.push(format!("\"{}\"", f.name));
@@ -73,7 +74,16 @@ struct FinallyFrame {
     exit_kind_slot: ValueId,
     ret_val_slot: Option<ValueId>,
     inline_depth: usize,
+    loop_depth: usize,
     used_for_return: bool,
+    used_for_break: bool,
+    used_for_continue: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LoopTarget {
+    break_bb: BlockId,
+    continue_bb: BlockId,
 }
 
 #[derive(Clone)]
@@ -83,12 +93,16 @@ struct InlineReturnTarget {
     cont_bb: BlockId,
 }
 
+const MAX_MONOMORPH_DEPTH: usize = 32;
+
 struct SavedFunctionState {
     current_instructions: Vec<Instruction>,
     blocks: Vec<BasicBlock>,
     variables: HashMap<String, ValueId>,
     variable_types: HashMap<String, Type>,
     parent_variable_types: HashMap<String, Type>,
+    boxed_vars: HashSet<String>,
+    parent_boxed_vars: HashSet<String>,
     value_types: HashMap<ValueId, Type>,
     task_value_inner_types: HashMap<String, Type>,
     parent_task_inner_types: HashMap<String, Type>,
@@ -101,6 +115,7 @@ struct SavedFunctionState {
     current_block_id: BlockId,
     try_stack: Vec<TryContext>,
     finally_stack: Vec<FinallyFrame>,
+    loop_stack: Vec<LoopTarget>,
     inline_return_stack: Vec<InlineReturnTarget>,
     active_type_subst: HashMap<String, Type>,
     unwind_on_error: bool,
@@ -114,6 +129,8 @@ pub struct Lowerer {
     variables: HashMap<String, ValueId>,
     variable_types: HashMap<String, Type>,
     parent_variable_types: HashMap<String, Type>,
+    boxed_vars: HashSet<String>,
+    parent_boxed_vars: HashSet<String>,
     task_value_inner_types: HashMap<String, Type>,
     parent_task_inner_types: HashMap<String, Type>,
     captured_order: Vec<(String, Type)>,
@@ -124,20 +141,32 @@ pub struct Lowerer {
     capture_diagnostics: Arc<Mutex<Vec<syntra_diagnostics::Diagnostic>>>,
     value_types: HashMap<ValueId, Type>,
     class_layouts: HashMap<String, ClassLayout>,
+    class_decls: HashMap<String, ClassDecl>,
+    pub(crate) class_parents: HashMap<String, String>,
     class_generic_params: HashMap<String, Vec<String>>,
+    interface_names: HashSet<String>,
+    interface_methods: HashMap<(String, String), Type>,
+    pub(crate) interface_implementors: HashMap<String, Vec<String>>,
+    method_owners: HashMap<(String, String), String>,
     method_return_types: HashMap<(String, String), Type>,
+    static_field_slots: HashMap<(String, String), (i64, Type)>,
+    static_field_inits: Vec<(i64, Type, Expr, Span)>,
     function_return_types: HashMap<String, Type>,
+    function_signatures: HashMap<String, (Vec<Type>, Type)>,
+    callback_trampolines: HashMap<String, String>,
     generic_functions: HashMap<String, FunctionDecl>,
     generic_classes: HashMap<String, ClassDecl>,
     specialized_functions: HashSet<String>,
     specialized_classes: HashSet<String>,
     specialized_class_origins: HashMap<String, (String, Vec<Type>)>,
+    monomorph_depth: usize,
     active_type_subst: HashMap<String, Type>,
     current_return_type: Type,
     current_class: Option<String>,
     current_block_id: BlockId,
     try_stack: Vec<TryContext>,
     finally_stack: Vec<FinallyFrame>,
+    loop_stack: Vec<LoopTarget>,
     inline_return_stack: Vec<InlineReturnTarget>,
     unwind_on_error: bool,
     may_throw_functions: HashSet<String>,
@@ -160,6 +189,8 @@ impl Lowerer {
             variables: HashMap::new(),
             variable_types: HashMap::new(),
             parent_variable_types: HashMap::new(),
+            boxed_vars: HashSet::new(),
+            parent_boxed_vars: HashSet::new(),
             task_value_inner_types: HashMap::new(),
             parent_task_inner_types: HashMap::new(),
             captured_order: Vec::new(),
@@ -170,24 +201,71 @@ impl Lowerer {
             capture_diagnostics: Arc::new(Mutex::new(Vec::new())),
             value_types: HashMap::new(),
             class_layouts: HashMap::new(),
+            class_decls: HashMap::new(),
+            class_parents: HashMap::new(),
             class_generic_params: HashMap::new(),
+            interface_names: HashSet::new(),
+            interface_methods: HashMap::new(),
+            interface_implementors: HashMap::new(),
+            method_owners: HashMap::new(),
             method_return_types: HashMap::new(),
+            static_field_slots: HashMap::new(),
+            static_field_inits: Vec::new(),
             function_return_types: HashMap::new(),
+            function_signatures: HashMap::new(),
+            callback_trampolines: HashMap::new(),
             generic_functions: HashMap::new(),
             generic_classes: HashMap::new(),
             specialized_functions: HashSet::new(),
             specialized_classes: HashSet::new(),
             specialized_class_origins: HashMap::new(),
+            monomorph_depth: 0,
             active_type_subst: HashMap::new(),
             current_return_type: Type::Void,
             current_class: None,
             current_block_id: BlockId(0),
             try_stack: Vec::new(),
             finally_stack: Vec::new(),
+            loop_stack: Vec::new(),
             inline_return_stack: Vec::new(),
             unwind_on_error: false,
             may_throw_functions: HashSet::new(),
             extra_functions: Vec::new(),
+        }
+    }
+
+    fn lowering_error(&mut self, message: impl Into<String>, span: Span) {
+        let mut diagnostics = self
+            .capture_diagnostics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        diagnostics.push(syntra_diagnostics::Diagnostic::error(
+            "SIR-010", message, span,
+        ));
+    }
+
+    fn checked_arg(&mut self, args: &[ValueId], idx: usize, ctx: &str, span: Span) -> ValueId {
+        if let Some(&v) = args.get(idx) {
+            v
+        } else {
+            self.lowering_error(
+                format!(
+                    "Missing argument {} in '{}' (got {} argument(s))",
+                    idx + 1,
+                    ctx,
+                    args.len()
+                ),
+                span,
+            );
+            let dummy = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: dummy,
+                ty: Type::Int,
+                op: Op::ConstInt(0),
+                span,
+            });
+            self.value_types.insert(dummy, Type::Int);
+            dummy
         }
     }
 
@@ -203,6 +281,8 @@ impl Lowerer {
             variables: std::mem::take(&mut self.variables),
             variable_types: std::mem::take(&mut self.variable_types),
             parent_variable_types: std::mem::take(&mut self.parent_variable_types),
+            boxed_vars: std::mem::take(&mut self.boxed_vars),
+            parent_boxed_vars: std::mem::take(&mut self.parent_boxed_vars),
             value_types: std::mem::take(&mut self.value_types),
             task_value_inner_types: std::mem::take(&mut self.task_value_inner_types),
             parent_task_inner_types: std::mem::take(&mut self.parent_task_inner_types),
@@ -215,6 +295,7 @@ impl Lowerer {
             current_block_id: std::mem::replace(&mut self.current_block_id, BlockId(0)),
             try_stack: std::mem::take(&mut self.try_stack),
             finally_stack: std::mem::take(&mut self.finally_stack),
+            loop_stack: std::mem::take(&mut self.loop_stack),
             inline_return_stack: std::mem::take(&mut self.inline_return_stack),
             active_type_subst: std::mem::replace(&mut self.active_type_subst, new_subst),
             unwind_on_error: std::mem::replace(&mut self.unwind_on_error, false),
@@ -225,6 +306,8 @@ impl Lowerer {
         self.variables = saved.variables;
         self.variable_types = saved.variable_types;
         self.parent_variable_types = saved.parent_variable_types;
+        self.boxed_vars = saved.boxed_vars;
+        self.parent_boxed_vars = saved.parent_boxed_vars;
         self.value_types = saved.value_types;
         self.task_value_inner_types = saved.task_value_inner_types;
         self.parent_task_inner_types = saved.parent_task_inner_types;
@@ -237,6 +320,7 @@ impl Lowerer {
         self.current_block_id = saved.current_block_id;
         self.try_stack = saved.try_stack;
         self.finally_stack = saved.finally_stack;
+        self.loop_stack = saved.loop_stack;
         self.inline_return_stack = saved.inline_return_stack;
         self.active_type_subst = saved.active_type_subst;
         self.unwind_on_error = saved.unwind_on_error;
@@ -249,20 +333,33 @@ impl Lowerer {
         child.next_block = self.next_block;
         child.capture_diagnostics = Arc::clone(&self.capture_diagnostics);
         child.class_layouts = self.class_layouts.clone();
+        child.class_decls = self.class_decls.clone();
+        child.class_parents = self.class_parents.clone();
         child.class_generic_params = self.class_generic_params.clone();
+        child.interface_names = self.interface_names.clone();
+        child.interface_methods = self.interface_methods.clone();
+        child.interface_implementors = self.interface_implementors.clone();
+        child.method_owners = self.method_owners.clone();
         child.method_return_types = self.method_return_types.clone();
+        child.static_field_slots = self.static_field_slots.clone();
         child.function_return_types = self.function_return_types.clone();
+        child.function_signatures = self.function_signatures.clone();
+        child.callback_trampolines = self.callback_trampolines.clone();
         child.generic_functions = self.generic_functions.clone();
         child.generic_classes = self.generic_classes.clone();
         child.specialized_functions = self.specialized_functions.clone();
         child.specialized_classes = self.specialized_classes.clone();
         child.specialized_class_origins = self.specialized_class_origins.clone();
+        child.monomorph_depth = self.monomorph_depth;
         child.active_type_subst = self.active_type_subst.clone();
         child.may_throw_functions = self.may_throw_functions.clone();
         child.current_class = self.current_class.clone();
         let mut captured_types = self.parent_variable_types.clone();
         captured_types.extend(self.variable_types.clone());
         child.parent_variable_types = captured_types;
+        let mut captured_boxed = self.parent_boxed_vars.clone();
+        captured_boxed.extend(self.boxed_vars.clone());
+        child.parent_boxed_vars = captured_boxed;
         let mut captured_tasks = self.parent_task_inner_types.clone();
         captured_tasks.extend(self.task_value_inner_types.clone());
         child.parent_task_inner_types = captured_tasks;
@@ -280,6 +377,8 @@ impl Lowerer {
         self.method_return_types.extend(child.method_return_types);
         self.function_return_types
             .extend(child.function_return_types);
+        self.function_signatures.extend(child.function_signatures);
+        self.callback_trampolines.extend(child.callback_trampolines);
         self.specialized_functions
             .extend(child.specialized_functions);
         self.specialized_classes.extend(child.specialized_classes);
@@ -649,11 +748,15 @@ impl Lowerer {
 
     fn resolve_sir_type(&mut self, ty: &Type) -> Type {
         match ty {
-            Type::Class(name) | Type::GenericParam(name) => self
-                .active_type_subst
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| ty.clone()),
+            Type::Class(name) | Type::GenericParam(name) => {
+                if let Some(sub) = self.active_type_subst.get(name) {
+                    sub.clone()
+                } else if self.interface_names.contains(name) {
+                    Type::Interface(name.clone())
+                } else {
+                    ty.clone()
+                }
+            }
             Type::Array(inner) => Type::Array(Box::new(self.resolve_sir_type(inner))),
             Type::GenericInstance(name, args) => {
                 let resolved_args: Vec<Type> =
@@ -688,9 +791,19 @@ impl Lowerer {
         if !self.specialized_classes.insert(mangled_name.clone()) {
             return mangled_name;
         }
+        if self.monomorph_depth >= MAX_MONOMORPH_DEPTH {
+            self.lowering_error(
+                format!(
+                    "Generic class monomorphization depth limit ({MAX_MONOMORPH_DEPTH}) exceeded for '{base_name}'"
+                ),
+                Span::default(),
+            );
+            return mangled_name;
+        }
         let Some(cls_template) = self.generic_classes.get(base_name).cloned() else {
             return mangled_name;
         };
+        self.monomorph_depth += 1;
 
         self.specialized_class_origins.insert(
             mangled_name.clone(),
@@ -791,12 +904,7 @@ impl Lowerer {
                             0,
                             Param {
                                 name: "this".to_string(),
-                                ty: TypeRef {
-                                    name: mangled_name.clone(),
-                                    generic_args: Vec::new(),
-                                    is_array: false,
-                                    span: m.func.span,
-                                },
+                                ty: TypeRef::simple(mangled_name.clone(), m.func.span),
                                 span: m.func.span,
                             },
                         );
@@ -813,6 +921,7 @@ impl Lowerer {
             this.extra_functions.extend(lowered_members);
         });
 
+        self.monomorph_depth = self.monomorph_depth.saturating_sub(1);
         mangled_name
     }
 
@@ -866,10 +975,23 @@ impl Lowerer {
                 .insert(mangled_fn.clone(), ret_ty.clone());
 
             if self.specialized_functions.insert(mangled_fn.clone()) {
+                if self.monomorph_depth >= MAX_MONOMORPH_DEPTH {
+                    self.lowering_error(
+                        format!(
+                            "Generic function monomorphization depth limit ({MAX_MONOMORPH_DEPTH}) exceeded for '{name}'"
+                        ),
+                        func_template.span,
+                    );
+                    return (mangled_fn, ret_ty);
+                }
+                if self.may_throw_functions.contains(name) {
+                    self.may_throw_functions.insert(mangled_fn.clone());
+                }
                 let mut spec_decl = func_template.clone();
                 spec_decl.name = mangled_fn.clone();
                 spec_decl.generic_params.clear();
 
+                self.monomorph_depth += 1;
                 self.with_saved_function_state(resolved_subst, None, |this| {
                     if spec_decl.is_async {
                         let (worker, wrapper) = this.lower_async_function(&spec_decl);
@@ -880,6 +1002,7 @@ impl Lowerer {
                         this.extra_functions.push(lowered);
                     }
                 });
+                self.monomorph_depth = self.monomorph_depth.saturating_sub(1);
             }
 
             return (mangled_fn, ret_ty);
@@ -918,9 +1041,16 @@ impl Lowerer {
             return Some((slot, ty));
         }
         let var_ty = self.parent_variable_types.get(name)?.clone();
+        let is_boxed = self.parent_boxed_vars.contains(name);
         let env_param = self.hidden_env_param?;
         let idx = self.captured_order.len();
-        self.captured_order.push((name.to_string(), var_ty.clone()));
+        let slot_ty = if is_boxed {
+            Type::Class("__CaptureCell".to_string())
+        } else {
+            var_ty.clone()
+        };
+        self.captured_order
+            .push((name.to_string(), slot_ty.clone()));
         if let Some(inner_task_ty) = self.parent_task_inner_types.get(name).cloned() {
             self.task_value_inner_types
                 .insert(name.to_string(), inner_task_ty);
@@ -929,7 +1059,7 @@ impl Lowerer {
         let loaded = self.alloc_val();
         self.entry_prelude.push(Instruction {
             result: loaded,
-            ty: var_ty.clone(),
+            ty: slot_ty.clone(),
             op: Op::GetField {
                 object: env_param,
                 field_name: name.to_string(),
@@ -937,7 +1067,7 @@ impl Lowerer {
             },
             span,
         });
-        self.value_types.insert(loaded, var_ty.clone());
+        self.value_types.insert(loaded, slot_ty.clone());
 
         let result_id = if name == "this" {
             self.variables.insert("this".to_string(), loaded);
@@ -948,14 +1078,14 @@ impl Lowerer {
             let slot = self.alloc_val();
             self.entry_prelude.push(Instruction {
                 result: slot,
-                ty: var_ty.clone(),
+                ty: slot_ty.clone(),
                 op: Op::Alloc {
                     domain: MemoryDomain::Stack,
-                    ty: var_ty.clone(),
+                    ty: slot_ty.clone(),
                 },
                 span,
             });
-            self.value_types.insert(slot, var_ty.clone());
+            self.value_types.insert(slot, slot_ty.clone());
 
             let st = self.alloc_val();
             self.entry_prelude.push(Instruction {
@@ -971,11 +1101,442 @@ impl Lowerer {
 
             self.variables.insert(name.to_string(), slot);
             self.variable_types.insert(name.to_string(), var_ty.clone());
+            if is_boxed {
+                self.boxed_vars.insert(name.to_string());
+            }
             slot
         };
         self.capture_slots
             .insert(name.to_string(), (result_id, var_ty.clone()));
         Some((result_id, var_ty))
+    }
+
+    fn emit_load_variable_slot(
+        &mut self,
+        name: &str,
+        slot: ValueId,
+        var_ty: Type,
+        span: Span,
+    ) -> ValueId {
+        if self.boxed_vars.contains(name) {
+            let cell_ty = Type::Class("__CaptureCell".to_string());
+            let cell = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: cell,
+                ty: cell_ty.clone(),
+                op: Op::Load { ptr: slot },
+                span,
+            });
+            self.value_types.insert(cell, cell_ty);
+            let res = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: res,
+                ty: var_ty.clone(),
+                op: Op::GetField {
+                    object: cell,
+                    field_name: "value".to_string(),
+                    offset: 0,
+                },
+                span,
+            });
+            self.value_types.insert(res, var_ty);
+            res
+        } else {
+            let res = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: res,
+                ty: var_ty.clone(),
+                op: Op::Load { ptr: slot },
+                span,
+            });
+            self.value_types.insert(res, var_ty);
+            res
+        }
+    }
+
+    fn emit_store_variable_slot(&mut self, name: &str, slot: ValueId, val: ValueId, span: Span) {
+        if self.boxed_vars.contains(name) {
+            let cell_ty = Type::Class("__CaptureCell".to_string());
+            let cell = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: cell,
+                ty: cell_ty.clone(),
+                op: Op::Load { ptr: slot },
+                span,
+            });
+            self.value_types.insert(cell, cell_ty);
+            let st = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: st,
+                ty: Type::Void,
+                op: Op::SetField {
+                    object: cell,
+                    field_name: "value".to_string(),
+                    offset: 0,
+                    val,
+                },
+                span,
+            });
+            self.value_types.insert(st, Type::Void);
+        } else {
+            let st = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: st,
+                ty: Type::Void,
+                op: Op::Store { ptr: slot, val },
+                span,
+            });
+            self.value_types.insert(st, Type::Void);
+        }
+    }
+
+    fn emit_init_variable_slot(
+        &mut self,
+        name: &str,
+        var_ty: Type,
+        init_val: ValueId,
+        is_boxed: bool,
+        span: Span,
+    ) -> ValueId {
+        if is_boxed {
+            self.synthetic_class_sizes
+                .entry("__CaptureCell".to_string())
+                .or_insert(8);
+            let cell_ty = Type::Class("__CaptureCell".to_string());
+            let cell = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: cell,
+                ty: cell_ty.clone(),
+                op: Op::NewObject {
+                    class_name: "__CaptureCell".to_string(),
+                    domain: MemoryDomain::TracingManaged,
+                    args: Vec::new(),
+                },
+                span,
+            });
+            self.value_types.insert(cell, cell_ty.clone());
+            let set_val = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: set_val,
+                ty: Type::Void,
+                op: Op::SetField {
+                    object: cell,
+                    field_name: "value".to_string(),
+                    offset: 0,
+                    val: init_val,
+                },
+                span,
+            });
+            self.value_types.insert(set_val, Type::Void);
+
+            let slot = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: slot,
+                ty: cell_ty.clone(),
+                op: Op::Alloc {
+                    domain: MemoryDomain::Stack,
+                    ty: cell_ty.clone(),
+                },
+                span,
+            });
+            self.value_types.insert(slot, cell_ty);
+            let st = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: st,
+                ty: Type::Void,
+                op: Op::Store {
+                    ptr: slot,
+                    val: cell,
+                },
+                span,
+            });
+            self.value_types.insert(st, Type::Void);
+            self.variables.insert(name.to_string(), slot);
+            self.variable_types.insert(name.to_string(), var_ty);
+            self.boxed_vars.insert(name.to_string());
+            slot
+        } else {
+            let slot = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: slot,
+                ty: var_ty.clone(),
+                op: Op::Alloc {
+                    domain: MemoryDomain::Stack,
+                    ty: var_ty.clone(),
+                },
+                span,
+            });
+            self.value_types.insert(slot, var_ty.clone());
+            let st = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: st,
+                ty: Type::Void,
+                op: Op::Store {
+                    ptr: slot,
+                    val: init_val,
+                },
+                span,
+            });
+            self.value_types.insert(st, Type::Void);
+            self.variables.insert(name.to_string(), slot);
+            self.variable_types.insert(name.to_string(), var_ty);
+            self.boxed_vars.remove(name);
+            slot
+        }
+    }
+
+    fn collect_mutable_captured_in_block(block: &Block) -> HashSet<String> {
+        let mut lambda_used = HashSet::new();
+        let mut all_mutated = HashSet::new();
+        Self::scan_block_captures_and_mutations(block, false, &mut lambda_used, &mut all_mutated);
+        lambda_used
+            .into_iter()
+            .filter(|name| all_mutated.contains(name))
+            .collect()
+    }
+
+    fn scan_block_captures_and_mutations(
+        block: &Block,
+        in_lambda: bool,
+        lambda_used: &mut HashSet<String>,
+        all_mutated: &mut HashSet<String>,
+    ) {
+        for stmt in &block.statements {
+            match stmt {
+                Stmt::VarDecl { init, .. } => {
+                    Self::scan_expr_captures_and_mutations(
+                        init,
+                        in_lambda,
+                        lambda_used,
+                        all_mutated,
+                    );
+                }
+                Stmt::Assignment { target, value, .. }
+                | Stmt::CompoundAssign { target, value, .. } => {
+                    if let Expr::Variable(name, _) = target {
+                        all_mutated.insert(name.clone());
+                        if in_lambda {
+                            lambda_used.insert(name.clone());
+                        }
+                    } else {
+                        Self::scan_expr_captures_and_mutations(
+                            target,
+                            in_lambda,
+                            lambda_used,
+                            all_mutated,
+                        );
+                    }
+                    Self::scan_expr_captures_and_mutations(
+                        value,
+                        in_lambda,
+                        lambda_used,
+                        all_mutated,
+                    );
+                }
+                Stmt::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    Self::scan_expr_captures_and_mutations(
+                        condition,
+                        in_lambda,
+                        lambda_used,
+                        all_mutated,
+                    );
+                    Self::scan_block_captures_and_mutations(
+                        then_branch,
+                        in_lambda,
+                        lambda_used,
+                        all_mutated,
+                    );
+                    if let Some(eb) = else_branch {
+                        Self::scan_block_captures_and_mutations(
+                            eb,
+                            in_lambda,
+                            lambda_used,
+                            all_mutated,
+                        );
+                    }
+                }
+                Stmt::While {
+                    condition, body, ..
+                } => {
+                    Self::scan_expr_captures_and_mutations(
+                        condition,
+                        in_lambda,
+                        lambda_used,
+                        all_mutated,
+                    );
+                    Self::scan_block_captures_and_mutations(
+                        body,
+                        in_lambda,
+                        lambda_used,
+                        all_mutated,
+                    );
+                }
+                Stmt::For {
+                    init,
+                    condition,
+                    update,
+                    body,
+                    ..
+                } => {
+                    if let Some(i) = init {
+                        Self::scan_block_captures_and_mutations(
+                            &Block {
+                                statements: vec![*i.clone()],
+                                span: Span::default(),
+                            },
+                            in_lambda,
+                            lambda_used,
+                            all_mutated,
+                        );
+                    }
+                    if let Some(c) = condition {
+                        Self::scan_expr_captures_and_mutations(
+                            c,
+                            in_lambda,
+                            lambda_used,
+                            all_mutated,
+                        );
+                    }
+                    if let Some(u) = update {
+                        Self::scan_block_captures_and_mutations(
+                            &Block {
+                                statements: vec![*u.clone()],
+                                span: Span::default(),
+                            },
+                            in_lambda,
+                            lambda_used,
+                            all_mutated,
+                        );
+                    }
+                    Self::scan_block_captures_and_mutations(
+                        body,
+                        in_lambda,
+                        lambda_used,
+                        all_mutated,
+                    );
+                }
+                Stmt::ForIn { iterable, body, .. } => {
+                    Self::scan_expr_captures_and_mutations(
+                        iterable,
+                        in_lambda,
+                        lambda_used,
+                        all_mutated,
+                    );
+                    Self::scan_block_captures_and_mutations(
+                        body,
+                        in_lambda,
+                        lambda_used,
+                        all_mutated,
+                    );
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(v) = value {
+                        Self::scan_expr_captures_and_mutations(
+                            v,
+                            in_lambda,
+                            lambda_used,
+                            all_mutated,
+                        );
+                    }
+                }
+                Stmt::TryCatch {
+                    try_block,
+                    catch_block,
+                    finally_block,
+                    ..
+                } => {
+                    Self::scan_block_captures_and_mutations(
+                        try_block,
+                        in_lambda,
+                        lambda_used,
+                        all_mutated,
+                    );
+                    if let Some(cb) = catch_block {
+                        Self::scan_block_captures_and_mutations(
+                            cb,
+                            in_lambda,
+                            lambda_used,
+                            all_mutated,
+                        );
+                    }
+                    if let Some(fb) = finally_block {
+                        Self::scan_block_captures_and_mutations(
+                            fb,
+                            in_lambda,
+                            lambda_used,
+                            all_mutated,
+                        );
+                    }
+                }
+                Stmt::Throw { expr, .. } | Stmt::Expr { expr, .. } => {
+                    Self::scan_expr_captures_and_mutations(
+                        expr,
+                        in_lambda,
+                        lambda_used,
+                        all_mutated,
+                    );
+                }
+                Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            }
+        }
+    }
+
+    fn scan_expr_captures_and_mutations(
+        expr: &Expr,
+        in_lambda: bool,
+        lambda_used: &mut HashSet<String>,
+        all_mutated: &mut HashSet<String>,
+    ) {
+        match expr {
+            Expr::Variable(name, _) => {
+                if in_lambda {
+                    lambda_used.insert(name.clone());
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                Self::scan_expr_captures_and_mutations(left, in_lambda, lambda_used, all_mutated);
+                Self::scan_expr_captures_and_mutations(right, in_lambda, lambda_used, all_mutated);
+            }
+            Expr::Unary { expr: inner, .. } | Expr::Await { expr: inner, .. } => {
+                Self::scan_expr_captures_and_mutations(inner, in_lambda, lambda_used, all_mutated);
+            }
+            Expr::Call { callee, args, .. } => {
+                Self::scan_expr_captures_and_mutations(callee, in_lambda, lambda_used, all_mutated);
+                for a in args {
+                    Self::scan_expr_captures_and_mutations(a, in_lambda, lambda_used, all_mutated);
+                }
+            }
+            Expr::MemberAccess { object, .. } => {
+                Self::scan_expr_captures_and_mutations(object, in_lambda, lambda_used, all_mutated);
+            }
+            Expr::New { args, .. } | Expr::ArrayLit { elements: args, .. } => {
+                for a in args {
+                    Self::scan_expr_captures_and_mutations(a, in_lambda, lambda_used, all_mutated);
+                }
+            }
+            Expr::Index { array, index, .. } => {
+                Self::scan_expr_captures_and_mutations(array, in_lambda, lambda_used, all_mutated);
+                Self::scan_expr_captures_and_mutations(index, in_lambda, lambda_used, all_mutated);
+            }
+            Expr::Lambda {
+                body_expr,
+                body_block,
+                ..
+            } => {
+                if let Some(e) = body_expr {
+                    Self::scan_expr_captures_and_mutations(e, true, lambda_used, all_mutated);
+                }
+                if let Some(b) = body_block {
+                    Self::scan_block_captures_and_mutations(b, true, lambda_used, all_mutated);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn infer_concrete_return_type(
@@ -1057,12 +1618,7 @@ impl Lowerer {
             generic_params: Vec::new(),
             params: fn_params,
             return_type: if has_return_val {
-                Some(TypeRef {
-                    name: "any".to_string(),
-                    generic_args: Vec::new(),
-                    is_array: false,
-                    span,
-                })
+                Some(TypeRef::simple("any", span))
             } else {
                 None
             },
@@ -1072,11 +1628,9 @@ impl Lowerer {
         };
 
         let mut lowered_func = child_lowerer.lower_function(&func_decl);
-        let inferred_ret = Self::infer_concrete_return_type(
-            &lowered_func,
-            &child_lowerer.value_types,
-            has_return_val,
-        );
+        let child_val_types = child_lowerer.value_types.clone();
+        let inferred_ret =
+            Self::infer_concrete_return_type(&lowered_func, &child_val_types, has_return_val);
         if promote_float_return && inferred_ret == Type::Float {
             lowered_func.return_type = Type::Float;
         }
@@ -1105,14 +1659,14 @@ impl Lowerer {
         }
 
         if !promote_float_return {
-            let mut float_adapt = Vec::new();
+            let mut param_adapt = Vec::new();
             for p in &mut lowered_func.params {
                 if p.name != "__env" && p.ty == Type::Float {
                     let typed_id = p.id;
                     let raw_id = self.alloc_val();
                     p.id = raw_id;
                     p.ty = Type::Int;
-                    float_adapt.push(Instruction {
+                    param_adapt.push(Instruction {
                         result: typed_id,
                         ty: Type::Float,
                         op: Op::Call {
@@ -1121,12 +1675,80 @@ impl Lowerer {
                         },
                         span,
                     });
+                } else if p.name != "__env" && p.ty == Type::Bool {
+                    let typed_id = p.id;
+                    let raw_id = self.alloc_val();
+                    p.id = raw_id;
+                    p.ty = Type::Int;
+                    let zero_id = self.alloc_val();
+                    param_adapt.push(Instruction {
+                        result: zero_id,
+                        ty: Type::Int,
+                        op: Op::ConstInt(0),
+                        span,
+                    });
+                    param_adapt.push(Instruction {
+                        result: typed_id,
+                        ty: Type::Bool,
+                        op: Op::Binary {
+                            op: BinaryOp::NotEqual,
+                            left: raw_id,
+                            right: zero_id,
+                        },
+                        span,
+                    });
                 }
             }
-            if !float_adapt.is_empty() {
+            if !param_adapt.is_empty() {
                 if let Some(first_bb) = lowered_func.blocks.first_mut() {
-                    float_adapt.append(&mut first_bb.instructions);
-                    first_bb.instructions = float_adapt;
+                    param_adapt.append(&mut first_bb.instructions);
+                    first_bb.instructions = param_adapt;
+                }
+            }
+
+            // Box float/bool/void returns to int64_t so `syntra_invoke_fn*` always matches ABI.
+            lowered_func.return_type = Type::Unknown;
+            for blk in &mut lowered_func.blocks {
+                match &mut blk.terminator {
+                    Terminator::Return(Some(ret_v), rspan) => {
+                        let r_ty = child_val_types.get(ret_v).cloned().unwrap_or(Type::Int);
+                        if r_ty == Type::Float {
+                            let boxed = self.alloc_val();
+                            blk.instructions.push(Instruction {
+                                result: boxed,
+                                ty: Type::Int,
+                                op: Op::Call {
+                                    func_name: "syntra_f64_to_bits".to_string(),
+                                    args: vec![*ret_v],
+                                },
+                                span: *rspan,
+                            });
+                            *ret_v = boxed;
+                        } else if r_ty == Type::Bool {
+                            let widened = self.alloc_val();
+                            blk.instructions.push(Instruction {
+                                result: widened,
+                                ty: Type::Int,
+                                op: Op::Call {
+                                    func_name: "syntra_bool_to_i64".to_string(),
+                                    args: vec![*ret_v],
+                                },
+                                span: *rspan,
+                            });
+                            *ret_v = widened;
+                        }
+                    }
+                    Terminator::Return(None, rspan) => {
+                        let zero = self.alloc_val();
+                        blk.instructions.push(Instruction {
+                            result: zero,
+                            ty: Type::Int,
+                            op: Op::ConstInt(0),
+                            span: *rspan,
+                        });
+                        blk.terminator = Terminator::Return(Some(zero), *rspan);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1161,10 +1783,17 @@ impl Lowerer {
                         t
                     } else {
                         let z = self.alloc_val();
+                        let default_op = match cap_ty {
+                            Type::Float => Op::ConstFloat(0.0),
+                            Type::Bool => Op::ConstBool(false),
+                            Type::String => Op::ConstString(String::new()),
+                            Type::Int => Op::ConstInt(0),
+                            _ => Op::ConstNull,
+                        };
                         self.current_instructions.push(Instruction {
                             result: z,
                             ty: cap_ty.clone(),
-                            op: Op::ConstInt(0),
+                            op: default_op,
                             span,
                         });
                         self.value_types.insert(z, cap_ty.clone());
@@ -1187,10 +1816,17 @@ impl Lowerer {
                     loaded
                 } else {
                     let z = self.alloc_val();
+                    let default_op = match cap_ty {
+                        Type::Float => Op::ConstFloat(0.0),
+                        Type::Bool => Op::ConstBool(false),
+                        Type::String => Op::ConstString(String::new()),
+                        Type::Int => Op::ConstInt(0),
+                        _ => Op::ConstNull,
+                    };
                     self.current_instructions.push(Instruction {
                         result: z,
                         ty: cap_ty.clone(),
-                        op: Op::ConstInt(0),
+                        op: default_op,
                         span,
                     });
                     self.value_types.insert(z, cap_ty.clone());
@@ -1325,45 +1961,18 @@ impl Lowerer {
 
     fn type_to_typeref(ty: &Type, span: Span) -> TypeRef {
         match ty {
-            Type::Int => TypeRef {
-                name: "int".to_string(),
-                generic_args: Vec::new(),
-                is_array: false,
-                span,
-            },
-            Type::Float => TypeRef {
-                name: "float".to_string(),
-                generic_args: Vec::new(),
-                is_array: false,
-                span,
-            },
-            Type::Bool => TypeRef {
-                name: "bool".to_string(),
-                generic_args: Vec::new(),
-                is_array: false,
-                span,
-            },
-            Type::String => TypeRef {
-                name: "string".to_string(),
-                generic_args: Vec::new(),
-                is_array: false,
-                span,
-            },
-            Type::Void => TypeRef {
-                name: "void".to_string(),
-                generic_args: Vec::new(),
-                is_array: false,
-                span,
-            },
-            Type::Class(name) | Type::Interface(name) | Type::GenericParam(name) => TypeRef {
-                name: name.clone(),
-                generic_args: Vec::new(),
-                is_array: false,
-                span,
-            },
+            Type::Int => TypeRef::simple("int", span),
+            Type::Float => TypeRef::simple("float", span),
+            Type::Bool => TypeRef::simple("bool", span),
+            Type::String => TypeRef::simple("string", span),
+            Type::Void => TypeRef::simple("void", span),
+            Type::Class(name) | Type::Interface(name) | Type::GenericParam(name) => {
+                TypeRef::simple(name.clone(), span)
+            }
             Type::Array(inner) => {
                 let mut r = Self::type_to_typeref(inner, span);
                 r.is_array = true;
+                r.array_dims = r.array_dims.saturating_add(1);
                 r
             }
             Type::GenericInstance(name, args) => TypeRef {
@@ -1373,15 +1982,179 @@ impl Lowerer {
                     .map(|a| Self::type_to_typeref(a, span))
                     .collect(),
                 is_array: false,
+                array_dims: 0,
+                fn_params: None,
+                fn_return: None,
                 span,
             },
-            _ => TypeRef {
-                name: "any".to_string(),
+            Type::Function {
+                params,
+                return_type,
+            } => TypeRef {
+                name: "__fn".to_string(),
                 generic_args: Vec::new(),
                 is_array: false,
+                array_dims: 0,
+                fn_params: Some(
+                    params
+                        .iter()
+                        .map(|p| Self::type_to_typeref(p, span))
+                        .collect(),
+                ),
+                fn_return: Some(Box::new(Self::type_to_typeref(return_type, span))),
                 span,
             },
+            _ => TypeRef::simple("any", span),
         }
+    }
+
+    fn ensure_callback_trampoline(&mut self, func_name: &str, span: Span) -> String {
+        if let Some(existing) = self.callback_trampolines.get(func_name) {
+            return existing.clone();
+        }
+        let Some((param_tys, ret_ty)) = self.function_signatures.get(func_name).cloned() else {
+            return func_name.to_string();
+        };
+        let needs_wrap = param_tys
+            .iter()
+            .any(|t| matches!(t, Type::Float | Type::Bool))
+            || matches!(ret_ty, Type::Float | Type::Bool | Type::Void);
+        if !needs_wrap {
+            return func_name.to_string();
+        }
+
+        let wrap_name = format!("__cb_wrap_{func_name}");
+        self.callback_trampolines
+            .insert(func_name.to_string(), wrap_name.clone());
+
+        let entry_bb = self.alloc_block();
+        let mut sir_params = Vec::with_capacity(param_tys.len());
+        let mut insts = Vec::new();
+        let mut call_args = Vec::with_capacity(param_tys.len());
+
+        for (i, pty) in param_tys.iter().enumerate() {
+            let raw_id = self.alloc_val();
+            let param_sir_ty = if matches!(pty, Type::Float | Type::Bool) {
+                Type::Int
+            } else {
+                pty.clone()
+            };
+            sir_params.push(SirParam {
+                id: raw_id,
+                name: format!("__a{i}"),
+                ty: param_sir_ty,
+            });
+            match pty {
+                Type::Float => {
+                    let f_id = self.alloc_val();
+                    insts.push(Instruction {
+                        result: f_id,
+                        ty: Type::Float,
+                        op: Op::Call {
+                            func_name: "syntra_bits_to_f64".to_string(),
+                            args: vec![raw_id],
+                        },
+                        span,
+                    });
+                    call_args.push(f_id);
+                }
+                Type::Bool => {
+                    let zero = self.alloc_val();
+                    insts.push(Instruction {
+                        result: zero,
+                        ty: Type::Int,
+                        op: Op::ConstInt(0),
+                        span,
+                    });
+                    let b_id = self.alloc_val();
+                    insts.push(Instruction {
+                        result: b_id,
+                        ty: Type::Bool,
+                        op: Op::Binary {
+                            op: BinaryOp::NotEqual,
+                            left: raw_id,
+                            right: zero,
+                        },
+                        span,
+                    });
+                    call_args.push(b_id);
+                }
+                _ => call_args.push(raw_id),
+            }
+        }
+
+        let call_res = self.alloc_val();
+        insts.push(Instruction {
+            result: call_res,
+            ty: ret_ty.clone(),
+            op: Op::Call {
+                func_name: func_name.to_string(),
+                args: call_args,
+            },
+            span,
+        });
+
+        let final_ret = match ret_ty {
+            Type::Float => {
+                let bits = self.alloc_val();
+                insts.push(Instruction {
+                    result: bits,
+                    ty: Type::Int,
+                    op: Op::Call {
+                        func_name: "syntra_f64_to_bits".to_string(),
+                        args: vec![call_res],
+                    },
+                    span,
+                });
+                bits
+            }
+            Type::Bool => {
+                let wide = self.alloc_val();
+                insts.push(Instruction {
+                    result: wide,
+                    ty: Type::Int,
+                    op: Op::Call {
+                        func_name: "syntra_bool_to_i64".to_string(),
+                        args: vec![call_res],
+                    },
+                    span,
+                });
+                wide
+            }
+            Type::Void => {
+                let zero = self.alloc_val();
+                insts.push(Instruction {
+                    result: zero,
+                    ty: Type::Int,
+                    op: Op::ConstInt(0),
+                    span,
+                });
+                zero
+            }
+            _ => call_res,
+        };
+
+        let wrapper_ret_ty = if matches!(ret_ty, Type::Float | Type::Bool | Type::Void) {
+            Type::Int
+        } else {
+            ret_ty
+        };
+
+        self.extra_functions.push(SirFunction {
+            name: wrap_name.clone(),
+            params: sir_params,
+            return_type: wrapper_ret_ty.clone(),
+            blocks: vec![BasicBlock {
+                id: entry_bb,
+                params: Vec::new(),
+                instructions: insts,
+                terminator: Terminator::Return(Some(final_ret), span),
+            }],
+            entry_block: entry_bb,
+        });
+        self.function_return_types
+            .insert(wrap_name.clone(), wrapper_ret_ty);
+        wrap_name
     }
 
     fn emit_invoke_callable(
@@ -1391,9 +2164,17 @@ impl Lowerer {
         ret_ty: Type,
         span: Span,
     ) -> ValueId {
-        let mut invoke_args = Vec::with_capacity(1 + args.len().min(6));
-        invoke_args.push(fn_ptr);
-        for &arg in args.iter().take(6) {
+        if args.len() > 16 {
+            self.lowering_error(
+                format!(
+                    "Indirect callable invocation supports at most 16 arguments, got {}",
+                    args.len()
+                ),
+                span,
+            );
+        }
+        let mut marshaled_args = Vec::with_capacity(args.len());
+        for &arg in args {
             let arg_ty = self.value_types.get(&arg).cloned().unwrap_or(Type::Int);
             let marshaled = match arg_ty {
                 Type::Float => {
@@ -1426,19 +2207,13 @@ impl Lowerer {
                 }
                 _ => arg,
             };
-            invoke_args.push(marshaled);
+            marshaled_args.push(marshaled);
         }
 
-        let helper = match args.len() {
-            0 => "syntra_invoke_fn0",
-            1 => "syntra_invoke_fn1",
-            2 => "syntra_invoke_fn2",
-            3 => "syntra_invoke_fn3",
-            4 => "syntra_invoke_fn4",
-            5 => "syntra_invoke_fn5",
-            _ => "syntra_invoke_fn6",
-        };
-        let call_ret_ty = if matches!(ret_ty, Type::Float | Type::Void | Type::Unknown) {
+        let call_ret_ty = if matches!(
+            ret_ty,
+            Type::Float | Type::Bool | Type::Void | Type::Unknown
+        ) {
             Type::Int
         } else {
             ret_ty.clone()
@@ -1446,15 +2221,81 @@ impl Lowerer {
 
         self.clear_native_error(span);
         let raw_res = self.alloc_val();
-        self.current_instructions.push(Instruction {
-            result: raw_res,
-            ty: call_ret_ty.clone(),
-            op: Op::Call {
-                func_name: helper.to_string(),
-                args: invoke_args,
-            },
-            span,
-        });
+        if marshaled_args.len() <= 6 {
+            let mut invoke_args = Vec::with_capacity(1 + marshaled_args.len());
+            invoke_args.push(fn_ptr);
+            invoke_args.extend(marshaled_args);
+            let helper = match args.len() {
+                0 => "syntra_invoke_fn0",
+                1 => "syntra_invoke_fn1",
+                2 => "syntra_invoke_fn2",
+                3 => "syntra_invoke_fn3",
+                4 => "syntra_invoke_fn4",
+                5 => "syntra_invoke_fn5",
+                _ => "syntra_invoke_fn6",
+            };
+            self.current_instructions.push(Instruction {
+                result: raw_res,
+                ty: call_ret_ty.clone(),
+                op: Op::Call {
+                    func_name: helper.to_string(),
+                    args: invoke_args,
+                },
+                span,
+            });
+        } else {
+            let len_v = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: len_v,
+                ty: Type::Int,
+                op: Op::ConstInt(marshaled_args.len() as i64),
+                span,
+            });
+            self.value_types.insert(len_v, Type::Int);
+            let arr_v = self.alloc_val();
+            let arr_ty = Type::Array(Box::new(Type::Int));
+            self.current_instructions.push(Instruction {
+                result: arr_v,
+                ty: arr_ty.clone(),
+                op: Op::AllocArray {
+                    elem_ty: Type::Int,
+                    len: len_v,
+                },
+                span,
+            });
+            self.value_types.insert(arr_v, arr_ty);
+            for (idx, mval) in marshaled_args.into_iter().enumerate() {
+                let idx_v = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: idx_v,
+                    ty: Type::Int,
+                    op: Op::ConstInt(idx as i64),
+                    span,
+                });
+                self.value_types.insert(idx_v, Type::Int);
+                let set_v = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: set_v,
+                    ty: Type::Void,
+                    op: Op::SetIndex {
+                        array: arr_v,
+                        index: idx_v,
+                        val: mval,
+                    },
+                    span,
+                });
+                self.value_types.insert(set_v, Type::Void);
+            }
+            self.current_instructions.push(Instruction {
+                result: raw_res,
+                ty: call_ret_ty.clone(),
+                op: Op::Call {
+                    func_name: "syntra_invoke_fn_var".to_string(),
+                    args: vec![fn_ptr, arr_v],
+                },
+                span,
+            });
+        }
         self.value_types.insert(raw_res, call_ret_ty);
         self.propagate_native_error(span);
 
@@ -1471,6 +2312,28 @@ impl Lowerer {
             });
             self.value_types.insert(f_val, Type::Float);
             f_val
+        } else if ret_ty == Type::Bool {
+            let zero = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: zero,
+                ty: Type::Int,
+                op: Op::ConstInt(0),
+                span,
+            });
+            self.value_types.insert(zero, Type::Int);
+            let b_val = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: b_val,
+                ty: Type::Bool,
+                op: Op::Binary {
+                    op: BinaryOp::NotEqual,
+                    left: raw_res,
+                    right: zero,
+                },
+                span,
+            });
+            self.value_types.insert(b_val, Type::Bool);
+            b_val
         } else {
             raw_res
         }
@@ -1707,11 +2570,7 @@ impl Lowerer {
         self.value_types.insert(tramp_addr, Type::Int);
 
         let task_val = self.alloc_val();
-        let task_ty = if ret_ty != Type::Unknown {
-            Type::GenericInstance("Task".to_string(), vec![ret_ty])
-        } else {
-            Type::Class("Task".to_string())
-        };
+        let task_ty = Type::GenericInstance("Task".to_string(), vec![ret_ty]);
         self.current_instructions.push(Instruction {
             result: task_val,
             ty: task_ty.clone(),
@@ -1831,11 +2690,7 @@ impl Lowerer {
                 };
 
                 let task_val = self.alloc_val();
-                let task_ty = if ret_ty != Type::Unknown {
-                    Type::GenericInstance("Task".to_string(), vec![ret_ty])
-                } else {
-                    Type::Class("Task".to_string())
-                };
+                let task_ty = Type::GenericInstance("Task".to_string(), vec![ret_ty]);
                 self.current_instructions.push(Instruction {
                     result: task_val,
                     ty: task_ty.clone(),
@@ -2009,6 +2864,160 @@ impl Lowerer {
         }
 
         self.current_block_id = success_block;
+    }
+
+    fn coerce_value_to_string(&mut self, val: ValueId, ty: &Type, span: Span) -> ValueId {
+        match ty {
+            Type::String => val,
+            Type::Int => {
+                let res = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: res,
+                    ty: Type::String,
+                    op: Op::Call {
+                        func_name: "syntra_int_to_str".to_string(),
+                        args: vec![val],
+                    },
+                    span,
+                });
+                self.value_types.insert(res, Type::String);
+                res
+            }
+            Type::Float => {
+                let res = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: res,
+                    ty: Type::String,
+                    op: Op::Call {
+                        func_name: "syntra_float_to_str".to_string(),
+                        args: vec![val],
+                    },
+                    span,
+                });
+                self.value_types.insert(res, Type::String);
+                res
+            }
+            Type::Bool => {
+                let res = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: res,
+                    ty: Type::String,
+                    op: Op::Call {
+                        func_name: "syntra_bool_to_str".to_string(),
+                        args: vec![val],
+                    },
+                    span,
+                });
+                self.value_types.insert(res, Type::String);
+                res
+            }
+            Type::Class(_) | Type::GenericInstance(_, _) | Type::Interface(_) => {
+                let res = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: res,
+                    ty: Type::String,
+                    op: Op::Call {
+                        func_name: "syntra_obj_to_str".to_string(),
+                        args: vec![val],
+                    },
+                    span,
+                });
+                self.value_types.insert(res, Type::String);
+                res
+            }
+            Type::Array(_) => {
+                let res = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: res,
+                    ty: Type::String,
+                    op: Op::ConstString("[Array]".to_string()),
+                    span,
+                });
+                self.value_types.insert(res, Type::String);
+                res
+            }
+            Type::Function { .. } => {
+                let res = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: res,
+                    ty: Type::String,
+                    op: Op::ConstString("[Function]".to_string()),
+                    span,
+                });
+                self.value_types.insert(res, Type::String);
+                res
+            }
+            _ => {
+                let res = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: res,
+                    ty: Type::String,
+                    op: Op::Call {
+                        func_name: "syntra_int_to_str".to_string(),
+                        args: vec![val],
+                    },
+                    span,
+                });
+                self.value_types.insert(res, Type::String);
+                res
+            }
+        }
+    }
+
+    fn emit_loop_jump(&mut self, is_break: bool, span: Span) {
+        let cur_loop_depth = self.loop_stack.len();
+        if let Some(fin_frame) = self.finally_stack.last_mut() {
+            if fin_frame.loop_depth == cur_loop_depth && cur_loop_depth > 0 {
+                if is_break {
+                    fin_frame.used_for_break = true;
+                } else {
+                    fin_frame.used_for_continue = true;
+                }
+                let finally_bb = fin_frame.finally_bb;
+                let exit_kind_slot = fin_frame.exit_kind_slot;
+                let kind_const = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: kind_const,
+                    ty: Type::Int,
+                    op: Op::ConstInt(if is_break { 3 } else { 4 }),
+                    span,
+                });
+                self.value_types.insert(kind_const, Type::Int);
+                let st_kind = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: st_kind,
+                    ty: Type::Void,
+                    op: Op::Store {
+                        ptr: exit_kind_slot,
+                        val: kind_const,
+                    },
+                    span,
+                });
+                self.value_types.insert(st_kind, Type::Void);
+                let insts = std::mem::take(&mut self.current_instructions);
+                self.blocks.push(BasicBlock {
+                    id: self.current_block_id,
+                    params: Vec::new(),
+                    instructions: insts,
+                    terminator: Terminator::Branch(finally_bb, Vec::new(), span),
+                });
+                return;
+            }
+        }
+        if let Some(target) = self.loop_stack.last().copied() {
+            let dest = if is_break {
+                target.break_bb
+            } else {
+                target.continue_bb
+            };
+            let insts = std::mem::take(&mut self.current_instructions);
+            self.blocks.push(BasicBlock {
+                id: self.current_block_id,
+                params: Vec::new(),
+                instructions: insts,
+                terminator: Terminator::Branch(dest, Vec::new(), span),
+            });
+        }
     }
 
     fn emit_return_value(&mut self, val: Option<ValueId>, span: Span) {
@@ -2242,7 +3251,10 @@ impl Lowerer {
                     Self::collect_expr_throw_info(el, direct_throw, callees, method_names);
                 }
             }
-            Expr::New { args, .. } => {
+            Expr::New {
+                class_name, args, ..
+            } => {
+                callees.push(format!("{class_name}_new"));
                 for a in args {
                     Self::collect_expr_throw_info(a, direct_throw, callees, method_names);
                 }
@@ -2266,7 +3278,9 @@ impl Lowerer {
                                 | "listenTls"
                                 | "accept"
                                 | "read"
+                                | "readBytes"
                                 | "write"
+                                | "writeBytes"
                                 | "readText"
                                 | "writeText"
                                 | "readFile"
@@ -2283,6 +3297,9 @@ impl Lowerer {
                             *direct_throw = true;
                         }
                         if let Expr::Variable(cls, _) = object.as_ref() {
+                            if cls == "Sqlite" {
+                                *direct_throw = true;
+                            }
                             callees.push(format!("{cls}_{member}"));
                         } else {
                             Self::collect_expr_throw_info(
@@ -2382,6 +3399,16 @@ impl Lowerer {
                 Self::collect_expr_throw_info(iterable, direct_throw, callees, method_names);
                 Self::collect_block_throw_info(body, direct_throw, callees, method_names);
             }
+            Stmt::CompoundAssign {
+                op, target, value, ..
+            } => {
+                if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+                    *direct_throw = true;
+                }
+                Self::collect_expr_throw_info(target, direct_throw, callees, method_names);
+                Self::collect_expr_throw_info(value, direct_throw, callees, method_names);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::TryCatch {
                 try_block,
                 catch_block,
@@ -2411,47 +3438,132 @@ impl Lowerer {
         }
     }
 
-    fn compute_may_throw_functions(&mut self, program: &Program) {
+    fn flatten_items(items: &[Item], prefix: Option<&str>, out: &mut Vec<Item>) {
+        for item in items {
+            match item {
+                Item::Namespace(ns) => {
+                    let next_prefix = match prefix {
+                        Some(p) => format!("{p}_{}", ns.name),
+                        None => ns.name.clone(),
+                    };
+                    Self::flatten_items(&ns.items, Some(&next_prefix), out);
+                }
+                Item::Function(f) => {
+                    let mut cloned = f.clone();
+                    if let Some(p) = prefix {
+                        cloned.name = format!("{p}_{}", f.name);
+                    }
+                    out.push(Item::Function(cloned));
+                }
+                Item::ExternFunc(ext) => {
+                    let mut cloned = ext.clone();
+                    if let Some(p) = prefix {
+                        cloned.name = format!("{p}_{}", ext.name);
+                    }
+                    out.push(Item::ExternFunc(cloned));
+                }
+                Item::Class(cls) => {
+                    let mut cloned = cls.clone();
+                    if let Some(p) = prefix {
+                        cloned.name = format!("{p}_{}", cls.name);
+                    }
+                    out.push(Item::Class(cloned));
+                }
+                Item::Interface(iface) => {
+                    let mut cloned = iface.clone();
+                    if let Some(p) = prefix {
+                        cloned.name = format!("{p}_{}", iface.name);
+                    }
+                    out.push(Item::Interface(cloned));
+                }
+                Item::Import(imp) => out.push(Item::Import(imp.clone())),
+            }
+        }
+    }
+
+    fn compute_may_throw_functions(&mut self, flat_items: &[Item]) {
         let mut edges: HashMap<String, Vec<String>> = HashMap::new();
         let mut method_edges: HashMap<String, Vec<String>> = HashMap::new();
         let mut may_throw = HashSet::new();
         let mut method_name_to_full: HashMap<String, Vec<String>> = HashMap::new();
 
-        let mut register_fn = |name: String, body: &Block| {
-            let mut direct = false;
-            let mut callees = Vec::new();
-            let mut mnames = Vec::new();
-            Self::collect_block_throw_info(body, &mut direct, &mut callees, &mut mnames);
-            if direct {
-                may_throw.insert(name.clone());
-            }
-            edges.insert(name.clone(), callees);
-            method_edges.insert(name, mnames);
-        };
+        let register_fn =
+            |name: String,
+             body: &Block,
+             may_throw: &mut HashSet<String>,
+             edges: &mut HashMap<String, Vec<String>>,
+             method_edges: &mut HashMap<String, Vec<String>>| {
+                let mut direct = false;
+                let mut callees = Vec::new();
+                let mut mnames = Vec::new();
+                Self::collect_block_throw_info(body, &mut direct, &mut callees, &mut mnames);
+                if direct {
+                    may_throw.insert(name.clone());
+                }
+                edges.insert(name.clone(), callees);
+                method_edges.insert(name, mnames);
+            };
 
-        for item in &program.items {
+        for item in flat_items {
             match item {
-                Item::Function(f) => register_fn(f.name.clone(), &f.body),
-                Item::Namespace(ns) => {
-                    for sub in &ns.items {
-                        if let Item::Function(f) = sub {
-                            register_fn(format!("{}_{}", ns.name, f.name), &f.body);
-                        }
-                    }
-                }
+                Item::Function(f) => register_fn(
+                    f.name.clone(),
+                    &f.body,
+                    &mut may_throw,
+                    &mut edges,
+                    &mut method_edges,
+                ),
                 Item::Class(cls) => {
+                    let ctor_name = format!("{}_new", cls.name);
+                    let mut ctor_direct = false;
+                    let mut ctor_callees = Vec::new();
+                    let mut ctor_mnames = Vec::new();
                     for m in &cls.members {
-                        if let ClassMember::Method(method) = m {
-                            let full = format!("{}_{}", cls.name, method.func.name);
-                            method_name_to_full
-                                .entry(method.func.name.clone())
-                                .or_default()
-                                .push(full.clone());
-                            register_fn(full, &method.func.body);
+                        match m {
+                            ClassMember::Field(f) => {
+                                if !f.is_static {
+                                    if let Some(init) = &f.init {
+                                        Self::collect_expr_throw_info(
+                                            init,
+                                            &mut ctor_direct,
+                                            &mut ctor_callees,
+                                            &mut ctor_mnames,
+                                        );
+                                    }
+                                }
+                            }
+                            ClassMember::Constructor(ctor) => {
+                                Self::collect_block_throw_info(
+                                    &ctor.body,
+                                    &mut ctor_direct,
+                                    &mut ctor_callees,
+                                    &mut ctor_mnames,
+                                );
+                            }
+                            ClassMember::Method(method) => {
+                                let full = format!("{}_{}", cls.name, method.func.name);
+                                method_name_to_full
+                                    .entry(method.func.name.clone())
+                                    .or_default()
+                                    .push(full.clone());
+                                register_fn(
+                                    full,
+                                    &method.func.body,
+                                    &mut may_throw,
+                                    &mut edges,
+                                    &mut method_edges,
+                                );
+                            }
                         }
                     }
+                    if ctor_direct {
+                        may_throw.insert(ctor_name.clone());
+                    }
+                    edges.insert(ctor_name.clone(), ctor_callees);
+                    method_edges.insert(ctor_name, ctor_mnames);
                 }
-                Item::Import(_) | Item::Interface(_) => {}
+                Item::Import(_) | Item::Interface(_) | Item::ExternFunc(_) | Item::Namespace(_) => {
+                }
             }
         }
 
@@ -2486,10 +3598,16 @@ impl Lowerer {
         &mut self,
         program: &Program,
     ) -> Result<SirModule, Vec<syntra_diagnostics::Diagnostic>> {
-        self.compute_may_throw_functions(program);
-        // Step 0: Collect generic class and generic function templates before resolving layouts
-        for item in &program.items {
+        let mut flat_items = Vec::new();
+        Self::flatten_items(&program.items, None, &mut flat_items);
+        self.compute_may_throw_functions(&flat_items);
+
+        // Step 0: Collect interfaces, generic class templates, and generic function templates
+        for item in &flat_items {
             match item {
+                Item::Interface(iface) => {
+                    self.interface_names.insert(iface.name.clone());
+                }
                 Item::Class(cls) if !cls.generic_params.is_empty() => {
                     self.class_generic_params
                         .insert(cls.name.clone(), cls.generic_params.clone());
@@ -2499,43 +3617,113 @@ impl Lowerer {
                     self.generic_functions
                         .insert(func.name.clone(), func.clone());
                 }
-                Item::Namespace(ns) => {
-                    for sub in &ns.items {
-                        if let Item::Function(func) = sub {
-                            if !func.generic_params.is_empty() {
-                                let mut namespaced_func = func.clone();
-                                namespaced_func.name = format!("{}_{}", ns.name, func.name);
-                                self.generic_functions
-                                    .insert(namespaced_func.name.clone(), namespaced_func);
-                            }
-                        }
-                    }
-                }
                 _ => {}
             }
         }
 
-        // Step 1: Pre-compute concrete class layouts and concrete function return types
-        for item in &program.items {
+        // Register interface method return types now that all interface names are known
+        for item in &flat_items {
+            if let Item::Interface(iface) = item {
+                for sig in &iface.methods {
+                    let ret_ty = if sig.is_async {
+                        let inner = sig
+                            .return_type
+                            .as_ref()
+                            .map(|rt| {
+                                let raw = Type::from_ast(rt);
+                                self.resolve_sir_type(&raw)
+                            })
+                            .unwrap_or(Type::Void);
+                        Type::GenericInstance("Task".to_string(), vec![inner])
+                    } else {
+                        sig.return_type
+                            .as_ref()
+                            .map(|rt| {
+                                let raw = Type::from_ast(rt);
+                                self.resolve_sir_type(&raw)
+                            })
+                            .unwrap_or(Type::Void)
+                    };
+                    self.interface_methods
+                        .insert((iface.name.clone(), sig.name.clone()), ret_ty);
+                }
+            }
+        }
+
+        // Collect all concrete class decls and inheritance/interface relations
+        let mut concrete_classes: Vec<ClassDecl> = Vec::new();
+        for item in &flat_items {
             if let Item::Class(cls) = item {
                 if !cls.generic_params.is_empty() {
                     continue;
                 }
-                let mut offset = 0;
-                let mut fields = HashMap::new();
+                self.class_decls.insert(cls.name.clone(), cls.clone());
+                if let Some(parent) = &cls.extends {
+                    self.class_parents.insert(cls.name.clone(), parent.clone());
+                }
+                for iface in &cls.implements {
+                    self.interface_implementors
+                        .entry(iface.clone())
+                        .or_default()
+                        .push(cls.name.clone());
+                }
+                concrete_classes.push(cls.clone());
+            }
+        }
+
+        // Step 1: Topologically compute concrete class layouts (parent fields first for prefix compatibility)
+        let mut laid_out: HashSet<String> = HashSet::new();
+        let mut next_static_slot: i64 = 0;
+        for _ in 0..=concrete_classes.len() {
+            let mut progress = false;
+            for cls in &concrete_classes {
+                if laid_out.contains(&cls.name) {
+                    continue;
+                }
+                if let Some(parent) = &cls.extends {
+                    if self.class_decls.contains_key(parent) && !laid_out.contains(parent) {
+                        continue;
+                    }
+                }
+                let (mut fields, mut offset) = if let Some(parent) = &cls.extends {
+                    if let Some(parent_layout) = self.class_layouts.get(parent) {
+                        let next_off = if parent_layout.fields.is_empty() {
+                            0
+                        } else {
+                            parent_layout.total_size
+                        };
+                        (parent_layout.fields.clone(), next_off)
+                    } else {
+                        (HashMap::new(), 0)
+                    }
+                } else {
+                    (HashMap::new(), 0)
+                };
+
                 for member in &cls.members {
                     if let ClassMember::Field(f) = member {
                         let raw_ty = Type::from_ast(&f.ty);
                         let ty = self.resolve_sir_type(&raw_ty);
-                        fields.insert(
-                            f.name.clone(),
-                            FieldLayout {
-                                name: f.name.clone(),
-                                offset,
-                                ty,
-                            },
-                        );
-                        offset += 8; // 8 bytes per 64-bit slot
+                        if f.is_static {
+                            let slot_id = next_static_slot;
+                            next_static_slot += 1;
+                            self.static_field_slots
+                                .insert((cls.name.clone(), f.name.clone()), (slot_id, ty.clone()));
+                            if let Some(init) = &f.init {
+                                self.static_field_inits
+                                    .push((slot_id, ty, init.clone(), f.span));
+                            }
+                        } else if !fields.contains_key(&f.name) {
+                            fields.insert(
+                                f.name.clone(),
+                                FieldLayout {
+                                    name: f.name.clone(),
+                                    offset,
+                                    ty,
+                                },
+                            );
+                            offset += 8; // 8 bytes per 64-bit slot
+                        }
                     }
                 }
                 let total_size = if offset == 0 { 8 } else { offset };
@@ -2547,9 +3735,32 @@ impl Lowerer {
                         total_size,
                     },
                 );
-
                 self.class_generic_params
                     .insert(cls.name.clone(), cls.generic_params.clone());
+
+                // Inherit parent methods not overridden by this class
+                if let Some(parent) = &cls.extends {
+                    let parent_methods: Vec<(String, String, Type)> = self
+                        .method_owners
+                        .iter()
+                        .filter(|((c, _), _)| c == parent)
+                        .filter_map(|((_, mname), owner)| {
+                            self.method_return_types
+                                .get(&(parent.clone(), mname.clone()))
+                                .map(|rt| (mname.clone(), owner.clone(), rt.clone()))
+                        })
+                        .collect();
+                    for (mname, owner, rt) in parent_methods {
+                        self.method_owners
+                            .entry((cls.name.clone(), mname.clone()))
+                            .or_insert(owner);
+                        self.method_return_types
+                            .entry((cls.name.clone(), mname))
+                            .or_insert(rt);
+                    }
+                }
+
+                // Register this class's own methods (overriding any inherited owner)
                 for member in &cls.members {
                     if let ClassMember::Method(m) = member {
                         let ret_ty = if m.func.is_async {
@@ -2573,13 +3784,53 @@ impl Lowerer {
                                 })
                                 .unwrap_or(Type::Void)
                         };
+                        let mut param_tys: Vec<Type> = Vec::new();
+                        if !m.is_static {
+                            param_tys.push(Type::Class(cls.name.clone()));
+                        }
+                        for p in &m.func.params {
+                            let raw = Type::from_ast(&p.ty);
+                            param_tys.push(self.resolve_sir_type(&raw));
+                        }
+                        let full_name = format!("{}_{}", cls.name, m.func.name);
+                        self.method_owners
+                            .insert((cls.name.clone(), m.func.name.clone()), cls.name.clone());
                         self.method_return_types
                             .insert((cls.name.clone(), m.func.name.clone()), ret_ty.clone());
                         self.function_return_types
-                            .insert(format!("{}_{}", cls.name, m.func.name), ret_ty);
+                            .insert(full_name.clone(), ret_ty.clone());
+                        self.function_signatures
+                            .insert(full_name, (param_tys, ret_ty));
                     }
                 }
-            } else if let Item::Function(func) = item {
+
+                // Inherit parent interface implementations into subclasses
+                if let Some(parent) = &cls.extends {
+                    let parent_ifaces: Vec<String> = self
+                        .interface_implementors
+                        .iter()
+                        .filter(|(_, impls)| impls.contains(parent))
+                        .map(|(iname, _)| iname.clone())
+                        .collect();
+                    for iname in parent_ifaces {
+                        let entry = self.interface_implementors.entry(iname).or_default();
+                        if !entry.contains(&cls.name) {
+                            entry.push(cls.name.clone());
+                        }
+                    }
+                }
+
+                laid_out.insert(cls.name.clone());
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+
+        // Pre-compute concrete function return types and full signatures
+        for item in &flat_items {
+            if let Item::Function(func) = item {
                 if !func.generic_params.is_empty() {
                     continue;
                 }
@@ -2602,36 +3853,30 @@ impl Lowerer {
                         })
                         .unwrap_or(Type::Void)
                 };
-                self.function_return_types.insert(func.name.clone(), ret_ty);
-            } else if let Item::Namespace(ns) = item {
-                for sub in &ns.items {
-                    if let Item::Function(func) = sub {
-                        if !func.generic_params.is_empty() {
-                            continue;
-                        }
-                        let ret_ty = if func.is_async {
-                            let inner = func
-                                .return_type
-                                .as_ref()
-                                .map(|rt| {
-                                    let raw = Type::from_ast(rt);
-                                    self.resolve_sir_type(&raw)
-                                })
-                                .unwrap_or(Type::Void);
-                            Type::GenericInstance("Task".to_string(), vec![inner])
-                        } else {
-                            func.return_type
-                                .as_ref()
-                                .map(|rt| {
-                                    let raw = Type::from_ast(rt);
-                                    self.resolve_sir_type(&raw)
-                                })
-                                .unwrap_or(Type::Void)
-                        };
-                        self.function_return_types
-                            .insert(format!("{}_{}", ns.name, func.name), ret_ty);
-                    }
-                }
+                let param_tys: Vec<Type> = func
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let raw = Type::from_ast(&p.ty);
+                        self.resolve_sir_type(&raw)
+                    })
+                    .collect();
+                self.function_return_types
+                    .insert(func.name.clone(), ret_ty.clone());
+                self.function_signatures
+                    .insert(func.name.clone(), (param_tys, ret_ty));
+            } else if let Item::ExternFunc(ext) = item {
+                let ret_ty = ext
+                    .return_type
+                    .as_ref()
+                    .map(Type::from_ast)
+                    .unwrap_or(Type::Void);
+                let param_tys: Vec<Type> =
+                    ext.params.iter().map(|p| Type::from_ast(&p.ty)).collect();
+                self.function_return_types
+                    .insert(ext.name.clone(), ret_ty.clone());
+                self.function_signatures
+                    .insert(ext.name.clone(), (param_tys, ret_ty));
             }
         }
 
@@ -2676,8 +3921,8 @@ impl Lowerer {
 
         let mut functions = Vec::new();
 
-        // Step 2: Lower all concrete items (generic items are monomorphized on demand)
-        for item in &program.items {
+        // Step 2: Lower all concrete items (including classes/functions inside nested namespaces)
+        for item in &flat_items {
             match item {
                 Item::Function(func) => {
                     if !func.generic_params.is_empty() {
@@ -2691,25 +3936,8 @@ impl Lowerer {
                         functions.push(self.lower_function(func));
                     }
                 }
-                Item::Namespace(ns) => {
-                    for sub in &ns.items {
-                        if let Item::Function(func) = sub {
-                            if !func.generic_params.is_empty() {
-                                continue;
-                            }
-                            let mut namespaced_func = func.clone();
-                            namespaced_func.name = format!("{}_{}", ns.name, func.name);
-                            if namespaced_func.is_async {
-                                let (worker, wrapper) = self.lower_async_function(&namespaced_func);
-                                functions.push(worker);
-                                functions.push(wrapper);
-                            } else {
-                                functions.push(self.lower_function(&namespaced_func));
-                            }
-                        }
-                    }
+                Item::Import(_) | Item::ExternFunc(_) | Item::Interface(_) | Item::Namespace(_) => {
                 }
-                Item::Import(_) => {}
                 Item::Class(cls) => {
                     if !cls.generic_params.is_empty() {
                         continue;
@@ -2740,12 +3968,7 @@ impl Lowerer {
                                     0,
                                     Param {
                                         name: "this".to_string(),
-                                        ty: TypeRef {
-                                            name: cls.name.clone(),
-                                            generic_args: Vec::new(),
-                                            is_array: false,
-                                            span: m.func.span,
-                                        },
+                                        ty: TypeRef::simple(cls.name.clone(), m.func.span),
                                         span: m.func.span,
                                     },
                                 );
@@ -2762,22 +3985,73 @@ impl Lowerer {
 
                     self.current_class = None;
                 }
-                Item::Interface(_) => {}
             }
+        }
+
+        // Emit synthetic static field initializer function if any static fields have initializers
+        let has_static_inits = !self.static_field_inits.is_empty();
+        if has_static_inits {
+            let static_inits = std::mem::take(&mut self.static_field_inits);
+            self.blocks.clear();
+            self.current_instructions.clear();
+            self.variables.clear();
+            self.variable_types.clear();
+            self.boxed_vars.clear();
+            self.value_types.clear();
+            self.current_return_type = Type::Void;
+            let entry_id = self.alloc_block();
+            self.current_block_id = entry_id;
+            for (slot_id, fty, init_expr, span) in static_inits {
+                let raw_val = self.lower_expression(&init_expr);
+                let val_to_store = self.marshal_static_value(raw_val, &fty, span);
+                let slot_v = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: slot_v,
+                    ty: Type::Int,
+                    op: Op::ConstInt(slot_id),
+                    span,
+                });
+                self.value_types.insert(slot_v, Type::Int);
+                let call_v = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: call_v,
+                    ty: Type::Void,
+                    op: Op::Call {
+                        func_name: "syntra_static_set".to_string(),
+                        args: vec![slot_v, val_to_store],
+                    },
+                    span,
+                });
+                self.value_types.insert(call_v, Type::Void);
+            }
+            let insts = std::mem::take(&mut self.current_instructions);
+            self.blocks.push(BasicBlock {
+                id: self.current_block_id,
+                params: Vec::new(),
+                instructions: insts,
+                terminator: Terminator::Return(None, Span::default()),
+            });
+            functions.push(SirFunction {
+                name: "__syntra_init_statics".to_string(),
+                params: Vec::new(),
+                return_type: Type::Void,
+                blocks: std::mem::take(&mut self.blocks),
+                entry_block: entry_id,
+            });
         }
 
         functions.append(&mut self.extra_functions);
 
-        // Pre-register class schemas in main function
+        // Pre-register class schemas & initialize static fields in main function
         let mut class_schemas = Vec::new();
-        for item in &program.items {
+        for item in &flat_items {
             if let Item::Class(cls) = item {
                 let schema_json = build_class_schema(cls);
                 class_schemas.push((cls.name.clone(), schema_json, cls.span));
             }
         }
 
-        if !class_schemas.is_empty() {
+        if !class_schemas.is_empty() || has_static_inits {
             for func in &mut functions {
                 if func.name == "main" || func.name == "syn_fn_main" {
                     if let Some(entry_block) =
@@ -2853,11 +4127,52 @@ impl Lowerer {
                                 });
                             }
                         }
+                        if has_static_inits {
+                            let dummy = ValueId(self.next_val);
+                            self.next_val += 1;
+                            reg_insts.push(Instruction {
+                                result: dummy,
+                                ty: Type::Void,
+                                op: Op::Call {
+                                    func_name: "__syntra_init_statics".to_string(),
+                                    args: Vec::new(),
+                                },
+                                span: Span::default(),
+                            });
+                        }
                         reg_insts.append(&mut entry_block.instructions);
                         entry_block.instructions = reg_insts;
                     }
                     break;
                 }
+            }
+        }
+
+        let mut extern_funcs = Vec::new();
+        for item in &flat_items {
+            if let Item::ExternFunc(ext) = item {
+                extern_funcs.push(SirExternFunc {
+                    name: ext.name.clone(),
+                    abi: ext.abi.clone(),
+                    library: ext.library.clone(),
+                    symbol: ext.symbol.clone(),
+                    params: ext.params.iter().map(|p| Type::from_ast(&p.ty)).collect(),
+                    return_type: ext
+                        .return_type
+                        .as_ref()
+                        .map(Type::from_ast)
+                        .unwrap_or(Type::Void),
+                    param_c_types: ext
+                        .params
+                        .iter()
+                        .map(|p| FfiCType::from_type_name(&p.ty.name))
+                        .collect(),
+                    return_c_type: ext
+                        .return_type
+                        .as_ref()
+                        .map(|t| FfiCType::from_type_name(&t.name))
+                        .unwrap_or(FfiCType::Void),
+                });
             }
         }
 
@@ -2871,6 +4186,7 @@ impl Lowerer {
             name: "main_module".to_string(),
             functions,
             class_sizes,
+            extern_funcs,
         };
         let diagnostics = self.take_capture_diagnostics();
         if diagnostics.is_empty() {
@@ -2880,14 +4196,145 @@ impl Lowerer {
         }
     }
 
+    fn marshal_static_value(&mut self, val: ValueId, ty: &Type, span: Span) -> ValueId {
+        match ty {
+            Type::Float => {
+                let bits = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: bits,
+                    ty: Type::Int,
+                    op: Op::Call {
+                        func_name: "syntra_f64_to_bits".to_string(),
+                        args: vec![val],
+                    },
+                    span,
+                });
+                self.value_types.insert(bits, Type::Int);
+                bits
+            }
+            Type::Bool => {
+                let wide = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: wide,
+                    ty: Type::Int,
+                    op: Op::Call {
+                        func_name: "syntra_bool_to_i64".to_string(),
+                        args: vec![val],
+                    },
+                    span,
+                });
+                self.value_types.insert(wide, Type::Int);
+                wide
+            }
+            _ => val,
+        }
+    }
+
+    fn unmarshal_static_value(&mut self, raw: ValueId, ty: &Type, span: Span) -> ValueId {
+        match ty {
+            Type::Float => {
+                let f = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: f,
+                    ty: Type::Float,
+                    op: Op::Call {
+                        func_name: "syntra_bits_to_f64".to_string(),
+                        args: vec![raw],
+                    },
+                    span,
+                });
+                self.value_types.insert(f, Type::Float);
+                f
+            }
+            Type::Bool => {
+                let z = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: z,
+                    ty: Type::Int,
+                    op: Op::ConstInt(0),
+                    span,
+                });
+                self.value_types.insert(z, Type::Int);
+                let b = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: b,
+                    ty: Type::Bool,
+                    op: Op::Binary {
+                        op: BinaryOp::NotEqual,
+                        left: raw,
+                        right: z,
+                    },
+                    span,
+                });
+                self.value_types.insert(b, Type::Bool);
+                b
+            }
+            _ => raw,
+        }
+    }
+
+    fn emit_field_initializers(&mut self, cls: &ClassDecl, this_id: ValueId) {
+        // Collect inheritance chain from root ancestor -> ... -> cls
+        let mut chain: Vec<ClassDecl> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur_name = cls.extends.clone();
+        while let Some(pname) = cur_name {
+            if !seen.insert(pname.clone()) {
+                break;
+            }
+            if let Some(pdecl) = self.class_decls.get(&pname).cloned() {
+                cur_name = pdecl.extends.clone();
+                chain.push(pdecl);
+            } else {
+                break;
+            }
+        }
+        chain.reverse();
+        chain.push(cls.clone());
+
+        let layout = self.class_layouts.get(&cls.name).cloned();
+        if let Some(layout) = layout {
+            for cdecl in &chain {
+                for member in &cdecl.members {
+                    if let ClassMember::Field(f) = member {
+                        if f.is_static {
+                            continue;
+                        }
+                        if let Some(init_expr) = &f.init {
+                            if let Some(fl) = layout.fields.get(&f.name) {
+                                let val = self.lower_expression(init_expr);
+                                let st = self.alloc_val();
+                                self.current_instructions.push(Instruction {
+                                    result: st,
+                                    ty: Type::Void,
+                                    op: Op::SetField {
+                                        object: this_id,
+                                        field_name: f.name.clone(),
+                                        offset: fl.offset,
+                                        val,
+                                    },
+                                    span: f.span,
+                                });
+                                self.value_types.insert(st, Type::Void);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn lower_constructor(&mut self, cls: &ClassDecl, ctor: &ConstructorDecl) -> SirFunction {
         self.blocks.clear();
         self.current_instructions.clear();
         self.variables.clear();
         self.variable_types.clear();
+        self.boxed_vars.clear();
         self.value_types.clear();
+        self.unwind_on_error = true;
         let class_type = Type::Class(cls.name.clone());
         self.current_return_type = class_type.clone();
+        let mut_captured = Self::collect_mutable_captured_in_block(&ctor.body);
 
         let entry_id = self.alloc_block();
         self.current_block_id = entry_id;
@@ -2902,33 +4349,9 @@ impl Lowerer {
                 name: p.name.clone(),
                 ty: ty.clone(),
             });
-
-            let slot = self.alloc_val();
-            self.current_instructions.push(Instruction {
-                result: slot,
-                ty: ty.clone(),
-                op: Op::Alloc {
-                    domain: MemoryDomain::Stack,
-                    ty: ty.clone(),
-                },
-                span: p.span,
-            });
-            self.value_types.insert(slot, ty.clone());
-
-            let store_res = self.alloc_val();
-            self.current_instructions.push(Instruction {
-                result: store_res,
-                ty: Type::Void,
-                op: Op::Store {
-                    ptr: slot,
-                    val: v_id,
-                },
-                span: p.span,
-            });
-            self.value_types.insert(store_res, Type::Void);
-
-            self.variables.insert(p.name.clone(), slot);
-            self.variable_types.insert(p.name.clone(), ty);
+            self.value_types.insert(v_id, ty.clone());
+            let is_boxed = mut_captured.contains(&p.name);
+            self.emit_init_variable_slot(&p.name, ty, v_id, is_boxed, p.span);
         }
 
         // Allocate 'this' instance
@@ -2967,8 +4390,19 @@ impl Lowerer {
         });
         self.value_types.insert(tag_res, Type::Void);
 
+        // Run inherited and own field initializers before constructor body
+        self.emit_field_initializers(cls, this_id);
+
+        // Mark variables declared in ctor body that need boxing
+        let prev_boxed = self.boxed_vars.clone();
+        for name in &mut_captured {
+            if !self.variables.contains_key(name) {
+                self.boxed_vars.insert(name.clone());
+            }
+        }
         // Lower constructor body
         let terminated = self.lower_block_stmts(&ctor.body);
+        self.boxed_vars = prev_boxed;
         if !terminated {
             let insts = std::mem::take(&mut self.current_instructions);
             self.blocks.push(BasicBlock {
@@ -2993,11 +4427,15 @@ impl Lowerer {
         self.current_instructions.clear();
         self.variables.clear();
         self.variable_types.clear();
+        self.boxed_vars.clear();
         self.value_types.clear();
+        self.unwind_on_error = true;
 
         let entry_id = self.alloc_block();
+        self.current_block_id = entry_id;
         let this_id = self.alloc_val();
         let class_type = Type::Class(cls.name.clone());
+        self.current_return_type = class_type.clone();
 
         self.current_instructions.push(Instruction {
             result: this_id,
@@ -3008,6 +4446,9 @@ impl Lowerer {
             },
             span: cls.span,
         });
+        self.variables.insert("this".to_string(), this_id);
+        self.variable_types
+            .insert("this".to_string(), class_type.clone());
         self.value_types.insert(this_id, class_type.clone());
 
         let type_name_val = self.alloc_val();
@@ -3030,9 +4471,12 @@ impl Lowerer {
         });
         self.value_types.insert(tag_res, Type::Void);
 
+        // Run inherited and own field initializers
+        self.emit_field_initializers(cls, this_id);
+
         let insts = std::mem::take(&mut self.current_instructions);
         self.blocks.push(BasicBlock {
-            id: entry_id,
+            id: self.current_block_id,
             params: Vec::new(),
             instructions: insts,
             terminator: Terminator::Return(Some(this_id), cls.span),
@@ -3052,8 +4496,10 @@ impl Lowerer {
         self.current_instructions.clear();
         self.variables.clear();
         self.variable_types.clear();
+        self.boxed_vars.clear();
         self.value_types.clear();
         self.unwind_on_error = func.name != "main";
+        let mut_captured = Self::collect_mutable_captured_in_block(&func.body);
 
         let entry_id = self.alloc_block();
         self.current_block_id = entry_id;
@@ -3068,38 +4514,14 @@ impl Lowerer {
                 name: p.name.clone(),
                 ty: ty.clone(),
             });
+            self.value_types.insert(v_id, ty.clone());
 
             if p.name == "this" {
                 self.variables.insert(p.name.clone(), v_id);
-                self.variable_types.insert(p.name.clone(), ty.clone());
-                self.value_types.insert(v_id, ty);
-            } else {
-                let slot = self.alloc_val();
-                self.current_instructions.push(Instruction {
-                    result: slot,
-                    ty: ty.clone(),
-                    op: Op::Alloc {
-                        domain: MemoryDomain::Stack,
-                        ty: ty.clone(),
-                    },
-                    span: p.span,
-                });
-                self.value_types.insert(slot, ty.clone());
-
-                let store_res = self.alloc_val();
-                self.current_instructions.push(Instruction {
-                    result: store_res,
-                    ty: Type::Void,
-                    op: Op::Store {
-                        ptr: slot,
-                        val: v_id,
-                    },
-                    span: p.span,
-                });
-                self.value_types.insert(store_res, Type::Void);
-
-                self.variables.insert(p.name.clone(), slot);
                 self.variable_types.insert(p.name.clone(), ty);
+            } else {
+                let is_boxed = mut_captured.contains(&p.name);
+                self.emit_init_variable_slot(&p.name, ty, v_id, is_boxed, p.span);
             }
         }
 
@@ -3112,6 +4534,13 @@ impl Lowerer {
             })
             .unwrap_or(Type::Void);
         self.current_return_type = return_type.clone();
+
+        // Mark local variables in func body that are captured & mutated by nested lambdas
+        for name in &mut_captured {
+            if !self.variables.contains_key(name) {
+                self.boxed_vars.insert(name.clone());
+            }
+        }
 
         // Lower body
         let terminated = self.lower_block_stmts(&func.body);
@@ -3381,29 +4810,8 @@ impl Lowerer {
                         }
                     }
 
-                    let slot = self.alloc_val();
-                    self.current_instructions.push(Instruction {
-                        result: slot,
-                        ty: var_ty.clone(),
-                        op: Op::Alloc {
-                            domain: MemoryDomain::Stack,
-                            ty: var_ty.clone(),
-                        },
-                        span: *span,
-                    });
-                    self.value_types.insert(slot, var_ty.clone());
-
-                    let store_res = self.alloc_val();
-                    self.current_instructions.push(Instruction {
-                        result: store_res,
-                        ty: Type::Void,
-                        op: Op::Store { ptr: slot, val },
-                        span: *span,
-                    });
-                    self.value_types.insert(store_res, Type::Void);
-
-                    self.variables.insert(name.clone(), slot);
-                    self.variable_types.insert(name.clone(), var_ty.clone());
+                    let is_boxed = self.boxed_vars.contains(name);
+                    self.emit_init_variable_slot(name, var_ty.clone(), val, is_boxed, *span);
                     if var_ty == Type::Class("Task".to_string()) {
                         if let Some(Type::GenericInstance(tn, args)) = val_ty {
                             if tn == "Task" && !args.is_empty() {
@@ -3431,17 +4839,103 @@ impl Lowerer {
                                 }
                             });
                             if let Some(slot) = target_slot {
-                                let store_res = self.alloc_val();
+                                self.emit_store_variable_slot(name, slot, val, *span);
+                            } else if let Some((slot_id, fty)) = self
+                                .current_class
+                                .as_ref()
+                                .and_then(|c| {
+                                    self.static_field_slots.get(&(c.clone(), name.clone()))
+                                })
+                                .cloned()
+                            {
+                                let marshaled = self.marshal_static_value(val, &fty, *span);
+                                let slot_v = self.alloc_val();
                                 self.current_instructions.push(Instruction {
-                                    result: store_res,
-                                    ty: Type::Void,
-                                    op: Op::Store { ptr: slot, val },
+                                    result: slot_v,
+                                    ty: Type::Int,
+                                    op: Op::ConstInt(slot_id),
                                     span: *span,
                                 });
-                                self.value_types.insert(store_res, Type::Void);
+                                self.value_types.insert(slot_v, Type::Int);
+                                let st = self.alloc_val();
+                                self.current_instructions.push(Instruction {
+                                    result: st,
+                                    ty: Type::Void,
+                                    op: Op::Call {
+                                        func_name: "syntra_static_set".to_string(),
+                                        args: vec![slot_v, marshaled],
+                                    },
+                                    span: *span,
+                                });
+                                self.value_types.insert(st, Type::Void);
+                            } else if let Some(offset) = self
+                                .current_class
+                                .as_ref()
+                                .and_then(|c| self.class_layouts.get(c))
+                                .and_then(|l| l.fields.get(name))
+                                .map(|f| f.offset)
+                            {
+                                if let Some(this_obj) =
+                                    self.variables.get("this").copied().or_else(|| {
+                                        self.capture_parent_var("this", *span).map(|(v, _)| v)
+                                    })
+                                {
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Void,
+                                        op: Op::SetField {
+                                            object: this_obj,
+                                            field_name: name.clone(),
+                                            offset,
+                                            val,
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Void);
+                                }
+                            } else {
+                                self.lowering_error(
+                                    format!("Cannot assign to unresolved variable '{name}'"),
+                                    *span,
+                                );
                             }
                         }
                         Expr::MemberAccess { object, member, .. } => {
+                            // Static field assignment: `ClassName.staticField = val`
+                            if let Expr::Variable(cls_name, _) = object.as_ref() {
+                                if !self.variables.contains_key(cls_name)
+                                    && !self.parent_variable_types.contains_key(cls_name)
+                                {
+                                    if let Some((slot_id, fty)) = self
+                                        .static_field_slots
+                                        .get(&(cls_name.clone(), member.clone()))
+                                        .cloned()
+                                    {
+                                        let marshaled = self.marshal_static_value(val, &fty, *span);
+                                        let slot_v = self.alloc_val();
+                                        self.current_instructions.push(Instruction {
+                                            result: slot_v,
+                                            ty: Type::Int,
+                                            op: Op::ConstInt(slot_id),
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(slot_v, Type::Int);
+                                        let st = self.alloc_val();
+                                        self.current_instructions.push(Instruction {
+                                            result: st,
+                                            ty: Type::Void,
+                                            op: Op::Call {
+                                                func_name: "syntra_static_set".to_string(),
+                                                args: vec![slot_v, marshaled],
+                                            },
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(st, Type::Void);
+                                        continue;
+                                    }
+                                }
+                            }
                             let obj_val = self.lower_expression(object);
                             let obj_cls = match self.value_types.get(&obj_val) {
                                 Some(Type::Class(cls)) => Some(cls.clone()),
@@ -3456,6 +4950,14 @@ impl Lowerer {
                                     .map(|f| f.offset);
 
                                 if let Some(offset) = field_info {
+                                    let check_null = !self.try_stack.is_empty()
+                                        && !matches!(
+                                            object.as_ref(),
+                                            Expr::This(_) | Expr::Super(_)
+                                        );
+                                    if check_null {
+                                        self.clear_native_error(*span);
+                                    }
                                     let res = self.alloc_val();
                                     self.current_instructions.push(Instruction {
                                         result: res,
@@ -3469,6 +4971,9 @@ impl Lowerer {
                                         span: *span,
                                     });
                                     self.value_types.insert(res, Type::Void);
+                                    if check_null {
+                                        self.propagate_native_error(*span);
+                                    }
                                 }
                             }
                         }
@@ -3512,6 +5017,302 @@ impl Lowerer {
                     let val = value.as_ref().map(|v| self.lower_expression(v));
                     self.emit_return_value(val, *span);
                     return true;
+                }
+                Stmt::Break { span } => {
+                    self.emit_loop_jump(true, *span);
+                    return true;
+                }
+                Stmt::Continue { span } => {
+                    self.emit_loop_jump(false, *span);
+                    return true;
+                }
+                Stmt::CompoundAssign {
+                    op,
+                    target,
+                    value,
+                    span,
+                } => {
+                    let rhs_val = self.lower_expression(value);
+                    let rhs_ty = self.value_types.get(&rhs_val).cloned().unwrap_or(Type::Int);
+                    let emit_bin = |this: &mut Self, lhs_val: ValueId, lhs_ty: Type| -> ValueId {
+                        if lhs_ty == Type::String && *op == BinaryOp::Add {
+                            let rhs_str = this.coerce_value_to_string(rhs_val, &rhs_ty, *span);
+                            let res = this.alloc_val();
+                            this.current_instructions.push(Instruction {
+                                result: res,
+                                ty: Type::String,
+                                op: Op::Call {
+                                    func_name: "syntra_concat_str_new".to_string(),
+                                    args: vec![lhs_val, rhs_str],
+                                },
+                                span: *span,
+                            });
+                            this.value_types.insert(res, Type::String);
+                            return res;
+                        }
+                        let (l_v, r_v, res_ty) = if lhs_ty == Type::Float || rhs_ty == Type::Float {
+                            let lv = if lhs_ty == Type::Float {
+                                lhs_val
+                            } else {
+                                let c = this.alloc_val();
+                                this.current_instructions.push(Instruction {
+                                    result: c,
+                                    ty: Type::Float,
+                                    op: Op::IntToFloat(lhs_val),
+                                    span: *span,
+                                });
+                                this.value_types.insert(c, Type::Float);
+                                c
+                            };
+                            let rv = if rhs_ty == Type::Float {
+                                rhs_val
+                            } else {
+                                let c = this.alloc_val();
+                                this.current_instructions.push(Instruction {
+                                    result: c,
+                                    ty: Type::Float,
+                                    op: Op::IntToFloat(rhs_val),
+                                    span: *span,
+                                });
+                                this.value_types.insert(c, Type::Float);
+                                c
+                            };
+                            (lv, rv, Type::Float)
+                        } else {
+                            (lhs_val, rhs_val, Type::Int)
+                        };
+                        if matches!(op, BinaryOp::Div | BinaryOp::Mod) && res_ty == Type::Int {
+                            let zero = this.alloc_val();
+                            this.current_instructions.push(Instruction {
+                                result: zero,
+                                ty: Type::Int,
+                                op: Op::ConstInt(0),
+                                span: *span,
+                            });
+                            this.value_types.insert(zero, Type::Int);
+                            let is_zero = this.alloc_val();
+                            this.current_instructions.push(Instruction {
+                                result: is_zero,
+                                ty: Type::Bool,
+                                op: Op::Binary {
+                                    op: BinaryOp::EqualEqual,
+                                    left: r_v,
+                                    right: zero,
+                                },
+                                span: *span,
+                            });
+                            this.value_types.insert(is_zero, Type::Bool);
+                            let err_bb = this.alloc_block();
+                            let ok_bb = this.alloc_block();
+                            let pre = std::mem::take(&mut this.current_instructions);
+                            this.blocks.push(BasicBlock {
+                                id: this.current_block_id,
+                                params: Vec::new(),
+                                instructions: pre,
+                                terminator: Terminator::CondBranch {
+                                    cond: is_zero,
+                                    then_block: err_bb,
+                                    then_args: Vec::new(),
+                                    else_block: ok_bb,
+                                    else_args: Vec::new(),
+                                    span: *span,
+                                },
+                            });
+                            this.current_block_id = err_bb;
+                            let msg_v = this.alloc_val();
+                            this.current_instructions.push(Instruction {
+                                result: msg_v,
+                                ty: Type::String,
+                                op: Op::ConstString(if *op == BinaryOp::Div {
+                                    "Division by zero".to_string()
+                                } else {
+                                    "Modulo by zero".to_string()
+                                }),
+                                span: *span,
+                            });
+                            this.value_types.insert(msg_v, Type::String);
+                            this.emit_throw_string(msg_v, *span);
+                            this.current_block_id = ok_bb;
+                        }
+                        let res = this.alloc_val();
+                        this.current_instructions.push(Instruction {
+                            result: res,
+                            ty: res_ty.clone(),
+                            op: Op::Binary {
+                                op: *op,
+                                left: l_v,
+                                right: r_v,
+                            },
+                            span: *span,
+                        });
+                        this.value_types.insert(res, res_ty);
+                        res
+                    };
+
+                    match target {
+                        Expr::Variable(name, _) => {
+                            let target_slot = self.variables.get(name).copied().or_else(|| {
+                                if self.parent_variable_types.contains_key(name) {
+                                    self.capture_parent_var(name, *span).map(|(s, _)| s)
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(slot) = target_slot {
+                                let var_ty =
+                                    self.variable_types.get(name).cloned().unwrap_or(Type::Int);
+                                let cur =
+                                    self.emit_load_variable_slot(name, slot, var_ty.clone(), *span);
+                                let next = emit_bin(self, cur, var_ty);
+                                self.emit_store_variable_slot(name, slot, next, *span);
+                            }
+                        }
+                        Expr::MemberAccess { object, member, .. } => {
+                            if let Expr::Variable(cls_name, _) = object.as_ref() {
+                                if !self.variables.contains_key(cls_name)
+                                    && !self.parent_variable_types.contains_key(cls_name)
+                                {
+                                    if let Some((slot_id, fty)) = self
+                                        .static_field_slots
+                                        .get(&(cls_name.clone(), member.clone()))
+                                        .cloned()
+                                    {
+                                        let slot_v = self.alloc_val();
+                                        self.current_instructions.push(Instruction {
+                                            result: slot_v,
+                                            ty: Type::Int,
+                                            op: Op::ConstInt(slot_id),
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(slot_v, Type::Int);
+                                        let raw_cur = self.alloc_val();
+                                        let raw_ty = if matches!(fty, Type::Float | Type::Bool) {
+                                            Type::Int
+                                        } else {
+                                            fty.clone()
+                                        };
+                                        self.current_instructions.push(Instruction {
+                                            result: raw_cur,
+                                            ty: raw_ty.clone(),
+                                            op: Op::Call {
+                                                func_name: "syntra_static_get".to_string(),
+                                                args: vec![slot_v],
+                                            },
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(raw_cur, raw_ty);
+                                        let cur = self.unmarshal_static_value(raw_cur, &fty, *span);
+                                        let next = emit_bin(self, cur, fty.clone());
+                                        let marshaled =
+                                            self.marshal_static_value(next, &fty, *span);
+                                        let st = self.alloc_val();
+                                        self.current_instructions.push(Instruction {
+                                            result: st,
+                                            ty: Type::Void,
+                                            op: Op::Call {
+                                                func_name: "syntra_static_set".to_string(),
+                                                args: vec![slot_v, marshaled],
+                                            },
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(st, Type::Void);
+                                        continue;
+                                    }
+                                }
+                            }
+                            let obj_val = self.lower_expression(object);
+                            if let Some(cls_name) = self.get_object_class(object).or_else(|| {
+                                match self.value_types.get(&obj_val) {
+                                    Some(Type::Class(c)) | Some(Type::GenericInstance(c, _)) => {
+                                        Some(c.clone())
+                                    }
+                                    _ => None,
+                                }
+                            }) {
+                                if let Some((offset, fty)) = self
+                                    .class_layouts
+                                    .get(&cls_name)
+                                    .and_then(|l| l.fields.get(member))
+                                    .map(|f| (f.offset, f.ty.clone()))
+                                {
+                                    let check_null = !self.try_stack.is_empty()
+                                        && !matches!(
+                                            object.as_ref(),
+                                            Expr::This(_) | Expr::Super(_)
+                                        );
+                                    if check_null {
+                                        self.clear_native_error(*span);
+                                    }
+                                    let cur = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: cur,
+                                        ty: fty.clone(),
+                                        op: Op::GetField {
+                                            object: obj_val,
+                                            field_name: member.clone(),
+                                            offset,
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(cur, fty.clone());
+                                    if check_null {
+                                        self.propagate_native_error(*span);
+                                    }
+                                    let next = emit_bin(self, cur, fty);
+                                    let st = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: st,
+                                        ty: Type::Void,
+                                        op: Op::SetField {
+                                            object: obj_val,
+                                            field_name: member.clone(),
+                                            offset,
+                                            val: next,
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(st, Type::Void);
+                                }
+                            }
+                        }
+                        Expr::Index { array, index, .. } => {
+                            let arr_val = self.lower_expression(array);
+                            let idx_val = self.lower_expression(index);
+                            let elem_ty = match self.value_types.get(&arr_val) {
+                                Some(Type::Array(inner)) => (**inner).clone(),
+                                _ => Type::Int,
+                            };
+                            self.clear_native_error(*span);
+                            let cur = self.alloc_val();
+                            self.current_instructions.push(Instruction {
+                                result: cur,
+                                ty: elem_ty.clone(),
+                                op: Op::GetIndex {
+                                    array: arr_val,
+                                    index: idx_val,
+                                },
+                                span: *span,
+                            });
+                            self.value_types.insert(cur, elem_ty.clone());
+                            self.propagate_native_error(*span);
+                            let next = emit_bin(self, cur, elem_ty);
+                            self.clear_native_error(*span);
+                            let st = self.alloc_val();
+                            self.current_instructions.push(Instruction {
+                                result: st,
+                                ty: Type::Void,
+                                op: Op::SetIndex {
+                                    array: arr_val,
+                                    index: idx_val,
+                                    val: next,
+                                },
+                                span: *span,
+                            });
+                            self.value_types.insert(st, Type::Void);
+                            self.propagate_native_error(*span);
+                        }
+                        _ => {}
+                    }
                 }
                 Stmt::Expr { expr, .. } => {
                     self.lower_expression(expr);
@@ -3617,7 +5418,12 @@ impl Lowerer {
                     });
 
                     self.current_block_id = body_bb;
+                    self.loop_stack.push(LoopTarget {
+                        break_bb: exit_bb,
+                        continue_bb: header_bb,
+                    });
                     let body_term = self.lower_block_stmts(body);
+                    self.loop_stack.pop();
                     if !body_term {
                         let body_insts = std::mem::take(&mut self.current_instructions);
                         self.blocks.push(BasicBlock {
@@ -3654,6 +5460,7 @@ impl Lowerer {
 
                     let header_bb = self.alloc_block();
                     let body_bb = self.alloc_block();
+                    let update_bb = self.alloc_block();
                     let exit_bb = self.alloc_block();
 
                     let insts = std::mem::take(&mut self.current_instructions);
@@ -3695,22 +5502,36 @@ impl Lowerer {
                     });
 
                     self.current_block_id = body_bb;
+                    self.loop_stack.push(LoopTarget {
+                        break_bb: exit_bb,
+                        continue_bb: update_bb,
+                    });
                     let body_term = self.lower_block_stmts(body);
+                    self.loop_stack.pop();
                     if !body_term {
-                        if let Some(u) = update {
-                            self.lower_block_stmts(&Block {
-                                statements: vec![*u.clone()],
-                                span: *span,
-                            });
-                        }
                         let body_insts = std::mem::take(&mut self.current_instructions);
                         self.blocks.push(BasicBlock {
                             id: self.current_block_id,
                             params: Vec::new(),
                             instructions: body_insts,
-                            terminator: Terminator::Branch(header_bb, Vec::new(), *span),
+                            terminator: Terminator::Branch(update_bb, Vec::new(), *span),
                         });
                     }
+
+                    self.current_block_id = update_bb;
+                    if let Some(u) = update {
+                        self.lower_block_stmts(&Block {
+                            statements: vec![*u.clone()],
+                            span: *span,
+                        });
+                    }
+                    let upd_insts = std::mem::take(&mut self.current_instructions);
+                    self.blocks.push(BasicBlock {
+                        id: self.current_block_id,
+                        params: Vec::new(),
+                        instructions: upd_insts,
+                        terminator: Terminator::Branch(header_bb, Vec::new(), *span),
+                    });
 
                     self.current_block_id = exit_bb;
                     self.restore_variable_bindings(loop_bindings);
@@ -3736,25 +5557,34 @@ impl Lowerer {
                         _ => Type::Int,
                     };
 
-                    let len_val = self.alloc_val();
-                    if string_iter {
+                    // For strings, split once in O(N) via `syntra_str_to_chars` instead of O(N^2) `char_at`.
+                    let actual_iter_val = if string_iter {
+                        let chars_arr = self.alloc_val();
+                        let chars_ty = Type::Array(Box::new(Type::String));
                         self.current_instructions.push(Instruction {
-                            result: len_val,
-                            ty: Type::Int,
+                            result: chars_arr,
+                            ty: chars_ty.clone(),
                             op: Op::Call {
-                                func_name: "syntra_str_scalar_len".to_string(),
+                                func_name: "syntra_str_to_chars".to_string(),
                                 args: vec![iter_val],
                             },
                             span: *span,
                         });
+                        self.value_types.insert(chars_arr, chars_ty);
+                        chars_arr
                     } else {
-                        self.current_instructions.push(Instruction {
-                            result: len_val,
-                            ty: Type::Int,
-                            op: Op::ArrayLength { array: iter_val },
-                            span: *span,
-                        });
-                    }
+                        iter_val
+                    };
+
+                    let len_val = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: len_val,
+                        ty: Type::Int,
+                        op: Op::ArrayLength {
+                            array: actual_iter_val,
+                        },
+                        span: *span,
+                    });
                     self.value_types.insert(len_val, Type::Int);
 
                     let idx_slot = self.alloc_val();
@@ -3768,6 +5598,19 @@ impl Lowerer {
                         span: *span,
                     });
                     self.value_types.insert(idx_slot, Type::Int);
+
+                    // Hoist item_slot allocation out of the loop body!
+                    let item_slot = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: item_slot,
+                        ty: elem_ty.clone(),
+                        op: Op::Alloc {
+                            domain: MemoryDomain::Stack,
+                            ty: elem_ty.clone(),
+                        },
+                        span: *span,
+                    });
+                    self.value_types.insert(item_slot, elem_ty.clone());
 
                     let zero_val = self.alloc_val();
                     self.current_instructions.push(Instruction {
@@ -3842,40 +5685,16 @@ impl Lowerer {
 
                     self.current_block_id = body_bb;
                     let elem_val = self.alloc_val();
-                    if string_iter {
-                        self.current_instructions.push(Instruction {
-                            result: elem_val,
-                            ty: Type::String,
-                            op: Op::Call {
-                                func_name: "syntra_str_char_at".to_string(),
-                                args: vec![iter_val, curr_idx],
-                            },
-                            span: *span,
-                        });
-                    } else {
-                        self.current_instructions.push(Instruction {
-                            result: elem_val,
-                            ty: elem_ty.clone(),
-                            op: Op::GetIndex {
-                                array: iter_val,
-                                index: curr_idx,
-                            },
-                            span: *span,
-                        });
-                    }
-                    self.value_types.insert(elem_val, elem_ty.clone());
-
-                    let item_slot = self.alloc_val();
                     self.current_instructions.push(Instruction {
-                        result: item_slot,
+                        result: elem_val,
                         ty: elem_ty.clone(),
-                        op: Op::Alloc {
-                            domain: MemoryDomain::Stack,
-                            ty: elem_ty.clone(),
+                        op: Op::GetIndex {
+                            array: actual_iter_val,
+                            index: curr_idx,
                         },
                         span: *span,
                     });
-                    self.value_types.insert(item_slot, elem_ty.clone());
+                    self.value_types.insert(elem_val, elem_ty.clone());
 
                     let store_item = self.alloc_val();
                     self.current_instructions.push(Instruction {
@@ -3891,60 +5710,76 @@ impl Lowerer {
 
                     self.variables.insert(item_name.clone(), item_slot);
                     self.variable_types.insert(item_name.clone(), elem_ty);
+                    self.boxed_vars.remove(item_name);
 
+                    let step_bb = self.alloc_block();
+                    self.loop_stack.push(LoopTarget {
+                        break_bb: exit_bb,
+                        continue_bb: step_bb,
+                    });
                     let body_term = self.lower_block_stmts(body);
+                    self.loop_stack.pop();
                     if !body_term {
-                        let one_val = self.alloc_val();
-                        self.current_instructions.push(Instruction {
-                            result: one_val,
-                            ty: Type::Int,
-                            op: Op::ConstInt(1),
-                            span: *span,
-                        });
-                        self.value_types.insert(one_val, Type::Int);
-
-                        let loop_idx = self.alloc_val();
-                        self.current_instructions.push(Instruction {
-                            result: loop_idx,
-                            ty: Type::Int,
-                            op: Op::Load { ptr: idx_slot },
-                            span: *span,
-                        });
-                        self.value_types.insert(loop_idx, Type::Int);
-
-                        let next_idx = self.alloc_val();
-                        self.current_instructions.push(Instruction {
-                            result: next_idx,
-                            ty: Type::Int,
-                            op: Op::Binary {
-                                op: BinaryOp::Add,
-                                left: loop_idx,
-                                right: one_val,
-                            },
-                            span: *span,
-                        });
-                        self.value_types.insert(next_idx, Type::Int);
-
-                        let store_next = self.alloc_val();
-                        self.current_instructions.push(Instruction {
-                            result: store_next,
-                            ty: Type::Void,
-                            op: Op::Store {
-                                ptr: idx_slot,
-                                val: next_idx,
-                            },
-                            span: *span,
-                        });
-                        self.value_types.insert(store_next, Type::Void);
-
                         let body_insts = std::mem::take(&mut self.current_instructions);
                         self.blocks.push(BasicBlock {
                             id: self.current_block_id,
                             params: Vec::new(),
                             instructions: body_insts,
-                            terminator: Terminator::Branch(header_bb, Vec::new(), *span),
+                            terminator: Terminator::Branch(step_bb, Vec::new(), *span),
                         });
                     }
+
+                    self.current_block_id = step_bb;
+                    let one_val = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: one_val,
+                        ty: Type::Int,
+                        op: Op::ConstInt(1),
+                        span: *span,
+                    });
+                    self.value_types.insert(one_val, Type::Int);
+
+                    let loop_idx = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: loop_idx,
+                        ty: Type::Int,
+                        op: Op::Load { ptr: idx_slot },
+                        span: *span,
+                    });
+                    self.value_types.insert(loop_idx, Type::Int);
+
+                    let next_idx = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: next_idx,
+                        ty: Type::Int,
+                        op: Op::Binary {
+                            op: BinaryOp::Add,
+                            left: loop_idx,
+                            right: one_val,
+                        },
+                        span: *span,
+                    });
+                    self.value_types.insert(next_idx, Type::Int);
+
+                    let store_next = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: store_next,
+                        ty: Type::Void,
+                        op: Op::Store {
+                            ptr: idx_slot,
+                            val: next_idx,
+                        },
+                        span: *span,
+                    });
+                    self.value_types.insert(store_next, Type::Void);
+
+                    let step_insts = std::mem::take(&mut self.current_instructions);
+                    self.blocks.push(BasicBlock {
+                        id: self.current_block_id,
+                        params: Vec::new(),
+                        instructions: step_insts,
+                        terminator: Terminator::Branch(header_bb, Vec::new(), *span),
+                    });
 
                     self.current_block_id = exit_bb;
                     self.restore_variable_bindings(item_bindings);
@@ -4003,6 +5838,7 @@ impl Lowerer {
                 Stmt::TryCatch {
                     try_block,
                     catch_param,
+                    catch_type: _,
                     catch_block,
                     finally_block,
                     span,
@@ -4114,7 +5950,10 @@ impl Lowerer {
                             exit_kind_slot,
                             ret_val_slot,
                             inline_depth: self.inline_return_stack.len(),
+                            loop_depth: self.loop_stack.len(),
                             used_for_return: false,
+                            used_for_break: false,
+                            used_for_continue: false,
                         });
 
                         self.current_block_id = try_bb;
@@ -4324,243 +6163,112 @@ impl Lowerer {
                             this.emit_throw_string(loaded_err, *span);
                         };
 
-                        match (fin_frame.used_for_return, unhandled_err_used) {
-                            (false, false) => {
-                                let insts = std::mem::take(&mut self.current_instructions);
-                                self.blocks.push(BasicBlock {
-                                    id: self.current_block_id,
-                                    params: Vec::new(),
-                                    instructions: insts,
-                                    terminator: Terminator::Branch(after_bb, Vec::new(), *span),
-                                });
-                                self.current_block_id = after_bb;
-                            }
-                            (true, false) => {
-                                if !normal_can_reach {
-                                    emit_resume_ret(self);
-                                    return true;
+                        let mut active_exits: Vec<i64> = Vec::new();
+                        if fin_frame.used_for_return {
+                            active_exits.push(1);
+                        }
+                        if unhandled_err_used {
+                            active_exits.push(2);
+                        }
+                        if fin_frame.used_for_break {
+                            active_exits.push(3);
+                        }
+                        if fin_frame.used_for_continue {
+                            active_exits.push(4);
+                        }
+
+                        let emit_exit_action = |this: &mut Self, kind: i64| match kind {
+                            1 => emit_resume_ret(this),
+                            2 => emit_resume_err(this),
+                            3 => this.emit_loop_jump(true, *span),
+                            4 => this.emit_loop_jump(false, *span),
+                            _ => {}
+                        };
+
+                        if active_exits.is_empty() {
+                            let insts = std::mem::take(&mut self.current_instructions);
+                            self.blocks.push(BasicBlock {
+                                id: self.current_block_id,
+                                params: Vec::new(),
+                                instructions: insts,
+                                terminator: Terminator::Branch(after_bb, Vec::new(), *span),
+                            });
+                            self.current_block_id = after_bb;
+                        } else if !normal_can_reach && active_exits.len() == 1 {
+                            emit_exit_action(self, active_exits[0]);
+                            return true;
+                        } else {
+                            let kind_val = self.alloc_val();
+                            self.current_instructions.push(Instruction {
+                                result: kind_val,
+                                ty: Type::Int,
+                                op: Op::Load {
+                                    ptr: exit_kind_slot,
+                                },
+                                span: *span,
+                            });
+                            self.value_types.insert(kind_val, Type::Int);
+
+                            let mut resume_bbs = Vec::with_capacity(active_exits.len());
+                            for (idx, &k) in active_exits.iter().enumerate() {
+                                let is_last_and_no_normal =
+                                    !normal_can_reach && idx + 1 == active_exits.len();
+                                if is_last_and_no_normal {
+                                    emit_exit_action(self, k);
+                                    break;
                                 }
-                                let kind_val = self.alloc_val();
+                                let k_const = self.alloc_val();
                                 self.current_instructions.push(Instruction {
-                                    result: kind_val,
+                                    result: k_const,
                                     ty: Type::Int,
-                                    op: Op::Load {
-                                        ptr: exit_kind_slot,
-                                    },
+                                    op: Op::ConstInt(k),
                                     span: *span,
                                 });
-                                self.value_types.insert(kind_val, Type::Int);
-                                let one = self.alloc_val();
+                                self.value_types.insert(k_const, Type::Int);
+                                let is_k = self.alloc_val();
                                 self.current_instructions.push(Instruction {
-                                    result: one,
-                                    ty: Type::Int,
-                                    op: Op::ConstInt(1),
-                                    span: *span,
-                                });
-                                self.value_types.insert(one, Type::Int);
-                                let is_ret = self.alloc_val();
-                                self.current_instructions.push(Instruction {
-                                    result: is_ret,
+                                    result: is_k,
                                     ty: Type::Bool,
                                     op: Op::Binary {
                                         op: BinaryOp::EqualEqual,
                                         left: kind_val,
-                                        right: one,
+                                        right: k_const,
                                     },
                                     span: *span,
                                 });
-                                self.value_types.insert(is_ret, Type::Bool);
+                                self.value_types.insert(is_k, Type::Bool);
 
-                                let resume_ret_bb = self.alloc_block();
+                                let resume_bb = self.alloc_block();
+                                let next_bb = if idx + 1 == active_exits.len() {
+                                    after_bb
+                                } else {
+                                    self.alloc_block()
+                                };
                                 let insts = std::mem::take(&mut self.current_instructions);
                                 self.blocks.push(BasicBlock {
                                     id: self.current_block_id,
                                     params: Vec::new(),
                                     instructions: insts,
                                     terminator: Terminator::CondBranch {
-                                        cond: is_ret,
-                                        then_block: resume_ret_bb,
+                                        cond: is_k,
+                                        then_block: resume_bb,
                                         then_args: Vec::new(),
-                                        else_block: after_bb,
+                                        else_block: next_bb,
                                         else_args: Vec::new(),
                                         span: *span,
                                     },
                                 });
-                                self.current_block_id = resume_ret_bb;
-                                emit_resume_ret(self);
-                                self.current_block_id = after_bb;
+                                resume_bbs.push((resume_bb, k));
+                                self.current_block_id = next_bb;
                             }
-                            (false, true) => {
-                                if !normal_can_reach {
-                                    emit_resume_err(self);
-                                    return true;
-                                }
-                                let kind_val = self.alloc_val();
-                                self.current_instructions.push(Instruction {
-                                    result: kind_val,
-                                    ty: Type::Int,
-                                    op: Op::Load {
-                                        ptr: exit_kind_slot,
-                                    },
-                                    span: *span,
-                                });
-                                self.value_types.insert(kind_val, Type::Int);
-                                let two = self.alloc_val();
-                                self.current_instructions.push(Instruction {
-                                    result: two,
-                                    ty: Type::Int,
-                                    op: Op::ConstInt(2),
-                                    span: *span,
-                                });
-                                self.value_types.insert(two, Type::Int);
-                                let is_err = self.alloc_val();
-                                self.current_instructions.push(Instruction {
-                                    result: is_err,
-                                    ty: Type::Bool,
-                                    op: Op::Binary {
-                                        op: BinaryOp::EqualEqual,
-                                        left: kind_val,
-                                        right: two,
-                                    },
-                                    span: *span,
-                                });
-                                self.value_types.insert(is_err, Type::Bool);
-
-                                let resume_err_bb = self.alloc_block();
-                                let insts = std::mem::take(&mut self.current_instructions);
-                                self.blocks.push(BasicBlock {
-                                    id: self.current_block_id,
-                                    params: Vec::new(),
-                                    instructions: insts,
-                                    terminator: Terminator::CondBranch {
-                                        cond: is_err,
-                                        then_block: resume_err_bb,
-                                        then_args: Vec::new(),
-                                        else_block: after_bb,
-                                        else_args: Vec::new(),
-                                        span: *span,
-                                    },
-                                });
-                                self.current_block_id = resume_err_bb;
-                                emit_resume_err(self);
-                                self.current_block_id = after_bb;
+                            for (resume_bb, k) in resume_bbs {
+                                self.current_block_id = resume_bb;
+                                emit_exit_action(self, k);
                             }
-                            (true, true) => {
-                                let kind_val = self.alloc_val();
-                                self.current_instructions.push(Instruction {
-                                    result: kind_val,
-                                    ty: Type::Int,
-                                    op: Op::Load {
-                                        ptr: exit_kind_slot,
-                                    },
-                                    span: *span,
-                                });
-                                self.value_types.insert(kind_val, Type::Int);
-                                let one = self.alloc_val();
-                                self.current_instructions.push(Instruction {
-                                    result: one,
-                                    ty: Type::Int,
-                                    op: Op::ConstInt(1),
-                                    span: *span,
-                                });
-                                self.value_types.insert(one, Type::Int);
-                                let is_ret = self.alloc_val();
-                                self.current_instructions.push(Instruction {
-                                    result: is_ret,
-                                    ty: Type::Bool,
-                                    op: Op::Binary {
-                                        op: BinaryOp::EqualEqual,
-                                        left: kind_val,
-                                        right: one,
-                                    },
-                                    span: *span,
-                                });
-                                self.value_types.insert(is_ret, Type::Bool);
-
-                                let resume_ret_bb = self.alloc_block();
-                                let resume_err_bb = self.alloc_block();
-
-                                if !normal_can_reach {
-                                    let insts = std::mem::take(&mut self.current_instructions);
-                                    self.blocks.push(BasicBlock {
-                                        id: self.current_block_id,
-                                        params: Vec::new(),
-                                        instructions: insts,
-                                        terminator: Terminator::CondBranch {
-                                            cond: is_ret,
-                                            then_block: resume_ret_bb,
-                                            then_args: Vec::new(),
-                                            else_block: resume_err_bb,
-                                            else_args: Vec::new(),
-                                            span: *span,
-                                        },
-                                    });
-                                    self.current_block_id = resume_ret_bb;
-                                    emit_resume_ret(self);
-                                    self.current_block_id = resume_err_bb;
-                                    emit_resume_err(self);
-                                    return true;
-                                }
-
-                                let check_err_bb = self.alloc_block();
-                                let insts = std::mem::take(&mut self.current_instructions);
-                                self.blocks.push(BasicBlock {
-                                    id: self.current_block_id,
-                                    params: Vec::new(),
-                                    instructions: insts,
-                                    terminator: Terminator::CondBranch {
-                                        cond: is_ret,
-                                        then_block: resume_ret_bb,
-                                        then_args: Vec::new(),
-                                        else_block: check_err_bb,
-                                        else_args: Vec::new(),
-                                        span: *span,
-                                    },
-                                });
-
-                                self.current_block_id = resume_ret_bb;
-                                emit_resume_ret(self);
-
-                                self.current_block_id = check_err_bb;
-                                let two = self.alloc_val();
-                                self.current_instructions.push(Instruction {
-                                    result: two,
-                                    ty: Type::Int,
-                                    op: Op::ConstInt(2),
-                                    span: *span,
-                                });
-                                self.value_types.insert(two, Type::Int);
-                                let is_err = self.alloc_val();
-                                self.current_instructions.push(Instruction {
-                                    result: is_err,
-                                    ty: Type::Bool,
-                                    op: Op::Binary {
-                                        op: BinaryOp::EqualEqual,
-                                        left: kind_val,
-                                        right: two,
-                                    },
-                                    span: *span,
-                                });
-                                self.value_types.insert(is_err, Type::Bool);
-                                let chk_insts = std::mem::take(&mut self.current_instructions);
-                                self.blocks.push(BasicBlock {
-                                    id: check_err_bb,
-                                    params: Vec::new(),
-                                    instructions: chk_insts,
-                                    terminator: Terminator::CondBranch {
-                                        cond: is_err,
-                                        then_block: resume_err_bb,
-                                        then_args: Vec::new(),
-                                        else_block: after_bb,
-                                        else_args: Vec::new(),
-                                        span: *span,
-                                    },
-                                });
-
-                                self.current_block_id = resume_err_bb;
-                                emit_resume_err(self);
-                                self.current_block_id = after_bb;
+                            if !normal_can_reach {
+                                return true;
                             }
+                            self.current_block_id = after_bb;
                         }
                     } else {
                         let try_bb = self.alloc_block();
@@ -4682,26 +6390,32 @@ impl Lowerer {
     fn snapshot_variable_bindings(
         &self,
         names: impl IntoIterator<Item = String>,
-    ) -> Vec<(String, Option<ValueId>, Option<Type>)> {
+    ) -> Vec<(String, Option<ValueId>, Option<Type>, bool)> {
         names
             .into_iter()
             .map(|name| {
                 let value = self.variables.get(&name).copied();
                 let ty = self.variable_types.get(&name).cloned();
-                (name, value, ty)
+                let boxed = self.boxed_vars.contains(&name);
+                (name, value, ty, boxed)
             })
             .collect()
     }
 
     fn restore_variable_bindings(
         &mut self,
-        bindings: Vec<(String, Option<ValueId>, Option<Type>)>,
+        bindings: Vec<(String, Option<ValueId>, Option<Type>, bool)>,
     ) {
-        for (name, value, ty) in bindings {
+        for (name, value, ty, boxed) in bindings {
             if let Some(value) = value {
                 self.variables.insert(name.clone(), value);
             } else {
                 self.variables.remove(&name);
+            }
+            if boxed {
+                self.boxed_vars.insert(name.clone());
+            } else {
+                self.boxed_vars.remove(&name);
             }
             if let Some(ty) = ty {
                 self.variable_types.insert(name, ty);
@@ -5061,23 +6775,50 @@ impl Lowerer {
                         id
                     } else {
                         let var_ty = self.variable_types.get(name).cloned().unwrap_or(Type::Int);
+                        self.emit_load_variable_slot(name, id, var_ty, *span)
+                    }
+                } else if self.parent_variable_types.contains_key(name) {
+                    if let Some((slot, var_ty)) = self.capture_parent_var(name, *span) {
+                        if name == "this" {
+                            slot
+                        } else {
+                            self.emit_load_variable_slot(name, slot, var_ty, *span)
+                        }
+                    } else {
                         let res = self.alloc_val();
                         self.current_instructions.push(Instruction {
                             result: res,
-                            ty: var_ty.clone(),
-                            op: Op::Load { ptr: id },
+                            ty: Type::Int,
+                            op: Op::ConstInt(0),
                             span: *span,
                         });
-                        self.value_types.insert(res, var_ty);
+                        self.value_types.insert(res, Type::Int);
                         res
                     }
                 } else if self.function_return_types.contains_key(name) {
+                    let target_fn = self.ensure_callback_trampoline(name, *span);
+                    let fn_ty = self
+                        .function_signatures
+                        .get(name)
+                        .map(|(ps, rt)| Type::Function {
+                            params: ps.clone(),
+                            return_type: Box::new(rt.clone()),
+                        })
+                        .unwrap_or_else(|| Type::Function {
+                            params: Vec::new(),
+                            return_type: Box::new(
+                                self.function_return_types
+                                    .get(name)
+                                    .cloned()
+                                    .unwrap_or(Type::Unknown),
+                            ),
+                        });
                     let fn_ptr = self.alloc_val();
                     self.current_instructions.push(Instruction {
                         result: fn_ptr,
                         ty: Type::Int,
                         op: Op::FuncAddr {
-                            func_name: name.clone(),
+                            func_name: target_fn,
                         },
                         span: *span,
                     });
@@ -5093,41 +6834,46 @@ impl Lowerer {
                     let closure_val = self.alloc_val();
                     self.current_instructions.push(Instruction {
                         result: closure_val,
-                        ty: Type::Int,
+                        ty: fn_ty.clone(),
                         op: Op::Call {
                             func_name: "syntra_closure_new".to_string(),
                             args: vec![fn_ptr, null_env],
                         },
                         span: *span,
                     });
-                    self.value_types.insert(closure_val, Type::Int);
+                    self.value_types.insert(closure_val, fn_ty);
                     closure_val
-                } else if self.parent_variable_types.contains_key(name) {
-                    if let Some((slot, var_ty)) = self.capture_parent_var(name, *span) {
-                        if name == "this" {
-                            slot
-                        } else {
-                            let res = self.alloc_val();
-                            self.current_instructions.push(Instruction {
-                                result: res,
-                                ty: var_ty.clone(),
-                                op: Op::Load { ptr: slot },
-                                span: *span,
-                            });
-                            self.value_types.insert(res, var_ty);
-                            res
-                        }
+                } else if let Some((slot_id, fty)) = self
+                    .current_class
+                    .as_ref()
+                    .and_then(|c| self.static_field_slots.get(&(c.clone(), name.clone())))
+                    .cloned()
+                {
+                    let slot_v = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: slot_v,
+                        ty: Type::Int,
+                        op: Op::ConstInt(slot_id),
+                        span: *span,
+                    });
+                    self.value_types.insert(slot_v, Type::Int);
+                    let raw_ty = if matches!(fty, Type::Float | Type::Bool) {
+                        Type::Int
                     } else {
-                        let res = self.alloc_val();
-                        self.current_instructions.push(Instruction {
-                            result: res,
-                            ty: Type::Int,
-                            op: Op::ConstInt(0),
-                            span: *span,
-                        });
-                        self.value_types.insert(res, Type::Int);
-                        res
-                    }
+                        fty.clone()
+                    };
+                    let raw = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: raw,
+                        ty: raw_ty.clone(),
+                        op: Op::Call {
+                            func_name: "syntra_static_get".to_string(),
+                            args: vec![slot_v],
+                        },
+                        span: *span,
+                    });
+                    self.value_types.insert(raw, raw_ty);
+                    self.unmarshal_static_value(raw, &fty, *span)
                 } else if self.class_layouts.contains_key(name) {
                     let res = self.alloc_val();
                     self.current_instructions.push(Instruction {
@@ -5165,17 +6911,25 @@ impl Lowerer {
                         self.value_types.insert(res, field_ty);
                         res
                     } else {
+                        self.lowering_error(
+                            format!("Cannot access instance field '{name}' without 'this'"),
+                            *span,
+                        );
                         let res = self.alloc_val();
                         self.current_instructions.push(Instruction {
                             result: res,
-                            ty: field_ty.clone(),
+                            ty: Type::Int,
                             op: Op::ConstInt(0),
                             span: *span,
                         });
-                        self.value_types.insert(res, field_ty);
+                        self.value_types.insert(res, Type::Int);
                         res
                     }
                 } else {
+                    self.lowering_error(
+                        format!("Unresolved variable '{name}' in SIR lowering"),
+                        *span,
+                    );
                     let res = self.alloc_val();
                     self.current_instructions.push(Instruction {
                         result: res,
@@ -5196,16 +6950,25 @@ impl Lowerer {
                 {
                     id
                 } else {
+                    self.lowering_error(
+                        "'this' used outside of class instance method or constructor",
+                        *span,
+                    );
                     let res = self.alloc_val();
                     let cls_ty = self
                         .current_class
                         .as_ref()
                         .map(|c| Type::Class(c.clone()))
-                        .unwrap_or(Type::Void);
+                        .unwrap_or(Type::Int);
+                    let op = if cls_ty == Type::Int {
+                        Op::ConstInt(0)
+                    } else {
+                        Op::ConstNull
+                    };
                     self.current_instructions.push(Instruction {
                         result: res,
                         ty: cls_ty.clone(),
-                        op: Op::ConstInt(0),
+                        op,
                         span: *span,
                     });
                     self.value_types.insert(res, cls_ty);
@@ -5352,30 +7115,8 @@ impl Lowerer {
                         let mut str_vals = Vec::with_capacity(chain.len());
                         for &part_expr in &chain {
                             let val = self.lower_expression(part_expr);
-                            let ty = self.value_types.get(&val).unwrap_or(&Type::Int);
-                            let str_val = if *ty == Type::String {
-                                val
-                            } else {
-                                let fn_name = if *ty == Type::Bool {
-                                    "syntra_bool_to_str"
-                                } else if *ty == Type::Float {
-                                    "syntra_float_to_str"
-                                } else {
-                                    "syntra_int_to_str"
-                                };
-                                let conv_val = self.alloc_val();
-                                self.current_instructions.push(Instruction {
-                                    result: conv_val,
-                                    ty: Type::String,
-                                    op: Op::Call {
-                                        func_name: fn_name.to_string(),
-                                        args: vec![val],
-                                    },
-                                    span: *span,
-                                });
-                                self.value_types.insert(conv_val, Type::String);
-                                conv_val
-                            };
+                            let ty = self.value_types.get(&val).cloned().unwrap_or(Type::Int);
+                            let str_val = self.coerce_value_to_string(val, &ty, *span);
                             str_vals.push(str_val);
                         }
 
@@ -5402,53 +7143,8 @@ impl Lowerer {
 
                 // Handle string concatenation
                 if *op == BinaryOp::Add && (l_ty == Type::String || r_ty == Type::String) {
-                    let actual_l = if l_ty == Type::String {
-                        l_val
-                    } else {
-                        let fn_name = if l_ty == Type::Bool {
-                            "syntra_bool_to_str"
-                        } else if l_ty == Type::Float {
-                            "syntra_float_to_str"
-                        } else {
-                            "syntra_int_to_str"
-                        };
-                        let conv_val = self.alloc_val();
-                        self.current_instructions.push(Instruction {
-                            result: conv_val,
-                            ty: Type::String,
-                            op: Op::Call {
-                                func_name: fn_name.to_string(),
-                                args: vec![l_val],
-                            },
-                            span: *span,
-                        });
-                        self.value_types.insert(conv_val, Type::String);
-                        conv_val
-                    };
-
-                    let actual_r = if r_ty == Type::String {
-                        r_val
-                    } else {
-                        let fn_name = if r_ty == Type::Bool {
-                            "syntra_bool_to_str"
-                        } else if r_ty == Type::Float {
-                            "syntra_float_to_str"
-                        } else {
-                            "syntra_int_to_str"
-                        };
-                        let conv_val = self.alloc_val();
-                        self.current_instructions.push(Instruction {
-                            result: conv_val,
-                            ty: Type::String,
-                            op: Op::Call {
-                                func_name: fn_name.to_string(),
-                                args: vec![r_val],
-                            },
-                            span: *span,
-                        });
-                        self.value_types.insert(conv_val, Type::String);
-                        conv_val
-                    };
+                    let actual_l = self.coerce_value_to_string(l_val, &l_ty, *span);
+                    let actual_r = self.coerce_value_to_string(r_val, &r_ty, *span);
 
                     let concat_helper = if l_ty == Type::String
                         && matches!(
@@ -5476,33 +7172,31 @@ impl Lowerer {
                     return res;
                 }
 
-                // Handle string equality comparison
-                if *op == BinaryOp::EqualEqual && (l_ty == Type::String || r_ty == Type::String) {
-                    let res = self.alloc_val();
-                    self.current_instructions.push(Instruction {
-                        result: res,
-                        ty: Type::Bool,
-                        op: Op::Call {
-                            func_name: "syntra_str_eq".to_string(),
-                            args: vec![l_val, r_val],
-                        },
-                        span: *span,
-                    });
-                    self.value_types.insert(res, Type::Bool);
-                    return res;
-                }
-                if *op == BinaryOp::NotEqual && (l_ty == Type::String || r_ty == Type::String) {
+                // Handle string equality comparison (safe even when comparing `string == any`)
+                if (*op == BinaryOp::EqualEqual || *op == BinaryOp::NotEqual)
+                    && (l_ty == Type::String || r_ty == Type::String)
+                {
+                    let (eq_fn, eq_args) = if l_ty == Type::String && r_ty == Type::String {
+                        ("syntra_str_eq", vec![l_val, r_val])
+                    } else if l_ty == Type::String {
+                        ("syntra_any_str_eq", vec![l_val, r_val])
+                    } else {
+                        ("syntra_any_str_eq", vec![r_val, l_val])
+                    };
                     let eq_res = self.alloc_val();
                     self.current_instructions.push(Instruction {
                         result: eq_res,
                         ty: Type::Bool,
                         op: Op::Call {
-                            func_name: "syntra_str_eq".to_string(),
-                            args: vec![l_val, r_val],
+                            func_name: eq_fn.to_string(),
+                            args: eq_args,
                         },
                         span: *span,
                     });
                     self.value_types.insert(eq_res, Type::Bool);
+                    if *op == BinaryOp::EqualEqual {
+                        return eq_res;
+                    }
                     let zero = self.alloc_val();
                     self.current_instructions.push(Instruction {
                         result: zero,
@@ -5550,6 +7244,32 @@ impl Lowerer {
                     }
                 }
 
+                // Promote mixed int/float arithmetic or comparison operands via explicit `Op::IntToFloat`
+                // so `Op::Binary` always receives homogeneous operand types.
+                let (actual_l, actual_r) = if l_ty == Type::Float && r_ty == Type::Int {
+                    let rf = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: rf,
+                        ty: Type::Float,
+                        op: Op::IntToFloat(r_val),
+                        span: *span,
+                    });
+                    self.value_types.insert(rf, Type::Float);
+                    (l_val, rf)
+                } else if l_ty == Type::Int && r_ty == Type::Float {
+                    let lf = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: lf,
+                        ty: Type::Float,
+                        op: Op::IntToFloat(l_val),
+                        span: *span,
+                    });
+                    self.value_types.insert(lf, Type::Float);
+                    (lf, r_val)
+                } else {
+                    (l_val, r_val)
+                };
+
                 let res = self.alloc_val();
                 let ty = match op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
@@ -5573,8 +7293,8 @@ impl Lowerer {
                     ty: ty.clone(),
                     op: Op::Binary {
                         op: *op,
-                        left: l_val,
-                        right: r_val,
+                        left: actual_l,
+                        right: actual_r,
                     },
                     span: *span,
                 });
@@ -6531,11 +8251,11 @@ impl Lowerer {
                                     let res = self.alloc_val();
                                     self.current_instructions.push(Instruction {
                                         result: res,
-                                        ty: Type::Void,
+                                        ty: Type::Int,
                                         op: Op::ConstInt(0),
                                         span: *span,
                                     });
-                                    self.value_types.insert(res, Type::Void);
+                                    self.value_types.insert(res, Type::Int);
                                     return res;
                                 }
                             } else {
@@ -6590,12 +8310,14 @@ impl Lowerer {
                                             let res_ty =
                                                 if is_float_arr { Type::Float } else { Type::Int };
                                             let res = self.alloc_val();
+                                            let __a0 =
+                                                self.checked_arg(&arg_vals, 0, member, *span);
                                             self.current_instructions.push(Instruction {
                                                 result: res,
                                                 ty: res_ty.clone(),
                                                 op: Op::Call {
                                                     func_name: arr_fn_symbol.to_string(),
-                                                    args: vec![arg_vals[0]],
+                                                    args: vec![__a0],
                                                 },
                                                 span: *span,
                                             });
@@ -6748,12 +8470,13 @@ impl Lowerer {
                                     "readText" => {
                                         self.clear_native_error(*span);
                                         let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: Type::String,
                                             op: Op::Call {
                                                 func_name: "syntra_file_read_text".to_string(),
-                                                args: vec![arg_vals[0]],
+                                                args: vec![__a0],
                                             },
                                             span: *span,
                                         });
@@ -6763,12 +8486,14 @@ impl Lowerer {
                                     }
                                     "writeText" => {
                                         let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                        let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: Type::Bool,
                                             op: Op::Call {
                                                 func_name: "syntra_file_write_text".to_string(),
-                                                args: vec![arg_vals[0], arg_vals[1]],
+                                                args: vec![__a0, __a1],
                                             },
                                             span: *span,
                                         });
@@ -6777,12 +8502,14 @@ impl Lowerer {
                                     }
                                     "appendText" => {
                                         let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                        let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: Type::Bool,
                                             op: Op::Call {
                                                 func_name: "syntra_file_append_text".to_string(),
-                                                args: vec![arg_vals[0], arg_vals[1]],
+                                                args: vec![__a0, __a1],
                                             },
                                             span: *span,
                                         });
@@ -6791,12 +8518,13 @@ impl Lowerer {
                                     }
                                     "exists" => {
                                         let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: Type::Bool,
                                             op: Op::Call {
                                                 func_name: "syntra_file_exists".to_string(),
-                                                args: vec![arg_vals[0]],
+                                                args: vec![__a0],
                                             },
                                             span: *span,
                                         });
@@ -6805,12 +8533,13 @@ impl Lowerer {
                                     }
                                     "canonicalPath" => {
                                         let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: Type::String,
                                             op: Op::Call {
                                                 func_name: "syntra_file_canonical_path".to_string(),
-                                                args: vec![arg_vals[0]],
+                                                args: vec![__a0],
                                             },
                                             span: *span,
                                         });
@@ -6819,12 +8548,13 @@ impl Lowerer {
                                     }
                                     "delete" => {
                                         let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: Type::Bool,
                                             op: Op::Call {
                                                 func_name: "syntra_file_delete".to_string(),
-                                                args: vec![arg_vals[0]],
+                                                args: vec![__a0],
                                             },
                                             span: *span,
                                         });
@@ -6833,12 +8563,94 @@ impl Lowerer {
                                     }
                                     "size" => {
                                         let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: Type::Int,
                                             op: Op::Call {
                                                 func_name: "syntra_file_size".to_string(),
-                                                args: vec![arg_vals[0]],
+                                                args: vec![__a0],
+                                            },
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(res, Type::Int);
+                                        return res;
+                                    }
+                                    "readBytes" => {
+                                        self.clear_native_error(*span);
+                                        let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                        let ret_ty = Type::Array(Box::new(Type::Int));
+                                        self.current_instructions.push(Instruction {
+                                            result: res,
+                                            ty: ret_ty.clone(),
+                                            op: Op::Call {
+                                                func_name: "syntra_file_read_bytes".to_string(),
+                                                args: vec![__a0],
+                                            },
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(res, ret_ty);
+                                        self.propagate_native_error(*span);
+                                        return res;
+                                    }
+                                    "writeBytes" => {
+                                        self.clear_native_error(*span);
+                                        let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                        let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
+                                        self.current_instructions.push(Instruction {
+                                            result: res,
+                                            ty: Type::Bool,
+                                            op: Op::Call {
+                                                func_name: "syntra_file_write_bytes".to_string(),
+                                                args: vec![__a0, __a1],
+                                            },
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(res, Type::Bool);
+                                        self.propagate_native_error(*span);
+                                        return res;
+                                    }
+                                    "isFile" => {
+                                        let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                        self.current_instructions.push(Instruction {
+                                            result: res,
+                                            ty: Type::Bool,
+                                            op: Op::Call {
+                                                func_name: "syntra_file_is_file".to_string(),
+                                                args: vec![__a0],
+                                            },
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(res, Type::Bool);
+                                        return res;
+                                    }
+                                    "isDir" => {
+                                        let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                        self.current_instructions.push(Instruction {
+                                            result: res,
+                                            ty: Type::Bool,
+                                            op: Op::Call {
+                                                func_name: "syntra_file_is_dir".to_string(),
+                                                args: vec![__a0],
+                                            },
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(res, Type::Bool);
+                                        return res;
+                                    }
+                                    "modifiedMs" => {
+                                        let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                        self.current_instructions.push(Instruction {
+                                            result: res,
+                                            ty: Type::Int,
+                                            op: Op::Call {
+                                                func_name: "syntra_file_modified_ms".to_string(),
+                                                args: vec![__a0],
                                             },
                                             span: *span,
                                         });
@@ -6849,12 +8661,13 @@ impl Lowerer {
                                         self.clear_native_error(*span);
                                         let res = self.alloc_val();
                                         let arr_ty = Type::Array(Box::new(Type::String));
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: arr_ty.clone(),
                                             op: Op::Call {
                                                 func_name: "syntra_file_read_lines".to_string(),
-                                                args: vec![arg_vals[0]],
+                                                args: vec![__a0],
                                             },
                                             span: *span,
                                         });
@@ -6870,12 +8683,13 @@ impl Lowerer {
                             if obj_name == "Sha256" && member == "hash" && !arg_vals.is_empty() {
                                 self.clear_native_error(*span);
                                 let res = self.alloc_val();
+                                let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                 self.current_instructions.push(Instruction {
                                     result: res,
                                     ty: Type::String,
                                     op: Op::Call {
                                         func_name: "syntra_crypto_sha256".to_string(),
-                                        args: vec![arg_vals[0]],
+                                        args: vec![__a0],
                                     },
                                     span: *span,
                                 });
@@ -6885,24 +8699,166 @@ impl Lowerer {
                             }
 
                             if obj_name == "SecureRandom"
-                                && member == "bytes"
+                                && (member == "bytes" || member == "hex")
                                 && arg_vals.len() == 1
                             {
                                 self.clear_native_error(*span);
                                 let res = self.alloc_val();
-                                let array_ty = Type::Array(Box::new(Type::Int));
+                                let (func_name, ret_ty) = if member == "hex" {
+                                    ("syntra_crypto_secure_random_hex", Type::String)
+                                } else {
+                                    (
+                                        "syntra_crypto_secure_random",
+                                        Type::Array(Box::new(Type::Int)),
+                                    )
+                                };
+                                let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                 self.current_instructions.push(Instruction {
                                     result: res,
-                                    ty: array_ty.clone(),
+                                    ty: ret_ty.clone(),
                                     op: Op::Call {
-                                        func_name: "syntra_crypto_secure_random".to_string(),
-                                        args: vec![arg_vals[0]],
+                                        func_name: func_name.to_string(),
+                                        args: vec![__a0],
                                     },
                                     span: *span,
                                 });
-                                self.value_types.insert(res, array_ty);
+                                self.value_types.insert(res, ret_ty);
                                 self.propagate_native_error(*span);
                                 return res;
+                            }
+
+                            // Check for static Sqlite native database methods
+                            if obj_name == "Sqlite" {
+                                let (rt_fn, ret_ty, can_err): (&str, Type, bool) = match member
+                                    .as_str()
+                                {
+                                    "open" => ("syntra_sqlite_open", Type::Int, true),
+                                    "close" => ("syntra_sqlite_close", Type::Void, true),
+                                    "exec" => ("syntra_sqlite_exec", Type::Void, true),
+                                    "changes" => ("syntra_sqlite_changes", Type::Int, true),
+                                    "lastInsertRowId" => {
+                                        ("syntra_sqlite_last_insert_rowid", Type::Int, true)
+                                    }
+                                    "prepare" => ("syntra_sqlite_prepare", Type::Int, true),
+                                    "bindInt" => ("syntra_sqlite_bind_int", Type::Void, true),
+                                    "bindFloat" => ("syntra_sqlite_bind_float", Type::Void, true),
+                                    "bindText" => ("syntra_sqlite_bind_text", Type::Void, true),
+                                    "bindBlob" => ("syntra_sqlite_bind_blob", Type::Void, true),
+                                    "bindNull" => ("syntra_sqlite_bind_null", Type::Void, true),
+                                    "step" => ("syntra_sqlite_step", Type::Int, true),
+                                    "columnCount" => {
+                                        ("syntra_sqlite_column_count", Type::Int, false)
+                                    }
+                                    "columnName" => {
+                                        ("syntra_sqlite_column_name", Type::String, false)
+                                    }
+                                    "columnType" => ("syntra_sqlite_column_type", Type::Int, false),
+                                    "columnInt" => ("syntra_sqlite_column_int", Type::Int, false),
+                                    "columnFloat" => {
+                                        ("syntra_sqlite_column_float", Type::Float, false)
+                                    }
+                                    "columnText" => {
+                                        ("syntra_sqlite_column_text", Type::String, false)
+                                    }
+                                    "columnBlob" => (
+                                        "syntra_sqlite_column_blob",
+                                        Type::Array(Box::new(Type::Int)),
+                                        false,
+                                    ),
+                                    "reset" => ("syntra_sqlite_reset", Type::Void, true),
+                                    "finalize" => ("syntra_sqlite_finalize", Type::Void, true),
+                                    _ => ("", Type::Void, false),
+                                };
+                                if !rt_fn.is_empty() {
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: ret_ty.clone(),
+                                        op: Op::Call {
+                                            func_name: rt_fn.to_string(),
+                                            args: arg_vals,
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, ret_ty);
+                                    if can_err {
+                                        self.propagate_native_error(*span);
+                                    }
+                                    return res;
+                                }
+                            }
+
+                            // Check for static Crypto native constant-time cryptography methods
+                            if obj_name == "Crypto" {
+                                let int_arr = Type::Array(Box::new(Type::Int));
+                                let (rt_fn, ret_ty, can_err): (&str, Type, bool) = match member
+                                    .as_str()
+                                {
+                                    "ctEquals" => ("syntra_crypto_ct_eq", Type::Bool, true),
+                                    "ctEqualsStr" => ("syntra_crypto_ct_eq_str", Type::Bool, false),
+                                    "ctSelect" => ("syntra_crypto_ct_select", Type::Int, false),
+                                    "zeroize" => ("syntra_crypto_zeroize", Type::Void, false),
+                                    "sha256Bytes" => {
+                                        ("syntra_crypto_sha256_bytes", int_arr.clone(), true)
+                                    }
+                                    "sha512Bytes" => {
+                                        ("syntra_crypto_sha512_bytes", int_arr.clone(), true)
+                                    }
+                                    "sha512Hex" => ("syntra_crypto_sha512_str", Type::String, true),
+                                    "hmacSha256" => {
+                                        ("syntra_crypto_hmac_sha256", int_arr.clone(), true)
+                                    }
+                                    "pbkdf2Sha256" => {
+                                        ("syntra_crypto_pbkdf2_sha256", int_arr.clone(), true)
+                                    }
+                                    "hkdfExtract" => {
+                                        ("syntra_crypto_hkdf_extract", int_arr.clone(), true)
+                                    }
+                                    "hkdfExpand" => {
+                                        ("syntra_crypto_hkdf_expand", int_arr.clone(), true)
+                                    }
+                                    "chacha20Poly1305Seal" => (
+                                        "syntra_crypto_chacha20poly1305_seal",
+                                        int_arr.clone(),
+                                        true,
+                                    ),
+                                    "chacha20Poly1305Open" => (
+                                        "syntra_crypto_chacha20poly1305_open",
+                                        int_arr.clone(),
+                                        true,
+                                    ),
+                                    "aes256GcmSeal" => {
+                                        ("syntra_crypto_aes256gcm_seal", int_arr.clone(), true)
+                                    }
+                                    "aes256GcmOpen" => {
+                                        ("syntra_crypto_aes256gcm_open", int_arr.clone(), true)
+                                    }
+                                    "ed25519PublicKey" => {
+                                        ("syntra_crypto_ed25519_public_key", int_arr.clone(), true)
+                                    }
+                                    "ed25519Sign" => ("syntra_crypto_ed25519_sign", int_arr, true),
+                                    "ed25519Verify" => {
+                                        ("syntra_crypto_ed25519_verify", Type::Bool, true)
+                                    }
+                                    _ => ("", Type::Void, false),
+                                };
+                                if !rt_fn.is_empty() {
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: ret_ty.clone(),
+                                        op: Op::Call {
+                                            func_name: rt_fn.to_string(),
+                                            args: arg_vals,
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, ret_ty);
+                                    if can_err {
+                                        self.propagate_native_error(*span);
+                                    }
+                                    return res;
+                                }
                             }
 
                             // Check for static System methods
@@ -6925,12 +8881,13 @@ impl Lowerer {
                                     }
                                     "free" => {
                                         let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: Type::Void,
                                             op: Op::Call {
                                                 func_name: "syntra_free".to_string(),
-                                                args: vec![arg_vals[0]],
+                                                args: vec![__a0],
                                             },
                                             span: *span,
                                         });
@@ -6939,12 +8896,13 @@ impl Lowerer {
                                     }
                                     "exit" => {
                                         let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: Type::Void,
                                             op: Op::Call {
                                                 func_name: "syntra_system_exit".to_string(),
-                                                args: vec![arg_vals[0]],
+                                                args: vec![__a0],
                                             },
                                             span: *span,
                                         });
@@ -6953,12 +8911,13 @@ impl Lowerer {
                                     }
                                     "exec" => {
                                         let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: Type::Int,
                                             op: Op::Call {
                                                 func_name: "syntra_system_exec".to_string(),
-                                                args: vec![arg_vals[0]],
+                                                args: vec![__a0],
                                             },
                                             span: *span,
                                         });
@@ -6967,12 +8926,14 @@ impl Lowerer {
                                     }
                                     "execArgs" if arg_vals.len() == 2 => {
                                         let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                        let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: Type::Int,
                                             op: Op::Call {
                                                 func_name: "syntra_system_exec_args".to_string(),
-                                                args: vec![arg_vals[0], arg_vals[1]],
+                                                args: vec![__a0, __a1],
                                             },
                                             span: *span,
                                         });
@@ -6981,12 +8942,13 @@ impl Lowerer {
                                     }
                                     "getEnv" => {
                                         let res = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: Type::String,
                                             op: Op::Call {
                                                 func_name: "syntra_system_getenv".to_string(),
-                                                args: vec![arg_vals[0]],
+                                                args: vec![__a0],
                                             },
                                             span: *span,
                                         });
@@ -7011,13 +8973,14 @@ impl Lowerer {
                                         self.clear_native_error(*span);
                                         let res = self.alloc_val();
                                         let array_ty = Type::Array(Box::new(Type::Int));
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: array_ty.clone(),
                                             op: Op::Call {
                                                 func_name: "syntra_crypto_secure_random"
                                                     .to_string(),
-                                                args: vec![arg_vals[0]],
+                                                args: vec![__a0],
                                             },
                                             span: *span,
                                         });
@@ -7147,11 +9110,11 @@ impl Lowerer {
                                         let dummy = self.alloc_val();
                                         self.current_instructions.push(Instruction {
                                             result: dummy,
-                                            ty: Type::Void,
+                                            ty: Type::Int,
                                             op: Op::ConstInt(0),
                                             span: *span,
                                         });
-                                        self.value_types.insert(dummy, Type::Void);
+                                        self.value_types.insert(dummy, Type::Int);
                                         return dummy;
                                     }
                                     _ => {}
@@ -7161,12 +9124,13 @@ impl Lowerer {
                             if obj_name == "String" && member == "fromCharCode" {
                                 self.clear_native_error(*span);
                                 let res = self.alloc_val();
+                                let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                 self.current_instructions.push(Instruction {
                                     result: res,
                                     ty: Type::String,
                                     op: Op::Call {
                                         func_name: "syntra_string_from_char_code".to_string(),
-                                        args: vec![arg_vals[0]],
+                                        args: vec![__a0],
                                     },
                                     span: *span,
                                 });
@@ -7180,14 +9144,70 @@ impl Lowerer {
                                 match member.as_str() {
                                     "parse" => {
                                         self.clear_native_error(*span);
+                                        let arg0 =
+                                            self.checked_arg(&arg_vals, 0, "Json.parse", *span);
                                         let res = self.alloc_val();
-                                        let map_ty = Type::Class("Map".to_string());
+                                        let map_ty = Type::GenericInstance(
+                                            "Map".to_string(),
+                                            vec![Type::String, Type::Unknown],
+                                        );
                                         self.current_instructions.push(Instruction {
                                             result: res,
                                             ty: map_ty.clone(),
                                             op: Op::Call {
                                                 func_name: "syntra_json_parse".to_string(),
-                                                args: vec![arg_vals[0]],
+                                                args: vec![arg0],
+                                            },
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(res, map_ty);
+                                        self.propagate_native_error(*span);
+                                        return res;
+                                    }
+                                    "parseArray" => {
+                                        self.clear_native_error(*span);
+                                        let arg0 = self.checked_arg(
+                                            &arg_vals,
+                                            0,
+                                            "Json.parseArray",
+                                            *span,
+                                        );
+                                        let res = self.alloc_val();
+                                        let arr_ty = Type::Array(Box::new(Type::Unknown));
+                                        self.current_instructions.push(Instruction {
+                                            result: res,
+                                            ty: arr_ty.clone(),
+                                            op: Op::Call {
+                                                func_name: "syntra_json_parse_array_root"
+                                                    .to_string(),
+                                                args: vec![arg0],
+                                            },
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(res, arr_ty);
+                                        self.propagate_native_error(*span);
+                                        return res;
+                                    }
+                                    "parseValue" => {
+                                        self.clear_native_error(*span);
+                                        let arg0 = self.checked_arg(
+                                            &arg_vals,
+                                            0,
+                                            "Json.parseValue",
+                                            *span,
+                                        );
+                                        let res = self.alloc_val();
+                                        let map_ty = Type::GenericInstance(
+                                            "Map".to_string(),
+                                            vec![Type::String, Type::Unknown],
+                                        );
+                                        self.current_instructions.push(Instruction {
+                                            result: res,
+                                            ty: map_ty.clone(),
+                                            op: Op::Call {
+                                                func_name: "syntra_json_parse_value_root"
+                                                    .to_string(),
+                                                args: vec![arg0],
                                             },
                                             span: *span,
                                         });
@@ -7197,7 +9217,7 @@ impl Lowerer {
                                     }
                                     "stringify" => {
                                         self.clear_native_error(*span);
-                                        let arg_val = arg_vals[0];
+                                        let arg_val = self.checked_arg(&arg_vals, 0, member, *span);
                                         let arg_ty = self
                                             .value_types
                                             .get(&arg_val)
@@ -7267,12 +9287,13 @@ impl Lowerer {
                             // Check for static Schema methods
                             if obj_name == "Schema" && member.as_str() == "describe" {
                                 let res = self.alloc_val();
+                                let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                 self.current_instructions.push(Instruction {
                                     result: res,
                                     ty: Type::String,
                                     op: Op::Call {
                                         func_name: "syntra_schema_describe".to_string(),
-                                        args: vec![arg_vals[0]],
+                                        args: vec![__a0],
                                     },
                                     span: *span,
                                 });
@@ -7283,12 +9304,13 @@ impl Lowerer {
                             // Check for static Task methods
                             if obj_name == "Task" && member.as_str() == "sleep" {
                                 let res = self.alloc_val();
+                                let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                 self.current_instructions.push(Instruction {
                                     result: res,
                                     ty: Type::Void,
                                     op: Op::Call {
                                         func_name: "syntra_task_sleep".to_string(),
-                                        args: vec![arg_vals[0]],
+                                        args: vec![__a0],
                                     },
                                     span: *span,
                                 });
@@ -7298,12 +9320,13 @@ impl Lowerer {
 
                             if obj_name == "Channel" && member.as_str() == "select" {
                                 let res = self.alloc_val();
+                                let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                 self.current_instructions.push(Instruction {
                                     result: res,
                                     ty: Type::Int,
                                     op: Op::Call {
                                         func_name: "syntra_channel_select".to_string(),
-                                        args: vec![arg_vals[0]],
+                                        args: vec![__a0],
                                     },
                                     span: *span,
                                 });
@@ -7311,7 +9334,108 @@ impl Lowerer {
                                 return res;
                             }
 
+                            if obj_name == "Dir" {
+                                let (rt_fn, ret_ty, can_err): (&str, Type, bool) =
+                                    match member.as_str() {
+                                        "exists" => ("syntra_dir_exists", Type::Bool, false),
+                                        "create" => ("syntra_dir_create", Type::Bool, true),
+                                        "list" => (
+                                            "syntra_dir_list",
+                                            Type::Array(Box::new(Type::String)),
+                                            true,
+                                        ),
+                                        "remove" => ("syntra_dir_remove", Type::Bool, false),
+                                        _ => ("", Type::Void, false),
+                                    };
+                                if !rt_fn.is_empty() {
+                                    if can_err {
+                                        self.clear_native_error(*span);
+                                    }
+                                    let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: ret_ty.clone(),
+                                        op: Op::Call {
+                                            func_name: rt_fn.to_string(),
+                                            args: vec![__a0],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, ret_ty);
+                                    if can_err {
+                                        self.propagate_native_error(*span);
+                                    }
+                                    return res;
+                                }
+                            }
+
+                            if obj_name == "Signal" {
+                                let (rt_fn, ret_ty): (&str, Type) = match member.as_str() {
+                                    "trapShutdown" => ("syntra_signal_trap_shutdown", Type::Void),
+                                    "shouldShutdown" => {
+                                        ("syntra_signal_should_shutdown", Type::Bool)
+                                    }
+                                    "reset" => ("syntra_signal_reset", Type::Void),
+                                    _ => ("", Type::Void),
+                                };
+                                if !rt_fn.is_empty() {
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: ret_ty.clone(),
+                                        op: Op::Call {
+                                            func_name: rt_fn.to_string(),
+                                            args: vec![],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, ret_ty);
+                                    return res;
+                                }
+                            }
+
                             if obj_name == "TcpListener" {
+                                if member == "bind" {
+                                    self.clear_native_error(*span);
+                                    let res = self.alloc_val();
+                                    let ret_ty = Type::Class("TcpListener".to_string());
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: ret_ty.clone(),
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_bind".to_string(),
+                                            args: vec![__a0, __a1],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, ret_ty);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
+                                if member == "bindTls" {
+                                    self.clear_native_error(*span);
+                                    let res = self.alloc_val();
+                                    let ret_ty = Type::Class("TcpListener".to_string());
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
+                                    let __a2 = self.checked_arg(&arg_vals, 2, member, *span);
+                                    let __a3 = self.checked_arg(&arg_vals, 3, member, *span);
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: ret_ty.clone(),
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_bind_tls".to_string(),
+                                            args: vec![__a0, __a1, __a2, __a3],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, ret_ty);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
                                 if member == "serveReactor" {
                                     self.clear_native_error(*span);
                                     let res = self.alloc_val();
@@ -7332,12 +9456,13 @@ impl Lowerer {
                                     self.clear_native_error(*span);
                                     let res = self.alloc_val();
                                     let ret_ty = Type::Class("TcpListener".to_string());
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: ret_ty.clone(),
                                         op: Op::Call {
                                             func_name: "syntra_tcp_listen".to_string(),
-                                            args: vec![arg_vals[0]],
+                                            args: vec![__a0],
                                         },
                                         span: *span,
                                     });
@@ -7349,12 +9474,15 @@ impl Lowerer {
                                     self.clear_native_error(*span);
                                     let res = self.alloc_val();
                                     let ret_ty = Type::Class("TcpListener".to_string());
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
+                                    let __a2 = self.checked_arg(&arg_vals, 2, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: ret_ty.clone(),
                                         op: Op::Call {
                                             func_name: "syntra_tcp_listen_tls".to_string(),
-                                            args: vec![arg_vals[0], arg_vals[1], arg_vals[2]],
+                                            args: vec![__a0, __a1, __a2],
                                         },
                                         span: *span,
                                     });
@@ -7369,12 +9497,14 @@ impl Lowerer {
                                     self.clear_native_error(*span);
                                     let res = self.alloc_val();
                                     let ret_ty = Type::Class("TcpStream".to_string());
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: ret_ty.clone(),
                                         op: Op::Call {
                                             func_name: "syntra_tcp_connect".to_string(),
-                                            args: vec![arg_vals[0], arg_vals[1]],
+                                            args: vec![__a0, __a1],
                                         },
                                         span: *span,
                                     });
@@ -7386,12 +9516,14 @@ impl Lowerer {
                                     self.clear_native_error(*span);
                                     let res = self.alloc_val();
                                     let ret_ty = Type::Class("TcpStream".to_string());
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: ret_ty.clone(),
                                         op: Op::Call {
                                             func_name: "syntra_tcp_connect_tls".to_string(),
-                                            args: vec![arg_vals[0], arg_vals[1]],
+                                            args: vec![__a0, __a1],
                                         },
                                         span: *span,
                                     });
@@ -7403,12 +9535,15 @@ impl Lowerer {
                                     self.clear_native_error(*span);
                                     let res = self.alloc_val();
                                     let ret_ty = Type::Class("TcpStream".to_string());
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
+                                    let __a2 = self.checked_arg(&arg_vals, 2, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: ret_ty.clone(),
                                         op: Op::Call {
                                             func_name: "syntra_tcp_connect_tls_ca".to_string(),
-                                            args: vec![arg_vals[0], arg_vals[1], arg_vals[2]],
+                                            args: vec![__a0, __a1, __a2],
                                         },
                                         span: *span,
                                     });
@@ -7419,12 +9554,13 @@ impl Lowerer {
                                 if member == "computeWsAccept" {
                                     let res = self.alloc_val();
                                     let ret_ty = Type::String;
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: ret_ty.clone(),
                                         op: Op::Call {
                                             func_name: "syntra_ws_compute_accept".to_string(),
-                                            args: vec![arg_vals[0]],
+                                            args: vec![__a0],
                                         },
                                         span: *span,
                                     });
@@ -7488,12 +9624,13 @@ impl Lowerer {
                                     self.value_types.insert(arena_val, arena_ty);
 
                                     let dummy = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: dummy,
                                         ty: Type::Int,
                                         op: Op::Call {
                                             func_name: "syntra_invoke_fn1".to_string(),
-                                            args: vec![arg_vals[0], arena_val],
+                                            args: vec![__a0, arena_val],
                                         },
                                         span: *span,
                                     });
@@ -7538,7 +9675,8 @@ impl Lowerer {
                                     span: *span,
                                 });
                                 self.value_types.insert(res, ret_ty);
-                                if self.may_throw_functions.contains(&ns_fn_name)
+                                if !self.try_stack.is_empty()
+                                    || self.may_throw_functions.contains(&ns_fn_name)
                                     || self.may_throw_functions.contains(&target_fn)
                                 {
                                     self.propagate_native_error(*span);
@@ -7597,12 +9735,13 @@ impl Lowerer {
                                 }
                                 "contains" => {
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Bool,
                                         op: Op::Call {
                                             func_name: "syntra_str_contains".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -7611,12 +9750,13 @@ impl Lowerer {
                                 }
                                 "indexOf" => {
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Int,
                                         op: Op::Call {
                                             func_name: "syntra_str_index_of".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -7625,12 +9765,13 @@ impl Lowerer {
                                 }
                                 "startsWith" => {
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Bool,
                                         op: Op::Call {
                                             func_name: "syntra_str_starts_with".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -7639,12 +9780,13 @@ impl Lowerer {
                                 }
                                 "endsWith" => {
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Bool,
                                         op: Op::Call {
                                             func_name: "syntra_str_ends_with".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -7695,12 +9837,14 @@ impl Lowerer {
                                 }
                                 "slice" | "substring" => {
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::String,
                                         op: Op::Call {
                                             func_name: "syntra_str_slice".to_string(),
-                                            args: vec![obj_val, arg_vals[0], arg_vals[1]],
+                                            args: vec![obj_val, __a0, __a1],
                                         },
                                         span: *span,
                                     });
@@ -7709,12 +9853,13 @@ impl Lowerer {
                                 }
                                 "charAt" => {
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::String,
                                         op: Op::Call {
                                             func_name: "syntra_str_char_at".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -7723,12 +9868,13 @@ impl Lowerer {
                                 }
                                 "charCodeAt" => {
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Int,
                                         op: Op::Call {
                                             func_name: "syntra_str_char_code_at".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -7737,12 +9883,14 @@ impl Lowerer {
                                 }
                                 "replace" => {
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::String,
                                         op: Op::Call {
                                             func_name: "syntra_str_replace".to_string(),
-                                            args: vec![obj_val, arg_vals[0], arg_vals[1]],
+                                            args: vec![obj_val, __a0, __a1],
                                         },
                                         span: *span,
                                     });
@@ -7752,12 +9900,13 @@ impl Lowerer {
                                 "split" => {
                                     let res = self.alloc_val();
                                     let arr_ty = Type::Array(Box::new(Type::String));
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: arr_ty.clone(),
                                         op: Op::Call {
                                             func_name: "syntra_str_split".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -7830,12 +9979,13 @@ impl Lowerer {
                                 }
                                 "join" => {
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::String,
                                         op: Op::Call {
                                             func_name: "syntra_array_join".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -7845,12 +9995,13 @@ impl Lowerer {
                                 "push" => {
                                     self.clear_native_error(*span);
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Int,
                                         op: Op::Call {
                                             func_name: "syntra_array_push".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -7875,12 +10026,13 @@ impl Lowerer {
                                     };
                                     self.clear_native_error(*span);
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: elem_ty.clone(),
                                         op: Op::Call {
                                             func_name: func_name.to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -7941,24 +10093,23 @@ impl Lowerer {
                         if cls_name == "Map" {
                             match member.as_str() {
                                 "set" => {
-                                    return self.emit_map_set(
-                                        obj_val,
-                                        arg_vals[0],
-                                        arg_vals[1],
-                                        *span,
-                                    );
+                                    let __k = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let __v = self.checked_arg(&arg_vals, 1, member, *span);
+                                    return self.emit_map_set(obj_val, __k, __v, *span);
                                 }
                                 "get" => {
-                                    return self.emit_map_get(object, obj_val, arg_vals[0], *span);
+                                    let __k = self.checked_arg(&arg_vals, 0, member, *span);
+                                    return self.emit_map_get(object, obj_val, __k, *span);
                                 }
                                 "has" => {
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Bool,
                                         op: Op::Call {
                                             func_name: "syntra_map_has".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -7967,12 +10118,13 @@ impl Lowerer {
                                 }
                                 "remove" | "delete" => {
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Bool,
                                         op: Op::Call {
                                             func_name: "syntra_map_remove".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -8057,12 +10209,13 @@ impl Lowerer {
                             match member.as_str() {
                                 "send" => {
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Void,
                                         op: Op::Call {
                                             func_name: "syntra_channel_send".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -8177,12 +10330,13 @@ impl Lowerer {
                                 }
                                 "trySend" => {
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Bool,
                                         op: Op::Call {
                                             func_name: "syntra_channel_try_send".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -8196,7 +10350,7 @@ impl Lowerer {
                         if cls_name == "ThreadPool" {
                             match member.as_str() {
                                 "submit" => {
-                                    let closure_val = arg_vals[0];
+                                    let closure_val = self.checked_arg(&arg_vals, 0, member, *span);
                                     let has_arg_val = self.alloc_val();
                                     self.current_instructions.push(Instruction {
                                         result: has_arg_val,
@@ -8221,7 +10375,16 @@ impl Lowerer {
                                     };
 
                                     let task_val = self.alloc_val();
-                                    let task_ty = Type::Class("Task".to_string());
+                                    let task_ret_ty = match self.value_types.get(&closure_val) {
+                                        Some(Type::Function { return_type, .. }) => {
+                                            (**return_type).clone()
+                                        }
+                                        _ => Type::Unknown,
+                                    };
+                                    let task_ty = Type::GenericInstance(
+                                        "Task".to_string(),
+                                        vec![task_ret_ty],
+                                    );
                                     self.current_instructions.push(Instruction {
                                         result: task_val,
                                         ty: task_ty.clone(),
@@ -8234,6 +10397,57 @@ impl Lowerer {
                                     });
                                     self.value_types.insert(task_val, task_ty);
                                     return task_val;
+                                }
+                                "trySubmit" => {
+                                    let closure_val = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let has_arg_val = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: has_arg_val,
+                                        ty: Type::Int,
+                                        op: Op::ConstInt(if arg_vals.len() > 1 { 1 } else { 0 }),
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(has_arg_val, Type::Int);
+                                    let user_arg = if arg_vals.len() > 1 {
+                                        arg_vals[1]
+                                    } else {
+                                        let zero = self.alloc_val();
+                                        self.current_instructions.push(Instruction {
+                                            result: zero,
+                                            ty: Type::Int,
+                                            op: Op::ConstInt(0),
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(zero, Type::Int);
+                                        zero
+                                    };
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Bool,
+                                        op: Op::Call {
+                                            func_name: "syntra_threadpool_try_submit_closure"
+                                                .to_string(),
+                                            args: vec![obj_val, closure_val, has_arg_val, user_arg],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Bool);
+                                    return res;
+                                }
+                                "workers" => {
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Int,
+                                        op: Op::Call {
+                                            func_name: "syntra_threadpool_workers".to_string(),
+                                            args: vec![obj_val],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Int);
+                                    return res;
                                 }
                                 "shutdown" => {
                                     let res = self.alloc_val();
@@ -8255,6 +10469,23 @@ impl Lowerer {
 
                         if cls_name == "TcpListener" {
                             match member.as_str() {
+                                "acceptRaw" => {
+                                    self.clear_native_error(*span);
+                                    let res = self.alloc_val();
+                                    let stream_ty = Type::Class("TcpStream".to_string());
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: stream_ty.clone(),
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_accept_raw".to_string(),
+                                            args: vec![obj_val],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, stream_ty);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
                                 "accept" => {
                                     self.clear_native_error(*span);
                                     let res = self.alloc_val();
@@ -8304,8 +10535,157 @@ impl Lowerer {
                             }
                         }
 
+                        if cls_name == "Mutex" {
+                            let (rt_fn, ret_ty): (&str, Type) = match member.as_str() {
+                                "lock" => ("syntra_mutex_lock", Type::Void),
+                                "unlock" => ("syntra_mutex_unlock", Type::Void),
+                                "tryLock" => ("syntra_mutex_try_lock", Type::Bool),
+                                _ => ("", Type::Void),
+                            };
+                            if !rt_fn.is_empty() {
+                                let res = self.alloc_val();
+                                self.current_instructions.push(Instruction {
+                                    result: res,
+                                    ty: ret_ty.clone(),
+                                    op: Op::Call {
+                                        func_name: rt_fn.to_string(),
+                                        args: vec![obj_val],
+                                    },
+                                    span: *span,
+                                });
+                                self.value_types.insert(res, ret_ty);
+                                return res;
+                            }
+                        }
+
+                        if cls_name == "AtomicInt" {
+                            match member.as_str() {
+                                "load" => {
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Int,
+                                        op: Op::Call {
+                                            func_name: "syntra_atomic_load".to_string(),
+                                            args: vec![obj_val],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Int);
+                                    return res;
+                                }
+                                "store" => {
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Void,
+                                        op: Op::Call {
+                                            func_name: "syntra_atomic_store".to_string(),
+                                            args: vec![obj_val, __a0],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Void);
+                                    return res;
+                                }
+                                "fetchAdd" | "fetchSub" => {
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let res = self.alloc_val();
+                                    let rt_fn = if member == "fetchAdd" {
+                                        "syntra_atomic_fetch_add"
+                                    } else {
+                                        "syntra_atomic_fetch_sub"
+                                    };
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Int,
+                                        op: Op::Call {
+                                            func_name: rt_fn.to_string(),
+                                            args: vec![obj_val, __a0],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Int);
+                                    return res;
+                                }
+                                "compareExchange" => {
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Bool,
+                                        op: Op::Call {
+                                            func_name: "syntra_atomic_compare_exchange".to_string(),
+                                            args: vec![obj_val, __a0, __a1],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Bool);
+                                    return res;
+                                }
+                                _ => {}
+                            }
+                        }
+
                         if cls_name == "TcpStream" {
                             match member.as_str() {
+                                "setReadTimeout" | "setWriteTimeout" => {
+                                    self.clear_native_error(*span);
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let res = self.alloc_val();
+                                    let rt_fn = if member == "setReadTimeout" {
+                                        "syntra_tcp_set_read_timeout"
+                                    } else {
+                                        "syntra_tcp_set_write_timeout"
+                                    };
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Void,
+                                        op: Op::Call {
+                                            func_name: rt_fn.to_string(),
+                                            args: vec![obj_val, __a0],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Void);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
+                                "peerAddr" | "localAddr" => {
+                                    let res = self.alloc_val();
+                                    let rt_fn = if member == "peerAddr" {
+                                        "syntra_tcp_peer_addr"
+                                    } else {
+                                        "syntra_tcp_local_addr"
+                                    };
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::String,
+                                        op: Op::Call {
+                                            func_name: rt_fn.to_string(),
+                                            args: vec![obj_val],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::String);
+                                    return res;
+                                }
+                                "lastReadTimedOut" => {
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Bool,
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_last_read_timed_out".to_string(),
+                                            args: vec![obj_val],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Bool);
+                                    return res;
+                                }
                                 "read" => {
                                     self.clear_native_error(*span);
                                     let max_len_val = if !arg_vals.is_empty() {
@@ -8338,12 +10718,13 @@ impl Lowerer {
                                 "write" => {
                                     self.clear_native_error(*span);
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Int,
                                         op: Op::Call {
                                             func_name: "syntra_tcp_write".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -8368,12 +10749,13 @@ impl Lowerer {
                                 "startTls" => {
                                     self.clear_native_error(*span);
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Void,
                                         op: Op::Call {
                                             func_name: "syntra_tcp_start_tls".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
@@ -8384,12 +10766,14 @@ impl Lowerer {
                                 "startTlsWithCa" => {
                                     self.clear_native_error(*span);
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Void,
                                         op: Op::Call {
                                             func_name: "syntra_tcp_start_tls_ca".to_string(),
-                                            args: vec![obj_val, arg_vals[0], arg_vals[1]],
+                                            args: vec![obj_val, __a0, __a1],
                                         },
                                         span: *span,
                                     });
@@ -8400,12 +10784,14 @@ impl Lowerer {
                                 "acceptTls" => {
                                     self.clear_native_error(*span);
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Void,
                                         op: Op::Call {
                                             func_name: "syntra_tcp_accept_tls".to_string(),
-                                            args: vec![obj_val, arg_vals[0], arg_vals[1]],
+                                            args: vec![obj_val, __a0, __a1],
                                         },
                                         span: *span,
                                     });
@@ -8414,6 +10800,7 @@ impl Lowerer {
                                     return res;
                                 }
                                 "readWsFrame" => {
+                                    self.clear_native_error(*span);
                                     let res = self.alloc_val();
                                     self.current_instructions.push(Instruction {
                                         result: res,
@@ -8425,35 +10812,228 @@ impl Lowerer {
                                         span: *span,
                                     });
                                     self.value_types.insert(res, Type::String);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
+                                "readWsClientFrame" => {
+                                    self.clear_native_error(*span);
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::String,
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_read_ws_client_frame"
+                                                .to_string(),
+                                            args: vec![obj_val],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::String);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
+                                "readWsBinaryFrame" | "readWsFrameBytes" => {
+                                    self.clear_native_error(*span);
+                                    let res = self.alloc_val();
+                                    let arr_ty = Type::Array(Box::new(Type::Int));
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: arr_ty.clone(),
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_read_ws_binary_frame"
+                                                .to_string(),
+                                            args: vec![obj_val],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, arr_ty);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
+                                "readWsClientBinaryFrame" => {
+                                    self.clear_native_error(*span);
+                                    let res = self.alloc_val();
+                                    let arr_ty = Type::Array(Box::new(Type::Int));
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: arr_ty.clone(),
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_read_ws_client_binary_frame"
+                                                .to_string(),
+                                            args: vec![obj_val],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, arr_ty);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
+                                "readBytes" => {
+                                    let max_arg = if let Some(&v) = arg_vals.first() {
+                                        v
+                                    } else {
+                                        let c = self.alloc_val();
+                                        self.current_instructions.push(Instruction {
+                                            result: c,
+                                            ty: Type::Int,
+                                            op: Op::ConstInt(65536),
+                                            span: *span,
+                                        });
+                                        self.value_types.insert(c, Type::Int);
+                                        c
+                                    };
+                                    let res = self.alloc_val();
+                                    let arr_ty = Type::Array(Box::new(Type::Int));
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: arr_ty.clone(),
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_read_bytes".to_string(),
+                                            args: vec![obj_val, max_arg],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, arr_ty);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
+                                "writeBytes" => {
+                                    let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Int,
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_write_bytes".to_string(),
+                                            args: vec![obj_val, __a0],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Int);
+                                    self.propagate_native_error(*span);
                                     return res;
                                 }
                                 "writeWsFrame" => {
+                                    self.clear_native_error(*span);
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Int,
                                         op: Op::Call {
                                             func_name: "syntra_tcp_write_ws_frame".to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
                                     self.value_types.insert(res, Type::Int);
+                                    self.propagate_native_error(*span);
                                     return res;
                                 }
                                 "writeWsClientFrame" => {
+                                    self.clear_native_error(*span);
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: Type::Int,
                                         op: Op::Call {
                                             func_name: "syntra_tcp_write_ws_client_frame"
                                                 .to_string(),
-                                            args: vec![obj_val, arg_vals[0]],
+                                            args: vec![obj_val, __a0],
                                         },
                                         span: *span,
                                     });
                                     self.value_types.insert(res, Type::Int);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
+                                "writeWsBinaryFrame" => {
+                                    self.clear_native_error(*span);
+                                    let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Int,
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_write_ws_binary_frame"
+                                                .to_string(),
+                                            args: vec![obj_val, __a0],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Int);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
+                                "writeWsClientBinaryFrame" => {
+                                    self.clear_native_error(*span);
+                                    let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Int,
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_write_ws_client_binary_frame"
+                                                .to_string(),
+                                            args: vec![obj_val, __a0],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Int);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
+                                "writeWsPing" => {
+                                    self.clear_native_error(*span);
+                                    let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Int,
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_write_ws_ping".to_string(),
+                                            args: vec![obj_val, __a0],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Int);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
+                                "writeWsPong" => {
+                                    self.clear_native_error(*span);
+                                    let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Int,
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_write_ws_pong".to_string(),
+                                            args: vec![obj_val, __a0],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Int);
+                                    self.propagate_native_error(*span);
+                                    return res;
+                                }
+                                "writeWsClose" => {
+                                    self.clear_native_error(*span);
+                                    let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
+                                    let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: Type::Int,
+                                        op: Op::Call {
+                                            func_name: "syntra_tcp_write_ws_close".to_string(),
+                                            args: vec![obj_val, __a0, __a1],
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, Type::Int);
+                                    self.propagate_native_error(*span);
                                     return res;
                                 }
                                 _ => {}
@@ -8463,7 +11043,8 @@ impl Lowerer {
                         if cls_name == "Arena" {
                             match member.as_str() {
                                 "alloc" => {
-                                    let obj_to_alloc = arg_vals[0];
+                                    let obj_to_alloc =
+                                        self.checked_arg(&arg_vals, 0, member, *span);
                                     let size_val = self.alloc_val();
                                     self.current_instructions.push(Instruction {
                                         result: size_val,
@@ -8600,6 +11181,7 @@ impl Lowerer {
                                 }
                                 if member == "tag" {
                                     let dummy = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: dummy,
                                         ty: Type::Void,
@@ -8607,7 +11189,7 @@ impl Lowerer {
                                             object: obj_val,
                                             field_name: "routeTag".to_string(),
                                             offset: route_tag_offset,
-                                            val: arg_vals[0],
+                                            val: __a0,
                                         },
                                         span: *span,
                                     });
@@ -8616,6 +11198,7 @@ impl Lowerer {
                                 }
                                 if member == "summary" {
                                     let dummy = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: dummy,
                                         ty: Type::Void,
@@ -8623,7 +11206,7 @@ impl Lowerer {
                                             object: obj_val,
                                             field_name: "routeSummary".to_string(),
                                             offset: route_summary_offset,
-                                            val: arg_vals[0],
+                                            val: __a0,
                                         },
                                         span: *span,
                                     });
@@ -8632,6 +11215,7 @@ impl Lowerer {
                                 }
                                 if member == "description" {
                                     let dummy = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: dummy,
                                         ty: Type::Void,
@@ -8639,7 +11223,7 @@ impl Lowerer {
                                             object: obj_val,
                                             field_name: "routeDescription".to_string(),
                                             offset: route_description_offset,
-                                            val: arg_vals[0],
+                                            val: __a0,
                                         },
                                         span: *span,
                                     });
@@ -8648,6 +11232,7 @@ impl Lowerer {
                                 }
                                 if member == "request" || member == "body" {
                                     let dummy1 = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: dummy1,
                                         ty: Type::Void,
@@ -8655,19 +11240,20 @@ impl Lowerer {
                                             object: obj_val,
                                             field_name: "requestSchemaName".to_string(),
                                             offset: request_schema_name_offset,
-                                            val: arg_vals[0],
+                                            val: __a0,
                                         },
                                         span: *span,
                                     });
                                     self.value_types.insert(dummy1, Type::Void);
 
                                     let schema_json = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                     self.current_instructions.push(Instruction {
                                         result: schema_json,
                                         ty: Type::String,
                                         op: Op::Call {
                                             func_name: "syntra_schema_describe".to_string(),
-                                            args: vec![arg_vals[0]],
+                                            args: vec![__a0],
                                         },
                                         span: *span,
                                     });
@@ -8691,6 +11277,7 @@ impl Lowerer {
                                 if member == "response" {
                                     if arg_vals.len() == 2 {
                                         let dummy1 = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: dummy1,
                                             ty: Type::Void,
@@ -8698,13 +11285,14 @@ impl Lowerer {
                                                 object: obj_val,
                                                 field_name: "responseStatusCode".to_string(),
                                                 offset: response_status_code_offset,
-                                                val: arg_vals[0],
+                                                val: __a0,
                                             },
                                             span: *span,
                                         });
                                         self.value_types.insert(dummy1, Type::Void);
 
                                         let dummy2 = self.alloc_val();
+                                        let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: dummy2,
                                             ty: Type::Void,
@@ -8712,13 +11300,14 @@ impl Lowerer {
                                                 object: obj_val,
                                                 field_name: "responseDescription".to_string(),
                                                 offset: response_description_offset,
-                                                val: arg_vals[1],
+                                                val: __a1,
                                             },
                                             span: *span,
                                         });
                                         self.value_types.insert(dummy2, Type::Void);
                                     } else if arg_vals.len() >= 3 {
                                         let dummy1 = self.alloc_val();
+                                        let __a0 = self.checked_arg(&arg_vals, 0, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: dummy1,
                                             ty: Type::Void,
@@ -8726,13 +11315,14 @@ impl Lowerer {
                                                 object: obj_val,
                                                 field_name: "responseStatusCode".to_string(),
                                                 offset: response_status_code_offset,
-                                                val: arg_vals[0],
+                                                val: __a0,
                                             },
                                             span: *span,
                                         });
                                         self.value_types.insert(dummy1, Type::Void);
 
                                         let dummy2 = self.alloc_val();
+                                        let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: dummy2,
                                             ty: Type::Void,
@@ -8740,19 +11330,20 @@ impl Lowerer {
                                                 object: obj_val,
                                                 field_name: "responseSchemaName".to_string(),
                                                 offset: response_schema_name_offset,
-                                                val: arg_vals[1],
+                                                val: __a1,
                                             },
                                             span: *span,
                                         });
                                         self.value_types.insert(dummy2, Type::Void);
 
                                         let schema_json = self.alloc_val();
+                                        let __a1 = self.checked_arg(&arg_vals, 1, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: schema_json,
                                             ty: Type::String,
                                             op: Op::Call {
                                                 func_name: "syntra_schema_describe".to_string(),
-                                                args: vec![arg_vals[1]],
+                                                args: vec![__a1],
                                             },
                                             span: *span,
                                         });
@@ -8773,6 +11364,7 @@ impl Lowerer {
                                         self.value_types.insert(dummy3, Type::Void);
 
                                         let dummy4 = self.alloc_val();
+                                        let __a2 = self.checked_arg(&arg_vals, 2, member, *span);
                                         self.current_instructions.push(Instruction {
                                             result: dummy4,
                                             ty: Type::Void,
@@ -8780,7 +11372,7 @@ impl Lowerer {
                                                 object: obj_val,
                                                 field_name: "responseDescription".to_string(),
                                                 offset: response_description_offset,
-                                                val: arg_vals[2],
+                                                val: __a2,
                                             },
                                             span: *span,
                                         });
@@ -8823,14 +11415,50 @@ impl Lowerer {
                             }
                         }
 
-                        let mangled_fn = format!("{cls_name}_{member}");
+                        // Interface dynamic dispatch: dispatch via runtime `syntra_obj_get_type(obj)` across implementors.
+                        if let Some(Type::Interface(iface_name)) =
+                            self.value_types.get(&obj_val).cloned()
+                        {
+                            let ret_ty = self
+                                .interface_methods
+                                .get(&(iface_name.clone(), member.clone()))
+                                .cloned()
+                                .unwrap_or(Type::Void);
+                            let impls: Vec<String> = self
+                                .interface_implementors
+                                .get(&iface_name)
+                                .cloned()
+                                .unwrap_or_default();
+                            return self.emit_polymorphic_method_dispatch(
+                                obj_val, &impls, None, member, &arg_vals, ret_ty, *span,
+                            );
+                        }
 
-                        let mut full_args = vec![obj_val];
-                        full_args.extend(arg_vals);
+                        // Resolve inherited method owner and check for subclass overrides (virtual dispatch).
+                        let is_super_call = matches!(object.as_ref(), Expr::Super(_));
+                        let dispatch_cls = if is_super_call {
+                            self.current_class
+                                .as_ref()
+                                .and_then(|c| self.class_parents.get(c))
+                                .cloned()
+                                .unwrap_or_else(|| cls_name.clone())
+                        } else {
+                            cls_name.clone()
+                        };
+                        let owner_cls = self
+                            .method_owners
+                            .get(&(dispatch_cls.clone(), member.clone()))
+                            .cloned()
+                            .unwrap_or_else(|| dispatch_cls.clone());
+                        let mangled_fn = format!("{owner_cls}_{member}");
 
                         let mut ret_ty = self
                             .method_return_types
-                            .get(&(cls_name.clone(), member.clone()))
+                            .get(&(dispatch_cls.clone(), member.clone()))
+                            .or_else(|| {
+                                self.method_return_types
+                                    .get(&(owner_cls.clone(), member.clone()))
+                            })
                             .cloned()
                             .unwrap_or(Type::Void);
 
@@ -8848,6 +11476,25 @@ impl Lowerer {
                             }
                         }
 
+                        if !is_super_call {
+                            let overriding_subclasses =
+                                self.find_overriding_subclasses(&dispatch_cls, member, &owner_cls);
+                            if !overriding_subclasses.is_empty() {
+                                return self.emit_polymorphic_method_dispatch(
+                                    obj_val,
+                                    &overriding_subclasses,
+                                    Some(&mangled_fn),
+                                    member,
+                                    &arg_vals,
+                                    ret_ty,
+                                    *span,
+                                );
+                            }
+                        }
+
+                        let mut full_args = vec![obj_val];
+                        full_args.extend(arg_vals);
+
                         let res = self.alloc_val();
                         self.current_instructions.push(Instruction {
                             result: res,
@@ -8859,7 +11506,8 @@ impl Lowerer {
                             span: *span,
                         });
                         self.value_types.insert(res, ret_ty);
-                        if self.may_throw_functions.contains(&mangled_fn)
+                        if !self.try_stack.is_empty()
+                            || self.may_throw_functions.contains(&mangled_fn)
                             || self.specialized_class_origins.get(&cls_name).is_some_and(
                                 |(orig, _)| {
                                     self.may_throw_functions
@@ -8871,7 +11519,63 @@ impl Lowerer {
                         }
                         res
                     }
+                    Expr::Super(_) => {
+                        // `super(args...)`: inline parent constructor body keeping current `this`.
+                        let parent_cls_name = self
+                            .current_class
+                            .as_ref()
+                            .and_then(|c| self.class_parents.get(c))
+                            .cloned();
+                        if let Some(pname) = parent_cls_name {
+                            if let Some(pdecl) = self.class_decls.get(&pname).cloned() {
+                                for m in &pdecl.members {
+                                    if let ClassMember::Constructor(pctor) = m {
+                                        let pnames: Vec<String> =
+                                            pctor.params.iter().map(|p| p.name.clone()).collect();
+                                        let saved = self.snapshot_variable_bindings(pnames);
+                                        for (p, &aval) in pctor.params.iter().zip(arg_vals.iter()) {
+                                            let raw_ty = Type::from_ast(&p.ty);
+                                            let pty = self.resolve_sir_type(&raw_ty);
+                                            self.emit_init_variable_slot(
+                                                &p.name, pty, aval, false, p.span,
+                                            );
+                                        }
+                                        let prev_cls = self.current_class.replace(pname.clone());
+                                        let _ = self.lower_block_stmts(&pctor.body);
+                                        self.current_class = prev_cls;
+                                        self.restore_variable_bindings(saved);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let res = self.alloc_val();
+                        self.current_instructions.push(Instruction {
+                            result: res,
+                            ty: Type::Int,
+                            op: Op::ConstInt(0),
+                            span: *span,
+                        });
+                        self.value_types.insert(res, Type::Int);
+                        res
+                    }
                     Expr::Variable(name, _) => {
+                        if name == "readln" {
+                            self.clear_native_error(*span);
+                            let res = self.alloc_val();
+                            self.current_instructions.push(Instruction {
+                                result: res,
+                                ty: Type::String,
+                                op: Op::Call {
+                                    func_name: "syntra_readln".to_string(),
+                                    args: Vec::new(),
+                                },
+                                span: *span,
+                            });
+                            self.value_types.insert(res, Type::String);
+                            self.propagate_native_error(*span);
+                            return res;
+                        }
                         // Built-in functions with multi-arg folding support
                         if name == "min" || name == "max" {
                             if arg_vals.is_empty() {
@@ -8898,12 +11602,13 @@ impl Lowerer {
                                     };
                                     let res_ty = if is_float_arr { Type::Float } else { Type::Int };
                                     let res = self.alloc_val();
+                                    let __a0 = self.checked_arg(&arg_vals, 0, name, *span);
                                     self.current_instructions.push(Instruction {
                                         result: res,
                                         ty: res_ty.clone(),
                                         op: Op::Call {
                                             func_name: arr_fn_symbol.to_string(),
-                                            args: vec![arg_vals[0]],
+                                            args: vec![__a0],
                                         },
                                         span: *span,
                                     });
@@ -9067,20 +11772,17 @@ impl Lowerer {
                             let res = self.alloc_val();
                             self.current_instructions.push(Instruction {
                                 result: res,
-                                ty: Type::Void,
+                                ty: Type::Int,
                                 op: Op::ConstInt(0),
                                 span: *span,
                             });
-                            self.value_types.insert(res, Type::Void);
+                            self.value_types.insert(res, Type::Int);
                             return res;
                         }
 
-                        if (self.variables.contains_key(name)
-                            || self.parent_variable_types.contains_key(name))
-                            && !self.function_return_types.contains_key(name)
-                            && !self.generic_functions.contains_key(name)
+                        if self.variables.contains_key(name)
+                            || self.parent_variable_types.contains_key(name)
                         {
-                            let fn_ptr = self.alloc_val();
                             let (slot, var_ty) = if let Some(slot) =
                                 self.variables.get(name).copied()
                             {
@@ -9093,13 +11795,8 @@ impl Lowerer {
                             } else {
                                 unreachable!("guarded by contains_key")
                             };
-                            self.current_instructions.push(Instruction {
-                                result: fn_ptr,
-                                ty: var_ty.clone(),
-                                op: Op::Load { ptr: slot },
-                                span: *span,
-                            });
-                            self.value_types.insert(fn_ptr, var_ty.clone());
+                            let fn_ptr =
+                                self.emit_load_variable_slot(name, slot, var_ty.clone(), *span);
 
                             let ret_ty = match var_ty {
                                 Type::Function { return_type, .. } => *return_type,
@@ -9125,7 +11822,8 @@ impl Lowerer {
                             span: *span,
                         });
                         self.value_types.insert(res, ret_ty);
-                        if self.may_throw_functions.contains(name)
+                        if !self.try_stack.is_empty()
+                            || self.may_throw_functions.contains(name)
                             || self.may_throw_functions.contains(&target_fn)
                         {
                             self.propagate_native_error(*span);
@@ -9150,7 +11848,18 @@ impl Lowerer {
             } => {
                 if class_name == "Map" {
                     let res = self.alloc_val();
-                    let class_type = Type::Class("Map".to_string());
+                    let resolved_gen: Vec<Type> = generic_args
+                        .iter()
+                        .map(|ga| {
+                            let raw = Type::from_ast(ga);
+                            self.resolve_sir_type(&raw)
+                        })
+                        .collect();
+                    let class_type = if !resolved_gen.is_empty() {
+                        Type::GenericInstance("Map".to_string(), resolved_gen)
+                    } else {
+                        Type::GenericInstance("Map".to_string(), vec![Type::String, Type::Unknown])
+                    };
                     self.current_instructions.push(Instruction {
                         result: res,
                         ty: class_type.clone(),
@@ -9178,7 +11887,18 @@ impl Lowerer {
                         zero
                     };
                     let res = self.alloc_val();
-                    let class_type = Type::Class("Channel".to_string());
+                    let resolved_gen: Vec<Type> = generic_args
+                        .iter()
+                        .map(|ga| {
+                            let raw = Type::from_ast(ga);
+                            self.resolve_sir_type(&raw)
+                        })
+                        .collect();
+                    let class_type = if !resolved_gen.is_empty() {
+                        Type::GenericInstance("Channel".to_string(), resolved_gen)
+                    } else {
+                        Type::Class("Channel".to_string())
+                    };
                     self.current_instructions.push(Instruction {
                         result: res,
                         ty: class_type.clone(),
@@ -9213,6 +11933,49 @@ impl Lowerer {
                         op: Op::Call {
                             func_name: "syntra_threadpool_new".to_string(),
                             args: vec![workers_val],
+                        },
+                        span: *span,
+                    });
+                    self.value_types.insert(res, class_type);
+                    return res;
+                }
+                if class_name == "Mutex" {
+                    let res = self.alloc_val();
+                    let class_type = Type::Class("Mutex".to_string());
+                    self.current_instructions.push(Instruction {
+                        result: res,
+                        ty: class_type.clone(),
+                        op: Op::Call {
+                            func_name: "syntra_mutex_new".to_string(),
+                            args: vec![],
+                        },
+                        span: *span,
+                    });
+                    self.value_types.insert(res, class_type);
+                    return res;
+                }
+                if class_name == "AtomicInt" {
+                    let init_val = if !args.is_empty() {
+                        self.lower_expression(&args[0])
+                    } else {
+                        let z = self.alloc_val();
+                        self.current_instructions.push(Instruction {
+                            result: z,
+                            ty: Type::Int,
+                            op: Op::ConstInt(0),
+                            span: *span,
+                        });
+                        self.value_types.insert(z, Type::Int);
+                        z
+                    };
+                    let res = self.alloc_val();
+                    let class_type = Type::Class("AtomicInt".to_string());
+                    self.current_instructions.push(Instruction {
+                        result: res,
+                        ty: class_type.clone(),
+                        op: Op::Call {
+                            func_name: "syntra_atomic_new".to_string(),
+                            args: vec![init_val],
                         },
                         span: *span,
                     });
@@ -9268,18 +12031,27 @@ impl Lowerer {
                         _ => class_name.clone(),
                     }
                 };
+                let ctor_fn = format!("{resolved_cls_name}_new");
                 let res = self.alloc_val();
                 let class_type = Type::Class(resolved_cls_name.clone());
                 self.current_instructions.push(Instruction {
                     result: res,
                     ty: class_type.clone(),
                     op: Op::Call {
-                        func_name: format!("{resolved_cls_name}_new"),
+                        func_name: ctor_fn.clone(),
                         args: arg_vals,
                     },
                     span: *span,
                 });
                 self.value_types.insert(res, class_type);
+                if !self.try_stack.is_empty()
+                    || self.may_throw_functions.contains(&ctor_fn)
+                    || self
+                        .may_throw_functions
+                        .contains(&format!("{class_name}_new"))
+                {
+                    self.propagate_native_error(*span);
+                }
                 res
             }
             Expr::MemberAccess {
@@ -9287,6 +12059,44 @@ impl Lowerer {
                 member,
                 span,
             } => {
+                // Static field access: `ClassName.staticField`
+                if let Expr::Variable(cls_name, _) = object.as_ref() {
+                    if !self.variables.contains_key(cls_name)
+                        && !self.parent_variable_types.contains_key(cls_name)
+                    {
+                        if let Some((slot_id, fty)) = self
+                            .static_field_slots
+                            .get(&(cls_name.clone(), member.clone()))
+                            .cloned()
+                        {
+                            let slot_v = self.alloc_val();
+                            self.current_instructions.push(Instruction {
+                                result: slot_v,
+                                ty: Type::Int,
+                                op: Op::ConstInt(slot_id),
+                                span: *span,
+                            });
+                            self.value_types.insert(slot_v, Type::Int);
+                            let raw_ty = if matches!(fty, Type::Float | Type::Bool) {
+                                Type::Int
+                            } else {
+                                fty.clone()
+                            };
+                            let raw = self.alloc_val();
+                            self.current_instructions.push(Instruction {
+                                result: raw,
+                                ty: raw_ty.clone(),
+                                op: Op::Call {
+                                    func_name: "syntra_static_get".to_string(),
+                                    args: vec![slot_v],
+                                },
+                                span: *span,
+                            });
+                            self.value_types.insert(raw, raw_ty);
+                            return self.unmarshal_static_value(raw, &fty, *span);
+                        }
+                    }
+                }
                 let obj_val = self.lower_expression(object);
                 let obj_cls = match self.value_types.get(&obj_val) {
                     Some(Type::Class(cls)) => Some(cls.clone()),
@@ -9351,6 +12161,11 @@ impl Lowerer {
                         .map(|f| (f.offset, f.ty.clone()));
 
                     if let Some((offset, f_ty)) = field_info {
+                        let check_null = !self.try_stack.is_empty()
+                            && !matches!(object.as_ref(), Expr::This(_) | Expr::Super(_));
+                        if check_null {
+                            self.clear_native_error(*span);
+                        }
                         let res = self.alloc_val();
                         self.current_instructions.push(Instruction {
                             result: res,
@@ -9363,6 +12178,9 @@ impl Lowerer {
                             span: *span,
                         });
                         self.value_types.insert(res, f_ty);
+                        if check_null {
+                            self.propagate_native_error(*span);
+                        }
                         return res;
                     }
                 }
@@ -9497,6 +12315,7 @@ impl Lowerer {
                         }
                     }
                 };
+                self.clear_native_error(*span);
                 let res = self.alloc_val();
                 self.current_instructions.push(Instruction {
                     result: res,
@@ -9508,6 +12327,7 @@ impl Lowerer {
                     span: *span,
                 });
                 self.value_types.insert(res, elem_ty);
+                self.propagate_native_error(*span);
                 res
             }
             Expr::Lambda {
@@ -9587,8 +12407,370 @@ impl Lowerer {
                         self.value_types.insert(res, Type::Int);
                         res
                     }
+                    UnaryOp::Not => {
+                        let false_v = self.alloc_val();
+                        self.current_instructions.push(Instruction {
+                            result: false_v,
+                            ty: Type::Bool,
+                            op: Op::ConstBool(false),
+                            span: *span,
+                        });
+                        self.value_types.insert(false_v, Type::Bool);
+
+                        let res = self.alloc_val();
+                        self.current_instructions.push(Instruction {
+                            result: res,
+                            ty: Type::Bool,
+                            op: Op::Binary {
+                                op: BinaryOp::EqualEqual,
+                                left: val,
+                                right: false_v,
+                            },
+                            span: *span,
+                        });
+                        self.value_types.insert(res, Type::Bool);
+                        res
+                    }
                 }
             }
+            Expr::Super(span) => {
+                if let Some(id) = self
+                    .variables
+                    .get("this")
+                    .copied()
+                    .or_else(|| self.capture_parent_var("this", *span).map(|(v, _)| v))
+                {
+                    id
+                } else {
+                    self.lowering_error(
+                        "'super' used outside of subclass method or constructor",
+                        *span,
+                    );
+                    let z = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: z,
+                        ty: Type::Int,
+                        op: Op::ConstInt(0),
+                        span: *span,
+                    });
+                    self.value_types.insert(z, Type::Int);
+                    z
+                }
+            }
+        }
+    }
+
+    fn is_subclass_of(&self, sub: &str, base: &str) -> bool {
+        let mut cur = self.class_parents.get(sub);
+        let mut depth = 0;
+        while let Some(p) = cur {
+            if p == base {
+                return true;
+            }
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            cur = self.class_parents.get(p);
+        }
+        false
+    }
+
+    fn find_overriding_subclasses(
+        &self,
+        base_cls: &str,
+        member: &str,
+        base_owner: &str,
+    ) -> Vec<String> {
+        let mut subs: Vec<String> = self
+            .class_decls
+            .keys()
+            .filter(|cand| {
+                self.is_subclass_of(cand, base_cls)
+                    && self
+                        .method_owners
+                        .get(&((*cand).clone(), member.to_string()))
+                        .is_some_and(|owner| owner != base_owner)
+            })
+            .cloned()
+            .collect();
+        subs.sort();
+        subs
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_polymorphic_method_dispatch(
+        &mut self,
+        obj_val: ValueId,
+        candidates: &[String],
+        fallback_fn: Option<&str>,
+        member: &str,
+        arg_vals: &[ValueId],
+        ret_ty: Type,
+        span: Span,
+    ) -> ValueId {
+        if candidates.is_empty() {
+            if let Some(fb) = fallback_fn {
+                let mut full_args = vec![obj_val];
+                full_args.extend_from_slice(arg_vals);
+                let res = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: res,
+                    ty: ret_ty.clone(),
+                    op: Op::Call {
+                        func_name: fb.to_string(),
+                        args: full_args,
+                    },
+                    span,
+                });
+                self.value_types.insert(res, ret_ty);
+                if self.may_throw_functions.contains(fb) {
+                    self.propagate_native_error(span);
+                }
+                return res;
+            }
+            let dummy = self.alloc_val();
+            let d_ty = if ret_ty == Type::Void {
+                Type::Int
+            } else {
+                ret_ty.clone()
+            };
+            self.current_instructions.push(Instruction {
+                result: dummy,
+                ty: d_ty.clone(),
+                op: match &d_ty {
+                    Type::Int => Op::ConstInt(0),
+                    Type::Float => Op::ConstFloat(0.0),
+                    Type::Bool => Op::ConstBool(false),
+                    Type::String => Op::ConstString(String::new()),
+                    _ => Op::ConstNull,
+                },
+                span,
+            });
+            self.value_types.insert(dummy, d_ty);
+            return dummy;
+        }
+
+        let res_slot = if ret_ty != Type::Void {
+            let slot = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: slot,
+                ty: ret_ty.clone(),
+                op: Op::Alloc {
+                    domain: MemoryDomain::Stack,
+                    ty: ret_ty.clone(),
+                },
+                span,
+            });
+            self.value_types.insert(slot, ret_ty.clone());
+            Some(slot)
+        } else {
+            None
+        };
+
+        let type_str = self.alloc_val();
+        self.current_instructions.push(Instruction {
+            result: type_str,
+            ty: Type::String,
+            op: Op::Call {
+                func_name: "syntra_obj_get_type".to_string(),
+                args: vec![obj_val],
+            },
+            span,
+        });
+        self.value_types.insert(type_str, Type::String);
+
+        let merge_bb = self.alloc_block();
+
+        for (idx, cand) in candidates.iter().enumerate() {
+            let owner = self
+                .method_owners
+                .get(&(cand.clone(), member.to_string()))
+                .cloned()
+                .unwrap_or_else(|| cand.clone());
+            let target_fn = format!("{owner}_{member}");
+            let is_last_without_fallback = fallback_fn.is_none() && idx + 1 == candidates.len();
+
+            if is_last_without_fallback {
+                let mut full_args = vec![obj_val];
+                full_args.extend_from_slice(arg_vals);
+                let call_res = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: call_res,
+                    ty: ret_ty.clone(),
+                    op: Op::Call {
+                        func_name: target_fn.clone(),
+                        args: full_args,
+                    },
+                    span,
+                });
+                self.value_types.insert(call_res, ret_ty.clone());
+                if self.may_throw_functions.contains(&target_fn) {
+                    self.propagate_native_error(span);
+                }
+                if let Some(slot) = res_slot {
+                    let st = self.alloc_val();
+                    self.current_instructions.push(Instruction {
+                        result: st,
+                        ty: Type::Void,
+                        op: Op::Store {
+                            ptr: slot,
+                            val: call_res,
+                        },
+                        span,
+                    });
+                    self.value_types.insert(st, Type::Void);
+                }
+                let insts = std::mem::take(&mut self.current_instructions);
+                self.blocks.push(BasicBlock {
+                    id: self.current_block_id,
+                    params: Vec::new(),
+                    instructions: insts,
+                    terminator: Terminator::Branch(merge_bb, Vec::new(), span),
+                });
+                self.current_block_id = merge_bb;
+                break;
+            }
+
+            let cand_str = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: cand_str,
+                ty: Type::String,
+                op: Op::ConstString(cand.clone()),
+                span,
+            });
+            self.value_types.insert(cand_str, Type::String);
+
+            let is_match = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: is_match,
+                ty: Type::Bool,
+                op: Op::Call {
+                    func_name: "syntra_str_eq".to_string(),
+                    args: vec![type_str, cand_str],
+                },
+                span,
+            });
+            self.value_types.insert(is_match, Type::Bool);
+
+            let then_bb = self.alloc_block();
+            let next_bb = self.alloc_block();
+            let pre_insts = std::mem::take(&mut self.current_instructions);
+            self.blocks.push(BasicBlock {
+                id: self.current_block_id,
+                params: Vec::new(),
+                instructions: pre_insts,
+                terminator: Terminator::CondBranch {
+                    cond: is_match,
+                    then_block: then_bb,
+                    then_args: Vec::new(),
+                    else_block: next_bb,
+                    else_args: Vec::new(),
+                    span,
+                },
+            });
+
+            self.current_block_id = then_bb;
+            let mut full_args = vec![obj_val];
+            full_args.extend_from_slice(arg_vals);
+            let call_res = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: call_res,
+                ty: ret_ty.clone(),
+                op: Op::Call {
+                    func_name: target_fn.clone(),
+                    args: full_args,
+                },
+                span,
+            });
+            self.value_types.insert(call_res, ret_ty.clone());
+            if self.may_throw_functions.contains(&target_fn) {
+                self.propagate_native_error(span);
+            }
+            if let Some(slot) = res_slot {
+                let st = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: st,
+                    ty: Type::Void,
+                    op: Op::Store {
+                        ptr: slot,
+                        val: call_res,
+                    },
+                    span,
+                });
+                self.value_types.insert(st, Type::Void);
+            }
+            let then_insts = std::mem::take(&mut self.current_instructions);
+            self.blocks.push(BasicBlock {
+                id: self.current_block_id,
+                params: Vec::new(),
+                instructions: then_insts,
+                terminator: Terminator::Branch(merge_bb, Vec::new(), span),
+            });
+
+            self.current_block_id = next_bb;
+        }
+
+        if let Some(fb) = fallback_fn {
+            let mut full_args = vec![obj_val];
+            full_args.extend_from_slice(arg_vals);
+            let call_res = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: call_res,
+                ty: ret_ty.clone(),
+                op: Op::Call {
+                    func_name: fb.to_string(),
+                    args: full_args,
+                },
+                span,
+            });
+            self.value_types.insert(call_res, ret_ty.clone());
+            if self.may_throw_functions.contains(fb) {
+                self.propagate_native_error(span);
+            }
+            if let Some(slot) = res_slot {
+                let st = self.alloc_val();
+                self.current_instructions.push(Instruction {
+                    result: st,
+                    ty: Type::Void,
+                    op: Op::Store {
+                        ptr: slot,
+                        val: call_res,
+                    },
+                    span,
+                });
+                self.value_types.insert(st, Type::Void);
+            }
+            let fb_insts = std::mem::take(&mut self.current_instructions);
+            self.blocks.push(BasicBlock {
+                id: self.current_block_id,
+                params: Vec::new(),
+                instructions: fb_insts,
+                terminator: Terminator::Branch(merge_bb, Vec::new(), span),
+            });
+            self.current_block_id = merge_bb;
+        }
+
+        if let Some(slot) = res_slot {
+            let loaded = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: loaded,
+                ty: ret_ty.clone(),
+                op: Op::Load { ptr: slot },
+                span,
+            });
+            self.value_types.insert(loaded, ret_ty);
+            loaded
+        } else {
+            let dummy = self.alloc_val();
+            self.current_instructions.push(Instruction {
+                result: dummy,
+                ty: Type::Int,
+                op: Op::ConstInt(0),
+                span,
+            });
+            self.value_types.insert(dummy, Type::Int);
+            dummy
         }
     }
 }

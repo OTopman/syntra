@@ -103,6 +103,25 @@ impl SandboxProvider for MacOsProvider {
         cmd.env("USER", "syntra_sandbox");
         cmd.env("LC_ALL", "C");
         for (k, v) in &config.env_vars {
+            let upper = k.to_ascii_uppercase();
+            if matches!(
+                upper.as_str(),
+                "PATH"
+                    | "HOME"
+                    | "TMPDIR"
+                    | "TMP"
+                    | "TEMP"
+                    | "USER"
+                    | "LOGNAME"
+                    | "LC_ALL"
+                    | "IFS"
+                    | "ENV"
+                    | "BASH_ENV"
+            ) || upper.starts_with("LD_")
+                || upper.starts_with("DYLD_")
+            {
+                continue;
+            }
             cmd.env(k, v);
         }
 

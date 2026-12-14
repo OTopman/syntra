@@ -1,62 +1,51 @@
 # Editor Setup (VS Code & Cursor)
 
-Syntra includes a TypeScript editor extension with syntax completion, parameter hints, hover documentation, breadcrumbs, and package-manifest completions. Feature coverage is still being reconciled with the implementation.
+Syntra ships a workspace-trust-gated TypeScript editor extension (`v1.0.0`) with full IntelliSense, live LSP diagnostics, interactive DAP debugging, Test Explorer, document formatting, and manifest validation for both `syntra.toml` and `Package.syn`.
 
 ---
 
 ## 📦 Automated Installation
 
-From the root of the Syntra repository, run the installation script:
+From the root of the Syntra repository, run:
 
 ```bash
 ./install_extension.sh
 ```
 
-This compiles the TypeScript extension via `tsc -p ./` and installs the extension into:
+This builds `syn` if needed, compiles the TypeScript extension via `tsc -p ./`, and installs only the runtime extension files into:
 * **VS Code:** `~/.vscode/extensions/syntra-lang`
-* **Cursor:** `~/.cursor/extensions/syntra-lang`
+* **Cursor:** `~/.cursor/extensions/syntra-lang` (when `~/.cursor` is present)
 
 ### Reloading Your Editor
 After running `./install_extension.sh`:
-1. Open VS Code or Cursor.
+1. Open VS Code or Cursor in a **Trusted Workspace** (untrusted workspaces keep syntax highlighting active while blocking local `syn lsp` / `syn debug --dap` process execution).
 2. Press `Cmd+Shift+P` (macOS) or `Ctrl+Shift+P` (Linux/Windows).
-3. Type: `Developer: Reload Window` and press Enter.
-4. Open any `.syn` file (such as `Package.syn` or `examples/hello.syn`).
+3. Run `Developer: Reload Window`.
+4. Open any `.syn`, `syntra.toml`, or `Package.syn` file.
 
 ---
 
 ## ✨ Extension Features
 
-### 1. Smart Autocomplete & Member Access
-* **Module Completions:** Typing `System.`, `Math.`, `File.`, `Json.`, `Task.`, `Channel.`, `ThreadPool.`, or `Dependency.` surfaces all available functions with parameter hints and return types.
-* **Collection Methods:** Typing `.` on any array, map, or string variable surfaces methods like `push()`, `pop()`, `get()`, `set()`, `has()`, `contains()`, `keys()`, `values()`, `substring()`, `trim()`, and `split()`.
-* **Type Annotations:** Typing `:` suggests all built-in primitive and generic types (`int`, `float`, `bool`, `string`, `void`, `Array<T>`, `Map<K, V>`, `Task<T>`, `Channel<T>`).
+### 1. Context-Aware IntelliSense & Scope-Aware Refactoring
+* **Standard Library & Built-in Completions:** Typing `.` on `System`, `Math`, `File`, `Dir`, `Json`, `Crypto`, `Sqlite`, `TcpListener`, `TcpStream`, `WebSocket`, `Task`, `Channel`, `ThreadPool`, `Mutex`, `AtomicInt`, `Signal`, or `Dependency` surfaces full typed completions, hover docs, and signature help.
+* **Collection & Instance Members:** Completions and hover documentation for arrays, maps, strings, `this.`, `super.`, class properties, methods, and namespaces.
+* **Scope-Aware Rename & References:** Local variable renames (`F2`) and references stay scoped to the enclosing function, method, or constructor — including interpolated string expressions (`$"val={x}"`).
 
-### 2. Package Manifest IntelliSense (`Package.syn`)
-* When editing `Package.syn`, typing `=` or `"` immediately offers autocompletions for all configuration flags:
-  * `pgo = ` -> `"locked"`, `"profile"`, `"adaptive"`, `"off"`
-  * `mode = ` -> `"native"`, `"interpreter"`, `"jit"`
-  * `telemetry_mode = ` -> `"sampling"`, `"continuous"`, `"off"`
-* In `dependencies = [`, typing `Dependency.` shows constructors for `version()`, `path()`, `package()`, `git()`, `gitBranch()`, `gitTag()`, and `gitRev()`.
+### 2. Package Manifest IntelliSense (`syntra.toml` & `Package.syn`)
+* Real-time section validation, hover docs, and completions for `[package]`, `[build]` (including `link_libs`, `memory_domains`), `[security]` (`allow_ffi`), and `[dependencies]`.
+* Full `Dependency.*` constructors and option completions inside `Package.syn`.
 
-### 3. Rich Markdown Hover Documentation
-* Hovering over any keyword, standard library function, or manifest property shows detailed Markdown cards containing type signatures, specifications, and code snippets.
+### 3. Integrated DAP Debugger & Test Explorer
+* Press `F5` or run **Syntra: Debug Active File** to launch `syn debug --dap` with breakpoints, function breakpoints, stepping, stack inspection, variables, and expression evaluation.
+* Built-in **Test Explorer** discovers `*_test.syn` / `test_*.syn` suites and runs individual tests via `syn test --filter`.
 
-### 4. Live Parameter Hints (Signature Help)
-* Typing `(` or `,` displays parameter tooltips with the currently active argument highlighted in bold.
-
-### 5. Document Symbols & Outline Navigation
-* The VS Code Outline Pane and top Breadcrumbs display nested classes, interfaces, methods, functions, and manifest blocks.
-
-### 6. Interactive Status Bar
-* The status bar displays `$(zap) Syntra (LSP: Ready)` or `$(circle-slash) Syntra (LSP: Offline)`.
-* Clicking the status bar pill opens the **Syntra Quick Actions Menu** with shortcuts to Run, Run with SAR, Build, Check, Experiment, Format, and Restart Language Server.
+### 4. Interactive Status Bar & Formatting
+* Status bar shows live LSP health (`Syntra (LSP: Ready)` / `Offline`) and opens the Quick Actions Menu (Run, Debug, Build Native, Build Debug, Test, Check, Format, Generate Docs, Install Packages, Restart LSP).
 
 ---
 
 ## ⚙️ Configuration Settings
-
-Customize the extension in your `settings.json`:
 
 ```json
 {
@@ -68,4 +57,4 @@ Customize the extension in your `settings.json`:
 }
 ```
 
-Next, explore the [**Language Reference**](../language/index.md) to master Syntra's syntax and idioms.
+Next, explore the [**Language Reference**](../language/index.md) or [**Production Deployment Guide**](../PRODUCTION_GUIDE.md).

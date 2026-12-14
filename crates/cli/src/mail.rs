@@ -29,7 +29,7 @@ pub enum MailCommand {
         /// Optional authentication username
         #[arg(long)]
         user: Option<String>,
-        /// Optional authentication password
+        /// Optional authentication password (prefer SYNTRA_SMTP_PASSWORD env var to avoid argv exposure)
         #[arg(long)]
         pass: Option<String>,
         /// Optional custom PEM CA bundle for private relay verification
@@ -48,11 +48,16 @@ pub fn handle_mail_command(cmd: MailCommand) {
             pass,
             ca_cert,
         } => {
+            let resolved_pass = pass.or_else(|| {
+                std::env::var("SYNTRA_SMTP_PASSWORD")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+            });
             if let Err(err) = verify_smtp_relay(
                 &host,
                 port,
                 user.as_deref(),
-                pass.as_deref(),
+                resolved_pass.as_deref(),
                 ca_cert.as_deref(),
             ) {
                 eprintln!("❌ SMTP verification failed: {err}");
@@ -129,15 +134,27 @@ fn parse_eml_file(path: &PathBuf) {
     println!("============================================================");
 }
 
+const MAX_SMTP_LINE_BYTES: u64 = 65_536;
+
 fn read_smtp_reply<R: Read>(reader: &mut BufReader<R>) -> Result<(u16, String), String> {
     let mut full = String::new();
     for _ in 0..128 {
         let mut line = String::new();
         let n = reader
+            .by_ref()
+            .take(MAX_SMTP_LINE_BYTES + 1)
             .read_line(&mut line)
             .map_err(|e| format!("failed to read SMTP reply: {e}"))?;
         if n == 0 {
             return Err("SMTP server closed connection unexpectedly".to_string());
+        }
+        if (n as u64) > MAX_SMTP_LINE_BYTES {
+            return Err(format!(
+                "SMTP response line exceeded maximum length ({MAX_SMTP_LINE_BYTES} bytes)"
+            ));
+        }
+        if !line.ends_with('\n') {
+            return Err("SMTP server closed connection mid-line".to_string());
         }
         if line.len() < 3 || !line.as_bytes()[..3].iter().all(u8::is_ascii_digit) {
             return Err(format!("malformed SMTP response line: {}", line.trim()));
@@ -151,6 +168,18 @@ fn read_smtp_reply<R: Read>(reader: &mut BufReader<R>) -> Result<(u16, String), 
         }
     }
     Err("SMTP multiline response exceeded line limit".to_string())
+}
+
+fn ehlo_advertises_starttls(ehlo_caps: &str) -> bool {
+    ehlo_caps.lines().any(|raw| {
+        let line = raw.trim_end_matches('\r');
+        let bytes = line.as_bytes();
+        if bytes.len() < 4 || &bytes[0..3] != b"250" || !matches!(bytes[3], b'-' | b' ') {
+            return false;
+        }
+        let capability = line[4..].trim();
+        capability.eq_ignore_ascii_case("STARTTLS")
+    })
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -281,9 +310,7 @@ where
                 ehlo_caps.trim()
             ));
         }
-        let supports_starttls = ehlo_caps
-            .lines()
-            .any(|l| l.to_ascii_uppercase().contains("STARTTLS"));
+        let supports_starttls = ehlo_advertises_starttls(&ehlo_caps);
         if !supports_starttls {
             return Err(
                 "SMTP relay does not advertise STARTTLS; refusing unencrypted credential transmission"
@@ -303,6 +330,12 @@ where
                 "SMTP STARTTLS rejected with {stls_code}: {}",
                 stls_msg.trim()
             ));
+        }
+        if !reader.buffer().is_empty() {
+            return Err(
+                "SMTP relay sent unexpected pipelined plaintext bytes after 220 Ready to start TLS; aborting STARTTLS upgrade"
+                    .to_string(),
+            );
         }
         let upgraded_sock = reader.into_inner();
         upgrade_tls(upgraded_sock)?

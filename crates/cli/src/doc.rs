@@ -253,6 +253,25 @@ pub fn markdown_to_html(md: &str) -> String {
         para_buf.push(trimmed.to_string());
     }
 
+    if in_code_block {
+        html.push_str("<div class=\"code-card\">\n");
+        html.push_str("<div class=\"code-header\">\n");
+        let lang_display = if code_block_lang.is_empty() {
+            "syntra"
+        } else {
+            &code_block_lang
+        };
+        html.push_str(&format!(
+            "<span class=\"code-lang\">{}</span>\n",
+            escape_html(lang_display)
+        ));
+        html.push_str("<button class=\"copy-button\" onclick=\"copySnippet(this)\" title=\"Copy code to clipboard\">Copy</button>\n");
+        html.push_str("</div>\n");
+        html.push_str("<pre><code class=\"language-syntra\">");
+        html.push_str(&escape_html(&code_block_buf));
+        html.push_str("</code></pre>\n</div>\n");
+    }
+
     flush_para(&mut para_buf, &mut html);
     flush_list(&mut in_list, &mut html);
 
@@ -304,6 +323,7 @@ fn inline_markdown(input: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
             c => out.push(c),
         }
         i += 1;
@@ -326,14 +346,25 @@ pub fn parse_doc_comment(raw: &str) -> ParsedDoc {
     let mut summary_lines = Vec::new();
     let mut current_example = String::new();
     let mut in_example = false;
+    let mut in_example_fence = false;
 
     for line in raw.lines() {
         let trimmed = line.trim();
 
         if in_example {
-            if trimmed.starts_with('@') && !trimmed.starts_with("```") {
+            if trimmed.starts_with("```") {
+                in_example_fence = !in_example_fence;
+                if !current_example.is_empty() {
+                    current_example.push('\n');
+                }
+                current_example.push_str(line);
+                continue;
+            }
+            if !in_example_fence && trimmed.starts_with('@') {
                 in_example = false;
-                doc.examples.push(current_example.trim().to_string());
+                if !current_example.trim().is_empty() {
+                    doc.examples.push(current_example.trim().to_string());
+                }
                 current_example.clear();
             } else {
                 if !current_example.is_empty() {
@@ -384,6 +415,121 @@ pub fn parse_doc_comment(raw: &str) -> ParsedDoc {
 // AST Extraction
 // =========================================================================
 
+fn format_type_ref(ty: &TypeRef) -> String {
+    let base = if let Some(ref fn_params) = ty.fn_params {
+        let params_str: Vec<String> = fn_params.iter().map(format_type_ref).collect();
+        let ret_str = ty
+            .fn_return
+            .as_ref()
+            .map(|r| format_type_ref(r))
+            .unwrap_or_else(|| "void".to_string());
+        format!("func({}): {ret_str}", params_str.join(", "))
+    } else if !ty.generic_args.is_empty() {
+        let args_str: Vec<String> = ty.generic_args.iter().map(format_type_ref).collect();
+        format!("{}<{}>", ty.name, args_str.join(", "))
+    } else {
+        ty.name.clone()
+    };
+    let dims = if ty.array_dims > 0 {
+        ty.array_dims
+    } else if ty.is_array {
+        1
+    } else {
+        0
+    };
+    if dims > 0 {
+        format!("{base}{}", "[]".repeat(dims))
+    } else {
+        base
+    }
+}
+
+fn collect_namespace_items(
+    prefix: &str,
+    ns: &NamespaceDecl,
+    module_summary: &mut String,
+    namespaces: &mut Vec<NamespaceDoc>,
+    classes: &mut Vec<ClassDoc>,
+    interfaces: &mut Vec<InterfaceDoc>,
+) {
+    let full_name = if prefix.is_empty() {
+        ns.name.clone()
+    } else {
+        format!("{prefix}::{}", ns.name)
+    };
+    let parsed_doc = ns.doc.as_ref().map(|d| parse_doc_comment(d));
+    if module_summary.is_empty() {
+        if let Some(ref d) = parsed_doc {
+            *module_summary = d.summary.clone();
+        }
+    }
+    let mut ns_funcs = Vec::new();
+    for inner in &ns.items {
+        match inner {
+            Item::Function(func) => ns_funcs.push(extract_function_doc(func)),
+            Item::ExternFunc(ext) => ns_funcs.push(extract_extern_func_doc(ext)),
+            Item::Class(cls) => {
+                let mut cdoc = extract_class_doc(cls);
+                cdoc.name = format!("{full_name}::{}", cdoc.name);
+                classes.push(cdoc);
+            }
+            Item::Interface(iface) => {
+                let mut idoc = extract_interface_doc(iface);
+                idoc.name = format!("{full_name}::{}", idoc.name);
+                interfaces.push(idoc);
+            }
+            Item::Namespace(nested) => {
+                collect_namespace_items(
+                    &full_name,
+                    nested,
+                    module_summary,
+                    namespaces,
+                    classes,
+                    interfaces,
+                );
+            }
+            Item::Import(_) => {}
+        }
+    }
+    namespaces.push(NamespaceDoc {
+        name: full_name,
+        doc: parsed_doc,
+        functions: ns_funcs,
+    });
+}
+
+fn extract_extern_func_doc(ext: &ExternFuncDecl) -> FunctionDoc {
+    let parsed_doc = ext.doc.as_ref().map(|d| parse_doc_comment(d));
+    FunctionDoc {
+        name: ext.name.clone(),
+        is_async: false,
+        generics: Vec::new(),
+        params: ext
+            .params
+            .iter()
+            .map(|p| {
+                let desc = parsed_doc.as_ref().and_then(|doc| {
+                    doc.params
+                        .iter()
+                        .find(|(name, _)| name == &p.name)
+                        .map(|(_, d)| d.clone())
+                });
+                ParamDoc {
+                    name: p.name.clone(),
+                    ty: format_type_ref(&p.ty),
+                    description: desc,
+                }
+            })
+            .collect(),
+        return_type: ext
+            .return_type
+            .as_ref()
+            .map(format_type_ref)
+            .unwrap_or_else(|| "void".to_string()),
+        doc: parsed_doc,
+    }
+}
+
 /// Extract documentation structure from a parsed Syntra program.
 pub fn extract_module_doc(
     name: &str,
@@ -418,23 +564,14 @@ pub fn extract_module_doc(
     for item in &program.items {
         match item {
             Item::Namespace(ns) => {
-                let parsed_doc = ns.doc.as_ref().map(|d| parse_doc_comment(d));
-                if module_summary.is_empty() {
-                    if let Some(ref d) = parsed_doc {
-                        module_summary = d.summary.clone();
-                    }
-                }
-                let mut ns_funcs = Vec::new();
-                for inner in &ns.items {
-                    if let Item::Function(func) = inner {
-                        ns_funcs.push(extract_function_doc(func));
-                    }
-                }
-                namespaces.push(NamespaceDoc {
-                    name: ns.name.clone(),
-                    doc: parsed_doc,
-                    functions: ns_funcs,
-                });
+                collect_namespace_items(
+                    "",
+                    ns,
+                    &mut module_summary,
+                    &mut namespaces,
+                    &mut classes,
+                    &mut interfaces,
+                );
             }
             Item::Class(cls) => {
                 classes.push(extract_class_doc(cls));
@@ -444,6 +581,9 @@ pub fn extract_module_doc(
             }
             Item::Function(func) => {
                 functions.push(extract_function_doc(func));
+            }
+            Item::ExternFunc(ext) => {
+                functions.push(extract_extern_func_doc(ext));
             }
             Item::Import(_) => {}
         }
@@ -470,39 +610,36 @@ fn extract_class_doc(cls: &ClassDecl) -> ClassDoc {
     for member in &cls.members {
         match member {
             ClassMember::Field(f) => {
-                let ty_str = if f.ty.is_array {
-                    format!("{}[]", f.ty.name)
-                } else {
-                    f.ty.name.clone()
-                };
                 fields.push(FieldDoc {
                     name: f.name.clone(),
-                    ty: ty_str,
+                    ty: format_type_ref(&f.ty),
                     is_public: f.is_public,
                     is_static: f.is_static,
                     doc: f.doc.as_ref().map(|d| parse_doc_comment(d)),
                 });
             }
             ClassMember::Constructor(c) => {
+                let parsed_ctor_doc = c.doc.as_ref().map(|d| parse_doc_comment(d));
                 let p_docs: Vec<ParamDoc> = c
                     .params
                     .iter()
                     .map(|p| {
-                        let ty_str = if p.ty.is_array {
-                            format!("{}[]", p.ty.name)
-                        } else {
-                            p.ty.name.clone()
-                        };
+                        let desc = parsed_ctor_doc.as_ref().and_then(|doc| {
+                            doc.params
+                                .iter()
+                                .find(|(name, _)| name == &p.name)
+                                .map(|(_, d)| d.clone())
+                        });
                         ParamDoc {
                             name: p.name.clone(),
-                            ty: ty_str,
-                            description: None,
+                            ty: format_type_ref(&p.ty),
+                            description: desc,
                         }
                     })
                     .collect();
                 constructors.push(ConstructorDoc {
                     params: p_docs,
-                    doc: c.doc.as_ref().map(|d| parse_doc_comment(d)),
+                    doc: parsed_ctor_doc,
                 });
             }
             ClassMember::Method(m) => {
@@ -510,13 +647,7 @@ fn extract_class_doc(cls: &ClassDecl) -> ClassDoc {
                     .func
                     .return_type
                     .as_ref()
-                    .map(|t| {
-                        if t.is_array {
-                            format!("{}[]", t.name)
-                        } else {
-                            t.name.clone()
-                        }
-                    })
+                    .map(format_type_ref)
                     .unwrap_or_else(|| "void".to_string());
 
                 let parsed_method_doc = m.func.doc.as_ref().map(|d| parse_doc_comment(d));
@@ -526,11 +657,6 @@ fn extract_class_doc(cls: &ClassDecl) -> ClassDoc {
                     .params
                     .iter()
                     .map(|p| {
-                        let ty_str = if p.ty.is_array {
-                            format!("{}[]", p.ty.name)
-                        } else {
-                            p.ty.name.clone()
-                        };
                         let desc = parsed_method_doc.as_ref().and_then(|doc| {
                             doc.params
                                 .iter()
@@ -539,7 +665,7 @@ fn extract_class_doc(cls: &ClassDecl) -> ClassDoc {
                         });
                         ParamDoc {
                             name: p.name.clone(),
-                            ty: ty_str,
+                            ty: format_type_ref(&p.ty),
                             description: desc,
                         }
                     })
@@ -581,29 +707,16 @@ fn extract_interface_doc(iface: &InterfaceDecl) -> InterfaceDoc {
             let ret = m
                 .return_type
                 .as_ref()
-                .map(|t| {
-                    if t.is_array {
-                        format!("{}[]", t.name)
-                    } else {
-                        t.name.clone()
-                    }
-                })
+                .map(format_type_ref)
                 .unwrap_or_else(|| "void".to_string());
 
             let p_docs: Vec<ParamDoc> = m
                 .params
                 .iter()
-                .map(|p| {
-                    let ty_str = if p.ty.is_array {
-                        format!("{}[]", p.ty.name)
-                    } else {
-                        p.ty.name.clone()
-                    };
-                    ParamDoc {
-                        name: p.name.clone(),
-                        ty: ty_str,
-                        description: None,
-                    }
+                .map(|p| ParamDoc {
+                    name: p.name.clone(),
+                    ty: format_type_ref(&p.ty),
+                    description: None,
                 })
                 .collect();
 
@@ -628,13 +741,7 @@ fn extract_function_doc(func: &FunctionDecl) -> FunctionDoc {
     let ret = func
         .return_type
         .as_ref()
-        .map(|t| {
-            if t.is_array {
-                format!("{}[]", t.name)
-            } else {
-                t.name.clone()
-            }
-        })
+        .map(format_type_ref)
         .unwrap_or_else(|| "void".to_string());
 
     let parsed_doc = func.doc.as_ref().map(|d| parse_doc_comment(d));
@@ -643,11 +750,6 @@ fn extract_function_doc(func: &FunctionDecl) -> FunctionDoc {
         .params
         .iter()
         .map(|p| {
-            let ty_str = if p.ty.is_array {
-                format!("{}[]", p.ty.name)
-            } else {
-                p.ty.name.clone()
-            };
             let desc = parsed_doc.as_ref().and_then(|doc| {
                 doc.params
                     .iter()
@@ -656,7 +758,7 @@ fn extract_function_doc(func: &FunctionDecl) -> FunctionDoc {
             });
             ParamDoc {
                 name: p.name.clone(),
-                ty: ty_str,
+                ty: format_type_ref(&p.ty),
                 description: desc,
             }
         })
@@ -685,6 +787,31 @@ pub fn generate_docs(file: &Path, format: &str, output: Option<PathBuf>) {
     }
 }
 
+fn collect_doc_syn_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if matches!(name, "target" | ".git" | ".syntra" | "node_modules") {
+                    continue;
+                }
+            }
+            collect_doc_syn_files(&path, out);
+        } else if meta.file_type().is_file() && path.extension().is_some_and(|e| e == "syn") {
+            out.push(path);
+        }
+    }
+}
+
 /// Generates a documentation site for a directory of `.syn` files (e.g. `stdlib/`).
 fn generate_directory_docs(dir: &Path, format: &str, output: Option<PathBuf>) {
     let out_dir = output.unwrap_or_else(|| PathBuf::from("docs_site"));
@@ -698,17 +825,7 @@ fn generate_directory_docs(dir: &Path, format: &str, output: Option<PathBuf>) {
     }
 
     let mut syn_files = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_regular = fs::symlink_metadata(&path)
-                .map(|metadata| metadata.file_type().is_file())
-                .unwrap_or(false);
-            if is_regular && path.extension().map(|e| e == "syn").unwrap_or(false) {
-                syn_files.push(path);
-            }
-        }
-    }
+    collect_doc_syn_files(dir, &mut syn_files);
     syn_files.sort();
 
     if syn_files.is_empty() {
@@ -772,8 +889,14 @@ fn generate_directory_docs(dir: &Path, format: &str, output: Option<PathBuf>) {
         // 2. Write CSS and JS
         let css_path = out_dir.join("style.css");
         let js_path = out_dir.join("search.js");
-        let _ = fs::write(&css_path, get_style_css());
-        let _ = fs::write(&js_path, get_search_js(&search_json));
+        if let Err(e) = fs::write(&css_path, get_style_css()) {
+            eprintln!("❌ Error writing style.css: {e}");
+            exit(1);
+        }
+        if let Err(e) = fs::write(&js_path, get_search_js(&search_json)) {
+            eprintln!("❌ Error writing search.js: {e}");
+            exit(1);
+        }
 
         // 3. Write index.html
         let index_html = render_index_html(&modules);
@@ -830,11 +953,17 @@ fn generate_directory_docs(dir: &Path, format: &str, output: Option<PathBuf>) {
             let mut mod_md = String::new();
             format_module_markdown(&mut mod_md, m);
             let mod_path = out_dir.join(format!("{}.md", m.name));
-            let _ = fs::write(&mod_path, mod_md);
+            if let Err(e) = fs::write(&mod_path, mod_md) {
+                eprintln!("❌ Error writing {}.md: {e}", m.name);
+                exit(1);
+            }
         }
 
         let index_path = out_dir.join("README.md");
-        let _ = fs::write(&index_path, index_md);
+        if let Err(e) = fs::write(&index_path, index_md) {
+            eprintln!("❌ Error writing README.md: {e}");
+            exit(1);
+        }
         println!(
             "✅ Generated Markdown documentation in '{}'",
             out_dir.display()
@@ -976,13 +1105,35 @@ fn format_module_markdown(doc_md: &mut String, m: &ModuleDoc) {
                 doc_md.push_str("| :--- | :--- | :--- | :--- |\n");
                 for f in &cls.fields {
                     let acc = if f.is_public { "public" } else { "private" };
-                    let desc = f.doc.as_ref().map(|d| d.summary.as_str()).unwrap_or("-");
+                    let desc = f
+                        .doc
+                        .as_ref()
+                        .map(|d| d.summary.replace('|', "\\|").replace('\n', " "))
+                        .unwrap_or_else(|| "-".to_string());
                     doc_md.push_str(&format!(
                         "| `{}` | `{}` | {} | {} |\n",
-                        f.name, f.ty, acc, desc
+                        f.name.replace('|', "\\|"),
+                        f.ty.replace('|', "\\|"),
+                        acc,
+                        desc
                     ));
                 }
                 doc_md.push('\n');
+            }
+
+            if !cls.constructors.is_empty() {
+                doc_md.push_str("#### Constructors\n\n");
+                for ctor in &cls.constructors {
+                    let params: Vec<_> = ctor
+                        .params
+                        .iter()
+                        .map(|p| format!("{} {}", p.ty, p.name))
+                        .collect();
+                    doc_md.push_str(&format!("##### `init({})`\n\n", params.join(", ")));
+                    if let Some(d) = &ctor.doc {
+                        doc_md.push_str(&format!("{}\n\n", d.summary));
+                    }
+                }
             }
 
             if !cls.methods.is_empty() {
@@ -1594,6 +1745,41 @@ pub fn render_module_html(m: &ModuleDoc, all_modules: &[ModuleDoc]) -> String {
             out.push_str("</tbody>\n</table>\n</div>\n</div>\n");
         }
 
+        // Constructors
+        if !cls.constructors.is_empty() {
+            out.push_str("<div class=\"members-group\">\n");
+            out.push_str("<h3 class=\"members-heading\">Constructors</h3>\n");
+            for ctor in &cls.constructors {
+                out.push_str("<div class=\"method-card\">\n");
+                let params: Vec<_> = ctor
+                    .params
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "<span class=\"param-type\">{}</span> {}",
+                            escape_html(&p.ty),
+                            escape_html(&p.name)
+                        )
+                    })
+                    .collect();
+                out.push_str("<div class=\"method-signature\">\n");
+                out.push_str(&format!(
+                    "<span class=\"keyword\">init</span>({}) -&gt; <span class=\"return-type\">{}</span>\n",
+                    params.join(", "),
+                    escape_html(&cls.name)
+                ));
+                out.push_str("</div>\n");
+                if let Some(d) = &ctor.doc {
+                    out.push_str(&format!(
+                        "<div class=\"doc-text\">{}</div>\n",
+                        markdown_to_html(&d.summary)
+                    ));
+                }
+                out.push_str("</div>\n");
+            }
+            out.push_str("</div>\n");
+        }
+
         // Methods
         if !cls.methods.is_empty() {
             out.push_str("<div class=\"members-group\">\n");
@@ -1714,22 +1900,73 @@ pub fn render_standalone_single_file_html(m: &ModuleDoc) -> String {
     }
     out.push_str("</header>\n");
 
-    // Classes
+    // Namespaces
+    for ns in &m.namespaces {
+        let section_id = escape_html(&format!("ns-{}", ns.name));
+        out.push_str(&format!(
+            "<section id=\"{section_id}\" class=\"api-section\">\n"
+        ));
+        out.push_str("<div class=\"section-title-bar\">\n");
+        out.push_str("<span class=\"kind-tag namespace\">namespace</span>\n");
+        out.push_str(&format!("<h2>{}</h2>\n", escape_html(&ns.name)));
+        out.push_str("</div>\n");
+        if let Some(d) = &ns.doc {
+            out.push_str(&format!(
+                "<div class=\"doc-text\">{}</div>\n",
+                markdown_to_html(&d.summary)
+            ));
+        }
+        for f in &ns.functions {
+            out.push_str(&render_function_card(f, Some(&ns.name)));
+        }
+        out.push_str("</section>\n");
+    }
+
+    // Classes (with generics, inheritance, examples, fields, constructors, methods)
     for cls in &m.classes {
         let section_id = escape_html(&format!("class-{}", cls.name));
+        let gen = if cls.generics.is_empty() {
+            String::new()
+        } else {
+            format!("&lt;{}&gt;", escape_html(&cls.generics.join(", ")))
+        };
         out.push_str(&format!(
             "<section id=\"{section_id}\" class=\"api-section card-section\">\n"
         ));
         out.push_str("<div class=\"section-title-bar\">\n");
         out.push_str("<span class=\"kind-tag class\">class</span>\n");
-        out.push_str(&format!("<h2>{}</h2>\n", escape_html(&cls.name)));
+        out.push_str(&format!("<h2>{}{}</h2>\n", escape_html(&cls.name), gen));
+        if let Some(ext) = &cls.extends {
+            out.push_str(&format!(
+                "<span class=\"inherits\">extends <code>{}</code></span>\n",
+                escape_html(ext)
+            ));
+        }
+        if !cls.implements.is_empty() {
+            out.push_str(&format!(
+                "<span class=\"implements\">implements <code>{}</code></span>\n",
+                escape_html(&cls.implements.join(", "))
+            ));
+        }
         out.push_str("</div>\n");
 
         if let Some(d) = &cls.doc {
+            if let Some(since) = &d.since {
+                out.push_str(&format!(
+                    "<div class=\"since-badge\"><span class=\"badge pill since\">Since {}</span></div>\n",
+                    escape_html(since)
+                ));
+            }
             out.push_str(&format!(
                 "<div class=\"doc-text\">{}</div>\n",
                 markdown_to_html(&d.summary)
             ));
+            for ex in &d.examples {
+                out.push_str("<div class=\"example-box\">\n");
+                out.push_str("<h4 class=\"example-title\">Example</h4>\n");
+                out.push_str(&markdown_to_html(ex));
+                out.push_str("</div>\n");
+            }
         }
 
         if !cls.fields.is_empty() {
@@ -1746,6 +1983,40 @@ pub fn render_standalone_single_file_html(m: &ModuleDoc) -> String {
             out.push_str("</tbody></table></div></div>\n");
         }
 
+        if !cls.constructors.is_empty() {
+            out.push_str("<div class=\"members-group\">\n");
+            out.push_str("<h3 class=\"members-heading\">Constructors</h3>\n");
+            for ctor in &cls.constructors {
+                out.push_str("<div class=\"method-card\">\n");
+                let params: Vec<_> = ctor
+                    .params
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "<span class=\"param-type\">{}</span> {}",
+                            escape_html(&p.ty),
+                            escape_html(&p.name)
+                        )
+                    })
+                    .collect();
+                out.push_str("<div class=\"method-signature\">\n");
+                out.push_str(&format!(
+                    "<span class=\"keyword\">init</span>({}) -&gt; <span class=\"return-type\">{}</span>\n",
+                    params.join(", "),
+                    escape_html(&cls.name)
+                ));
+                out.push_str("</div>\n");
+                if let Some(d) = &ctor.doc {
+                    out.push_str(&format!(
+                        "<div class=\"doc-text\">{}</div>\n",
+                        markdown_to_html(&d.summary)
+                    ));
+                }
+                out.push_str("</div>\n");
+            }
+            out.push_str("</div>\n");
+        }
+
         if !cls.methods.is_empty() {
             out.push_str("<div class=\"members-group\">\n");
             out.push_str("<h3 class=\"members-heading\">Methods</h3>\n");
@@ -1757,8 +2028,85 @@ pub fn render_standalone_single_file_html(m: &ModuleDoc) -> String {
         out.push_str("</section>\n");
     }
 
+    // Interfaces
+    for iface in &m.interfaces {
+        let section_id = escape_html(&format!("interface-{}", iface.name));
+        out.push_str(&format!(
+            "<section id=\"{section_id}\" class=\"api-section card-section\">\n"
+        ));
+        out.push_str("<div class=\"section-title-bar\">\n");
+        out.push_str("<span class=\"kind-tag interface\">interface</span>\n");
+        out.push_str(&format!("<h2>{}</h2>\n", escape_html(&iface.name)));
+        out.push_str("</div>\n");
+        if let Some(d) = &iface.doc {
+            out.push_str(&format!(
+                "<div class=\"doc-text\">{}</div>\n",
+                markdown_to_html(&d.summary)
+            ));
+        }
+        if !iface.methods.is_empty() {
+            out.push_str("<div class=\"members-group\">\n");
+            out.push_str("<h3 class=\"members-heading\">Method Signatures</h3>\n");
+            for m_sig in &iface.methods {
+                out.push_str("<div class=\"method-card\">\n");
+                let params: Vec<_> = m_sig
+                    .params
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "<span class=\"param-type\">{}</span> {}",
+                            escape_html(&p.ty),
+                            escape_html(&p.name)
+                        )
+                    })
+                    .collect();
+                out.push_str("<div class=\"method-signature\">\n");
+                out.push_str(&format!("<span class=\"keyword\">func</span> <span class=\"method-name\">{}</span>({}) -&gt; <span class=\"return-type\">{}</span>\n",
+                    escape_html(&m_sig.name), params.join(", "), escape_html(&m_sig.return_type)));
+                out.push_str("</div>\n");
+                if let Some(d) = &m_sig.doc {
+                    out.push_str(&format!(
+                        "<div class=\"doc-text\">{}</div>\n",
+                        markdown_to_html(&d.summary)
+                    ));
+                }
+                out.push_str("</div>\n");
+            }
+            out.push_str("</div>\n");
+        }
+        out.push_str("</section>\n");
+    }
+
+    // Top-level Functions
+    if !m.functions.is_empty() {
+        out.push_str("<section class=\"api-section\">\n");
+        out.push_str("<div class=\"section-title-bar\">\n");
+        out.push_str("<span class=\"kind-tag function\">functions</span>\n");
+        out.push_str("<h2>Module Functions</h2>\n");
+        out.push_str("</div>\n");
+        for f in &m.functions {
+            out.push_str(&render_function_card(f, None));
+        }
+        out.push_str("</section>\n");
+    }
+
     out.push_str("</main>\n</div>\n");
     out.push_str(&render_footer());
+
+    // Embed interactive search, theme toggle, mobile toggle, and copySnippet inline so single-file HTML works standalone.
+    let single_slice = std::slice::from_ref(m);
+    let mut search_items = build_search_index(single_slice);
+    for item in &mut search_items {
+        if let Some((_, frag)) = item.url.split_once('#') {
+            item.url = format!("#{frag}");
+        } else {
+            item.url = "#".to_string();
+        }
+    }
+    let search_json = serialize_search_index(&search_items);
+    out.push_str("<script>\n");
+    out.push_str(&get_search_js(&search_json));
+    out.push_str("\n</script>\n");
     out.push_str("</body>\n</html>\n");
 
     out

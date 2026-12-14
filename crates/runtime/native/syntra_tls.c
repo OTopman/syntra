@@ -7,8 +7,11 @@
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -38,6 +41,7 @@ struct syntra_tls_server_ctx {
 struct syntra_tls_conn {
     void* ctx;
     void* ssl;
+    int sock_fd;
     int owns_ctx;
     int (*ssl_read)(void*, void*, int);
     int (*ssl_write)(void*, const void*, int);
@@ -69,6 +73,8 @@ typedef int (*fn_param_set1_ip_asc_t)(void*, const char*);
 typedef int (*fn_ssl_connect_t)(void*);
 typedef int (*fn_ssl_accept_t)(void*);
 typedef long (*fn_ssl_get_verify_res_t)(const void*);
+typedef void* (*fn_ssl_get_peer_cert_t)(const void*);
+typedef void (*fn_x509_free_t)(void*);
 typedef int (*fn_ssl_get_error_t)(const void*, int);
 typedef int (*fn_ssl_rw_t)(void*, void*, int);
 typedef int (*fn_ssl_w_t)(void*, const void*, int);
@@ -102,6 +108,8 @@ typedef struct {
     fn_ssl_connect_t ssl_connect;
     fn_ssl_accept_t ssl_accept;
     fn_ssl_get_verify_res_t ssl_get_verify_result;
+    fn_ssl_get_peer_cert_t ssl_get_peer_cert;
+    fn_x509_free_t x509_free;
     fn_ssl_get_error_t ssl_get_error;
     fn_ssl_rw_t ssl_read;
     fn_ssl_w_t ssl_write;
@@ -144,8 +152,71 @@ static int syntra_tls_err_is_timeout(int err) {
 #if defined(_WIN32)
     return err == WSAETIMEDOUT || err == WSAEWOULDBLOCK;
 #else
-    return err == EAGAIN || err == EWOULDBLOCK;
+    return err == EAGAIN || err == EWOULDBLOCK || err == ETIMEDOUT;
 #endif
+}
+
+static uint64_t syntra_tls_now_ms(void) {
+#if defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+    return 0;
+#endif
+}
+
+static int syntra_tls_get_sock_timeout_ms(int fd, int opt, int default_ms) {
+#if defined(_WIN32)
+    DWORD tv = 0;
+    int len = (int)sizeof(tv);
+    if (getsockopt((SOCKET)fd, SOL_SOCKET, opt, (char*)&tv, &len) == 0 && tv > 0) {
+        return (int)tv;
+    }
+#else
+    struct timeval tv;
+    socklen_t len = (socklen_t)sizeof(tv);
+    if (getsockopt(fd, SOL_SOCKET, opt, &tv, &len) == 0) {
+        int64_t ms = (int64_t)tv.tv_sec * 1000 + (int64_t)(tv.tv_usec / 1000);
+        if (ms > 0) return (ms > INT_MAX) ? INT_MAX : (int)ms;
+    }
+#endif
+    return default_ms;
+}
+
+// Wait up to deadline_ms for fd readability (want_write==0) or writability (want_write==1).
+// Returns 1 if ready, 0 if timed out, -1 on poll error.
+static int syntra_tls_wait_fd(int fd, int want_write, uint64_t deadline_ms) {
+    for (;;) {
+        uint64_t now = syntra_tls_now_ms();
+        if (now >= deadline_ms) return 0;
+        uint64_t rem = deadline_ms - now;
+        int wait_ms = (rem > (uint64_t)INT_MAX) ? INT_MAX : (int)rem;
+        if (wait_ms <= 0) wait_ms = 1;
+#if defined(_WIN32)
+        WSAPOLLFD pfd;
+        pfd.fd = (SOCKET)fd;
+        pfd.events = want_write ? POLLOUT : POLLIN;
+        pfd.revents = 0;
+        int pr = WSAPoll(&pfd, 1, wait_ms);
+        if (pr > 0) return 1;
+        if (pr == 0) return 0;
+        if (WSAGetLastError() == WSAEINTR) continue;
+        return -1;
+#else
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = want_write ? POLLOUT : POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr > 0) return 1;
+        if (pr == 0) return 0;
+        if (errno == EINTR) continue;
+        return -1;
+#endif
+    }
 }
 
 static int syntra_is_ip_literal(const char* host, char* out_ip, size_t out_cap) {
@@ -177,90 +248,51 @@ static void* syntra_tls_load_sym(void* lib, const char* name) {
 }
 
 static void syntra_init_tls_syms_impl(void) {
+    typedef struct {
+        const char* ssl_path;
+        const char* crypto_path;
+    } tls_lib_pair_t;
+
+    static const tls_lib_pair_t k_pairs[] = {
 #if defined(_WIN32)
-    static const char* const k_ssl_candidates[] = {
-        "libssl-3-x64.dll",
-        "libssl-3-arm64.dll",
-        "libssl-3.dll",
-        "libssl-1_1-x64.dll",
-        "libssl-1_1.dll",
-        "libssl.dll",
-        NULL
-    };
-    static const char* const k_crypto_candidates[] = {
-        "libcrypto-3-x64.dll",
-        "libcrypto-3-arm64.dll",
-        "libcrypto-3.dll",
-        "libcrypto-1_1-x64.dll",
-        "libcrypto-1_1.dll",
-        "libcrypto.dll",
-        NULL
-    };
-    void* lib = NULL;
-    for (int i = 0; k_ssl_candidates[i] != NULL; i++) {
-        lib = (void*)LoadLibraryA(k_ssl_candidates[i]);
-        if (lib) break;
-    }
-    if (!lib) return;
-
-    void* clib = NULL;
-    for (int i = 0; k_crypto_candidates[i] != NULL; i++) {
-        clib = (void*)LoadLibraryA(k_crypto_candidates[i]);
-        if (clib) break;
-    }
+        { "libssl-3-x64.dll", "libcrypto-3-x64.dll" },
+        { "libssl-3-arm64.dll", "libcrypto-3-arm64.dll" },
+        { "libssl-3.dll", "libcrypto-3.dll" },
+        { "libssl-1_1-x64.dll", "libcrypto-1_1-x64.dll" },
+        { "libssl-1_1.dll", "libcrypto-1_1.dll" },
+        { "libssl.dll", "libcrypto.dll" },
 #elif defined(__APPLE__)
-    static const char* const k_ssl_candidates[] = {
-        "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
-        "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
-        "/opt/homebrew/opt/openssl@4/lib/libssl.4.dylib",
-        "/usr/local/opt/openssl@4/lib/libssl.4.dylib",
-        "/usr/lib/libssl.48.dylib",
-        NULL
-    };
-    static const char* const k_crypto_candidates[] = {
-        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
-        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
-        "/usr/lib/libcrypto.46.dylib",
-        NULL
-    };
-    void* lib = NULL;
-    for (int i = 0; k_ssl_candidates[i] != NULL; i++) {
-        lib = dlopen(k_ssl_candidates[i], RTLD_NOW | RTLD_LOCAL);
-        if (lib) break;
-    }
-    if (!lib) return;
-
-    void* clib = NULL;
-    for (int i = 0; k_crypto_candidates[i] != NULL; i++) {
-        clib = dlopen(k_crypto_candidates[i], RTLD_NOW | RTLD_LOCAL);
-        if (clib) break;
-    }
+        { "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib" },
+        { "/usr/local/opt/openssl@3/lib/libssl.3.dylib", "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib" },
+        { "/opt/homebrew/opt/openssl@4/lib/libssl.4.dylib", "/opt/homebrew/opt/openssl@4/lib/libcrypto.4.dylib" },
+        { "/usr/local/opt/openssl@4/lib/libssl.4.dylib", "/usr/local/opt/openssl@4/lib/libcrypto.4.dylib" },
+        { "/usr/lib/libssl.48.dylib", "/usr/lib/libcrypto.46.dylib" },
 #else
-    static const char* const k_ssl_candidates[] = {
-        "libssl.so.3",
-        "libssl.so.1.1",
-        "libssl.so",
-        NULL
+        { "libssl.so.3", "libcrypto.so.3" },
+        { "libssl.so.1.1", "libcrypto.so.1.1" },
+        { "libssl.so", "libcrypto.so" },
+#endif
+        { NULL, NULL }
     };
-    static const char* const k_crypto_candidates[] = {
-        "libcrypto.so.3",
-        "libcrypto.so.1.1",
-        "libcrypto.so",
-        NULL
-    };
+
     void* lib = NULL;
-    for (int i = 0; k_ssl_candidates[i] != NULL; i++) {
-        lib = dlopen(k_ssl_candidates[i], RTLD_NOW | RTLD_LOCAL);
-        if (lib) break;
+    void* clib = NULL;
+    for (int i = 0; k_pairs[i].ssl_path != NULL; i++) {
+#if defined(_WIN32)
+        lib = (void*)LoadLibraryA(k_pairs[i].ssl_path);
+        if (lib) {
+            clib = (void*)LoadLibraryA(k_pairs[i].crypto_path);
+            break;
+        }
+#else
+        lib = dlopen(k_pairs[i].ssl_path, RTLD_NOW | RTLD_LOCAL);
+        if (lib) {
+            clib = dlopen(k_pairs[i].crypto_path, RTLD_NOW | RTLD_LOCAL);
+            break;
+        }
+#endif
     }
     if (!lib) return;
-
-    void* clib = NULL;
-    for (int i = 0; k_crypto_candidates[i] != NULL; i++) {
-        clib = dlopen(k_crypto_candidates[i], RTLD_NOW | RTLD_LOCAL);
-        if (clib) break;
-    }
-#endif
 
     g_tls_syms.libssl = lib;
     g_tls_syms.libcrypto = clib;
@@ -297,6 +329,16 @@ static void syntra_init_tls_syms_impl(void) {
     g_tls_syms.ssl_accept = (fn_ssl_accept_t)syntra_tls_load_sym(lib, "SSL_accept");
     g_tls_syms.ssl_get_verify_result =
         (fn_ssl_get_verify_res_t)syntra_tls_load_sym(lib, "SSL_get_verify_result");
+    g_tls_syms.ssl_get_peer_cert =
+        (fn_ssl_get_peer_cert_t)syntra_tls_load_sym(lib, "SSL_get1_peer_certificate");
+    if (!g_tls_syms.ssl_get_peer_cert) {
+        g_tls_syms.ssl_get_peer_cert =
+            (fn_ssl_get_peer_cert_t)syntra_tls_load_sym(lib, "SSL_get_peer_certificate");
+    }
+    g_tls_syms.x509_free = (fn_x509_free_t)syntra_tls_load_sym(lib, "X509_free");
+    if (!g_tls_syms.x509_free && clib) {
+        g_tls_syms.x509_free = (fn_x509_free_t)syntra_tls_load_sym(clib, "X509_free");
+    }
     g_tls_syms.ssl_get_error = (fn_ssl_get_error_t)syntra_tls_load_sym(lib, "SSL_get_error");
     g_tls_syms.ssl_read = (fn_ssl_rw_t)syntra_tls_load_sym(lib, "SSL_read");
     g_tls_syms.ssl_write = (fn_ssl_w_t)syntra_tls_load_sym(lib, "SSL_write");
@@ -439,8 +481,36 @@ syntra_tls_conn_t* syntra_tls_connect_fd(
         return NULL;
     }
 
-    if (g_tls_syms.err_clear_error) g_tls_syms.err_clear_error();
-    if (g_tls_syms.ssl_connect(ssl) != 1) {
+    int connect_timeout_ms = syntra_tls_get_sock_timeout_ms(sock_int, SO_RCVTIMEO, 15000);
+    uint64_t deadline_ms = syntra_tls_now_ms() + (uint64_t)connect_timeout_ms;
+    int connected = 0;
+    for (;;) {
+        if (g_tls_syms.err_clear_error) g_tls_syms.err_clear_error();
+        syntra_tls_clear_sys_err();
+        int rc = g_tls_syms.ssl_connect(ssl);
+        if (rc == 1) {
+            connected = 1;
+            break;
+        }
+        int saved_err = syntra_tls_last_sys_err();
+        if (g_tls_syms.ssl_get_error) {
+            int ssl_err = g_tls_syms.ssl_get_error(ssl, rc);
+            if (ssl_err == 2 || ssl_err == 3) {
+                if (syntra_tls_err_is_timeout(saved_err)) {
+                    syntra_tls_set_err(err_buf, err_cap, "TLS client handshake timed out");
+                    break;
+                }
+                int wr = syntra_tls_wait_fd(sock_int, ssl_err == 3, deadline_ms);
+                if (wr == 1) continue;
+                syntra_tls_set_err(err_buf, err_cap, wr == 0 ? "TLS client handshake timed out" : "TLS client handshake failed");
+                break;
+            }
+            if (ssl_err == 5 && syntra_tls_err_is_intr(saved_err)) {
+                if (syntra_tls_now_ms() < deadline_ms) continue;
+                syntra_tls_set_err(err_buf, err_cap, "TLS client handshake timed out");
+                break;
+            }
+        }
         long verify_res = g_tls_syms.ssl_get_verify_result(ssl);
         char msg[128];
         if (verify_res != 0L) {
@@ -450,13 +520,29 @@ syntra_tls_conn_t* syntra_tls_connect_fd(
                 "TLS certificate or hostname verification failed (X.509 code %ld)",
                 verify_res
             );
+        } else if (syntra_tls_err_is_timeout(saved_err)) {
+            snprintf(msg, sizeof(msg), "TLS client handshake timed out");
         } else {
             snprintf(msg, sizeof(msg), "TLS handshake failed");
         }
         syntra_tls_set_err(err_buf, err_cap, msg);
+        break;
+    }
+    if (!connected) {
         g_tls_syms.ssl_free(ssl);
         g_tls_syms.ctx_free(ctx);
         return NULL;
+    }
+
+    if (g_tls_syms.ssl_get_peer_cert && g_tls_syms.x509_free) {
+        void* peer_cert = g_tls_syms.ssl_get_peer_cert(ssl);
+        if (!peer_cert) {
+            syntra_tls_set_err(err_buf, err_cap, "TLS server presented no peer certificate");
+            g_tls_syms.ssl_free(ssl);
+            g_tls_syms.ctx_free(ctx);
+            return NULL;
+        }
+        g_tls_syms.x509_free(peer_cert);
     }
 
     long verify_res = g_tls_syms.ssl_get_verify_result(ssl);
@@ -483,6 +569,7 @@ syntra_tls_conn_t* syntra_tls_connect_fd(
     }
     conn->ctx = ctx;
     conn->ssl = ssl;
+    conn->sock_fd = sock_int;
     conn->owns_ctx = 1;
     conn->ssl_read = g_tls_syms.ssl_read;
     conn->ssl_write = g_tls_syms.ssl_write;
@@ -602,8 +689,10 @@ syntra_tls_conn_t* syntra_tls_accept_fd(
         return NULL;
     }
 
+    int accept_timeout_ms = syntra_tls_get_sock_timeout_ms(sock_int, SO_RCVTIMEO, 10000);
+    uint64_t deadline_ms = syntra_tls_now_ms() + (uint64_t)accept_timeout_ms;
     int accepted = 0;
-    for (int attempts = 0; attempts < 64; attempts++) {
+    for (;;) {
         if (g_tls_syms.err_clear_error) g_tls_syms.err_clear_error();
         syntra_tls_clear_sys_err();
         int rc = g_tls_syms.ssl_accept(ssl);
@@ -615,8 +704,23 @@ syntra_tls_conn_t* syntra_tls_accept_fd(
         if (g_tls_syms.ssl_get_error) {
             int ssl_err = g_tls_syms.ssl_get_error(ssl, rc);
             /* SSL_ERROR_WANT_READ = 2, SSL_ERROR_WANT_WRITE = 3, SSL_ERROR_SYSCALL = 5 */
-            if (ssl_err == 2 || ssl_err == 3 || (ssl_err == 5 && syntra_tls_err_is_intr(saved_err))) {
-                continue;
+            if (ssl_err == 2 || ssl_err == 3) {
+                if (syntra_tls_err_is_timeout(saved_err)) {
+                    syntra_tls_set_err(err_buf, err_cap, "TLS server handshake timed out");
+                    g_tls_syms.ssl_free(ssl);
+                    return NULL;
+                }
+                int wr = syntra_tls_wait_fd(sock_int, ssl_err == 3, deadline_ms);
+                if (wr == 1) continue;
+                syntra_tls_set_err(err_buf, err_cap, wr == 0 ? "TLS server handshake timed out" : "TLS server handshake failed");
+                g_tls_syms.ssl_free(ssl);
+                return NULL;
+            }
+            if (ssl_err == 5 && syntra_tls_err_is_intr(saved_err)) {
+                if (syntra_tls_now_ms() < deadline_ms) continue;
+                syntra_tls_set_err(err_buf, err_cap, "TLS server handshake timed out");
+                g_tls_syms.ssl_free(ssl);
+                return NULL;
             }
             if (ssl_err == 5 && syntra_tls_err_is_timeout(saved_err)) {
                 syntra_tls_set_err(err_buf, err_cap, "TLS server handshake timed out");
@@ -649,6 +753,7 @@ syntra_tls_conn_t* syntra_tls_accept_fd(
         conn->owns_ctx = 0;
     }
     conn->ssl = ssl;
+    conn->sock_fd = sock_int;
     conn->ssl_read = g_tls_syms.ssl_read;
     conn->ssl_write = g_tls_syms.ssl_write;
     conn->ssl_get_error = g_tls_syms.ssl_get_error;
@@ -663,6 +768,8 @@ int syntra_tls_read(syntra_tls_conn_t* conn, char* buf, size_t cap, char* err_bu
     if (!conn || !conn->ssl || !buf || cap == 0) return -1;
     const size_t max_chunk = 16u * 1024u * 1024u;
     int req_len = (cap > max_chunk) ? (int)max_chunk : (int)cap;
+    int timeout_ms = syntra_tls_get_sock_timeout_ms(conn->sock_fd, SO_RCVTIMEO, 15000);
+    uint64_t deadline_ms = syntra_tls_now_ms() + (uint64_t)timeout_ms;
     for (;;) {
         if (conn->err_clear_error) conn->err_clear_error();
         syntra_tls_clear_sys_err();
@@ -673,8 +780,24 @@ int syntra_tls_read(syntra_tls_conn_t* conn, char* buf, size_t cap, char* err_bu
             int ssl_err = conn->ssl_get_error(conn->ssl, n);
             /* SSL_ERROR_WANT_READ = 2, SSL_ERROR_WANT_WRITE = 3, SSL_ERROR_SYSCALL = 5, SSL_ERROR_ZERO_RETURN = 6 */
             if (ssl_err == 6) return 0;
-            if (ssl_err == 2 || ssl_err == 3 || (ssl_err == 5 && syntra_tls_err_is_intr(saved_err))) {
-                continue;
+            if (ssl_err == 2 || ssl_err == 3) {
+                if (syntra_tls_err_is_timeout(saved_err)) {
+                    syntra_tls_set_err(err_buf, err_cap, "TLS stream read timed out");
+                    return -2;
+                }
+                int wr = syntra_tls_wait_fd(conn->sock_fd, ssl_err == 3, deadline_ms);
+                if (wr == 1) continue;
+                if (wr == 0) {
+                    syntra_tls_set_err(err_buf, err_cap, "TLS stream read timed out");
+                    return -2;
+                }
+                syntra_tls_set_err(err_buf, err_cap, "TLS stream read failed");
+                return -1;
+            }
+            if (ssl_err == 5 && syntra_tls_err_is_intr(saved_err)) {
+                if (syntra_tls_now_ms() < deadline_ms) continue;
+                syntra_tls_set_err(err_buf, err_cap, "TLS stream read timed out");
+                return -2;
             }
             if (ssl_err == 5 && syntra_tls_err_is_timeout(saved_err)) {
                 syntra_tls_set_err(err_buf, err_cap, "TLS stream read timed out");
@@ -704,6 +827,8 @@ int syntra_tls_write(
     const size_t max_chunk = 16u * 1024u * 1024u;
     size_t sent = 0;
     size_t target = (len > max_chunk) ? max_chunk : len;
+    int timeout_ms = syntra_tls_get_sock_timeout_ms(conn->sock_fd, SO_SNDTIMEO, 15000);
+    uint64_t deadline_ms = syntra_tls_now_ms() + (uint64_t)timeout_ms;
     while (sent < target) {
         if (conn->err_clear_error) conn->err_clear_error();
         syntra_tls_clear_sys_err();
@@ -713,8 +838,24 @@ int syntra_tls_write(
             int saved_err = syntra_tls_last_sys_err();
             if (conn->ssl_get_error) {
                 int ssl_err = conn->ssl_get_error(conn->ssl, n);
-                if (ssl_err == 2 || ssl_err == 3 || (ssl_err == 5 && syntra_tls_err_is_intr(saved_err))) {
-                    continue;
+                if (ssl_err == 2 || ssl_err == 3) {
+                    if (syntra_tls_err_is_timeout(saved_err)) {
+                        syntra_tls_set_err(err_buf, err_cap, "TLS stream write timed out");
+                        return -2;
+                    }
+                    int wr = syntra_tls_wait_fd(conn->sock_fd, ssl_err == 3, deadline_ms);
+                    if (wr == 1) continue;
+                    if (wr == 0) {
+                        syntra_tls_set_err(err_buf, err_cap, "TLS stream write timed out");
+                        return -2;
+                    }
+                    syntra_tls_set_err(err_buf, err_cap, "TLS stream write failed");
+                    return -1;
+                }
+                if (ssl_err == 5 && syntra_tls_err_is_intr(saved_err)) {
+                    if (syntra_tls_now_ms() < deadline_ms) continue;
+                    syntra_tls_set_err(err_buf, err_cap, "TLS stream write timed out");
+                    return -2;
                 }
                 if (ssl_err == 5 && syntra_tls_err_is_timeout(saved_err)) {
                     syntra_tls_set_err(err_buf, err_cap, "TLS stream write timed out");

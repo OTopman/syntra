@@ -1224,6 +1224,7 @@ mod tests {
                 name: "TraversalProbe".to_string(),
                 functions: Vec::new(),
                 class_sizes: std::collections::HashMap::new(),
+                extern_funcs: Vec::new(),
             },
         };
         let runner = crate::runner::SandboxRunner::new(run_id);

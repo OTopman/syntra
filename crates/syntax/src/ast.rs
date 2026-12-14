@@ -8,10 +8,23 @@ pub struct Program {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Function(FunctionDecl),
+    ExternFunc(ExternFuncDecl),
     Class(ClassDecl),
     Interface(InterfaceDecl),
     Namespace(NamespaceDecl),
     Import(ImportDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternFuncDecl {
+    pub abi: String,
+    pub library: Option<String>,
+    pub symbol: String,
+    pub name: String,
+    pub doc: Option<String>,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeRef>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,7 +65,24 @@ pub struct TypeRef {
     pub name: String,
     pub generic_args: Vec<TypeRef>,
     pub is_array: bool,
+    pub array_dims: usize,
+    pub fn_params: Option<Vec<TypeRef>>,
+    pub fn_return: Option<Box<TypeRef>>,
     pub span: Span,
+}
+
+impl TypeRef {
+    pub fn simple(name: impl Into<String>, span: Span) -> Self {
+        Self {
+            name: name.into(),
+            generic_args: Vec::new(),
+            is_array: false,
+            array_dims: 0,
+            fn_params: None,
+            fn_return: None,
+            span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +170,18 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    CompoundAssign {
+        op: BinaryOp,
+        target: Expr,
+        value: Expr,
+        span: Span,
+    },
+    Break {
+        span: Span,
+    },
+    Continue {
+        span: Span,
+    },
     If {
         condition: Expr,
         then_branch: Block,
@@ -171,6 +213,7 @@ pub enum Stmt {
     TryCatch {
         try_block: Block,
         catch_param: Option<String>,
+        catch_type: Option<TypeRef>,
         catch_block: Option<Block>,
         finally_block: Option<Block>,
         span: Span,
@@ -193,6 +236,7 @@ pub enum Expr {
     BoolLit(bool, Span),
     Variable(String, Span),
     This(Span),
+    Super(Span),
     Binary {
         op: BinaryOp,
         left: Box<Expr>,
@@ -246,6 +290,9 @@ impl Stmt {
         match self {
             Stmt::VarDecl { span, .. } => *span,
             Stmt::Assignment { span, .. } => *span,
+            Stmt::CompoundAssign { span, .. } => *span,
+            Stmt::Break { span } => *span,
+            Stmt::Continue { span } => *span,
             Stmt::If { span, .. } => *span,
             Stmt::While { span, .. } => *span,
             Stmt::For { span, .. } => *span,
@@ -267,6 +314,7 @@ impl Expr {
             Expr::BoolLit(_, s) => *s,
             Expr::Variable(_, s) => *s,
             Expr::This(s) => *s,
+            Expr::Super(s) => *s,
             Expr::Binary { span, .. } => *span,
             Expr::Unary { span, .. } => *span,
             Expr::Call { span, .. } => *span,
@@ -284,6 +332,7 @@ impl Expr {
 pub enum UnaryOp {
     Neg,
     BitNot,
+    Not,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

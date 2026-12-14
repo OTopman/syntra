@@ -411,7 +411,12 @@ impl<'a> AstJitLowerer<'a> {
                 let _ = self.lower_expr(expr)?;
                 Ok(())
             }
-            Stmt::ForIn { .. } | Stmt::TryCatch { .. } | Stmt::Throw { .. } => Err(()),
+            Stmt::ForIn { .. }
+            | Stmt::TryCatch { .. }
+            | Stmt::Throw { .. }
+            | Stmt::CompoundAssign { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. } => Err(()),
         }
     }
 
@@ -496,6 +501,13 @@ impl<'a> AstJitLowerer<'a> {
                         JitScalarType::Int => {
                             Ok((self.builder.ins().bnot(val), JitScalarType::Int))
                         }
+                        _ => Err(()),
+                    },
+                    UnaryOp::Not => match ty {
+                        JitScalarType::Bool => Ok((
+                            self.builder.ins().icmp_imm(IntCC::Equal, val, 0),
+                            JitScalarType::Bool,
+                        )),
                         _ => Err(()),
                     },
                 }
@@ -654,7 +666,7 @@ impl<'a> AstJitLowerer<'a> {
             BinaryOp::BitwiseOr => (self.builder.ins().bor(lhs, rhs), JitScalarType::Int),
             BinaryOp::BitwiseXor => (self.builder.ins().bxor(lhs, rhs), JitScalarType::Int),
             BinaryOp::Shl => (self.builder.ins().ishl(lhs, rhs), JitScalarType::Int),
-            BinaryOp::Shr => (self.builder.ins().ushr(lhs, rhs), JitScalarType::Int),
+            BinaryOp::Shr => (self.builder.ins().sshr(lhs, rhs), JitScalarType::Int),
             BinaryOp::EqualEqual => (
                 self.builder.ins().icmp(IntCC::Equal, lhs, rhs),
                 JitScalarType::Bool,

@@ -1,6 +1,6 @@
 // Syntra Standard Library: Web Framework & Radix Router
-// Synchronous HTTP microframework, Radix Router, OpenAPI 3.0 specification generator,
-// and embedded Swagger UI interactive documentation viewer.
+// Concurrent & synchronous HTTP/1.1 microframework, Stateless Thread-Safe Radix Router,
+// RFC 6455 WebSockets, OpenAPI 3.0 specification generator, and Swagger UI viewer.
 
 import "http";
 import "json";
@@ -12,7 +12,7 @@ class UrlDecodeResult {
     public string value;
 }
 
-/// Standards-compliant, bounded URL percent-decoder.
+/// Standards-compliant, O(N) bounded URL percent-decoder.
 /// Path segments decode after `/` splitting with `plusAsSpace = false` so `%2F`
 /// never alters route boundaries; query components decode with `plusAsSpace = true`.
 /// Rejects truncated/non-hex escapes, `%00` NUL bytes, overlong UTF-8 sequences,
@@ -41,14 +41,14 @@ class UrlCodec {
             return res;
         }
 
-        string out = "";
+        string[] parts = [];
         int len = raw.length();
         int i = 0;
 
         while (i < len) {
             int ch = raw.charCodeAt(i);
             if (plusAsSpace && ch == 43) {
-                out = out + " ";
+                parts.push(" ");
                 i = i + 1;
             } else if (ch == 37) {
                 // Decode one UTF-8 scalar encoded as 1..4 consecutive %XX octets.
@@ -72,7 +72,7 @@ class UrlCodec {
                 }
 
                 if (b0 <= 127) {
-                    out = out + String.fromCharCode(b0);
+                    parts.push(String.fromCharCode(b0));
                     i = i + 3;
                 } else if (b0 >= 194 && b0 <= 223) {
                     if (i + 5 >= len || raw.charCodeAt(i + 3) != 37) {
@@ -94,7 +94,7 @@ class UrlCodec {
                         return res;
                     }
                     int cp2 = (b0 - 192) * 64 + (b1 - 128);
-                    out = out + String.fromCharCode(cp2);
+                    parts.push(String.fromCharCode(cp2));
                     i = i + 6;
                 } else if (b0 >= 224 && b0 <= 239) {
                     if (i + 8 >= len || raw.charCodeAt(i + 3) != 37 || raw.charCodeAt(i + 6) != 37) {
@@ -118,14 +118,13 @@ class UrlCodec {
                         res.value = "";
                         return res;
                     }
-                    // Reject overlong 3-byte sequences and UTF-16 surrogates (U+D800..U+DFFF).
                     if ((b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160)) {
                         res.ok = false;
                         res.value = "";
                         return res;
                     }
                     int cp3 = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128);
-                    out = out + String.fromCharCode(cp3);
+                    parts.push(String.fromCharCode(cp3));
                     i = i + 9;
                 } else if (b0 >= 240 && b0 <= 244) {
                     if (i + 11 >= len || raw.charCodeAt(i + 3) != 37 || raw.charCodeAt(i + 6) != 37 || raw.charCodeAt(i + 9) != 37) {
@@ -152,14 +151,13 @@ class UrlCodec {
                         res.value = "";
                         return res;
                     }
-                    // Reject overlong 4-byte sequences and code points > U+10FFFF.
                     if ((b0 == 240 && b1 < 144) || (b0 == 244 && b1 > 143)) {
                         res.ok = false;
                         res.value = "";
                         return res;
                     }
                     int cp4 = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128);
-                    out = out + String.fromCharCode(cp4);
+                    parts.push(String.fromCharCode(cp4));
                     i = i + 12;
                 } else {
                     res.ok = false;
@@ -167,29 +165,24 @@ class UrlCodec {
                     return res;
                 }
             } else {
-                out = out + raw.slice(i, i + 1);
-                i = i + 1;
+                int runStart = i;
+                while (i < len) {
+                    int rch = raw.charCodeAt(i);
+                    if (rch == 37 || (plusAsSpace && rch == 43)) {
+                        break;
+                    }
+                    i = i + 1;
+                }
+                parts.push(raw.slice(runStart, i));
             }
         }
 
-        res.value = out;
+        res.value = parts.join("");
         return res;
     }
 }
 
 /// HTTP execution context encapsulating the incoming client request and outgoing response.
-///
-/// `Context` provides ergonomic helper methods for URL parameters, query strings, request headers,
-/// JSON serialization, Server-Sent Events (SSE), and fluent response construction.
-///
-/// @example
-/// ```syntra
-/// app.get("/users/:id", (Context ctx) => {
-///     string id = ctx.param("id");
-///     ctx.json("{\"id\": \"" + id + "\", \"status\": \"active\"}");
-/// });
-/// ```
-/// @since v0.1.0
 class Context {
     /// The incoming parsed HTTP client request.
     public HttpRequest req;
@@ -206,16 +199,6 @@ class Context {
     /// Flag indicating whether a terminal response has already been committed to the context.
     public bool isHandled;
 
-    /// Retrieves the extracted value of a named URL path parameter.
-    ///
-    /// @param name The parameter token name defined in the route pattern (excluding leading colon).
-    /// @returns The URL percent-decoded route segment value (decoded after `/` route matching), or `""` if absent.
-    /// @example
-    /// ```syntra
-    /// // Route: /order/:orderId
-    /// string orderId = ctx.param("orderId");
-    /// ```
-    /// @since v0.1.0
     public func param(string name): string {
         if (this.params.has(name)) {
             return this.params.get(name);
@@ -223,16 +206,6 @@ class Context {
         return "";
     }
 
-    /// Retrieves the value of a parsed URL query parameter.
-    ///
-    /// @param name The query parameter key name.
-    /// @returns The URL percent-decoded query value (with `+` decoded as space), or `""` if absent.
-    /// @example
-    /// ```syntra
-    /// // Request: GET /items?sort=asc
-    /// string sortOrder = ctx.query("sort"); // "asc"
-    /// ```
-    /// @since v0.1.0
     public func query(string name): string {
         if (this.queryParams.has(name)) {
             return this.queryParams.get(name);
@@ -240,36 +213,18 @@ class Context {
         return "";
     }
 
-    /// Looks up an HTTP header on the incoming client request in a case-insensitive manner.
-    ///
-    /// @param name The HTTP header name (e.g. `"Authorization"`, `"User-Agent"`).
-    /// @returns The header value string, or an empty string `""` if the header was omitted.
-    /// @example
-    /// ```syntra
-    /// string token = ctx.header("Authorization");
-    /// ```
-    /// @since v0.1.0
     public func header(string name): string {
         return this.req.getHeader(name);
     }
 
-    /// Retrieves the raw UTF-8 string payload of the incoming HTTP request body.
-    ///
-    /// @returns The raw string body.
-    /// @since v0.1.0
     public func body(): string {
         return this.req.body;
     }
 
-    /// Sets the HTTP status code and standard status text on the outgoing response.
-    ///
-    /// @param code The 3-digit numeric HTTP status code (e.g. 200, 201, 400, 404, 500).
-    /// @returns A fluent reference to `this` Context instance.
-    /// @example
-    /// ```syntra
-    /// ctx.status(201).json("{\"created\": true}");
-    /// ```
-    /// @since v0.1.0
+    public func bodyBytes(): int[] {
+        return this.req.bodyBytes;
+    }
+
     public func status(int code): Context {
         this.res.statusCode = code;
         if (code == 200) { this.res.statusText = "OK"; }
@@ -281,147 +236,124 @@ class Context {
         if (code == 404) { this.res.statusText = "Not Found"; }
         if (code == 405) { this.res.statusText = "Method Not Allowed"; }
         if (code == 500) { this.res.statusText = "Internal Server Error"; }
+        if (code == 503) { this.res.statusText = "Service Unavailable"; }
         return this;
     }
 
-    /// Appends or updates a response header in the outgoing HTTP response.
-    ///
-    /// @param name The HTTP response header key (e.g. `"Cache-Control"`).
-    /// @param val The header value string.
-    /// @returns A fluent reference to `this` Context instance.
-    /// @since v0.1.0
     public func setHeader(string name, string val): Context {
         this.res.setHeader(name, val);
         return this;
     }
 
-    /// Responds with a plain text payload and sets `Content-Type: text/plain`.
-    ///
-    /// @param content The text content to write into the response body.
-    /// @returns A fluent reference to `this` Context instance.
-    /// @since v0.1.0
     public func text(string content): Context {
-        this.res.headers.set("Content-Type", "text/plain");
-        this.res.headers.set("Content-Length", "" + content.byteLength());
+        this.res.setHeader("Content-Type", "text/plain");
+        this.res.setHeader("Content-Length", "" + content.byteLength());
         this.res.body = content;
+        this.res.bodyBytes = [];
         this.isHandled = true;
         return this;
     }
 
-    /// Responds with an application/json payload, automatically calculating `Content-Length`.
-    ///
-    /// @param jsonContent The serialized JSON payload string.
-    /// @returns A fluent reference to `this` Context instance.
-    /// @example
-    /// ```syntra
-    /// ctx.json("{\"message\": \"success\"}");
-    /// ```
-    /// @since v0.1.0
     public func json(string jsonContent): Context {
-        this.res.headers.set("Content-Type", "application/json");
-        this.res.headers.set("Content-Length", "" + jsonContent.byteLength());
+        this.res.setHeader("Content-Type", "application/json");
+        this.res.setHeader("Content-Length", "" + jsonContent.byteLength());
         this.res.body = jsonContent;
+        this.res.bodyBytes = [];
         this.isHandled = true;
         return this;
     }
 
-    /// Responds with an HTML payload and sets `Content-Type: text/html; charset=utf-8`.
-    ///
-    /// @param htmlContent The HTML document or snippet string.
-    /// @returns A fluent reference to `this` Context instance.
-    /// @since v0.1.0
     public func html(string htmlContent): Context {
-        this.res.headers.set("Content-Type", "text/html; charset=utf-8");
-        this.res.headers.set("Content-Length", "" + htmlContent.byteLength());
+        this.res.setHeader("Content-Type", "text/html; charset=utf-8");
+        this.res.setHeader("Content-Length", "" + htmlContent.byteLength());
         this.res.body = htmlContent;
+        this.res.bodyBytes = [];
         this.isHandled = true;
         return this;
     }
 
-    /// Commits an HTTP 204 No Content response with an empty body.
-    ///
-    /// @returns A fluent reference to `this` Context instance.
-    /// @since v0.1.0
+    /// Responds with binary-safe raw bytes (preserves embedded NUL and arbitrary octets).
+    public func bytes(int[] data, string contentType): Context {
+        this.res.setBodyBytes(data, contentType);
+        this.isHandled = true;
+        return this;
+    }
+
+    /// Commits an HTTP 204 No Content response, stripping Content-Length & Content-Type per RFC 9110.
     public func noContent(): Context {
         this.res.statusCode = 204;
         this.res.statusText = "No Content";
         this.res.body = "";
+        this.res.bodyBytes = [];
+        string[] keys = this.res.headers.keys();
+        int i = 0;
+        while (i < keys.length()) {
+            string k = keys[i];
+            string lk = k.toLower();
+            if (lk == "content-length" || lk == "content-type") {
+                this.res.headers.remove(k);
+            }
+            i = i + 1;
+        }
         this.isHandled = true;
         return this;
     }
 
-    /// Sends an HTTP 400 Bad Request error response with a descriptive text message.
-    ///
-    /// @param message The error message explaining why the request was malformed.
-    /// @returns A fluent reference to `this` Context instance.
-    /// @since v0.1.0
     public func badRequest(string message): Context {
         this.status(400);
         return this.text(message);
     }
 
-    /// Sends an HTTP 404 Not Found error response with a descriptive text message.
-    ///
-    /// @param message The resource not found explanation.
-    /// @returns A fluent reference to `this` Context instance.
-    /// @since v0.1.0
     public func notFound(string message): Context {
         this.status(404);
         return this.text(message);
     }
 
-    /// Configures the response headers for Server-Sent Events (SSE) streaming (`text/event-stream`).
-    ///
-    /// @returns A fluent reference to `this` Context instance.
-    /// @example
-    /// ```syntra
-    /// ctx.sse().event("heartbeat", "{\"online\": true}");
-    /// ```
-    /// @since v0.1.0
     public func sse(): Context {
         this.status(200);
-        this.res.headers.set("Content-Type", "text/event-stream");
-        this.res.headers.set("Cache-Control", "no-cache");
-        this.res.headers.set("Connection", "keep-alive");
+        this.res.setHeader("Content-Type", "text/event-stream");
+        this.res.setHeader("Cache-Control", "no-cache");
+        this.res.setHeader("Connection", "keep-alive");
         this.isHandled = true;
         return this;
     }
 
-    /// Appends a structured Server-Sent Event (SSE) message chunk to the stream.
-    ///
-    /// @param eventName The event identifier name (e.g. `"update"`, `"message"`).
-    /// @param data The payload string associated with this event.
-    /// @returns A fluent reference to `this` Context instance.
-    /// @since v0.1.0
+    /// Appends a sanitized Server-Sent Event (SSE) message chunk with exact UTF-8 byte Content-Length.
     public func event(string eventName, string data): Context {
-        string chunk = "event: " + eventName + "\ndata: " + data + "\n\n";
-        this.res.body = this.res.body + chunk;
-        this.res.headers.set("Content-Length", "" + this.res.body.length());
+        string cleanName = eventName.replace("\r", "").replace("\n", "");
+        string normalizedData = data.replace("\r\n", "\n").replace("\r", "\n");
+        string[] lines = normalizedData.split("\n");
+        string[] parts = [];
+        if (cleanName.length() > 0) {
+            parts.push("event: ");
+            parts.push(cleanName);
+            parts.push("\n");
+        }
+        int li = 0;
+        while (li < lines.length()) {
+            parts.push("data: ");
+            parts.push(lines[li]);
+            parts.push("\n");
+            li = li + 1;
+        }
+        parts.push("\n");
+        this.res.body = this.res.body + parts.join("");
+        this.res.setHeader("Content-Length", "" + this.res.body.byteLength());
         return this;
     }
 }
 
-/// Full-duplex RFC 6455 compliant WebSocket connection over TCP stream.
-///
-/// Supports server and client frame masking, unmasking, and direct synchronous reads.
-/// It does not run a background frame reader or enqueue messages automatically.
-///
-/// @example
-/// ```syntra
-/// app.ws("/chat", (WebSocket ws) => {
-///     ws.send("Welcome to Syntra Realtime!");
-///     string msg = ws.read();
-/// });
-/// ```
-/// @since v0.1.0
+/// Full-duplex RFC 6455 compliant WebSocket connection over TCP/TLS stream.
+/// Supports server and client text/binary frames, fragmented reassembly, Ping/Pong,
+/// and clean RFC 6455 Close handshakes.
 class WebSocket {
-    /// Underlying TCP network socket stream.
+    /// Underlying TCP/TLS network socket stream.
     public TcpStream stream;
 
     /// Boolean flag indicating whether the socket handshake completed and remains open.
     public bool isOpen;
 
-    /// Unique session connection identifier.
+    /// Collision-free session connection identifier.
     public string id;
 
     /// User-defined connection attributes and session metadata.
@@ -430,39 +362,39 @@ class WebSocket {
     /// Caller-managed channel; incoming frames are not queued into it automatically.
     public Channel channel;
 
-    /// Computes the RFC 6455 `Sec-WebSocket-Accept` verification key from client nonce.
-    ///
-    /// @param clientKey The 24-character Base64 nonce supplied in `Sec-WebSocket-Key`.
-    /// @returns The SHA-1 Base64 response signature string.
-    /// @since v0.1.0
     public static func computeAcceptKey(string clientKey): string {
         return TcpStream.computeWsAccept(clientKey);
     }
 
     /// Transmits an unmasked text frame from server to client.
-    ///
-    /// @param msg The string message payload to transmit.
-    /// @since v0.1.0
     public func send(string msg): void {
         if (this.isOpen) {
             this.stream.writeWsFrame(msg);
         }
     }
 
-    /// Transmits a masked RFC 6455 text frame from client to server with 4-byte random XOR mask.
-    ///
-    /// @param msg The client message payload to mask and transmit.
-    /// @since v0.1.0
+    /// Transmits a masked RFC 6455 text frame from client to server.
     public func sendAsClient(string msg): void {
         if (this.isOpen) {
             this.stream.writeWsClientFrame(msg);
         }
     }
 
-    /// Blocks until it reads and decodes the next incoming text message from the stream.
-    ///
-    /// @returns The unmasked UTF-8 message payload, or `""` when the connection closes.
-    /// @since v0.1.0
+    /// Transmits an unmasked binary frame (opcode 0x02) from server to client.
+    public func sendBytes(int[] data): void {
+        if (this.isOpen) {
+            this.stream.writeWsBinaryFrame(data);
+        }
+    }
+
+    /// Transmits a masked binary frame (opcode 0x02) from client to server.
+    public func sendBytesAsClient(int[] data): void {
+        if (this.isOpen) {
+            this.stream.writeWsClientBinaryFrame(data);
+        }
+    }
+
+    /// Blocks until it reads and decodes the next incoming text message from a client (masked).
     public func read(): string {
         if (this.isOpen) {
             return this.stream.readWsFrame();
@@ -470,208 +402,211 @@ class WebSocket {
         return "";
     }
 
-    /// Reads an incoming text message from the connection (alias to `read()`).
-    ///
-    /// @returns The decoded message string.
-    /// @since v0.1.0
+    /// Blocks until it reads and decodes the next incoming text message from a server (unmasked).
+    public func readAsClient(): string {
+        if (this.isOpen) {
+            return this.stream.readWsClientFrame();
+        }
+        return "";
+    }
+
+    /// Blocks until it reads and decodes the next incoming binary message from a client (masked).
+    public func readBytes(): int[] {
+        if (this.isOpen) {
+            return this.stream.readWsBinaryFrame();
+        }
+        return [];
+    }
+
+    /// Blocks until it reads and decodes the next incoming binary message from a server (unmasked).
+    public func readBytesAsClient(): int[] {
+        if (this.isOpen) {
+            return this.stream.readWsClientBinaryFrame();
+        }
+        return [];
+    }
+
     public func readMessage(): string {
         return this.read();
     }
 
-    /// Reads the next incoming message directly from the connection.
-    ///
-    /// @returns The received text payload, or `""` when the connection closes.
-    /// @since v0.1.0
     public func receive(): any {
         return this.read();
     }
 
-    /// Gracefully closes the WebSocket connection and releases underlying socket descriptors.
-    ///
-    /// @since v0.1.0
-    public func close(): void {
+    /// Sends an RFC 6455 Ping control frame (<= 125 bytes).
+    public func ping(string payload): void {
+        if (this.isOpen) {
+            this.stream.writeWsPing(payload);
+        }
+    }
+
+    /// Sends an RFC 6455 Pong control frame (<= 125 bytes).
+    public func pong(string payload): void {
+        if (this.isOpen) {
+            this.stream.writeWsPong(payload);
+        }
+    }
+
+    /// Sends an RFC 6455 Close control frame with explicit status code & reason, then closes TCP.
+    public func closeWithCode(int code, string reason): void {
         if (this.isOpen) {
             this.isOpen = false;
+            try {
+                this.stream.writeWsClose(code, reason);
+            } catch (e) {
+                // Best-effort close frame before releasing socket
+            }
             this.stream.close();
         }
     }
+
+    /// Gracefully sends an RFC 6455 `1000 Normal Closure` frame and closes the underlying socket.
+    public func close(): void {
+        this.closeWithCode(1000, "");
+    }
 }
 
-/// Central registry and broadcast hub for active WebSocket connections.
-///
-/// Facilitates group message fan-out, connection lifecycle tracking, and client telemetry.
-///
-/// @example
-/// ```syntra
-/// WebSocketHub hub = new WebSocketHub();
-/// hub.register(ws);
-/// hub.broadcast("System maintenance in 5 minutes");
-/// ```
-/// @since v0.1.0
+/// Thread-safe central registry and broadcast hub for active WebSocket connections.
+/// Uses an internal `Mutex` for map mutations and snapshots recipients before network I/O
+/// so locks are never held across blocking socket writes.
 class WebSocketHub {
     /// Active client connections indexed by their unique session ID.
     public Map<string, WebSocket> clients;
 
-    /// Initializes a new empty `WebSocketHub`.
-    ///
-    /// @since v0.1.0
+    private Mutex lock;
+
     new() {
         this.clients = new Map<string, WebSocket>();
+        this.lock = new Mutex();
     }
 
-    /// Registers an active WebSocket connection into the hub.
-    ///
-    /// @param ws The established WebSocket connection to track.
-    /// @since v0.1.0
     public func register(WebSocket ws): void {
-        this.clients.set(ws.id, ws);
-    }
-
-    /// Unregisters and detaches a disconnected WebSocket from the hub.
-    ///
-    /// @param ws The connection instance to remove.
-    /// @since v0.1.0
-    public func unregister(WebSocket ws): void {
-        this.clients.delete(ws.id);
-    }
-
-    /// Broadcasts a text message payload to all currently open registered client connections.
-    ///
-    /// @param message The UTF-8 string to send to all connected clients.
-    /// @since v0.1.0
-    public func broadcast(string message): void {
-        for key in this.clients.keys() {
-            WebSocket ws = this.clients.get(key);
-            if (ws.isOpen) {
-                ws.send(message);
-            }
+        this.lock.lock();
+        try {
+            this.clients.set(ws.id, ws);
+        } finally {
+            this.lock.unlock();
         }
     }
 
-    /// Returns the current count of registered active WebSocket connections.
-    ///
-    /// @returns Total number of connected clients.
-    /// @since v0.1.0
+    public func unregister(WebSocket ws): void {
+        this.lock.lock();
+        try {
+            this.clients.delete(ws.id);
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func broadcast(string message): void {
+        WebSocket[] snapshot = [];
+        this.lock.lock();
+        try {
+            string[] keys = this.clients.keys();
+            int i = 0;
+            while (i < keys.length()) {
+                WebSocket ws = this.clients.get(keys[i]);
+                if (ws.isOpen) {
+                    snapshot.push(ws);
+                }
+                i = i + 1;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        int s = 0;
+        while (s < snapshot.length()) {
+            try {
+                snapshot[s].send(message);
+            } catch (e) {
+                // Skip disconnected peer without aborting remaining recipients
+            }
+            s = s + 1;
+        }
+    }
+
+    public func broadcastBytes(int[] data): void {
+        WebSocket[] snapshot = [];
+        this.lock.lock();
+        try {
+            string[] keys = this.clients.keys();
+            int i = 0;
+            while (i < keys.length()) {
+                WebSocket ws = this.clients.get(keys[i]);
+                if (ws.isOpen) {
+                    snapshot.push(ws);
+                }
+                i = i + 1;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        int s = 0;
+        while (s < snapshot.length()) {
+            try {
+                snapshot[s].sendBytes(data);
+            } catch (e) {
+                // Skip disconnected peer
+            }
+            s = s + 1;
+        }
+    }
+
     public func count(): int {
-        return this.clients.size();
+        this.lock.lock();
+        try {
+            return this.clients.size();
+        } finally {
+            this.lock.unlock();
+        }
     }
 }
 
 /// Routing entry binding an HTTP verb, path pattern, handler closure, and OpenAPI metadata.
-///
-/// Supports fluent builder chaining to configure tags, summaries, request schemas,
-/// response codes, and route-level middlewares.
-///
-/// @since v0.1.0
 class Route {
-    /// Whether this route represents a valid matched path pattern.
     public bool isValid;
-
-    /// The uppercase HTTP method (e.g. `"GET"`, `"POST"`, `"ALL"`).
     public string method;
-
-    /// The route URL pattern (e.g. `"/api/v1/users/:id"`).
     public string path;
-
-    /// Pre-tokenized path segments for O(1) matching.
     public string[] segments;
-
-    /// Pre-computed parameter names (excluding ':') corresponding to each segment.
     public string[] paramNames;
-
-    /// Whether this route contains dynamic parameter tokens (':') or wildcards ('*').
     public bool hasParams;
-
-    /// Precomputed literal path prefix before the first dynamic segment (':' or '*').
     public string staticPrefix;
-
-    /// Byte length of `staticPrefix`.
     public int staticPrefixLen;
-
-    /// Index of the first dynamic segment in `segments`.
     public int firstDynamicSeg;
-
-    /// Whether the final segment is a tail wildcard (`*`).
     public bool isWildcard;
-
-    /// The closure invoked when an incoming request matches this route.
     public any handler;
-
-    /// Category tag used for OpenAPI specification grouping (e.g. `"Authentication"`).
     public string routeTag;
-
-    /// Short human-readable summary for API documentation.
     public string routeSummary;
-
-    /// Detailed description of the endpoint behavior and business logic.
     public string routeDescription;
-
-    /// Class or schema model name expected for the request body.
     public string requestSchemaName;
-
-    /// JSON Schema representation of the incoming request payload.
     public string requestSchemaJson;
-
-    /// Expected standard HTTP response status code (e.g. 200, 201).
     public int responseStatusCode;
-
-    /// Class or schema model name produced by successful response.
     public string responseSchemaName;
-
-    /// JSON Schema representation of the outgoing response payload.
     public string responseSchemaJson;
-
-    /// Descriptive summary of the response payload.
     public string responseDescription;
-
-    /// Route-specific middleware interceptors executed prior to the primary handler.
     public any[] middlewaresList;
 
-    /// Attaches a route-specific middleware interceptor to this route.
-    ///
-    /// @param m The middleware closure `(Context ctx) => void`.
-    /// @returns A fluent reference to `this` Route.
-    /// @since v0.1.0
     public func with(any m): Route {
         this.middlewaresList.push(m);
         return this;
     }
 
-    /// Categorizes this route under a specific OpenAPI tag.
-    ///
-    /// @param t The tag category string (e.g. `"Users"`, `"Billing"`).
-    /// @returns A fluent reference to `this` Route.
-    /// @since v0.1.0
     public func tag(string t): Route {
         this.routeTag = t;
         return this;
     }
 
-    /// Defines the short summary displayed in Swagger UI and OpenAPI documentation.
-    ///
-    /// @param s The route summary string.
-    /// @returns A fluent reference to `this` Route.
-    /// @since v0.1.0
     public func summary(string s): Route {
         this.routeSummary = s;
         return this;
     }
 
-    /// Defines the detailed documentation description for this endpoint.
-    ///
-    /// @param d The markdown-compatible description string.
-    /// @returns A fluent reference to `this` Route.
-    /// @since v0.1.0
     public func description(string d): Route {
         this.routeDescription = d;
         return this;
     }
 
-    /// Declares the data model schema expected in the request body for OpenAPI generation.
-    ///
-    /// @param schemaRef The class type or schema identifier.
-    /// @returns A fluent reference to `this` Route.
-    /// @since v0.1.0
     public func request(any schemaRef): Route {
         string name = "" + schemaRef;
         this.requestSchemaName = name;
@@ -679,22 +614,10 @@ class Route {
         return this;
     }
 
-    /// Declares the request payload schema (alias to `request()`).
-    ///
-    /// @param schemaRef The class type or schema identifier.
-    /// @returns A fluent reference to `this` Route.
-    /// @since v0.1.0
     public func body(any schemaRef): Route {
         return this.request(schemaRef);
     }
 
-    /// Documents a typed response status code, schema, and description for OpenAPI.
-    ///
-    /// @param statusCode The HTTP status code (e.g. 200, 201).
-    /// @param schemaRef The schema type produced.
-    /// @param desc Explanation of when this status is emitted.
-    /// @returns A fluent reference to `this` Route.
-    /// @since v0.1.0
     public func response(int statusCode, any schemaRef, string desc): Route {
         this.responseStatusCode = statusCode;
         string name = "" + schemaRef;
@@ -704,12 +627,6 @@ class Route {
         return this;
     }
 
-    /// Documents a simple response status code and description without an explicit schema body.
-    ///
-    /// @param statusCode The HTTP status code (e.g. 204, 401).
-    /// @param desc Description of the response condition.
-    /// @returns A fluent reference to `this` Route.
-    /// @since v0.1.0
     public func responseSimple(int statusCode, string desc): Route {
         this.responseStatusCode = statusCode;
         this.responseDescription = desc;
@@ -717,11 +634,6 @@ class Route {
     }
 }
 
-/// Radix Trie based high-throughput URL pattern matcher and dispatcher.
-///
-/// Supports exact path matching, named wildcard parameters (`:id`), and tail wildcards (`*`).
-///
-/// @since v0.1.0
 /// Fixed-segment-count bucket of dynamic routes for O(1) bucket lookup.
 class RouteBucket {
     public Route[] items;
@@ -731,6 +643,31 @@ class RouteBucket {
     }
 }
 
+/// Stateless read-only Radix Trie node for O(path_len), zero-allocation, thread-safe GET routing.
+class RadixNode {
+    public string[] litSegs;
+    public RadixNode[] litChildren;
+    public bool hasParam;
+    public string paramName;
+    public RadixNode[] paramChildBox;
+    public bool hasWildcard;
+    public Route wildcardRoute;
+    public bool hasLeaf;
+    public Route leafRoute;
+
+    new() {
+        this.litSegs = [];
+        this.litChildren = [];
+        this.hasParam = false;
+        this.paramName = "";
+        this.paramChildBox = [];
+        this.hasWildcard = false;
+        this.hasLeaf = false;
+    }
+}
+
+/// Stateless, thread-safe, zero-allocation high-throughput URL pattern matcher and dispatcher.
+/// `match()` mutates zero fields on `Router` — 100% data-race-free under `App.listenConcurrent`.
 class Router {
     /// Array of registered route rules.
     public Route[] routes;
@@ -745,28 +682,16 @@ class Router {
     private Route[] dynamicGet;
     private Route[] dynamicAll;
 
-    /// Segment-count indexed dynamic GET buckets for O(1) bucket dispatch when
-    /// registration order permits (no wildcard/shadowed route precedes fixed-segment routes).
-    private RouteBucket[] dynamicGetBySeg;
-    private Route[] dynamicGetWildcard;
-    private bool useDynamicGetSegIndex;
+    /// Stateless Radix Trie for O(path_len), single-pass, zero-allocation dynamic GET dispatch.
+    private RadixNode getTrie;
+    private bool useGetTrie;
 
-    /// Reusable scratch buffers for zero-allocation path segment indexing & parameter extraction.
-    private int[] tmpParamSeg;
-    private int[] tmpParamStart;
-    private int[] tmpParamEnd;
-    private int[] tmpSegStart;
-    private int[] tmpSegEnd;
+    /// Serializes concurrent `addRoute()` registrations.
+    private Mutex writeLock;
 
     /// Cached negative route match to avoid allocations on 404 queries.
     public Route notFoundRoute;
 
-    /// Reusable request path segments array to minimize heap allocations.
-    public string[] reqParts;
-
-    /// Initializes a new empty `Router`.
-    ///
-    /// @since v0.1.0
     new() {
         this.routes = [];
         this.staticGet = new Map<string, Route>();
@@ -775,22 +700,221 @@ class Router {
         this.hasStaticOther = false;
         this.dynamicGet = [];
         this.dynamicAll = [];
-        this.dynamicGetBySeg = [];
-        int bi = 0;
-        while (bi < 16) {
-            this.dynamicGetBySeg.push(new RouteBucket());
-            bi = bi + 1;
-        }
-        this.dynamicGetWildcard = [];
-        this.useDynamicGetSegIndex = true;
-        this.tmpParamSeg = [0, 0, 0, 0, 0, 0, 0, 0];
-        this.tmpParamStart = [0, 0, 0, 0, 0, 0, 0, 0];
-        this.tmpParamEnd = [0, 0, 0, 0, 0, 0, 0, 0];
-        this.tmpSegStart = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        this.tmpSegEnd = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        this.getTrie = new RadixNode();
+        this.useGetTrie = true;
+        this.writeLock = new Mutex();
         this.notFoundRoute = new Route();
         this.notFoundRoute.isValid = false;
-        this.reqParts = [];
+    }
+
+    private func insertGetTrieRoute(Route r): bool {
+        int nSegs = r.segments.length();
+        int dynCount = 0;
+        int si = 0;
+        while (si < nSegs) {
+            if (r.paramNames[si].length() > 0) {
+                dynCount = dynCount + 1;
+            }
+            si = si + 1;
+        }
+        if (dynCount > 4) {
+            return false;
+        }
+        RadixNode node = this.getTrie;
+        int i = 0;
+        while (i < nSegs) {
+            string seg = r.segments[i];
+            string pName = r.paramNames[i];
+            if (seg == "*") {
+                if (node.hasWildcard == false) {
+                    node.hasWildcard = true;
+                    node.wildcardRoute = r;
+                }
+                return true;
+            }
+            if (pName.length() > 0) {
+                if (node.litSegs.length() > 0 || node.hasWildcard) {
+                    return false;
+                }
+                if (node.hasParam) {
+                    if (node.paramName != pName) {
+                        return false;
+                    }
+                    node = node.paramChildBox[0];
+                } else {
+                    RadixNode child = new RadixNode();
+                    node.hasParam = true;
+                    node.paramName = pName;
+                    node.paramChildBox.push(child);
+                    node = child;
+                }
+            } else {
+                // If a param or wildcard already exists at this node before this literal, fall back
+                // to preserve exact registration precedence.
+                if (node.hasParam || node.hasWildcard) {
+                    return false;
+                }
+                int found = -1;
+                int li = 0;
+                while (li < node.litSegs.length()) {
+                    if (node.litSegs[li] == seg) {
+                        found = li;
+                        li = node.litSegs.length();
+                    } else {
+                        li = li + 1;
+                    }
+                }
+                if (found >= 0) {
+                    node = node.litChildren[found];
+                } else {
+                    RadixNode child = new RadixNode();
+                    node.litSegs.push(seg);
+                    node.litChildren.push(child);
+                    node = child;
+                }
+            }
+            i = i + 1;
+        }
+        if (node.hasLeaf == false) {
+            node.hasLeaf = true;
+            node.leafRoute = r;
+        }
+        return true;
+    }
+
+    private func matchGetTrie(string reqPath, Map<string, string> paramsOut): Route {
+        int reqLen = reqPath.length();
+        RadixNode node = this.getTrie;
+        int q = 0;
+        int paramCount = 0;
+        string p0Name = "";
+        int p0Start = 0;
+        int p0End = 0;
+        string p1Name = "";
+        int p1Start = 0;
+        int p1End = 0;
+        string p2Name = "";
+        int p2Start = 0;
+        int p2End = 0;
+        string p3Name = "";
+        int p3Start = 0;
+        int p3End = 0;
+
+        while (q < reqLen) {
+            if (reqPath.charCodeAt(q) == 47) {
+                q = q + 1;
+                if (q < reqLen && reqPath.charCodeAt(q) == 47) {
+                    return this.matchDynamicGetLinear(reqPath, paramsOut);
+                }
+            }
+            if (q >= reqLen) {
+                break;
+            }
+            // Fast literal child check without pre-scanning for '/'
+            int litCount = node.litSegs.length();
+            bool matchedLit = false;
+            int li = 0;
+            while (li < litCount) {
+                string seg = node.litSegs[li];
+                int sLen = seg.length();
+                int endPos = q + sLen;
+                if (endPos <= reqLen && (endPos == reqLen || reqPath.charCodeAt(endPos) == 47)) {
+                    int m = 0;
+                    bool eq = true;
+                    while (m < sLen) {
+                        if (reqPath.charCodeAt(q + m) != seg.charCodeAt(m)) {
+                            eq = false;
+                            m = sLen;
+                        } else {
+                            m = m + 1;
+                        }
+                    }
+                    if (eq) {
+                        node = node.litChildren[li];
+                        q = endPos;
+                        matchedLit = true;
+                        li = litCount;
+                    }
+                }
+                li = li + 1;
+            }
+            if (matchedLit == false) {
+                if (node.hasParam) {
+                    int segEnd = q;
+                    while (segEnd < reqLen && reqPath.charCodeAt(segEnd) != 47) {
+                        segEnd = segEnd + 1;
+                    }
+                    if (paramCount == 0) {
+                        p0Name = node.paramName;
+                        p0Start = q;
+                        p0End = segEnd;
+                    } else if (paramCount == 1) {
+                        p1Name = node.paramName;
+                        p1Start = q;
+                        p1End = segEnd;
+                    } else if (paramCount == 2) {
+                        p2Name = node.paramName;
+                        p2Start = q;
+                        p2End = segEnd;
+                    } else if (paramCount == 3) {
+                        p3Name = node.paramName;
+                        p3Start = q;
+                        p3End = segEnd;
+                    }
+                    paramCount = paramCount + 1;
+                    node = node.paramChildBox[0];
+                    q = segEnd;
+                } else if (node.hasWildcard) {
+                    if (paramCount >= 1) {
+                        paramsOut.set(p0Name, reqPath.slice(p0Start, p0End));
+                        if (paramCount >= 2) {
+                            paramsOut.set(p1Name, reqPath.slice(p1Start, p1End));
+                            if (paramCount >= 3) {
+                                paramsOut.set(p2Name, reqPath.slice(p2Start, p2End));
+                                if (paramCount >= 4) {
+                                    paramsOut.set(p3Name, reqPath.slice(p3Start, p3End));
+                                }
+                            }
+                        }
+                    }
+                    return node.wildcardRoute;
+                } else {
+                    return this.notFoundRoute;
+                }
+            }
+        }
+
+        if (node.hasLeaf) {
+            if (paramCount >= 1) {
+                paramsOut.set(p0Name, reqPath.slice(p0Start, p0End));
+                if (paramCount >= 2) {
+                    paramsOut.set(p1Name, reqPath.slice(p1Start, p1End));
+                    if (paramCount >= 3) {
+                        paramsOut.set(p2Name, reqPath.slice(p2Start, p2End));
+                        if (paramCount >= 4) {
+                            paramsOut.set(p3Name, reqPath.slice(p3Start, p3End));
+                        }
+                    }
+                }
+            }
+            return node.leafRoute;
+        }
+        if (node.hasWildcard) {
+            if (paramCount >= 1) {
+                paramsOut.set(p0Name, reqPath.slice(p0Start, p0End));
+                if (paramCount >= 2) {
+                    paramsOut.set(p1Name, reqPath.slice(p1Start, p1End));
+                    if (paramCount >= 3) {
+                        paramsOut.set(p2Name, reqPath.slice(p2Start, p2End));
+                        if (paramCount >= 4) {
+                            paramsOut.set(p3Name, reqPath.slice(p3Start, p3End));
+                        }
+                    }
+                }
+            }
+            return node.wildcardRoute;
+        }
+        return this.notFoundRoute;
     }
 
     private func normalizeMethod(string method): string {
@@ -800,147 +924,130 @@ class Router {
         return method.toUpper();
     }
 
-    /// Adds a new route entry to the router table.
-    ///
-    /// @param method Uppercase HTTP verb (e.g. `"GET"`, `"POST"`, `"ALL"`).
-    /// @param path Route pattern string with optional parameters.
-    /// @param handler Request handler closure `(Context ctx) => void`.
-    /// @returns The newly created `Route` instance for fluent documentation configuration.
-    /// @since v0.1.0
+    /// Adds a new route entry to the router table (serialized via `writeLock`).
     public func addRoute(string method, string path, any handler): Route {
-        Route r = new Route();
-        r.isValid = true;
-        r.method = this.normalizeMethod(method);
-        r.path = path;
-        r.handler = handler;
-        r.routeTag = "General";
-        r.routeSummary = method + " " + path;
-        r.routeDescription = "";
-        r.requestSchemaName = "";
-        r.requestSchemaJson = "";
-        r.responseStatusCode = 200;
-        r.responseSchemaName = "";
-        r.responseSchemaJson = "";
-        r.responseDescription = "Successful response";
-        r.middlewaresList = [];
+        this.writeLock.lock();
+        try {
+            Route r = new Route();
+            r.isValid = true;
+            r.method = this.normalizeMethod(method);
+            r.path = path;
+            r.handler = handler;
+            r.routeTag = "General";
+            r.routeSummary = method + " " + path;
+            r.routeDescription = "";
+            r.requestSchemaName = "";
+            r.requestSchemaJson = "";
+            r.responseStatusCode = 200;
+            r.responseSchemaName = "";
+            r.responseSchemaJson = "";
+            r.responseDescription = "Successful response";
+            r.middlewaresList = [];
 
-        // Pre-tokenize segments at route registration time for zero-allocation matching
-        string[] raw = path.split("/");
-        r.segments = [];
-        r.paramNames = [];
-        int sIdx = 0;
-        int firstDyn = -1;
-        while (sIdx < raw.length()) {
-            if (raw[sIdx].length() > 0) {
-                string seg = raw[sIdx];
-                int curSegIdx = r.segments.length();
-                r.segments.push(seg);
-                int segLen = seg.length();
-                if (segLen > 0 && seg.charCodeAt(0) == 58) {
-                    r.paramNames.push(seg.slice(1, segLen));
-                    if (firstDyn < 0) {
-                        firstDyn = curSegIdx;
-                    }
-                } else {
-                    r.paramNames.push("");
-                    if (seg == "*" && firstDyn < 0) {
-                        firstDyn = curSegIdx;
+            string[] raw = path.split("/");
+            r.segments = [];
+            r.paramNames = [];
+            int sIdx = 0;
+            int firstDyn = -1;
+            while (sIdx < raw.length()) {
+                if (raw[sIdx].length() > 0) {
+                    string seg = raw[sIdx];
+                    int curSegIdx = r.segments.length();
+                    r.segments.push(seg);
+                    int segLen = seg.length();
+                    if (segLen > 0 && seg.charCodeAt(0) == 58) {
+                        r.paramNames.push(seg.slice(1, segLen));
+                        if (firstDyn < 0) {
+                            firstDyn = curSegIdx;
+                        }
+                    } else {
+                        r.paramNames.push("");
+                        if (seg == "*" && firstDyn < 0) {
+                            firstDyn = curSegIdx;
+                        }
                     }
                 }
+                sIdx = sIdx + 1;
             }
-            sIdx = sIdx + 1;
-        }
-        int segCount = r.segments.length();
-        r.hasParams = firstDyn >= 0;
-        if (firstDyn >= 0) {
-            r.firstDynamicSeg = firstDyn;
-        } else {
-            r.firstDynamicSeg = segCount;
-        }
-        r.isWildcard = segCount > 0 && r.segments[segCount - 1] == "*";
+            int segCount = r.segments.length();
+            r.hasParams = firstDyn >= 0;
+            if (firstDyn >= 0) {
+                r.firstDynamicSeg = firstDyn;
+            } else {
+                r.firstDynamicSeg = segCount;
+            }
+            r.isWildcard = segCount > 0 && r.segments[segCount - 1] == "*";
 
-        // Precompute exact static prefix up to the first dynamic segment (e.g. "/api/v1/users/")
-        if (r.hasParams) {
-            int colonIdx = path.indexOf(":");
-            int starIdx = path.indexOf("*");
-            int cut = -1;
-            if (colonIdx >= 0 && starIdx >= 0) {
-                if (colonIdx < starIdx) {
+            if (r.hasParams) {
+                int colonIdx = path.indexOf(":");
+                int starIdx = path.indexOf("*");
+                int cut = -1;
+                if (colonIdx >= 0 && starIdx >= 0) {
+                    if (colonIdx < starIdx) {
+                        cut = colonIdx;
+                    } else {
+                        cut = starIdx;
+                    }
+                } else if (colonIdx >= 0) {
                     cut = colonIdx;
                 } else {
                     cut = starIdx;
                 }
-            } else if (colonIdx >= 0) {
-                cut = colonIdx;
-            } else {
-                cut = starIdx;
-            }
-            if (cut > 0) {
-                r.staticPrefix = path.slice(0, cut);
-                r.staticPrefixLen = cut;
-            } else {
-                r.staticPrefix = "";
-                r.staticPrefixLen = 0;
-            }
-        } else {
-            r.staticPrefix = path;
-            r.staticPrefixLen = path.length();
-        }
-
-        // Preserve exact registration precedence when indexing static routes:
-        // only place into O(1) static map if no earlier route already matches (method, path).
-        if (r.hasParams == false && r.method != "ALL") {
-            bool shadowed = false;
-            Map<string, string> probeParams = new Map<string, string>();
-            Route existing = this.match(r.method, r.path, probeParams);
-            if (existing.isValid) {
-                shadowed = true;
-            }
-            if (shadowed == false) {
-                if (r.method == "GET") {
-                    this.staticGet.set(r.path, r);
-                } else if (r.method == "POST") {
-                    this.staticPost.set(r.path, r);
+                if (cut > 0) {
+                    r.staticPrefix = path.slice(0, cut);
+                    r.staticPrefixLen = cut;
                 } else {
-                    this.staticOther.set(r.method + " " + r.path, r);
-                    this.hasStaticOther = true;
+                    r.staticPrefix = "";
+                    r.staticPrefixLen = 0;
+                }
+            } else {
+                r.staticPrefix = path;
+                r.staticPrefixLen = path.length();
+            }
+
+            if (r.hasParams == false && r.method != "ALL") {
+                bool shadowed = false;
+                Map<string, string> probeParams = new Map<string, string>();
+                Route existing = this.match(r.method, r.path, probeParams);
+                if (existing.isValid) {
+                    shadowed = true;
+                }
+                if (shadowed == false) {
+                    if (r.method == "GET") {
+                        this.staticGet.set(r.path, r);
+                    } else if (r.method == "POST") {
+                        this.staticPost.set(r.path, r);
+                    } else {
+                        this.staticOther.set(r.method + " " + r.path, r);
+                        this.hasStaticOther = true;
+                    }
+                } else {
+                    this.dynamicAll.push(r);
+                    if (r.method == "GET") {
+                        this.dynamicGet.push(r);
+                        this.useGetTrie = false;
+                    }
                 }
             } else {
                 this.dynamicAll.push(r);
-                if (r.method == "GET") {
+                if (r.method == "GET" || r.method == "ALL") {
                     this.dynamicGet.push(r);
-                    this.useDynamicGetSegIndex = false;
+                    if (r.hasParams == false || this.useGetTrie == false) {
+                        this.useGetTrie = false;
+                    } else if (this.insertGetTrieRoute(r) == false) {
+                        this.useGetTrie = false;
+                    }
                 }
             }
-        } else {
-            this.dynamicAll.push(r);
-            if (r.method == "GET" || r.method == "ALL") {
-                this.dynamicGet.push(r);
-                if (r.hasParams == false) {
-                    this.useDynamicGetSegIndex = false;
-                } else if (r.isWildcard) {
-                    this.dynamicGetWildcard.push(r);
-                } else if (segCount < 16 && this.dynamicGetWildcard.length() == 0) {
-                    this.dynamicGetBySeg[segCount].items.push(r);
-                } else {
-                    this.useDynamicGetSegIndex = false;
-                }
-            }
-        }
 
-        this.routes.push(r);
-        return r;
+            this.routes.push(r);
+            return r;
+        } finally {
+            this.writeLock.unlock();
+        }
     }
 
-    /// Resolves an incoming HTTP method and request path against the registered routing table.
-    ///
-    /// Extracts segment path parameters into `paramsOut`.
-    ///
-    /// @param method The incoming HTTP verb.
-    /// @param reqPath The clean path of the request URL (excluding query string).
-    /// @param paramsOut Map to populate with extracted parameter values.
-    /// @returns The matched `Route`, or an invalid dummy route (`isValid == false`) if no match found.
-    /// @since v0.1.0
+    /// Stateless, thread-safe route resolution with zero shared mutable state.
     public func match(string method, string reqPath, Map<string, string> paramsOut): Route {
         string meth = this.normalizeMethod(method);
 
@@ -949,69 +1056,10 @@ class Router {
             if (this.staticGet.has(reqPath)) {
                 return this.staticGet.get(reqPath);
             }
-            if (this.useDynamicGetSegIndex) {
-                int reqLen = reqPath.length();
-                int segCount = 0;
-                int p = 0;
-                while (p < reqLen) {
-                    while (p < reqLen && reqPath.charCodeAt(p) == 47) {
-                        p = p + 1;
-                    }
-                    if (p < reqLen) {
-                        int segStart = p;
-                        while (p < reqLen && reqPath.charCodeAt(p) != 47) {
-                            p = p + 1;
-                        }
-                        if (segCount < 16) {
-                            this.tmpSegStart[segCount] = segStart;
-                            this.tmpSegEnd[segCount] = p;
-                        }
-                        segCount = segCount + 1;
-                    }
-                }
-                if (segCount < 16) {
-                    Route[] bucket = this.dynamicGetBySeg[segCount].items;
-                    int bLen = bucket.length();
-                    int bi = 0;
-                    while (bi < bLen) {
-                        Route r = bucket[bi];
-                        if (r.staticPrefixLen == 0 || reqPath.startsWith(r.staticPrefix)) {
-                            if (this.matchPreSplitSegments(r, reqPath, segCount, paramsOut)) {
-                                return r;
-                            }
-                        }
-                        bi = bi + 1;
-                    }
-                }
-                int wi = 0;
-                int wLen = this.dynamicGetWildcard.length();
-                while (wi < wLen) {
-                    Route r = this.dynamicGetWildcard[wi];
-                    if (r.staticPrefixLen == 0 || reqPath.startsWith(r.staticPrefix)) {
-                        if (this.matchDirectFromPrefix(r, reqPath, paramsOut)) {
-                            return r;
-                        }
-                    }
-                    wi = wi + 1;
-                }
-                return this.notFoundRoute;
+            if (this.useGetTrie) {
+                return this.matchGetTrie(reqPath, paramsOut);
             }
-            int i = 0;
-            int dynLen = this.dynamicGet.length();
-            while (i < dynLen) {
-                Route r = this.dynamicGet[i];
-                if (r.hasParams == false) {
-                    if (r.path == reqPath) {
-                        return r;
-                    }
-                } else if (r.staticPrefixLen == 0 || reqPath.startsWith(r.staticPrefix)) {
-                    if (this.matchDirectFromPrefix(r, reqPath, paramsOut)) {
-                        return r;
-                    }
-                }
-                i = i + 1;
-            }
-            return this.notFoundRoute;
+            return this.matchDynamicGetLinear(reqPath, paramsOut);
         }
 
         if (meth == "POST") {
@@ -1045,6 +1093,25 @@ class Router {
         return this.notFoundRoute;
     }
 
+    private func matchDynamicGetLinear(string reqPath, Map<string, string> paramsOut): Route {
+        int i = 0;
+        int dynLen = this.dynamicGet.length();
+        while (i < dynLen) {
+            Route r = this.dynamicGet[i];
+            if (r.hasParams == false) {
+                if (r.path == reqPath) {
+                    return r;
+                }
+            } else if (r.staticPrefixLen == 0 || reqPath.startsWith(r.staticPrefix)) {
+                if (this.matchDirectFromPrefix(r, reqPath, paramsOut)) {
+                    return r;
+                }
+            }
+            i = i + 1;
+        }
+        return this.notFoundRoute;
+    }
+
     private func rollbackAddedParams(Map<string, string> paramsOut, string[] addedKeys) {
         int i = 0;
         while (i < addedKeys.length()) {
@@ -1053,42 +1120,8 @@ class Router {
         }
     }
 
-    /// Matches a fixed-segment route against already-indexed `(tmpSegStart, tmpSegEnd)` bounds.
-    private func matchPreSplitSegments(Route r, string reqPath, int segCount, Map<string, string> paramsOut): bool {
-        int s = r.firstDynamicSeg;
-        while (s < segCount) {
-            string pName = r.paramNames[s];
-            if (pName.length() == 0) {
-                string pSeg = r.segments[s];
-                int q = this.tmpSegStart[s];
-                int qEnd = this.tmpSegEnd[s];
-                int pLen = pSeg.length();
-                if (qEnd - q != pLen) {
-                    return false;
-                }
-                int m = 0;
-                while (m < pLen) {
-                    if (reqPath.charCodeAt(q + m) != pSeg.charCodeAt(m)) {
-                        return false;
-                    }
-                    m = m + 1;
-                }
-            }
-            s = s + 1;
-        }
-        int k = r.firstDynamicSeg;
-        while (k < segCount) {
-            string pName = r.paramNames[k];
-            if (pName.length() > 0) {
-                paramsOut.set(pName, reqPath.slice(this.tmpSegStart[k], this.tmpSegEnd[k]));
-            }
-            k = k + 1;
-        }
-        return true;
-    }
-
-    /// Zero-allocation two-phase suffix matcher: skips the already-verified `r.staticPrefix`,
-    /// validates remaining literal segments and records parameter offsets before mutating `paramsOut`.
+    /// Stateless, zero-allocation suffix matcher using purely stack-local register cursors.
+    /// Single pass for 0..4 parameters; re-walks only for 5+ parameter routes.
     private func matchDirectFromPrefix(Route r, string reqPath, Map<string, string> paramsOut): bool {
         int numParts = r.segments.length();
         int s = r.firstDynamicSeg;
@@ -1099,7 +1132,19 @@ class Router {
         int reqLen = reqPath.length();
         int q = r.staticPrefixLen;
         int paramCount = 0;
-        int cap = this.tmpParamSeg.length();
+        int p0Seg = 0;
+        int p0Start = 0;
+        int p0End = 0;
+        int p1Seg = 0;
+        int p1Start = 0;
+        int p1End = 0;
+        int p2Seg = 0;
+        int p2Start = 0;
+        int p2End = 0;
+        int p3Seg = 0;
+        int p3Start = 0;
+        int p3End = 0;
+        bool matchedWildcard = false;
 
         while (s < numParts) {
             while (q < reqLen && reqPath.charCodeAt(q) == 47) {
@@ -1107,12 +1152,8 @@ class Router {
             }
             string pSeg = r.segments[s];
             if (pSeg == "*") {
-                int k = 0;
-                while (k < paramCount) {
-                    paramsOut.set(r.paramNames[this.tmpParamSeg[k]], reqPath.slice(this.tmpParamStart[k], this.tmpParamEnd[k]));
-                    k = k + 1;
-                }
-                return true;
+                matchedWildcard = true;
+                break;
             }
             if (q >= reqLen) {
                 return false;
@@ -1125,15 +1166,22 @@ class Router {
 
             string pName = r.paramNames[s];
             if (pName.length() > 0) {
-                if (paramCount >= cap) {
-                    this.tmpParamSeg.push(s);
-                    this.tmpParamStart.push(q);
-                    this.tmpParamEnd.push(qNext);
-                    cap = cap + 1;
-                } else {
-                    this.tmpParamSeg[paramCount] = s;
-                    this.tmpParamStart[paramCount] = q;
-                    this.tmpParamEnd[paramCount] = qNext;
+                if (paramCount == 0) {
+                    p0Seg = s;
+                    p0Start = q;
+                    p0End = qNext;
+                } else if (paramCount == 1) {
+                    p1Seg = s;
+                    p1Start = q;
+                    p1End = qNext;
+                } else if (paramCount == 2) {
+                    p2Seg = s;
+                    p2Start = q;
+                    p2End = qNext;
+                } else if (paramCount == 3) {
+                    p3Seg = s;
+                    p3Start = q;
+                    p3End = qNext;
                 }
                 paramCount = paramCount + 1;
             } else {
@@ -1154,22 +1202,54 @@ class Router {
             s = s + 1;
         }
 
-        while (q < reqLen && reqPath.charCodeAt(q) == 47) {
-            q = q + 1;
+        if (matchedWildcard == false) {
+            while (q < reqLen && reqPath.charCodeAt(q) == 47) {
+                q = q + 1;
+            }
+            if (s != numParts || q != reqLen) {
+                return false;
+            }
         }
-        if (s != numParts || q != reqLen) {
-            return false;
-        }
-        int k = 0;
-        while (k < paramCount) {
-            paramsOut.set(r.paramNames[this.tmpParamSeg[k]], reqPath.slice(this.tmpParamStart[k], this.tmpParamEnd[k]));
-            k = k + 1;
+
+        // Route matched completely — commit extracted parameters into paramsOut
+        if (paramCount >= 1 && paramCount <= 4) {
+            paramsOut.set(r.paramNames[p0Seg], reqPath.slice(p0Start, p0End));
+            if (paramCount >= 2) {
+                paramsOut.set(r.paramNames[p1Seg], reqPath.slice(p1Start, p1End));
+                if (paramCount >= 3) {
+                    paramsOut.set(r.paramNames[p2Seg], reqPath.slice(p2Start, p2End));
+                    if (paramCount == 4) {
+                        paramsOut.set(r.paramNames[p3Seg], reqPath.slice(p3Start, p3End));
+                    }
+                }
+            }
+        } else if (paramCount > 4) {
+            int s2 = r.firstDynamicSeg;
+            int q2 = r.staticPrefixLen;
+            while (s2 < numParts) {
+                while (q2 < reqLen && reqPath.charCodeAt(q2) == 47) {
+                    q2 = q2 + 1;
+                }
+                if (r.segments[s2] == "*") {
+                    break;
+                }
+                int qNext2 = q2;
+                while (qNext2 < reqLen && reqPath.charCodeAt(qNext2) != 47) {
+                    qNext2 = qNext2 + 1;
+                }
+                string pName2 = r.paramNames[s2];
+                if (pName2.length() > 0) {
+                    paramsOut.set(pName2, reqPath.slice(q2, qNext2));
+                }
+                q2 = qNext2;
+                s2 = s2 + 1;
+            }
         }
         return true;
     }
 
-    /// Zero-allocation segment matching: compares pre-tokenized route segments
-    /// against slices of reqPath without allocating array splits.
+    /// Stateless segment matching: compares pre-tokenized route segments
+    /// against slices of reqPath without mutating Router state.
     public func matchDirect(Route r, string reqPath, Map<string, string> paramsOut): bool {
         int reqLen = reqPath.length();
         int numParts = r.segments.length();
@@ -1232,7 +1312,6 @@ class Router {
         return matched;
     }
 
-    /// Optimized segment matching using pre-tokenized route segments.
     public func matchPreparsed(string[] patParts, string[] reqParts, Map<string, string> paramsOut): bool {
         bool hasWildcard = patParts.length() > 0 && patParts[patParts.length() - 1] == "*";
         if (hasWildcard) {
@@ -1266,18 +1345,10 @@ class Router {
         return true;
     }
 
-    /// Matches a pattern with parameterized segments against an incoming concrete URL path.
-    ///
-    /// @param pattern The route pattern (e.g. `"/api/:version/users/:id"`).
-    /// @param reqPath The concrete incoming request path (e.g. `"/api/v1/users/42"`).
-    /// @param paramsOut Output map storing extracted parameter bindings.
-    /// @returns `true` if the path matches the pattern, otherwise `false`.
-    /// @since v0.1.0
     public func matchSegments(string pattern, string reqPath, Map<string, string> paramsOut): bool {
         string[] pParts = pattern.split("/");
         string[] rParts = reqPath.split("/");
 
-        // Filter out empty parts from leading/trailing slashes
         string[] patParts = [];
         int j = 0;
         while (j < pParts.length()) {
@@ -1300,108 +1371,139 @@ class Router {
     }
 }
 
-/// Dynamic OpenAPI 3.0.3 specification generator from declared Syntra routes.
-///
-/// Automatically compiles paths, verbs, parameters, request body schemas, and response types
-/// into an industry-standard OpenAPI JSON document.
-///
-/// @since v0.1.0
+/// Dynamic OpenAPI 3.0.3 specification generator with O(N) assembly and RFC 8259 string escaping.
 class OpenApiGenerator {
-    /// Compiles an OpenAPI 3.0.3 JSON document from the routes and schemas configured in `app`.
-    ///
-    /// @param app The Syntra web application instance.
-    /// @returns The formatted JSON string containing the complete OpenAPI 3.0.3 specification.
-    /// @since v0.1.0
+    public static func escapeJson(string s): string {
+        string[] parts = [];
+        string hex = "0123456789abcdef";
+        int len = s.length();
+        int i = 0;
+        while (i < len) {
+            int ch = s.charCodeAt(i);
+            if (ch == 34) {
+                parts.push("\\\"");
+            } else if (ch == 92) {
+                parts.push("\\\\");
+            } else if (ch == 8) {
+                parts.push("\\b");
+            } else if (ch == 12) {
+                parts.push("\\f");
+            } else if (ch == 10) {
+                parts.push("\\n");
+            } else if (ch == 13) {
+                parts.push("\\r");
+            } else if (ch == 9) {
+                parts.push("\\t");
+            } else if (ch < 32) {
+                int hi = ch / 16;
+                int lo = ch % 16;
+                parts.push("\\u00" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1));
+            } else {
+                parts.push(s.slice(i, i + 1));
+            }
+            i = i + 1;
+        }
+        return parts.join("");
+    }
+
     public static func generate(App app): string {
-        string res = "{\n";
-        res = res + "  \"openapi\": \"3.0.3\",\n";
-        res = res + "  \"info\": {\n";
-        res = res + "    \"title\": \"Syntra Web API\",\n";
-        res = res + "    \"version\": \"1.0.0\",\n";
-        res = res + "    \"description\": \"High-performance REST API built with Syntra\"\n";
-        res = res + "  },\n";
-        res = res + "  \"paths\": {\n";
+        string[] out = [
+            "{\n",
+            "  \"openapi\": \"3.0.3\",\n",
+            "  \"info\": {\n",
+            "    \"title\": \"Syntra Web API\",\n",
+            "    \"version\": \"1.0.0\",\n",
+            "    \"description\": \"High-performance REST API built with Syntra\"\n",
+            "  },\n",
+            "  \"paths\": {\n"
+        ];
 
         Map<string, string> schemaCollector = new Map<string, string>();
         Route[] routes = app.router.routes;
 
-        // Group routes by path
         int i = 0;
         while (i < routes.length()) {
             Route r = routes[i];
 
-            // Convert path params: /users/:id -> /users/{id}
-            string openApiPath = "";
+            string[] segParts = [];
             string[] segments = r.path.split("/");
             int s = 0;
             while (s < segments.length()) {
                 string seg = segments[s];
                 if (seg.length() > 0) {
                     if (seg.startsWith(":")) {
-                        string pName = seg.slice(1, seg.length());
-                        openApiPath = openApiPath + "/{" + pName + "}";
+                        segParts.push("/{");
+                        segParts.push(seg.slice(1, seg.length()));
+                        segParts.push("}");
                     } else {
-                        openApiPath = openApiPath + "/" + seg;
+                        segParts.push("/");
+                        segParts.push(seg);
                     }
                 }
                 s = s + 1;
             }
+            string openApiPath = segParts.join("");
             if (openApiPath.length() == 0) {
                 openApiPath = "/";
             }
 
-            string verb = r.method.toLower();
-
-            res = res + "    \"" + openApiPath + "\": {\n";
-            res = res + "      \"" + verb + "\": {\n";
-            res = res + "        \"tags\": [\"" + r.routeTag + "\"],\n";
-            res = res + "        \"summary\": \"" + r.routeSummary + "\",\n";
+            string verb = OpenApiGenerator.escapeJson(r.method.toLower());
+            out.push("    \"");
+            out.push(OpenApiGenerator.escapeJson(openApiPath));
+            out.push("\": {\n");
+            out.push("      \"");
+            out.push(verb);
+            out.push("\": {\n");
+            out.push("        \"tags\": [\"");
+            out.push(OpenApiGenerator.escapeJson(r.routeTag));
+            out.push("\"],\n");
+            out.push("        \"summary\": \"");
+            out.push(OpenApiGenerator.escapeJson(r.routeSummary));
+            out.push("\",\n");
             if (r.routeDescription.length() > 0) {
-                res = res + "        \"description\": \"" + r.routeDescription + "\",\n";
+                out.push("        \"description\": \"");
+                out.push(OpenApiGenerator.escapeJson(r.routeDescription));
+                out.push("\",\n");
             }
 
-            // Path parameters auto-extraction
             string[] pathParts = r.path.split("/");
-            string paramsJson = "";
+            string[] paramEntries = [];
             int pIdx = 0;
             while (pIdx < pathParts.length()) {
                 string part = pathParts[pIdx];
                 if (part.startsWith(":")) {
-                    string paramName = part.slice(1, part.length());
-                    if (paramsJson.length() > 0) {
-                        paramsJson = paramsJson + ",\n";
-                    }
-                    paramsJson = paramsJson + "          {\n";
-                    paramsJson = paramsJson + "            \"name\": \"" + paramName + "\",\n";
-                    paramsJson = paramsJson + "            \"in\": \"path\",\n";
-                    paramsJson = paramsJson + "            \"required\": true,\n";
-                    paramsJson = paramsJson + "            \"schema\": { \"type\": \"string\" }\n";
-                    paramsJson = paramsJson + "          }";
+                    string paramName = OpenApiGenerator.escapeJson(part.slice(1, part.length()));
+                    paramEntries.push(
+                        "          {\n            \"name\": \"" + paramName +
+                        "\",\n            \"in\": \"path\",\n            \"required\": true,\n            \"schema\": { \"type\": \"string\" }\n          }"
+                    );
                 }
                 pIdx = pIdx + 1;
             }
 
-            if (paramsJson.length() > 0) {
-                res = res + "        \"parameters\": [\n" + paramsJson + "\n        ],\n";
+            if (paramEntries.length() > 0) {
+                out.push("        \"parameters\": [\n");
+                out.push(paramEntries.join(",\n"));
+                out.push("\n        ],\n");
             }
 
-            // Request body
             if (r.requestSchemaName.length() > 0) {
                 schemaCollector.set(r.requestSchemaName, r.requestSchemaJson);
-                res = res + "        \"requestBody\": {\n";
-                res = res + "          \"required\": true,\n";
-                res = res + "          \"content\": {\n";
-                res = res + "            \"application/json\": {\n";
-                res = res + "              \"schema\": {\n";
-                res = res + "                \"$ref\": \"#/components/schemas/" + r.requestSchemaName + "\"\n";
-                res = res + "              }\n";
-                res = res + "            }\n";
-                res = res + "          }\n";
-                res = res + "        },\n";
+                out.push("        \"requestBody\": {\n");
+                out.push("          \"required\": true,\n");
+                out.push("          \"content\": {\n");
+                out.push("            \"application/json\": {\n");
+                out.push("              \"schema\": {\n");
+                out.push("                \"$ref\": \"#/components/schemas/");
+                out.push(OpenApiGenerator.escapeJson(r.requestSchemaName));
+                out.push("\"\n");
+                out.push("              }\n");
+                out.push("            }\n");
+                out.push("          }\n");
+                out.push("        },\n");
             }
 
-            // Responses
-            res = res + "        \"responses\": {\n";
+            out.push("        \"responses\": {\n");
             int statusCode = r.responseStatusCode;
             if (statusCode == 0) {
                 statusCode = 200;
@@ -1411,42 +1513,44 @@ class OpenApiGenerator {
                 desc = "OK";
             }
 
-            res = res + "          \"" + statusCode + "\": {\n";
-            res = res + "            \"description\": \"" + desc + "\"";
+            out.push("          \"");
+            out.push("" + statusCode);
+            out.push("\": {\n");
+            out.push("            \"description\": \"");
+            out.push(OpenApiGenerator.escapeJson(desc));
+            out.push("\"");
 
             if (r.responseSchemaName.length() > 0) {
                 schemaCollector.set(r.responseSchemaName, r.responseSchemaJson);
-                res = res + ",\n";
-                res = res + "            \"content\": {\n";
-                res = res + "              \"application/json\": {\n";
-                res = res + "                \"schema\": {\n";
-                res = res + "                  \"$ref\": \"#/components/schemas/" + r.responseSchemaName + "\"\n";
-                res = res + "                }\n";
-                res = res + "              }\n";
-                res = res + "            }\n";
+                out.push(",\n");
+                out.push("            \"content\": {\n");
+                out.push("              \"application/json\": {\n");
+                out.push("                \"schema\": {\n");
+                out.push("                  \"$ref\": \"#/components/schemas/");
+                out.push(OpenApiGenerator.escapeJson(r.responseSchemaName));
+                out.push("\"\n");
+                out.push("                }\n");
+                out.push("              }\n");
+                out.push("            }\n");
             } else {
-                res = res + "\n";
+                out.push("\n");
             }
-            res = res + "          }\n";
-            res = res + "        }\n";
-
-            res = res + "      }\n";
-            res = res + "    }";
+            out.push("          }\n");
+            out.push("        }\n");
+            out.push("      }\n");
+            out.push("    }");
 
             if (i + 1 < routes.length()) {
-                res = res + ",\n";
+                out.push(",\n");
             } else {
-                res = res + "\n";
+                out.push("\n");
             }
-
             i = i + 1;
         }
 
-        res = res + "  },\n";
-
-        // Components & Schemas
-        res = res + "  \"components\": {\n";
-        res = res + "    \"schemas\": {\n";
+        out.push("  },\n");
+        out.push("  \"components\": {\n");
+        out.push("    \"schemas\": {\n");
 
         string[] schemaKeys = schemaCollector.keys();
         int k = 0;
@@ -1456,106 +1560,130 @@ class OpenApiGenerator {
             if (sJson.length() == 0) {
                 sJson = Schema.describe(sName);
             }
-            res = res + "      \"" + sName + "\": " + sJson;
+            out.push("      \"");
+            out.push(OpenApiGenerator.escapeJson(sName));
+            out.push("\": ");
+            out.push(sJson);
             if (k + 1 < schemaKeys.length()) {
-                res = res + ",\n";
+                out.push(",\n");
             } else {
-                res = res + "\n";
+                out.push("\n");
             }
             k = k + 1;
         }
 
-        res = res + "    }\n";
-        res = res + "  }\n";
-        res = res + "}\n";
-
-        return res;
+        out.push("    }\n");
+        out.push("  }\n");
+        out.push("}\n");
+        return out.join("");
     }
 }
 
-/// Embedded zero-dependency Swagger UI bundle generator.
-///
-/// Renders an interactive single-page API playground connected to the application's OpenAPI endpoint.
-///
-/// @since v0.1.0
+/// Embedded zero-dependency Swagger UI bundle generator with JS/HTML XSS escaping.
 class SwaggerUi {
-    /// Generates standalone HTML document serving Swagger UI connected to `openApiPath`.
-    ///
-    /// @param openApiPath The relative or absolute URL path where the OpenAPI JSON specification is served.
-    /// @returns The complete HTML document string.
-    /// @since v0.1.0
+    public static func escapeJsString(string s): string {
+        string[] parts = [];
+        int len = s.length();
+        int i = 0;
+        while (i < len) {
+            int ch = s.charCodeAt(i);
+            if (ch == 92) {
+                parts.push("\\\\");
+            } else if (ch == 39) {
+                parts.push("\\x27");
+            } else if (ch == 34) {
+                parts.push("\\x22");
+            } else if (ch == 60) {
+                parts.push("\\u003c");
+            } else if (ch == 62) {
+                parts.push("\\u003e");
+            } else if (ch == 38) {
+                parts.push("\\u0026");
+            } else if (ch == 10) {
+                parts.push("\\n");
+            } else if (ch == 13) {
+                parts.push("\\r");
+            } else {
+                parts.push(s.slice(i, i + 1));
+            }
+            i = i + 1;
+        }
+        return parts.join("");
+    }
+
     public static func generate(string openApiPath): string {
-        string html = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n";
-        html = html + "  <meta charset=\"utf-8\" />\n";
-        html = html + "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n";
-        html = html + "  <title>Syntra Swagger UI</title>\n";
-        html = html + "  <link rel=\"stylesheet\" href=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui.css\" />\n";
-        html = html + "  <style>\n";
-        html = html + "    body { margin: 0; background: #fafafa; }\n";
-        html = html + "    .topbar { display: none; }\n";
-        html = html + "  </style>\n";
-        html = html + "</head>\n<body>\n";
-        html = html + "  <div id=\"swagger-ui\"></div>\n";
-        html = html + "  <script src=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>\n";
-        html = html + "  <script>\n";
-        html = html + "    window.onload = () => {\n";
-        html = html + "      window.ui = SwaggerUIBundle({\n";
-        html = html + "        url: '" + openApiPath + "',\n";
-        html = html + "        dom_id: '#swagger-ui',\n";
-        html = html + "        deepLinking: true,\n";
-        html = html + "        presets: [\n";
-        html = html + "          SwaggerUIBundle.presets.apis,\n";
-        html = html + "          SwaggerUIBundle.SwaggerUIStandalonePreset\n";
-        html = html + "        ],\n";
-        html = html + "        layout: \"BaseLayout\"\n";
-        html = html + "      });\n";
-        html = html + "    };\n";
-        html = html + "  </script>\n";
-        html = html + "</body>\n</html>";
-        return html;
+        string safeUrl = SwaggerUi.escapeJsString(openApiPath);
+        string[] parts = [
+            "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n",
+            "  <meta charset=\"utf-8\" />\n",
+            "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n",
+            "  <title>Syntra Swagger UI</title>\n",
+            "  <link rel=\"stylesheet\" href=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui.css\" />\n",
+            "  <style>\n",
+            "    body { margin: 0; background: #fafafa; }\n",
+            "    .topbar { display: none; }\n",
+            "  </style>\n",
+            "</head>\n<body>\n",
+            "  <div id=\"swagger-ui\"></div>\n",
+            "  <script src=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>\n",
+            "  <script>\n",
+            "    window.onload = () => {\n",
+            "      window.ui = SwaggerUIBundle({\n",
+            "        url: '", safeUrl, "',\n",
+            "        dom_id: '#swagger-ui',\n",
+            "        deepLinking: true,\n",
+            "        presets: [\n",
+            "          SwaggerUIBundle.presets.apis,\n",
+            "          SwaggerUIBundle.SwaggerUIStandalonePreset\n",
+            "        ],\n",
+            "        layout: \"BaseLayout\"\n",
+            "      });\n",
+            "    };\n",
+            "  </script>\n",
+            "</body>\n</html>"
+        ];
+        return parts.join("");
+    }
+}
+
+/// Internal result of serving one HTTP/1.1 Keep-Alive turn with binary-safe carry bytes.
+class KeepAliveOutcome {
+    public bool keepAlive;
+    public int[] carry;
+
+    new(bool keep, int[] carryBytes) {
+        this.keepAlive = keep;
+        this.carry = carryBytes;
     }
 }
 
 /// High-level web application and server container.
-///
-/// Provides expressive route registration (`get`, `post`, `put`, `delete`, `ws`),
-/// global middleware chains, integrated OpenAPI/Swagger UI endpoints, and a synchronous TCP server.
-///
-/// @example
-/// ```syntra
-/// App app = new App();
-/// app.enableSwagger("/docs");
-/// app.get("/api/v1/ping", (Context ctx) => {
-///     ctx.json("{\"status\": \"healthy\"}");
-/// });
-/// app.listen(8080);
-/// ```
-/// @since v0.1.0
+/// Supports bounded concurrent HTTP/HTTPS serving with worker-thread TLS handshakes,
+/// stateless thread-safe routing, binary-safe HTTP/1.1 framing, RFC 6455 WebSockets,
+/// and graceful shutdown via `App.stop()` or OS `Signal`.
 class App {
-    /// Internal Radix Router managing URL pattern dispatching.
+    /// Internal stateless Radix Router managing URL pattern dispatching.
     public Router router;
 
-    /// Endpoint path serving the generated OpenAPI 3.0 specification.
     public string openApiPath;
-
-    /// Endpoint path serving the embedded Swagger UI interactive documentation viewer.
     public string swaggerPath;
-
-    /// Whether the automatic OpenAPI specification endpoint is enabled.
     public bool openApiEnabled;
-
-    /// Whether the embedded Swagger UI viewer endpoint is enabled.
     public bool swaggerEnabled;
-
-    /// Global middleware pipeline executed sequentially on every incoming request.
     public any[] globalMiddlewares;
-
-    /// Table of registered WebSocket endpoints and connection upgrade handlers.
     public Map<string, any> wsRoutes;
 
-    /// Creates and initializes a new Syntra web application instance.
-    ///
-    /// @since v0.1.0
+    /// Maximum simultaneous in-flight connections before shedding load (default: 4096).
+    public int maxConnections;
+
+    /// Atomic count of currently active connections.
+    public AtomicInt activeConnections;
+
+    /// Atomic shutdown flag toggled by `stop()` or `Signal.shouldShutdown()`.
+    public AtomicInt shutdownFlag;
+
+    /// WebSocket idle read timeout in milliseconds (`0` = no short HTTP idle timeout).
+    public int wsIdleTimeoutMs;
+
     new() {
         this.router = new Router();
         this.openApiPath = "/openapi.json";
@@ -1564,46 +1692,33 @@ class App {
         this.swaggerEnabled = false;
         this.globalMiddlewares = [];
         this.wsRoutes = new Map<string, any>();
+        this.maxConnections = 4096;
+        this.activeConnections = new AtomicInt(0);
+        this.shutdownFlag = new AtomicInt(0);
+        this.wsIdleTimeoutMs = 0;
     }
 
-    /// Registers a global middleware handler executed for all incoming HTTP requests.
-    ///
-    /// @param middleware Interceptor closure `(Context ctx) => void`.
-    /// @returns A fluent reference to `this` App instance.
-    /// @example
-    /// ```syntra
-    /// app.use((Context ctx) => {
-    ///     println("[" + ctx.req.method + "] " + ctx.req.path);
-    /// });
-    /// ```
-    /// @since v0.1.0
+    /// Requests graceful shutdown of any running `listen*` loop on this `App`.
+    public func stop(): void {
+        this.shutdownFlag.store(1);
+    }
+
+    /// Returns true if `stop()` was called or an OS termination signal was received.
+    public func isStopped(): bool {
+        return this.shutdownFlag.load() != 0 || Signal.shouldShutdown();
+    }
+
     public func use(any middleware): App {
         this.globalMiddlewares.push(middleware);
         return this;
     }
 
-    /// Enables the OpenAPI 3.0 JSON specification endpoint at the designated route path.
-    ///
-    /// @param path The URL path (e.g. `"/openapi.json"`).
-    /// @returns A fluent reference to `this` App instance.
-    /// @since v0.1.0
     public func enableOpenApi(string path): App {
         this.openApiPath = path;
         this.openApiEnabled = true;
         return this;
     }
 
-    /// Enables the embedded Swagger UI interactive API documentation playground.
-    ///
-    /// Automatically enables the OpenAPI JSON endpoint if not already active.
-    ///
-    /// @param path The URL path (e.g. `"/docs"`).
-    /// @returns A fluent reference to `this` App instance.
-    /// @example
-    /// ```syntra
-    /// app.enableSwagger("/docs");
-    /// ```
-    /// @since v0.1.0
     public func enableSwagger(string path): App {
         this.swaggerPath = path;
         this.swaggerEnabled = true;
@@ -1614,149 +1729,104 @@ class App {
         return this;
     }
 
-    /// Registers an HTTP GET route handler.
-    ///
-    /// @param path The route pattern (e.g. `"/items/:id"`).
-    /// @param handler Closure `(Context ctx) => void` handling the request.
-    /// @returns The created `Route` for metadata chaining.
-    /// @since v0.1.0
     public func get(string path, any handler): Route {
         return this.router.addRoute("GET", path, handler);
     }
 
-    /// Registers an HTTP POST route handler.
-    ///
-    /// @param path The route pattern (e.g. `"/items"`).
-    /// @param handler Closure `(Context ctx) => void` handling the request.
-    /// @returns The created `Route` for metadata chaining.
-    /// @since v0.1.0
     public func post(string path, any handler): Route {
         return this.router.addRoute("POST", path, handler);
     }
 
-    /// Registers an HTTP PUT route handler.
-    ///
-    /// @param path The route pattern (e.g. `"/items/:id"`).
-    /// @param handler Closure `(Context ctx) => void` handling the request.
-    /// @returns The created `Route` for metadata chaining.
-    /// @since v0.1.0
     public func put(string path, any handler): Route {
         return this.router.addRoute("PUT", path, handler);
     }
 
-    /// Registers an HTTP PATCH route handler.
-    ///
-    /// @param path The route pattern (e.g. `"/items/:id"`).
-    /// @param handler Closure `(Context ctx) => void` handling the request.
-    /// @returns The created `Route` for metadata chaining.
-    /// @since v0.1.0
     public func patch(string path, any handler): Route {
         return this.router.addRoute("PATCH", path, handler);
     }
 
-    /// Registers an HTTP DELETE route handler.
-    ///
-    /// @param path The route pattern (e.g. `"/items/:id"`).
-    /// @param handler Closure `(Context ctx) => void` handling the request.
-    /// @returns The created `Route` for metadata chaining.
-    /// @since v0.1.0
     public func delete(string path, any handler): Route {
         return this.router.addRoute("DELETE", path, handler);
     }
 
-    /// Registers an HTTP OPTIONS route handler.
-    ///
-    /// @param path The route pattern (e.g. `"/cors"`).
-    /// @param handler Closure `(Context ctx) => void` handling the request.
-    /// @returns The created `Route` for metadata chaining.
-    /// @since v0.1.0
     public func options(string path, any handler): Route {
         return this.router.addRoute("OPTIONS", path, handler);
     }
 
-    /// Registers a route handler matching ANY HTTP verb.
-    ///
-    /// @param path The route pattern.
-    /// @param handler Closure `(Context ctx) => void` handling the request.
-    /// @returns The created `Route` for metadata chaining.
-    /// @since v0.1.0
     public func all(string path, any handler): Route {
         return this.router.addRoute("ALL", path, handler);
     }
 
-    /// Registers a full-duplex WebSocket connection upgrade handler at the specified path.
-    ///
-    /// @param path The WebSocket endpoint path (e.g. `"/ws/feed"`).
-    /// @param handler Closure `(WebSocket ws) => void` invoked on successful handshake.
-    /// @returns A fluent reference to `this` App instance.
-    /// @example
-    /// ```syntra
-    /// app.ws("/ws/chat", (WebSocket ws) => {
-    ///     ws.send("Connected to chat stream");
-    /// });
-    /// ```
-    /// @since v0.1.0
     public func ws(string path, any handler): App {
         this.wsRoutes.set(path, handler);
         return this;
     }
 
+    private func stripQueryPath(string rawPath): string {
+        int qIdx = rawPath.indexOf("?");
+        if (qIdx >= 0) {
+            return rawPath.slice(0, qIdx);
+        }
+        return rawPath;
+    }
+
     /// Negotiates an RFC 6455 WebSocket handshake upgrade from an incoming HTTP request.
-    ///
-    /// @param req The incoming client HTTP request with upgrade headers.
-    /// @param client The TCP connection socket.
-    /// @returns `true` if the connection was upgraded to WebSocket; `false` otherwise.
-    /// @since v0.1.0
+    /// Strips query strings before route lookup, clears short HTTP timeouts, uses CSPRNG IDs,
+    /// and guarantees clean closure in `finally`.
     public func handleWebSocketUpgrade(HttpRequest req, TcpStream client): bool {
         string upgrade = req.getHeader("Upgrade").toLower();
         string[] connectionTokens = req.getHeader("Connection").toLower().split(",");
         bool hasUpgradeToken = false;
         int tokenIndex = 0;
         while (tokenIndex < connectionTokens.length()) {
-            if (connectionTokens[tokenIndex].trim() == "upgrade") {
+            if (HttpCodec.trimOws(connectionTokens[tokenIndex]) == "upgrade") {
                 hasUpgradeToken = true;
             }
             tokenIndex = tokenIndex + 1;
         }
         if (req.method == "GET" && req.version == "HTTP/1.1" && upgrade == "websocket" && hasUpgradeToken && req.getHeader("Sec-WebSocket-Version") == "13") {
-            string path = req.path;
+            string path = this.stripQueryPath(req.path);
             if (this.wsRoutes.has(path)) {
-                string clientKey = req.getHeader("Sec-WebSocket-Key").trim();
+                string clientKey = HttpCodec.trimOws(req.getHeader("Sec-WebSocket-Key"));
                 if (clientKey.length() != 24) {
                     return false;
                 }
-                int[] decodedKey = Base64.decode(clientKey);
+                int[] decodedKey = [];
+                try {
+                    decodedKey = Base64.decode(clientKey);
+                } catch (e) {
+                    return false;
+                }
                 if (decodedKey.length() != 16 || Base64.encode(decodedKey) != clientKey) {
                     return false;
                 }
                 string acceptKey = WebSocket.computeAcceptKey(clientKey);
 
-                // Send RFC 6455 compliant 101 Switching Protocols response
                 string handshake = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acceptKey + "\r\n\r\n";
                 client.write(handshake);
+                client.setReadTimeout(this.wsIdleTimeoutMs);
 
                 WebSocket ws = new WebSocket();
                 ws.stream = client;
                 ws.isOpen = true;
-                ws.id = "ws_" + System.currentTimeMillis();
+                ws.id = "ws_" + SecureRandom.hex(16);
                 ws.attributes = new Map<string, string>();
                 ws.channel = new Channel();
 
                 any handler = this.wsRoutes.get(path);
-                handler(ws);
+                try {
+                    handler(ws);
+                } finally {
+                    ws.close();
+                }
                 return true;
             }
         }
         return false;
     }
 
-    /// Dispatches an incoming HTTP request through routing, middlewares, and returns the response.
-    ///
-    /// @param req The incoming parsed HTTP client request.
-    /// @returns The assembled `HttpResponse` ready to transmit to the socket.
-    /// @since v0.1.0
+    /// Dispatches an incoming HTTP request through routing and middlewares.
     public func handleRequest(HttpRequest req): HttpResponse {
-        // Strip query string if present
         string rawPath = req.path;
         string cleanPath = rawPath;
         Map<string, string> queryMap = new Map<string, string>();
@@ -1791,13 +1861,11 @@ class App {
             }
         }
 
-        // OpenAPI endpoint
         if (this.openApiEnabled && cleanPath == this.openApiPath) {
             string spec = OpenApiGenerator.generate(this);
             return HttpResponse.ok(spec, "application/json");
         }
 
-        // Swagger UI endpoint
         if (this.swaggerEnabled && cleanPath == this.swaggerPath) {
             string html = SwaggerUi.generate(this.openApiPath);
             return HttpResponse.ok(html, "text/html; charset=utf-8");
@@ -1829,7 +1897,6 @@ class App {
         ctx.queryParams = queryMap;
         ctx.isHandled = false;
 
-        // 1. Execute global middlewares
         int g = 0;
         while (g < this.globalMiddlewares.length()) {
             any gm = this.globalMiddlewares[g];
@@ -1840,7 +1907,6 @@ class App {
             g = g + 1;
         }
 
-        // 2. Execute route middlewares (.with(...))
         int m = 0;
         while (m < route.middlewaresList.length()) {
             any rm = route.middlewaresList[m];
@@ -1851,244 +1917,259 @@ class App {
             m = m + 1;
         }
 
-        // 3. Execute route handler
         route.handler(ctx);
-
         return ctx.res;
     }
 
-    /// Reads and dispatches a single HTTP/1.x or WebSocket client stream with bounded
-    /// O(N) header, exact UTF-8 Content-Length, and RFC 9112 chunked body framing.
-    ///
-    /// @param server The owning `HttpServer` used to send responses and close the connection.
-    /// @param client The accepted `TcpStream` client connection.
-    /// @since v0.1.0
     public func serveClient(HttpServer server, TcpStream client): void {
         this.serveClientKeepAlive(server, client, 1);
     }
 
-    /// Serves one HTTP/1.1 request on `client` (starting with any pipelined `initialBuf`).
-    /// Returns `"CLOSE"` when the connection is closed or upgraded to WebSocket, or
-    /// `"KEEP:" + carry` when Keep-Alive should continue with any leftover pipelined bytes.
-    private func serveOneKeepAliveTurn(HttpServer server, TcpStream client, string initialBuf, bool allowKeepAlive): string {
+    /// Serves one binary-safe HTTP/1.1 request on `client` starting with any pipelined `initialCarry`.
+    private func serveOneKeepAliveTurn(HttpServer server, TcpStream client, int[] initialCarry, bool allowKeepAlive): KeepAliveOutcome {
         int requestStartedAt = System.monotonicMs();
-        string headerBuf = initialBuf;
-        if (headerBuf.length() == 0) {
-            headerBuf = client.read();
+        int[] rawBuf = [];
+        int ci = 0;
+        while (ci < initialCarry.length()) {
+            rawBuf.push(initialCarry[ci]);
+            ci = ci + 1;
         }
-        if (headerBuf.length() == 0) {
-            client.close();
-            return "CLOSE";
-        }
-
-        bool hasHeaderEnd = headerBuf.indexOf("\r\n\r\n") >= 0 || headerBuf.indexOf("\n\n") >= 0;
-        bool clientClosed = false;
-        while (hasHeaderEnd == false && headerBuf.byteLength() <= 65536 &&
-            System.monotonicMs() - requestStartedAt < 10000 && clientClosed == false) {
-            string moreHeader = client.read();
-            clientClosed = moreHeader.length() == 0;
-            if (clientClosed == false) {
-                headerBuf = headerBuf + moreHeader;
-                hasHeaderEnd = headerBuf.indexOf("\r\n\r\n") >= 0 || headerBuf.indexOf("\n\n") >= 0;
+        if (rawBuf.length() == 0) {
+            int[] firstChunk = client.readBytes(65536);
+            if (firstChunk.length() == 0) {
+                client.close();
+                return new KeepAliveOutcome(false, []);
+            }
+            int fi = 0;
+            while (fi < firstChunk.length()) {
+                rawBuf.push(firstChunk[fi]);
+                fi = fi + 1;
             }
         }
 
-        if (hasHeaderEnd == false || headerBuf.byteLength() > 8388608) {
+        int headerEnd = HttpCodec.findBytesCrlfCrlf(rawBuf, 0);
+        bool clientClosed = false;
+        while (headerEnd < 0 && rawBuf.length() <= 65536 &&
+            System.monotonicMs() - requestStartedAt < 10000 && clientClosed == false) {
+            int[] moreHeader = client.readBytes(65536);
+            if (moreHeader.length() == 0) {
+                clientClosed = true;
+            } else {
+                int scanFrom = rawBuf.length() - 3;
+                if (scanFrom < 0) {
+                    scanFrom = 0;
+                }
+                int mi = 0;
+                while (mi < moreHeader.length()) {
+                    rawBuf.push(moreHeader[mi]);
+                    mi = mi + 1;
+                }
+                headerEnd = HttpCodec.findBytesCrlfCrlf(rawBuf, scanFrom);
+            }
+        }
+
+        if (headerEnd < 0 || headerEnd + 4 > 65536) {
             server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
-            return "CLOSE";
+            return new KeepAliveOutcome(false, []);
         }
 
-        int bodySep = headerBuf.indexOf("\r\n\r\n");
-        int bodyStart = 0;
-        if (bodySep >= 0) {
-            bodyStart = bodySep + 4;
-        } else {
-            bodyStart = headerBuf.indexOf("\n\n") + 2;
-        }
-
-        string headerOnly = headerBuf.slice(0, bodyStart);
-        string initialTail = "";
-        if (bodyStart < headerBuf.length()) {
-            initialTail = headerBuf.slice(bodyStart, headerBuf.length());
+        int bodyStart = headerEnd + 4;
+        string headerOnly = HttpCodec.bytesToAsciiHeader(rawBuf, 0, bodyStart);
+        if (headerOnly.length() == 0) {
+            server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
+            return new KeepAliveOutcome(false, []);
         }
 
         HttpRequest req = HttpRequest.parse(headerOnly);
         if (req.isValid == false) {
             server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
-            return "CLOSE";
+            return new KeepAliveOutcome(false, []);
         }
 
-        string nextCarry = "";
+        int[] initialTail = [];
+        int ti = bodyStart;
+        while (ti < rawBuf.length()) {
+            initialTail.push(rawBuf[ti]);
+            ti = ti + 1;
+        }
+
+        int[] nextCarry = [];
 
         if (req.isChunked) {
-            string[] chunkBufParts = [initialTail];
-            string combined = initialTail;
-            ChunkedDecodeResult cd = HttpCodec.decodeChunked(combined, 8388608);
-            while (cd.ok && cd.complete == false &&
+            // True O(N) incremental chunked decoder across socket reads
+            ChunkedBytesDecoder dec = new ChunkedBytesDecoder(8388608);
+            if (initialTail.length() > 0) {
+                dec.feed(initialTail);
+            }
+            while (dec.ok && dec.complete == false &&
                 System.monotonicMs() - requestStartedAt < 10000 && clientClosed == false) {
-                string moreChunk = client.read();
-                clientClosed = moreChunk.length() == 0;
-                if (clientClosed == false) {
-                    chunkBufParts.push(moreChunk);
-                    combined = chunkBufParts.join("");
-                    if (combined.byteLength() > 8519680) {
-                        cd.ok = false;
-                    } else {
-                        cd = HttpCodec.decodeChunked(combined, 8388608);
-                    }
+                int[] moreChunk = client.readBytes(65536);
+                if (moreChunk.length() == 0) {
+                    clientClosed = true;
+                } else {
+                    dec.feed(moreChunk);
                 }
             }
-            if (cd.ok == false || cd.complete == false) {
+            if (dec.ok == false || dec.complete == false) {
                 server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
-                return "CLOSE";
+                return new KeepAliveOutcome(false, []);
             }
-            req.body = cd.body;
+            req.bodyBytes = dec.decoded;
+            req.body = HttpCodec.decodeUtf8Bytes(dec.decoded, 0, dec.decoded.length());
             req.isComplete = true;
-            if (cd.consumedChars < combined.length()) {
-                nextCarry = combined.slice(cd.consumedChars, combined.length());
-            }
+            nextCarry = dec.remainingBytes();
         } else if (req.expectedBodyLength > 0) {
-            string[] bodyParts = [initialTail];
-            int receivedBodyBytes = initialTail.byteLength();
-            bool bodyValid = true;
-            while (bodyValid && receivedBodyBytes < req.expectedBodyLength &&
+            int expectedLen = req.expectedBodyLength;
+            int[] bodyBuf = [];
+            int bi = 0;
+            while (bi < initialTail.length() && bodyBuf.length() < expectedLen) {
+                bodyBuf.push(initialTail[bi]);
+                bi = bi + 1;
+            }
+            if (bi < initialTail.length()) {
+                while (bi < initialTail.length()) {
+                    nextCarry.push(initialTail[bi]);
+                    bi = bi + 1;
+                }
+            }
+            while (bodyBuf.length() < expectedLen &&
                 System.monotonicMs() - requestStartedAt < 10000 && clientClosed == false) {
-                string moreBody = client.read();
-                clientClosed = moreBody.length() == 0;
-                if (clientClosed == false) {
-                    bodyParts.push(moreBody);
-                    receivedBodyBytes = receivedBodyBytes + moreBody.byteLength();
-                    if (receivedBodyBytes > 8388608) {
-                        bodyValid = false;
+                int need = expectedLen - bodyBuf.length();
+                int reqSize = need;
+                if (reqSize > 65536) {
+                    reqSize = 65536;
+                }
+                int[] moreBody = client.readBytes(reqSize);
+                if (moreBody.length() == 0) {
+                    clientClosed = true;
+                } else {
+                    int mi = 0;
+                    while (mi < moreBody.length()) {
+                        if (bodyBuf.length() < expectedLen) {
+                            bodyBuf.push(moreBody[mi]);
+                        } else {
+                            nextCarry.push(moreBody[mi]);
+                        }
+                        mi = mi + 1;
                     }
                 }
             }
-            if (bodyValid == false || receivedBodyBytes < req.expectedBodyLength) {
+            if (bodyBuf.length() < expectedLen) {
                 server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
-                return "CLOSE";
+                return new KeepAliveOutcome(false, []);
             }
-            string fullTail = bodyParts.join("");
-            int bodyEndChar = HttpCodec.advanceUtf8Bytes(fullTail, 0, req.expectedBodyLength);
-            if (bodyEndChar < 0) {
-                server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
-                return "CLOSE";
-            }
-            req.body = fullTail.slice(0, bodyEndChar);
+            req.bodyBytes = bodyBuf;
+            req.body = HttpCodec.decodeUtf8Bytes(bodyBuf, 0, bodyBuf.length());
             req.isComplete = true;
-            if (bodyEndChar < fullTail.length()) {
-                if (allowKeepAlive && req.isKeepAlive()) {
-                    nextCarry = fullTail.slice(bodyEndChar, fullTail.length());
-                } else {
-                    server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
-                    return "CLOSE";
-                }
-            }
         } else {
-            if (initialTail.byteLength() > 0) {
-                if (allowKeepAlive && req.isKeepAlive()) {
-                    nextCarry = initialTail;
-                } else {
-                    server.sendResponse(client, HttpResponse.badRequest("Malformed, incomplete, unsupported, or oversized HTTP request"));
-                    return "CLOSE";
-                }
-            }
+            nextCarry = initialTail;
             req.body = "";
+            req.bodyBytes = [];
             req.isComplete = true;
         }
 
         if (this.handleWebSocketUpgrade(req, client)) {
-            return "CLOSE";
+            return new KeepAliveOutcome(false, []);
         }
 
-        bool isWsPath = this.wsRoutes.has(req.path);
-        bool hasWsUpgradeHeaders = req.getHeader("Upgrade").toLower().trim() == "websocket"
-            || req.getHeader("Sec-WebSocket-Key").trim() != ""
-            || req.getHeader("Sec-WebSocket-Version").trim() != "";
+        string cleanWsPath = this.stripQueryPath(req.path);
+        bool isWsPath = this.wsRoutes.has(cleanWsPath);
+        bool hasWsUpgradeHeaders = req.getHeader("Upgrade").toLower() == "websocket"
+            || req.getHeader("Sec-WebSocket-Key").length() > 0
+            || req.getHeader("Sec-WebSocket-Version").length() > 0;
         if (isWsPath && hasWsUpgradeHeaders) {
             server.sendResponse(client, HttpResponse.badRequest("Invalid WebSocket upgrade handshake"));
-            return "CLOSE";
+            return new KeepAliveOutcome(false, []);
         }
 
         HttpResponse res = this.handleRequest(req);
         bool keepAlive = allowKeepAlive && req.isKeepAlive()
-            && res.getHeader("Connection").toLower().trim() != "close";
+            && res.getHeader("Connection").toLower() != "close";
         if (keepAlive) {
             res.setKeepAlive(true);
             server.send(client, res);
-            return "KEEP:" + nextCarry;
+            return new KeepAliveOutcome(true, nextCarry);
         }
         server.sendResponse(client, res);
-        return "CLOSE";
+        return new KeepAliveOutcome(false, []);
     }
 
-    /// Serves up to `maxRequests` HTTP/1.1 requests over a single TCP/TLS connection with
-    /// bounded Keep-Alive reuse, exact UTF-8 byte framing, RFC 9112 chunked decoding,
-    /// and anti-smuggling validation.
-    ///
-    /// When `maxRequests <= 1`, behaves as single-request `Connection: close`.
-    ///
-    /// @param server The owning `HttpServer`.
-    /// @param client The accepted `TcpStream` (plain TCP or TLS).
-    /// @param maxRequests Maximum requests permitted on this persistent connection.
-    /// @since v0.2.0
     public func serveClientKeepAlive(HttpServer server, TcpStream client, int maxRequests): void {
         int maxReqs = maxRequests;
         if (maxReqs < 1) {
             maxReqs = 1;
         }
         int reqCount = 0;
-        string carry = "";
+        int[] carry = [];
         bool active = true;
 
-        while (active && reqCount < maxReqs) {
+        while (active && reqCount < maxReqs && this.isStopped() == false) {
             bool allowKeep = reqCount + 1 < maxReqs;
-            string outcome = this.serveOneKeepAliveTurn(server, client, carry, allowKeep);
+            KeepAliveOutcome outcome = this.serveOneKeepAliveTurn(server, client, carry, allowKeep);
             reqCount = reqCount + 1;
-            if (outcome.startsWith("KEEP:")) {
-                carry = outcome.slice(5, outcome.length());
+            if (outcome.keepAlive) {
+                carry = outcome.carry;
             } else {
                 active = false;
             }
         }
-    }
-
-    private func acceptAndServeOnce(HttpServer server): void {
-        try {
-            TcpStream client = server.accept();
-            this.serveClientKeepAlive(server, client, 100);
-        } catch (e) {
-            // Keep listening after transient client disconnect or handshake error.
+        if (active) {
+            client.close();
         }
     }
 
-    private func acceptAndDispatchOnce(HttpServer server, ThreadPool pool): void {
+    private func acceptAndServeOnce(HttpServer server): bool {
         try {
             TcpStream client = server.accept();
-            this.submitClientTask(pool, server, client);
-        } catch (e) {
-            // Keep listening after transient accept or TLS handshake error.
-        }
-    }
-
-    private func submitClientTask(ThreadPool pool, HttpServer server, TcpStream client): void {
-        pool.submit(() => {
             try {
                 this.serveClientKeepAlive(server, client, 100);
             } catch (err) {
                 client.close();
             }
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    private func dispatchAcceptedClient(HttpServer server, ThreadPool pool, TcpStream client, bool doWorkerTls, string certPemPath, string keyPemPath): void {
+        int prev = this.activeConnections.fetchAdd(1);
+        if (prev >= this.maxConnections) {
+            this.activeConnections.fetchSub(1);
+            try {
+                HttpResponse busy = new HttpResponse();
+                busy.statusCode = 503;
+                busy.statusText = "Service Unavailable";
+                busy.body = "Server Busy";
+                busy.setHeader("Content-Type", "text/plain");
+                server.sendResponse(client, busy);
+            } catch (e) {
+                client.close();
+            }
+            return;
+        }
+
+        bool submitted = pool.trySubmit(() => {
+            try {
+                if (doWorkerTls) {
+                    client.acceptTls(certPemPath, keyPemPath);
+                }
+                this.serveClientKeepAlive(server, client, 100);
+            } catch (err) {
+                client.close();
+            } finally {
+                this.activeConnections.fetchSub(1);
+            }
             return 0;
         });
+
+        if (submitted == false) {
+            this.activeConnections.fetchSub(1);
+            client.close();
+        }
     }
 
     /// Binds the HTTP server to a TCP port and enters the request listener loop.
-    ///
-    /// @param port The TCP port to listen on (e.g. 8080, 3000).
-    /// @example
-    /// ```syntra
-    /// app.listen(8080);
-    /// ```
-    /// @since v0.1.0
     public func listen(int port): void {
         HttpServer server = new HttpServer();
         server.listen(port);
@@ -2100,36 +2181,52 @@ class App {
             println("OpenAPI Specification: http://localhost:" + server.port + this.openApiPath);
         }
 
-        bool running = true;
-        while (running) {
-            this.acceptAndServeOnce(server);
+        int consecutiveErrors = 0;
+        try {
+            while (this.isStopped() == false) {
+                bool ok = this.acceptAndServeOnce(server);
+                if (ok) {
+                    consecutiveErrors = 0;
+                } else {
+                    consecutiveErrors = consecutiveErrors + 1;
+                    if (this.isStopped() || consecutiveErrors >= 16) {
+                        break;
+                    }
+                    Task.sleep(10);
+                }
+            }
+        } finally {
+            server.close();
         }
     }
 
-    /// Binds a native HTTPS/TLS 1.2+ server on `port` using the given PEM certificate
-    /// chain and private key files, and enters the request listener loop.
-    ///
-    /// @param port The TCP port to listen on (e.g. 8443, 443).
-    /// @param certPemPath Path to the server X.509 certificate chain PEM file.
-    /// @param keyPemPath Path to the matching private key PEM file.
-    /// @since v0.2.0
+    /// Binds a native HTTPS/TLS 1.2+ server on `port` and enters the request listener loop.
     public func listenTls(int port, string certPemPath, string keyPemPath): void {
         HttpServer server = new HttpServer();
         server.listenTls(port, certPemPath, keyPemPath);
         println("Syntra Web Framework listening on https://localhost:" + server.port);
 
-        bool running = true;
-        while (running) {
-            this.acceptAndServeOnce(server);
+        int consecutiveErrors = 0;
+        try {
+            while (this.isStopped() == false) {
+                bool ok = this.acceptAndServeOnce(server);
+                if (ok) {
+                    consecutiveErrors = 0;
+                } else {
+                    consecutiveErrors = consecutiveErrors + 1;
+                    if (this.isStopped() || consecutiveErrors >= 16) {
+                        break;
+                    }
+                    Task.sleep(10);
+                }
+            }
+        } finally {
+            server.close();
         }
     }
 
     /// Binds an HTTP server and dispatches incoming persistent connections concurrently
-    /// across a bounded worker ThreadPool.
-    ///
-    /// @param port The TCP port to listen on.
-    /// @param workers Number of concurrent worker threads (clamped to >= 1).
-    /// @since v0.2.0
+    /// across a bounded worker ThreadPool with connection caps and zero FD leaks.
     public func listenConcurrent(int port, int workers): void {
         int workerCount = workers;
         if (workerCount < 1) {
@@ -2140,20 +2237,30 @@ class App {
         ThreadPool pool = new ThreadPool(workerCount);
         println("Syntra Web Framework listening concurrently on http://localhost:" + server.port);
 
-        bool running = true;
-        while (running) {
-            this.acceptAndDispatchOnce(server, pool);
+        int consecutiveErrors = 0;
+        try {
+            while (this.isStopped() == false) {
+                try {
+                    TcpStream client = server.accept();
+                    consecutiveErrors = 0;
+                    this.dispatchAcceptedClient(server, pool, client, false, "", "");
+                } catch (e) {
+                    consecutiveErrors = consecutiveErrors + 1;
+                    if (this.isStopped() || consecutiveErrors >= 16) {
+                        break;
+                    }
+                    Task.sleep(10);
+                }
+            }
+        } finally {
+            server.close();
+            pool.shutdown();
         }
     }
 
-    /// Binds a native HTTPS/TLS 1.2+ server and dispatches incoming persistent TLS
-    /// connections concurrently across a bounded worker ThreadPool.
-    ///
-    /// @param port The TCP port to listen on.
-    /// @param certPemPath Path to the server X.509 certificate chain PEM file.
-    /// @param keyPemPath Path to the matching private key PEM file.
-    /// @param workers Number of concurrent worker threads (clamped to >= 1).
-    /// @since v0.2.0
+    /// Binds a native HTTPS/TLS 1.2+ server and dispatches incoming TLS connections concurrently.
+    /// Accepts raw TCP sockets on the accept loop and runs `SSL_accept` inside worker threads
+    /// so slow or malicious TLS peers can never stall other connections (zero HoL blocking).
     public func listenTlsConcurrent(int port, string certPemPath, string keyPemPath, int workers): void {
         int workerCount = workers;
         if (workerCount < 1) {
@@ -2164,9 +2271,24 @@ class App {
         ThreadPool pool = new ThreadPool(workerCount);
         println("Syntra Web Framework listening concurrently on https://localhost:" + server.port);
 
-        bool running = true;
-        while (running) {
-            this.acceptAndDispatchOnce(server, pool);
+        int consecutiveErrors = 0;
+        try {
+            while (this.isStopped() == false) {
+                try {
+                    TcpStream client = server.acceptRaw();
+                    consecutiveErrors = 0;
+                    this.dispatchAcceptedClient(server, pool, client, true, certPemPath, keyPemPath);
+                } catch (e) {
+                    consecutiveErrors = consecutiveErrors + 1;
+                    if (this.isStopped() || consecutiveErrors >= 16) {
+                        break;
+                    }
+                    Task.sleep(10);
+                }
+            }
+        } finally {
+            server.close();
+            pool.shutdown();
         }
     }
 }

@@ -109,3 +109,78 @@ func deleteFile(string path): bool {
 func fileSize(string path): int {
     return File.size(path);
 }
+
+/// Reads raw binary bytes from a file (64 MiB safety cap).
+///
+/// @param path Target filesystem path.
+/// @return Byte array (`int[]` with values 0..255).
+/// @since v1.0.0
+func readFileBytes(string path): int[] {
+    return File.readBytes(path);
+}
+
+/// Writes raw binary bytes to a file on disk.
+///
+/// @param path Destination filesystem path.
+/// @param data Byte array (`int[]` with values 0..255).
+/// @return `true` on success.
+/// @since v1.0.0
+func writeFileBytes(string path, int[] data): bool {
+    return File.writeBytes(path, data);
+}
+
+/// Reads a UTF-8 file and splits its content into lines.
+///
+/// @param path Target filesystem path.
+/// @return Array of lines.
+/// @since v1.0.0
+func readFileLines(string path): string[] {
+    return File.readLines(path);
+}
+
+/// Returns `true` if `path` exists and is a regular file.
+///
+/// @param path Filesystem path.
+/// @return `true` if regular file.
+/// @since v1.0.0
+func isRegularFile(string path): bool {
+    return File.isFile(path);
+}
+
+/// Returns `true` if `path` exists and is a directory.
+///
+/// @param path Filesystem path.
+/// @return `true` if directory.
+/// @since v1.0.0
+func isDirectory(string path): bool {
+    return File.isDir(path);
+}
+
+/// Returns file last-modified timestamp in Unix epoch milliseconds.
+///
+/// @param path Filesystem path.
+/// @return Unix epoch milliseconds.
+/// @since v1.0.0
+func fileModifiedMs(string path): int {
+    return File.modifiedMs(path);
+}
+
+/// Checks whether directory `path` exists.
+func dirExists(string path): bool {
+    return Dir.exists(path);
+}
+
+/// Recursively creates directory `path` and missing parents.
+func dirCreate(string path): bool {
+    return Dir.create(path);
+}
+
+/// Lists sorted directory entry names (excluding `.` and `..`).
+func dirList(string path): string[] {
+    return Dir.list(path);
+}
+
+/// Removes directory `path`.
+func dirRemove(string path): bool {
+    return Dir.remove(path);
+}

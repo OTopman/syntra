@@ -1,7 +1,7 @@
 use crate::strategy::{PreconditionResult, StrategyContract, StrategyScope, StrategyStatus};
 use syntra_analysis::AnalysisReport;
 use syntra_runtime::RuntimeProfileData;
-use syntra_sir::ir::{Op, SirFunction, SirModule, Terminator, ValueId};
+use syntra_sir::ir::{Op, SirModule, Terminator, ValueId};
 use syntra_sir::Type;
 
 /// Trusted production verifier that evaluates optimization strategy preconditions
@@ -144,15 +144,32 @@ impl TrustedPreconditionVerifier {
         if inst_count == 0 || inst_count > 64 {
             return false;
         }
-        !Self::calls_self(func)
+        !Self::is_in_call_cycle(module, func_name)
     }
 
-    fn calls_self(func: &SirFunction) -> bool {
-        func.blocks.iter().any(|b| {
-            b.instructions.iter().any(
-                |inst| matches!(&inst.op, Op::Call { func_name, .. } if func_name == &func.name),
-            )
-        })
+    /// Detects both direct self-recursion (`A -> A`) and mutual recursion (`A -> B -> ... -> A`)
+    /// via bounded DFS reachability over the module call graph.
+    fn is_in_call_cycle(module: &SirModule, target: &str) -> bool {
+        let mut visited = std::collections::HashSet::new();
+        let mut stack = vec![target];
+        while let Some(curr) = stack.pop() {
+            let Some(func) = module.functions.iter().find(|f| f.name == curr) else {
+                continue;
+            };
+            for block in &func.blocks {
+                for inst in &block.instructions {
+                    if let Op::Call { func_name, .. } = &inst.op {
+                        if func_name == target {
+                            return true;
+                        }
+                        if visited.insert(func_name.as_str()) {
+                            stack.push(func_name.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Returns `true` only if `func_name` exists, contains at least one self-call,
@@ -223,6 +240,7 @@ mod tests {
                 entry_block: BlockId(0),
             }],
             class_sizes: std::collections::HashMap::new(),
+            extern_funcs: Vec::new(),
         };
 
         let verifier = TrustedPreconditionVerifier::new();

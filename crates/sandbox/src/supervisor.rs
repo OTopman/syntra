@@ -137,7 +137,7 @@ impl ProcessSupervisor {
 
             match child.try_wait()? {
                 Some(status) => {
-                    exit_code = Some(status.exit_code_or_signal());
+                    exit_code = status.code;
                     exit_signal = status.signal;
                     break;
                 }
@@ -189,9 +189,9 @@ impl ProcessSupervisor {
         drop(stderr_fd);
 
         // If the process timed out or overflowed and wasn't reaped yet, ensure termination + cleanup.
-        if exit_code.is_none() {
+        if exit_code.is_none() && exit_signal.is_none() {
             if let Ok(Some(status)) = child.try_wait() {
-                exit_code = Some(status.exit_code_or_signal());
+                exit_code = status.code;
                 exit_signal = status.signal;
             } else {
                 if let Err(e) = child.kill_tree() {
@@ -200,7 +200,7 @@ impl ProcessSupervisor {
                     }
                 }
                 if let Ok(Some(status)) = child.try_wait() {
-                    exit_code = Some(status.exit_code_or_signal());
+                    exit_code = status.code;
                     exit_signal = status.signal;
                 }
             }
@@ -355,7 +355,7 @@ impl ProcessSupervisor {
                 break;
             }
             if let Some(status) = child.try_wait()? {
-                exit_code = Some(status.exit_code_or_signal());
+                exit_code = status.code;
                 exit_signal = status.signal;
                 break;
             }
@@ -391,15 +391,14 @@ impl ProcessSupervisor {
         let evidence = child.capability_evidence();
         let cleanup = child.verify_and_cleanup()?;
 
+        // Drop receivers before joining so any blocked reader sends observe disconnection immediately.
+        drop(rx_out);
+        drop(rx_err);
         if let Some(h) = h_out {
-            if out_eof {
-                let _ = h.join();
-            }
+            let _ = h.join();
         }
         if let Some(h) = h_err {
-            if err_eof {
-                let _ = h.join();
-            }
+            let _ = h.join();
         }
 
         Ok(SupervisedExecution {
@@ -522,8 +521,9 @@ fn poll_and_drain_once(
                 streams.stdout_limit_bytes,
                 stdout_overflow,
             )?;
-            if eof_or_ov || (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
-                // Close only from polling thread after read drains remaining buffered data.
+            // Only close on confirmed EOF/overflow or fatal poll error — never prematurely on POLLHUP
+            // alone when drain_nonblocking_fd returned EAGAIN with kernel pipe data still pending.
+            if eof_or_ov || (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
                 *stdout_fd = None;
             }
         } else {
@@ -533,7 +533,7 @@ fn poll_and_drain_once(
                 streams.stderr_limit_bytes,
                 stderr_overflow,
             )?;
-            if eof_or_ov || (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            if eof_or_ov || (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
                 *stderr_fd = None;
             }
         }

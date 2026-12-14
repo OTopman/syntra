@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "syntra_analysis"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "syntra_diagnostics",
  "syntra_frontend",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "syntra_backend_cranelift"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "syntra_cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "serde",
@@ -706,14 +706,14 @@ dependencies = [
 
 [[package]]
 name = "syntra_diagnostics"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ariadne",
 ]
 
 [[package]]
 name = "syntra_frontend"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "syntra_diagnostics",
  "syntra_syntax",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "syntra_intelligence"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "sha2",
  "syntra_analysis",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "syntra_opt"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "syntra_analysis",
  "syntra_diagnostics",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "syntra_provenance"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "sha2",
  "syntra_diagnostics",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "syntra_runtime"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "syntra_sandbox"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "syntra_backend_cranelift",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "syntra_sir"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "syntra_diagnostics",
  "syntra_frontend",
@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "syntra_syntax"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "logos",
  "syntra_diagnostics",

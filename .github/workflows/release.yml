@@ -1,0 +1,284 @@
+name: Release Syntra
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: 16777216
+
+jobs:
+  verify-version:
+    name: Verify Tag & Manifest Version Parity
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Cargo.toml, VS Code extension, and release tag match
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "Invalid release tag format '$TAG' (expected vMAJOR.MINOR.PATCH)" >&2
+              exit 1
+              ;;
+          esac
+          EXPECTED_VER="${TAG#v}"
+          CARGO_VER="$(awk -F'"' '/^\[workspace\.package\]/{in_sec=1;next}/^\[/{in_sec=0}in_sec && /^version *=/{print $2;exit}' Cargo.toml)"
+          VSCODE_VER="$(node -p "require('./editors/vscode/syntra-lang/package.json').version")"
+          if [ "$CARGO_VER" != "$EXPECTED_VER" ] || [ "$VSCODE_VER" != "$EXPECTED_VER" ]; then
+            echo "Version mismatch: tag=$TAG cargo=$CARGO_VER vscode=$VSCODE_VER" >&2
+            exit 1
+          fi
+          for req in LICENSE-MIT LICENSE-APACHE NOTICE SECURITY.md CHANGELOG.md docs/STABILITY.md docs/PRODUCTION_GUIDE.md; do
+            if [ ! -s "$req" ]; then
+              echo "Missing or empty required release file: $req" >&2
+              exit 1
+            fi
+          done
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  build-binaries:
+    name: Package ${{ matrix.artifact }}
+    needs: [verify-version]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: linux-x86_64
+            ext: tar.gz
+            include_supervisor: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: linux-arm64
+            ext: tar.gz
+            include_supervisor: true
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: macos-x86_64
+            ext: tar.gz
+            include_supervisor: false
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: macos-arm64
+            ext: tar.gz
+            include_supervisor: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: windows-x86_64
+            ext: zip
+            include_supervisor: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Command Prompt (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release syn binary
+        shell: bash
+        run: cargo build --release --bin syn --target ${{ matrix.target }}
+
+      - name: Build release Linux Tier-1 sandbox supervisor
+        if: matrix.include_supervisor == true
+        shell: bash
+        run: cargo build --release -p syntra_sandbox --bin syntra-sandbox-supervisor --target ${{ matrix.target }}
+
+      - name: Assemble archive and run installed-layout smoke test (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.verify-version.outputs.tag }}"
+          STAGE="syntra-${TAG}-${{ matrix.artifact }}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/bin" "$STAGE/share/syntra/stdlib" "$STAGE/docs"
+          cp "target/${{ matrix.target }}/release/syn" "$STAGE/bin/syn"
+          chmod +x "$STAGE/bin/syn"
+          if [ "${{ matrix.include_supervisor }}" = "true" ]; then
+            cp "target/${{ matrix.target }}/release/syntra-sandbox-supervisor" "$STAGE/bin/syntra-sandbox-supervisor"
+            chmod +x "$STAGE/bin/syntra-sandbox-supervisor"
+          fi
+          cp stdlib/*.syn "$STAGE/share/syntra/stdlib/"
+          cp README.md SECURITY.md CHANGELOG.md docs/STABILITY.md docs/PRODUCTION_GUIDE.md "$STAGE/docs/"
+          cp LICENSE-MIT LICENSE-APACHE NOTICE "$STAGE/"
+
+          ARCHIVE="${STAGE}.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" "$STAGE"
+
+          # Verify extracted archive from an isolated temp directory with no repo checkout
+          SMOKE_DIR="$(mktemp -d)"
+          tar -xzf "$ARCHIVE" -C "$SMOKE_DIR"
+          cat > "$SMOKE_DIR/smoke.syn" <<'EOF'
+          import "std/sqlite.syn";
+          import "std/crypto.syn";
+          func main(): int {
+              SqliteDb db = SqliteDb.openMemory();
+              db.exec("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (42);");
+              SqliteStmt st = db.prepare("SELECT x FROM t");
+              int v = 0;
+              if (st.step()) {
+                  v = st.getInt(0);
+              }
+              st.close();
+              db.close();
+              string h = Sha256.hash("abc");
+              if (h != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
+                  return 1;
+              }
+              println("smoke_ok=" + v);
+              return 0;
+          }
+          EOF
+          SYN_INSTALLED="$SMOKE_DIR/$STAGE/bin/syn"
+          "$SYN_INSTALLED" --version
+          "$SYN_INSTALLED" check "$SMOKE_DIR/smoke.syn"
+          RUN_OUT="$("$SYN_INSTALLED" run "$SMOKE_DIR/smoke.syn")"
+          printf '%s\n' "$RUN_OUT" | grep -q '^smoke_ok=42$'
+          "$SYN_INSTALLED" build --release "$SMOKE_DIR/smoke.syn" -o "$SMOKE_DIR/smoke_bin"
+          REL_OUT="$("$SMOKE_DIR/smoke_bin")"
+          test "$REL_OUT" = "smoke_ok=42"
+          rm -rf "$SMOKE_DIR" "$STAGE"
+
+      - name: Assemble archive and run installed-layout smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ needs.verify-version.outputs.tag }}"
+          $stage = "syntra-$tag-${{ matrix.artifact }}"
+          New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\share\syntra\stdlib", "$stage\docs" | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\syn.exe" "$stage\bin\syn.exe"
+          Copy-Item "stdlib\*.syn" "$stage\share\syntra\stdlib\"
+          Copy-Item "README.md", "SECURITY.md", "CHANGELOG.md", "docs\STABILITY.md", "docs\PRODUCTION_GUIDE.md" "$stage\docs\"
+          Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "NOTICE" "$stage\"
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
+
+          $smokeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("syntra-smoke-" + [System.Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          Expand-Archive -Path "$stage.zip" -DestinationPath $smokeDir -Force
+          $synExe = Join-Path $smokeDir "$stage\bin\syn.exe"
+          $smokeFile = Join-Path $smokeDir "smoke.syn"
+          @"
+          import "std/crypto.syn";
+          func main(): int {
+              string h = Sha256.hash("abc");
+              if (h != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
+                  return 1;
+              }
+              println("smoke_win_ok=1");
+              return 0;
+          }
+          "@ | Set-Content -Path $smokeFile -Encoding UTF8
+          & $synExe --version
+          & $synExe check $smokeFile
+          $out = (& $synExe run $smokeFile) -join "`n"
+          if ($out -notmatch '(?m)^smoke_win_ok=1\r?$') { throw "Unexpected Windows smoke output: $out" }
+          Remove-Item -Recurse -Force $smokeDir, $stage
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.artifact }}
+          path: syntra-*.${{ matrix.ext }}
+
+  package-vscode:
+    name: Package VS Code Extension (.vsix)
+    needs: [verify-version]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build syn binary for live LSP & DAP extension tests
+        run: cargo build -p syntra_cli --bin syn
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Test (live LSP/DAP required) and package .vsix
+        working-directory: editors/vscode/syntra-lang
+        env:
+          SYNTRA_REQUIRE_LIVE_BIN: '1'
+        run: |
+          npm ci
+          npm test
+          npx --yes @vscode/vsce@3.2.2 package --no-dependencies
+
+      - name: Upload VS Code .vsix
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-vscode
+          path: editors/vscode/syntra-lang/*.vsix
+
+  publish:
+    name: Publish GitHub Release, SHA256SUMS & Provenance Attestation
+    needs: [verify-version, build-binaries, package-vscode]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum syntra-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/syntra-*'
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/syntra-*
+            dist/SHA256SUMS.txt

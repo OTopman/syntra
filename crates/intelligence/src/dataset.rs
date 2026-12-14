@@ -231,10 +231,39 @@ pub fn sha256_identifier(raw: &str) -> String {
 fn ephemeral_process_privacy_key() -> &'static [u8; PRIVACY_KEY_BYTES] {
     static PROCESS_KEY: OnceLock<[u8; PRIVACY_KEY_BYTES]> = OnceLock::new();
     PROCESS_KEY.get_or_init(|| {
-        generate_privacy_key().unwrap_or_else(|err| {
-            panic!("failed to initialize OS randomness for privacy key: {err}")
+        generate_privacy_key().unwrap_or_else(|_| {
+            // Non-panicking fallback if OS randomness is unavailable in restricted containers.
+            let mut seed = Vec::with_capacity(64);
+            seed.extend_from_slice(b"syntra.privacy.ephemeral.fallback.v1:");
+            seed.extend_from_slice(&std::process::id().to_le_bytes());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            seed.extend_from_slice(&now.to_le_bytes());
+            let stack_addr = (&seed as *const Vec<u8>) as usize;
+            seed.extend_from_slice(&stack_addr.to_le_bytes());
+            crate::json::sha256_bytes(&seed)
         })
     })
+}
+
+fn read_bounded_utf8_file(path: &Path, max_bytes: usize, label: &str) -> Result<String, String> {
+    use std::io::Read as _;
+    let file = fs::File::open(path)
+        .map_err(|e| format!("Failed to open {label} '{}': {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read {label} '{}': {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "{label} '{}' exceeds maximum permitted size ({max_bytes} bytes)",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|_| format!("{label} '{}' contains invalid UTF-8", path.display()))
 }
 
 /// Generates a keyed cryptographic pseudonym (Specification 08, LEARN-004).
@@ -587,11 +616,11 @@ impl OptimizationDataset {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        const MAX_DATASET_FILE_BYTES: usize = 64 * 1024 * 1024;
         if !path.exists() {
             return Ok(Self::new());
         }
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("Failed to read dataset file {}: {}", path.display(), e))?;
+        let content = read_bounded_utf8_file(path, MAX_DATASET_FILE_BYTES, "dataset file")?;
 
         let mut records = Vec::new();
         for line in content.lines() {

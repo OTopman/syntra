@@ -87,6 +87,34 @@ class LlvmCodegen {
         return digits.substring(nibble, nibble + 1);
     }
 
+    func escapeByte(int b): string {
+        int hi = b / 16;
+        int lo = b - (hi * 16);
+        return "\\" + this.hexDigit(hi) + this.hexDigit(lo);
+    }
+
+    func utf8ByteLen(string s): int {
+        int total = 0;
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            int c = s.charCodeAt(i);
+            if (c < 0) {
+                total = total + 1;
+            } else if (c < 128) {
+                total = total + 1;
+            } else if (c < 2048) {
+                total = total + 2;
+            } else if (c < 65536) {
+                total = total + 3;
+            } else {
+                total = total + 4;
+            }
+            i = i + 1;
+        }
+        return total;
+    }
+
     func escapeLlvmBytes(string s): string {
         string[] parts = [];
         int i = 0;
@@ -95,22 +123,150 @@ class LlvmCodegen {
             int c = s.charCodeAt(i);
             if (c >= 32 && c <= 126 && c != 34 && c != 92) {
                 parts.push(s.substring(i, i + 1));
-            } else {
+            } else if (c < 128) {
                 int b = c;
                 if (b < 0) {
                     b = 0;
                 }
-                if (b > 255) {
-                    b = 63;
-                }
-                int hi = b / 16;
-                int lo = b - (hi * 16);
-                parts.push("\\" + this.hexDigit(hi) + this.hexDigit(lo));
+                parts.push(this.escapeByte(b));
+            } else if (c < 2048) {
+                int b0 = 192 + (c / 64);
+                int b1 = 128 + (c - ((c / 64) * 64));
+                parts.push(this.escapeByte(b0) + this.escapeByte(b1));
+            } else if (c < 65536) {
+                int q1 = c / 4096;
+                int rem1 = c - (q1 * 4096);
+                int q2 = rem1 / 64;
+                int rem2 = rem1 - (q2 * 64);
+                parts.push(this.escapeByte(224 + q1) + this.escapeByte(128 + q2) + this.escapeByte(128 + rem2));
+            } else {
+                int q0 = c / 262144;
+                int rem0 = c - (q0 * 262144);
+                int q1 = rem0 / 4096;
+                int rem1 = rem0 - (q1 * 4096);
+                int q2 = rem1 / 64;
+                int rem2 = rem1 - (q2 * 64);
+                parts.push(this.escapeByte(240 + q0) + this.escapeByte(128 + q1) + this.escapeByte(128 + q2) + this.escapeByte(128 + rem2));
             }
             i = i + 1;
         }
         parts.push("\\00");
         return parts.join("");
+    }
+
+    func formatFloatToLlvmHex(string flit): string {
+        int i = 0;
+        int n = flit.length();
+        int sign = 0;
+        if (i < n && flit.charCodeAt(i) == 45) {
+            sign = 1;
+            i = i + 1;
+        } else if (i < n && flit.charCodeAt(i) == 43) {
+            i = i + 1;
+        }
+        float val = 0.0;
+        int fracDigits = 0;
+        bool seenDot = false;
+        bool doneMantissa = false;
+        while (i < n && doneMantissa == false) {
+            int ch = flit.charCodeAt(i);
+            if (ch == 46) {
+                seenDot = true;
+                i = i + 1;
+            } else if (ch >= 48 && ch <= 57) {
+                int digit = ch - 48;
+                float dval = 0.0;
+                int dk = 0;
+                while (dk < digit) {
+                    dval = dval + 1.0;
+                    dk = dk + 1;
+                }
+                val = (val * 10.0) + dval;
+                if (seenDot) {
+                    fracDigits = fracDigits + 1;
+                }
+                i = i + 1;
+            } else if (ch == 101 || ch == 69) {
+                i = i + 1;
+                doneMantissa = true;
+            } else {
+                i = i + 1;
+            }
+        }
+        int exp10 = 0 - fracDigits;
+        if (i < n) {
+            int expSign = 1;
+            if (flit.charCodeAt(i) == 45) {
+                expSign = -1;
+                i = i + 1;
+            } else if (flit.charCodeAt(i) == 43) {
+                i = i + 1;
+            }
+            int parsedExp = 0;
+            while (i < n) {
+                int ech = flit.charCodeAt(i);
+                if (ech >= 48 && ech <= 57) {
+                    parsedExp = (parsedExp * 10) + (ech - 48);
+                }
+                i = i + 1;
+            }
+            exp10 = exp10 + (expSign * parsedExp);
+        }
+        if (exp10 > 0) {
+            int k = 0;
+            float scale = 1.0;
+            while (k < exp10) {
+                scale = scale * 10.0;
+                k = k + 1;
+            }
+            val = val * scale;
+        } else if (exp10 < 0) {
+            int neg = 0 - exp10;
+            int k = 0;
+            float scale = 1.0;
+            while (k < neg) {
+                scale = scale * 10.0;
+                k = k + 1;
+            }
+            val = val / scale;
+        }
+        if (val == 0.0) {
+            if (sign == 1) {
+                return "0x8000000000000000";
+            }
+            return "0x0000000000000000";
+        }
+        int exp2 = 1023;
+        while (val >= 2.0 && exp2 < 2047) {
+            val = val / 2.0;
+            exp2 = exp2 + 1;
+        }
+        while (val < 1.0 && exp2 > 0) {
+            val = val * 2.0;
+            exp2 = exp2 - 1;
+        }
+        float frac = val;
+        if (exp2 > 0) {
+            frac = val - 1.0;
+        }
+        int hi12 = (sign * 2048) + exp2;
+        int h0 = hi12 / 256;
+        int remH = hi12 - (h0 * 256);
+        int h1 = remH / 16;
+        int h2 = remH - (h1 * 16);
+        string[] hex = ["0x", this.hexDigit(h0), this.hexDigit(h1), this.hexDigit(h2)];
+        int ni = 0;
+        while (ni < 13) {
+            frac = frac * 16.0;
+            int nib = 0;
+            while (frac >= 1.0 && nib < 15) {
+                frac = frac - 1.0;
+                nib = nib + 1;
+            }
+            hex.push(this.hexDigit(nib));
+            ni = ni + 1;
+        }
+        return hex.join("");
     }
 
     func internString(string text): int {
@@ -149,6 +305,68 @@ class LlvmCodegen {
         return false;
     }
 
+    func runtimeRetType(string name): string {
+        if (this.isVoidRuntimeFn(name)) {
+            return "void";
+        }
+        if (name == "syntra_map_get_float" || name == "syntra_array_get_float" || name == "syntra_array_get_checked_float") {
+            return "double";
+        }
+        if (name == "syntra_alloc" || name == "syntra_alloc_array" || name == "syntra_arena_create" || name == "syntra_arena_alloc") {
+            return "ptr";
+        }
+        if (name == "syntra_map_new" || name == "syntra_map_get_string" || name == "syntra_map_keys" || name == "syntra_map_values") {
+            return "ptr";
+        }
+        if (name == "syntra_concat_str" || name == "syntra_concat_str_new" || name == "syntra_int_to_str" || name == "syntra_float_to_str" || name == "syntra_bool_to_str" || name == "syntra_string_from_char_code") {
+            return "ptr";
+        }
+        if (name == "syntra_str_char_at" || name == "syntra_str_index" || name == "syntra_str_slice" || name == "syntra_str_trim" || name == "syntra_str_to_upper" || name == "syntra_str_to_lower" || name == "syntra_str_replace" || name == "syntra_str_split" || name == "syntra_array_join") {
+            return "ptr";
+        }
+        if (name == "syntra_file_read_text" || name == "syntra_file_canonical_path" || name == "syntra_file_read_lines" || name == "syntra_system_args" || name == "syntra_system_getenv" || name == "syntra_system_arch" || name == "syntra_get_error" || name == "syntra_crypto_secure_random") {
+            return "ptr";
+        }
+        return "i64";
+    }
+
+    func runtimeParamType(string name, int idx): string {
+        if (name == "syntra_println_int" || name == "syntra_system_exit" || name == "syntra_alloc" || name == "syntra_alloc_array" || name == "syntra_arena_create" || name == "syntra_int_to_str" || name == "syntra_bool_to_str" || name == "syntra_string_from_char_code" || name == "syntra_math_abs" || name == "syntra_math_min" || name == "syntra_math_max" || name == "syntra_int_div" || name == "syntra_int_rem" || name == "syntra_crypto_secure_random") {
+            return "i64";
+        }
+        if (name == "syntra_float_to_str") {
+            return "double";
+        }
+        if (name == "syntra_map_set_float") {
+            if (idx == 2) {
+                return "double";
+            }
+            return "ptr";
+        }
+        if (name == "syntra_array_get" || name == "syntra_array_get_checked" || name == "syntra_array_push" || name == "syntra_arena_alloc" || name == "syntra_str_char_at" || name == "syntra_str_index" || name == "syntra_str_char_code_at") {
+            if (idx == 0) {
+                return "ptr";
+            }
+            return "i64";
+        }
+        if (name == "syntra_array_set" || name == "syntra_str_slice") {
+            if (idx == 0) {
+                return "ptr";
+            }
+            return "i64";
+        }
+        if (name == "syntra_map_set" || name == "syntra_map_set_bool") {
+            if (idx < 2) {
+                return "ptr";
+            }
+            return "i64";
+        }
+        if (name.startsWith("syntra_")) {
+            return "ptr";
+        }
+        return "i64";
+    }
+
     func isVoidRuntimeFn(string name): bool {
         if (name == "syntra_println_str" || name == "syntra_print_str" || name == "syntra_println_int") {
             return true;
@@ -159,10 +377,10 @@ class LlvmCodegen {
         if (name == "syntra_set_error" || name == "syntra_clear_error" || name == "syntra_map_clear") {
             return true;
         }
-        if (name == "syntra_map_set" || name == "syntra_map_set_string" || name == "syntra_map_set_bool") {
+        if (name == "syntra_map_set" || name == "syntra_map_set_string" || name == "syntra_map_set_bool" || name == "syntra_map_set_float") {
             return true;
         }
-        if (name == "syntra_map_set_reference" || name == "syntra_map_set_map" || name == "syntra_arena_reset" || name == "syntra_arena_destroy") {
+        if (name == "syntra_map_set_reference" || name == "syntra_map_set_map" || name == "syntra_arena_reset" || name == "syntra_arena_destroy" || name == "syntra_signal_trap_shutdown" || name == "syntra_signal_reset") {
             return true;
         }
         return false;
@@ -219,7 +437,7 @@ class LlvmCodegen {
                 if (op2Id > maxValId) {
                     maxValId = op2Id;
                 }
-                if (inst.op == "call" || inst.op == "call.f1") {
+                if (inst.op == "call" || inst.op == "call.f1" || inst.op == "call.iif" || inst.op == "call.retf") {
                     int[] aIds = this.parseArgList(inst.operand1);
                     int ai = 0;
                     while (ai < aIds.length()) {
@@ -291,12 +509,9 @@ class LlvmCodegen {
                     out.push("  " + r + " = ptrtoint ptr @.str." + sIdx + " to i64\n");
                     this.emitStoreSlot(out, resId, r);
                 } else if (inst.op == "const.float") {
-                    string flit = inst.operand1;
-                    if (flit.contains(".") == false && flit.contains("e") == false && flit.contains("E") == false) {
-                        flit = flit + ".0";
-                    }
+                    string fhex = this.formatFloatToLlvmHex(inst.operand1);
                     string fr = this.fresh("fbits");
-                    out.push("  " + fr + " = bitcast double " + flit + " to i64\n");
+                    out.push("  " + fr + " = bitcast double " + fhex + " to i64\n");
                     this.emitStoreSlot(out, resId, fr);
                 } else if (inst.op == "itof") {
                     string iv = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
@@ -356,10 +571,70 @@ class LlvmCodegen {
                         fv = this.fresh("fa");
                         out.push("  " + fv + " = bitcast i64 " + av + " to double\n");
                     }
-                    this.ensureExtern(callee, "declare i64 @" + callee + "(double)");
-                    string r = this.fresh("cf");
-                    out.push("  " + r + " = call i64 @" + callee + "(double " + fv + ")\n");
-                    this.emitStoreSlot(out, resId, r);
+                    string retTy = this.runtimeRetType(callee);
+                    this.ensureExtern(callee, "declare " + retTy + " @" + callee + "(double)");
+                    if (retTy == "ptr") {
+                        string rp = this.fresh("cfp");
+                        string r = this.fresh("cf");
+                        out.push("  " + rp + " = call ptr @" + callee + "(double " + fv + ")\n");
+                        out.push("  " + r + " = ptrtoint ptr " + rp + " to i64\n");
+                        this.emitStoreSlot(out, resId, r);
+                    } else if (retTy == "double") {
+                        string rf = this.fresh("cfd");
+                        string r = this.fresh("cf");
+                        out.push("  " + rf + " = call double @" + callee + "(double " + fv + ")\n");
+                        out.push("  " + r + " = bitcast double " + rf + " to i64\n");
+                        this.emitStoreSlot(out, resId, r);
+                    } else {
+                        string r = this.fresh("cf");
+                        out.push("  " + r + " = call i64 @" + callee + "(double " + fv + ")\n");
+                        this.emitStoreSlot(out, resId, r);
+                    }
+                } else if (inst.op == "call.iif") {
+                    string callee = inst.extra;
+                    if (callee.startsWith("syntra_")) {
+                        this.usesRuntime = true;
+                    }
+                    int[] argIds = this.parseArgList(inst.operand1);
+                    string p0 = "null";
+                    string p1 = "null";
+                    string fv = "0.0";
+                    if (argIds.length() >= 3) {
+                        string a0 = this.emitLoadSlot(out, argIds[0]);
+                        string a1 = this.emitLoadSlot(out, argIds[1]);
+                        string a2 = this.emitLoadSlot(out, argIds[2]);
+                        p0 = this.fresh("ip0");
+                        p1 = this.fresh("ip1");
+                        fv = this.fresh("fa2");
+                        out.push("  " + p0 + " = inttoptr i64 " + a0 + " to ptr\n");
+                        out.push("  " + p1 + " = inttoptr i64 " + a1 + " to ptr\n");
+                        out.push("  " + fv + " = bitcast i64 " + a2 + " to double\n");
+                    }
+                    this.ensureExtern(callee, "declare void @" + callee + "(ptr, ptr, double)");
+                    out.push("  call void @" + callee + "(ptr " + p0 + ", ptr " + p1 + ", double " + fv + ")\n");
+                    this.emitStoreSlot(out, resId, "0");
+                } else if (inst.op == "call.retf") {
+                    string callee = inst.extra;
+                    if (callee.startsWith("syntra_")) {
+                        this.usesRuntime = true;
+                    }
+                    int[] argIds = this.parseArgList(inst.operand1);
+                    string p0 = "null";
+                    string p1 = "null";
+                    if (argIds.length() >= 2) {
+                        string a0 = this.emitLoadSlot(out, argIds[0]);
+                        string a1 = this.emitLoadSlot(out, argIds[1]);
+                        p0 = this.fresh("rp0");
+                        p1 = this.fresh("rp1");
+                        out.push("  " + p0 + " = inttoptr i64 " + a0 + " to ptr\n");
+                        out.push("  " + p1 + " = inttoptr i64 " + a1 + " to ptr\n");
+                    }
+                    this.ensureExtern(callee, "declare double @" + callee + "(ptr, ptr)");
+                    string rf = this.fresh("rf");
+                    string rb = this.fresh("rb");
+                    out.push("  " + rf + " = call double @" + callee + "(ptr " + p0 + ", ptr " + p1 + ")\n");
+                    out.push("  " + rb + " = bitcast double " + rf + " to i64\n");
+                    this.emitStoreSlot(out, resId, rb);
                 } else if (inst.op == "mov") {
                     int srcId = this.parseValueId(inst.operand1);
                     int dstId = this.parseValueId(inst.operand2);
@@ -406,9 +681,10 @@ class LlvmCodegen {
                     if (sz <= 0) {
                         sz = 8;
                     }
-                    this.ensureExtern("syntra_alloc", "declare i64 @syntra_alloc(i64)");
-                    this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(i64)");
+                    this.ensureExtern("syntra_alloc", "declare ptr @syntra_alloc(i64)");
+                    this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(ptr)");
                     this.ensureExtern("syntra_system_exit", "declare void @syntra_system_exit(i64)");
+                    string rp = this.fresh("objp");
                     string r = this.fresh("obj");
                     string isNull = this.fresh("oomc");
                     int oomStrIdx = this.internString("Out of memory");
@@ -416,20 +692,19 @@ class LlvmCodegen {
                     this.tmpCounter = this.tmpCounter + 1;
                     string failLbl = "oom_fail_" + lid;
                     string okLbl = "oom_ok_" + lid;
-                    out.push("  " + r + " = call i64 @syntra_alloc(i64 " + sz + ")\n");
-                    out.push("  " + isNull + " = icmp eq i64 " + r + ", 0\n");
+                    out.push("  " + rp + " = call ptr @syntra_alloc(i64 " + sz + ")\n");
+                    out.push("  " + r + " = ptrtoint ptr " + rp + " to i64\n");
+                    out.push("  " + isNull + " = icmp eq ptr " + rp + ", null\n");
                     out.push("  br i1 " + isNull + ", label %" + failLbl + ", label %" + okLbl + "\n");
                     out.push(failLbl + ":\n");
-                    string oomPtr = this.fresh("oomp");
-                    out.push("  " + oomPtr + " = ptrtoint ptr @.str." + oomStrIdx + " to i64\n");
-                    out.push("  call void @syntra_println_str(i64 " + oomPtr + ")\n");
+                    out.push("  call void @syntra_println_str(ptr @.str." + oomStrIdx + ")\n");
                     out.push("  call void @syntra_system_exit(i64 1)\n");
                     out.push("  unreachable\n");
                     out.push(okLbl + ":\n");
                     this.emitStoreSlot(out, resId, r);
                 } else if (inst.op == "getfield") {
                     this.usesRuntime = true;
-                    this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(i64)");
+                    this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(ptr)");
                     this.ensureExtern("syntra_system_exit", "declare void @syntra_system_exit(i64)");
                     string objV = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
                     int off = inst.operand2.toInt();
@@ -442,9 +717,7 @@ class LlvmCodegen {
                     out.push("  " + isNull + " = icmp eq i64 " + objV + ", 0\n");
                     out.push("  br i1 " + isNull + ", label %" + failLbl + ", label %" + okLbl + "\n");
                     out.push(failLbl + ":\n");
-                    string np = this.fresh("np");
-                    out.push("  " + np + " = ptrtoint ptr @.str." + nullStrIdx + " to i64\n");
-                    out.push("  call void @syntra_println_str(i64 " + np + ")\n");
+                    out.push("  call void @syntra_println_str(ptr @.str." + nullStrIdx + ")\n");
                     out.push("  call void @syntra_system_exit(i64 1)\n");
                     out.push("  unreachable\n");
                     out.push(okLbl + ":\n");
@@ -457,7 +730,7 @@ class LlvmCodegen {
                     this.emitStoreSlot(out, resId, v);
                 } else if (inst.op == "setfield") {
                     this.usesRuntime = true;
-                    this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(i64)");
+                    this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(ptr)");
                     this.ensureExtern("syntra_system_exit", "declare void @syntra_system_exit(i64)");
                     string objV = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
                     string valV = this.emitLoadSlot(out, this.parseValueId(inst.operand2));
@@ -471,9 +744,7 @@ class LlvmCodegen {
                     out.push("  " + isNull + " = icmp eq i64 " + objV + ", 0\n");
                     out.push("  br i1 " + isNull + ", label %" + failLbl + ", label %" + okLbl + "\n");
                     out.push(failLbl + ":\n");
-                    string np = this.fresh("np");
-                    out.push("  " + np + " = ptrtoint ptr @.str." + nullStrIdx + " to i64\n");
-                    out.push("  call void @syntra_println_str(i64 " + np + ")\n");
+                    out.push("  call void @syntra_println_str(ptr @.str." + nullStrIdx + ")\n");
                     out.push("  call void @syntra_system_exit(i64 1)\n");
                     out.push("  unreachable\n");
                     out.push(okLbl + ":\n");
@@ -489,18 +760,22 @@ class LlvmCodegen {
 
                     if (callee == "__builtin_println_str" || callee == "println") {
                         this.usesRuntime = true;
-                        this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(i64)");
+                        this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(ptr)");
                         if (argIds.length() > 0) {
                             string av = this.emitLoadSlot(out, argIds[0]);
-                            out.push("  call void @syntra_println_str(i64 " + av + ")\n");
+                            string ap = this.fresh("sp");
+                            out.push("  " + ap + " = inttoptr i64 " + av + " to ptr\n");
+                            out.push("  call void @syntra_println_str(ptr " + ap + ")\n");
                         }
                         this.emitStoreSlot(out, resId, "0");
                     } else if (callee == "__builtin_print_str" || callee == "print") {
                         this.usesRuntime = true;
-                        this.ensureExtern("syntra_print_str", "declare void @syntra_print_str(i64)");
+                        this.ensureExtern("syntra_print_str", "declare void @syntra_print_str(ptr)");
                         if (argIds.length() > 0) {
                             string av = this.emitLoadSlot(out, argIds[0]);
-                            out.push("  call void @syntra_print_str(i64 " + av + ")\n");
+                            string ap = this.fresh("sp");
+                            out.push("  " + ap + " = inttoptr i64 " + av + " to ptr\n");
+                            out.push("  call void @syntra_print_str(ptr " + ap + ")\n");
                         }
                         this.emitStoreSlot(out, resId, "0");
                     } else if (callee == "__builtin_println_int") {
@@ -513,31 +788,31 @@ class LlvmCodegen {
                         this.emitStoreSlot(out, resId, "0");
                     } else if (callee == "__builtin_print_int") {
                         this.usesRuntime = true;
-                        this.ensureExtern("syntra_int_to_str", "declare i64 @syntra_int_to_str(i64)");
-                        this.ensureExtern("syntra_print_str", "declare void @syntra_print_str(i64)");
+                        this.ensureExtern("syntra_int_to_str", "declare ptr @syntra_int_to_str(i64)");
+                        this.ensureExtern("syntra_print_str", "declare void @syntra_print_str(ptr)");
                         if (argIds.length() > 0) {
                             string av = this.emitLoadSlot(out, argIds[0]);
                             string sv = this.fresh("is");
-                            out.push("  " + sv + " = call i64 @syntra_int_to_str(i64 " + av + ")\n");
-                            out.push("  call void @syntra_print_str(i64 " + sv + ")\n");
+                            out.push("  " + sv + " = call ptr @syntra_int_to_str(i64 " + av + ")\n");
+                            out.push("  call void @syntra_print_str(ptr " + sv + ")\n");
                         }
                         this.emitStoreSlot(out, resId, "0");
                     } else if (callee == "__builtin_println_bool" || callee == "__builtin_print_bool") {
                         this.usesRuntime = true;
-                        this.ensureExtern("syntra_bool_to_str", "declare i64 @syntra_bool_to_str(i64)");
+                        this.ensureExtern("syntra_bool_to_str", "declare ptr @syntra_bool_to_str(i64)");
                         string pfn = "syntra_println_str";
                         if (callee == "__builtin_print_bool") {
                             pfn = "syntra_print_str";
                         }
-                        this.ensureExtern(pfn, "declare void @" + pfn + "(i64)");
+                        this.ensureExtern(pfn, "declare void @" + pfn + "(ptr)");
                         if (argIds.length() > 0) {
                             string av = this.emitLoadSlot(out, argIds[0]);
                             string sv = this.fresh("bs");
-                            out.push("  " + sv + " = call i64 @syntra_bool_to_str(i64 " + av + ")\n");
-                            out.push("  call void @" + pfn + "(i64 " + sv + ")\n");
+                            out.push("  " + sv + " = call ptr @syntra_bool_to_str(i64 " + av + ")\n");
+                            out.push("  call void @" + pfn + "(ptr " + sv + ")\n");
                         }
                         this.emitStoreSlot(out, resId, "0");
-                    } else {
+                    } else if (this.isUserFunction(callee)) {
                         string[] callArgs = [];
                         int ai = 0;
                         while (ai < argIds.length()) {
@@ -545,35 +820,64 @@ class LlvmCodegen {
                             callArgs.push("i64 " + av);
                             ai = ai + 1;
                         }
-                        if (this.isUserFunction(callee)) {
-                            string targetSym = "@syn_fn_" + callee;
-                            if (callee == "main") {
-                                targetSym = "@main";
-                                string mr = this.fresh("mc");
-                                string mx = this.fresh("mx");
-                                out.push("  " + mr + " = call i32 @main(" + callArgs.join(", ") + ")\n");
-                                out.push("  " + mx + " = sext i32 " + mr + " to i64\n");
-                                this.emitStoreSlot(out, resId, mx);
-                            } else {
-                                string cr = this.fresh("cr");
-                                out.push("  " + cr + " = call i64 " + targetSym + "(" + callArgs.join(", ") + ")\n");
-                                this.emitStoreSlot(out, resId, cr);
-                            }
+                        string targetSym = "@syn_fn_" + callee;
+                        if (callee == "main") {
+                            string mr = this.fresh("mc");
+                            string mx = this.fresh("mx");
+                            out.push("  " + mr + " = call i32 @main(" + callArgs.join(", ") + ")\n");
+                            out.push("  " + mx + " = sext i32 " + mr + " to i64\n");
+                            this.emitStoreSlot(out, resId, mx);
                         } else {
-                            if (callee.startsWith("syntra_")) {
-                                this.usesRuntime = true;
-                            }
-                            string sigParams = this.buildI64ParamsSig(argIds.length());
-                            if (this.isVoidRuntimeFn(callee)) {
-                                this.ensureExtern(callee, "declare void @" + callee + "(" + sigParams + ")");
-                                out.push("  call void @" + callee + "(" + callArgs.join(", ") + ")\n");
-                                this.emitStoreSlot(out, resId, "0");
+                            string cr = this.fresh("cr");
+                            out.push("  " + cr + " = call i64 " + targetSym + "(" + callArgs.join(", ") + ")\n");
+                            this.emitStoreSlot(out, resId, cr);
+                        }
+                    } else {
+                        if (callee.startsWith("syntra_")) {
+                            this.usesRuntime = true;
+                        }
+                        string[] sigTypes = [];
+                        string[] callArgs = [];
+                        int ai = 0;
+                        while (ai < argIds.length()) {
+                            string av = this.emitLoadSlot(out, argIds[ai]);
+                            string pty = this.runtimeParamType(callee, ai);
+                            sigTypes.push(pty);
+                            if (pty == "ptr") {
+                                string ap = this.fresh("ap");
+                                out.push("  " + ap + " = inttoptr i64 " + av + " to ptr\n");
+                                callArgs.push("ptr " + ap);
+                            } else if (pty == "double") {
+                                string af = this.fresh("af");
+                                out.push("  " + af + " = bitcast i64 " + av + " to double\n");
+                                callArgs.push("double " + af);
                             } else {
-                                this.ensureExtern(callee, "declare i64 @" + callee + "(" + sigParams + ")");
-                                string er = this.fresh("ec");
-                                out.push("  " + er + " = call i64 @" + callee + "(" + callArgs.join(", ") + ")\n");
-                                this.emitStoreSlot(out, resId, er);
+                                callArgs.push("i64 " + av);
                             }
+                            ai = ai + 1;
+                        }
+                        string retTy = this.runtimeRetType(callee);
+                        string sigParams = sigTypes.join(", ");
+                        this.ensureExtern(callee, "declare " + retTy + " @" + callee + "(" + sigParams + ")");
+                        if (retTy == "void") {
+                            out.push("  call void @" + callee + "(" + callArgs.join(", ") + ")\n");
+                            this.emitStoreSlot(out, resId, "0");
+                        } else if (retTy == "ptr") {
+                            string ep = this.fresh("ep");
+                            string er = this.fresh("er");
+                            out.push("  " + ep + " = call ptr @" + callee + "(" + callArgs.join(", ") + ")\n");
+                            out.push("  " + er + " = ptrtoint ptr " + ep + " to i64\n");
+                            this.emitStoreSlot(out, resId, er);
+                        } else if (retTy == "double") {
+                            string ef = this.fresh("ef");
+                            string er = this.fresh("er");
+                            out.push("  " + ef + " = call double @" + callee + "(" + callArgs.join(", ") + ")\n");
+                            out.push("  " + er + " = bitcast double " + ef + " to i64\n");
+                            this.emitStoreSlot(out, resId, er);
+                        } else {
+                            string er = this.fresh("ec");
+                            out.push("  " + er + " = call i64 @" + callee + "(" + callArgs.join(", ") + ")\n");
+                            this.emitStoreSlot(out, resId, er);
                         }
                     }
                 } else {
@@ -646,7 +950,7 @@ class LlvmCodegen {
         int si = 0;
         while (si < this.strLiterals.length()) {
             string lit = this.strLiterals[si];
-            int byteLen = lit.length() + 1;
+            int byteLen = this.utf8ByteLen(lit) + 1;
             string escaped = this.escapeLlvmBytes(lit);
             out.push("@.str." + si + " = private unnamed_addr constant [" + byteLen + " x i8] c\"" + escaped + "\", align 1\n");
             si = si + 1;

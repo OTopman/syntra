@@ -2,7 +2,8 @@
 // Key-Value dictionary data structure
 
 /// Generic key-value pair container representing an entry in a `Map`.
-/// Native `Map<string, V>` requires `string` keys (primitive `int`, `float`, `bool`, and `string` values).
+/// Native `Map<string, V>` supports `string` keys with primitive (`int`, `float`, `bool`, `string`),
+/// array, object, and nested `Map` values across Interpreter, Cranelift, and LLVM backends.
 ///
 /// ```syntra
 /// MapEntry<string, int> entry = new MapEntry<string, int>("counter", 42);

@@ -1,14 +1,150 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use syntra_syntax::ast::{Block, Expr};
 
 static NEXT_TASK_ID: AtomicUsize = AtomicUsize::new(1);
 static NEXT_CHAN_ID: AtomicUsize = AtomicUsize::new(1);
+static NEXT_SYNC_ID: AtomicUsize = AtomicUsize::new(1);
+static SHUTDOWN_SIGNAL_FLAG: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn syntra_rust_shutdown_handler(_sig: i32) {
+    SHUTDOWN_SIGNAL_FLAG.store(true, Ordering::SeqCst);
+}
+
+pub fn signal_trap_shutdown() {
+    #[cfg(unix)]
+    unsafe {
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        let _ = signal(SIGINT, syntra_rust_shutdown_handler);
+        let _ = signal(SIGTERM, syntra_rust_shutdown_handler);
+    }
+    #[cfg(windows)]
+    unsafe {
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+        let _ = signal(SIGINT, syntra_rust_shutdown_handler);
+        let _ = signal(SIGTERM, syntra_rust_shutdown_handler);
+    }
+}
+
+pub fn signal_should_shutdown() -> bool {
+    SHUTDOWN_SIGNAL_FLAG.load(Ordering::SeqCst)
+}
+
+pub fn signal_reset() {
+    SHUTDOWN_SIGNAL_FLAG.store(false, Ordering::SeqCst);
+}
+
+#[derive(Clone)]
+pub struct SyntraMutexHandle {
+    pub id: usize,
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl SyntraMutexHandle {
+    pub fn new() -> Self {
+        Self {
+            id: NEXT_SYNC_ID.fetch_add(1, Ordering::Relaxed),
+            state: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    pub fn lock(&self) {
+        let (mtx, cv) = &*self.state;
+        let mut locked = lock_unpoison(mtx);
+        while *locked {
+            locked = cv
+                .wait(locked)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *locked = true;
+    }
+
+    pub fn try_lock(&self) -> bool {
+        let (mtx, _) = &*self.state;
+        let mut locked = lock_unpoison(mtx);
+        if *locked {
+            false
+        } else {
+            *locked = true;
+            true
+        }
+    }
+
+    pub fn unlock(&self) {
+        let (mtx, cv) = &*self.state;
+        let mut locked = lock_unpoison(mtx);
+        *locked = false;
+        cv.notify_one();
+    }
+}
+
+impl Default for SyntraMutexHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for SyntraMutexHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl fmt::Debug for SyntraMutexHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Mutex(id={})", self.id)
+    }
+}
+
+#[derive(Clone)]
+pub struct AtomicIntHandle {
+    pub id: usize,
+    pub value: Arc<AtomicI64>,
+}
+
+impl AtomicIntHandle {
+    pub fn new(initial: i64) -> Self {
+        Self {
+            id: NEXT_SYNC_ID.fetch_add(1, Ordering::Relaxed),
+            value: Arc::new(AtomicI64::new(initial)),
+        }
+    }
+}
+
+impl PartialEq for AtomicIntHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl fmt::Debug for AtomicIntHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AtomicInt(id={})", self.id)
+    }
+}
 
 pub type TaskResult = Result<Value, String>;
+pub type ScopeMap = Arc<Mutex<HashMap<String, Value>>>;
 pub const MAX_SECURE_RANDOM_BYTES: usize = 1_048_576;
+const MAX_VALUE_RECURSION_DEPTH: usize = 64;
+
+/// Acquire a mutex without panicking on poison from an earlier unwind.
+#[inline]
+pub fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 pub fn publish_task_result(shared: &(Mutex<Option<TaskResult>>, Condvar), result: TaskResult) {
     let (lock, cvar) = shared;
@@ -87,12 +223,15 @@ pub struct ChannelState {
 
 impl ChannelState {
     pub fn send(&self, val: Value) -> bool {
-        let mut q = self.queue.lock().unwrap();
+        let mut q = lock_unpoison(&self.queue);
         if self.closed.load(Ordering::SeqCst) {
             return false;
         }
         while q.len() >= self.capacity && !self.closed.load(Ordering::SeqCst) {
-            q = self.not_full.wait(q).unwrap();
+            q = self
+                .not_full
+                .wait(q)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         if self.closed.load(Ordering::SeqCst) {
             return false;
@@ -108,7 +247,7 @@ impl ChannelState {
     {
         let mut pending = Some(val);
         loop {
-            let q = self.queue.lock().unwrap();
+            let q = lock_unpoison(&self.queue);
             if self.closed.load(Ordering::SeqCst) {
                 return false;
             }
@@ -121,14 +260,14 @@ impl ChannelState {
             let (q, _) = self
                 .not_full
                 .wait_timeout(q, std::time::Duration::from_millis(10))
-                .unwrap();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             drop(q);
             help();
         }
     }
 
     pub fn recv(&self) -> Option<Value> {
-        let mut q = self.queue.lock().unwrap();
+        let mut q = lock_unpoison(&self.queue);
         loop {
             if !q.is_empty() {
                 let val = q.pop_front().expect("queue checked non-empty");
@@ -138,7 +277,10 @@ impl ChannelState {
             if self.closed.load(Ordering::SeqCst) {
                 return None;
             }
-            q = self.cond.wait(q).unwrap();
+            q = self
+                .cond
+                .wait(q)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 
@@ -147,7 +289,7 @@ impl ChannelState {
         F: FnMut(),
     {
         loop {
-            let mut q = self.queue.lock().unwrap();
+            let mut q = lock_unpoison(&self.queue);
             if !q.is_empty() {
                 let val = q.pop_front().expect("queue checked non-empty");
                 self.not_full.notify_one();
@@ -159,29 +301,29 @@ impl ChannelState {
             let (q, _) = self
                 .cond
                 .wait_timeout(q, std::time::Duration::from_millis(10))
-                .unwrap();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             drop(q);
             help();
         }
     }
 
     pub fn close(&self) {
-        let _q = self.queue.lock().unwrap();
+        let _q = lock_unpoison(&self.queue);
         self.closed.store(true, Ordering::SeqCst);
         self.cond.notify_all();
         self.not_full.notify_all();
     }
 
     pub fn len(&self) -> usize {
-        self.queue.lock().unwrap().len()
+        lock_unpoison(&self.queue).len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.queue.lock().unwrap().is_empty()
+        lock_unpoison(&self.queue).is_empty()
     }
 
     pub fn try_recv(&self) -> Option<Value> {
-        let mut q = self.queue.lock().unwrap();
+        let mut q = lock_unpoison(&self.queue);
         if !q.is_empty() {
             let val = q.pop_front().expect("queue checked non-empty");
             self.not_full.notify_one();
@@ -192,7 +334,7 @@ impl ChannelState {
     }
 
     pub fn try_send(&self, val: Value) -> bool {
-        let mut q = self.queue.lock().unwrap();
+        let mut q = lock_unpoison(&self.queue);
         if self.closed.load(Ordering::SeqCst) {
             return false;
         }
@@ -403,7 +545,7 @@ impl TaskHandle {
     }
 
     pub fn await_result(&self) -> Result<Value, String> {
-        let join_handle = self.handle.lock().unwrap().take();
+        let join_handle = lock_unpoison(&self.handle).take();
         if let Some(handle) = join_handle {
             let result = handle
                 .join()
@@ -467,7 +609,7 @@ impl TaskHandle {
         {
             return true;
         }
-        let lock = self.handle.lock().unwrap();
+        let lock = lock_unpoison(&self.handle);
         if let Some(ref h) = *lock {
             h.is_finished()
         } else {
@@ -659,7 +801,7 @@ impl ThreadPoolHandle {
     }
 
     pub fn try_submit(&self, job: Box<dyn FnOnce() + Send + 'static>) -> Result<(), String> {
-        let _guard = self.submission_lock.lock().unwrap();
+        let _guard = lock_unpoison(&self.submission_lock);
         if self.shutdown.load(Ordering::SeqCst) {
             return Err("ThreadPool is shut down".to_string());
         }
@@ -714,7 +856,7 @@ impl ThreadPoolHandle {
 
     pub fn shutdown(&self) {
         {
-            let _guard = self.submission_lock.lock().unwrap();
+            let _guard = lock_unpoison(&self.submission_lock);
             if self.shutdown.swap(true, Ordering::SeqCst) {
                 return;
             }
@@ -726,7 +868,7 @@ impl ThreadPoolHandle {
         }
 
         let current = std::thread::current().id();
-        let mut threads = self.threads.lock().unwrap();
+        let mut threads = lock_unpoison(&self.threads);
         for handle in threads.drain(..) {
             if handle.thread().id() != current {
                 let _ = handle.join();
@@ -747,7 +889,7 @@ static DEFAULT_TASK_EXECUTOR: OnceLock<Mutex<Option<ThreadPoolHandle>>> = OnceLo
 
 pub fn default_task_executor() -> Result<ThreadPoolHandle, String> {
     let executor = DEFAULT_TASK_EXECUTOR.get_or_init(|| Mutex::new(None));
-    let mut executor = executor.lock().unwrap();
+    let mut executor = lock_unpoison(executor);
     if let Some(pool) = executor.as_ref() {
         return Ok(pool.clone());
     }
@@ -807,8 +949,7 @@ impl ArenaHandle {
             Value::Object(_) => 64usize,
             Value::Array(a) => 32usize
                 .checked_add(
-                    a.lock()
-                        .unwrap()
+                    lock_unpoison(a)
                         .len()
                         .checked_mul(8)
                         .ok_or_else(|| "Arena allocation size overflow".to_string())?,
@@ -824,7 +965,7 @@ impl ArenaHandle {
             .map(|n| n & !7)
             .ok_or_else(|| "Arena allocation size overflow".to_string())?;
 
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoison(&self.state);
         if state.is_destroyed {
             return Err("Cannot allocate in destroyed Arena domain".to_string());
         }
@@ -849,24 +990,24 @@ impl ArenaHandle {
     }
 
     pub fn reset(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoison(&self.state);
         state.allocations.clear();
         state.allocated_bytes = 0;
     }
 
     pub fn destroy(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoison(&self.state);
         state.is_destroyed = true;
         state.allocations.clear();
         state.allocated_bytes = 0;
     }
 
     pub fn is_destroyed(&self) -> bool {
-        self.state.lock().unwrap().is_destroyed
+        lock_unpoison(&self.state).is_destroyed
     }
 
     pub fn allocated_bytes(&self) -> usize {
-        self.state.lock().unwrap().allocated_bytes
+        lock_unpoison(&self.state).allocated_bytes
     }
 }
 
@@ -943,7 +1084,7 @@ impl std::io::Read for TcpTransport {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             TcpTransport::Plain(s) => s.read(buf),
-            TcpTransport::Tls(t) => t.lock().unwrap().read(buf),
+            TcpTransport::Tls(t) => lock_unpoison(t).read(buf),
         }
     }
 }
@@ -952,14 +1093,14 @@ impl std::io::Write for TcpTransport {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             TcpTransport::Plain(s) => s.write(buf),
-            TcpTransport::Tls(t) => t.lock().unwrap().write(buf),
+            TcpTransport::Tls(t) => lock_unpoison(t).write(buf),
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             TcpTransport::Plain(s) => s.flush(),
-            TcpTransport::Tls(t) => t.lock().unwrap().flush(),
+            TcpTransport::Tls(t) => lock_unpoison(t).flush(),
         }
     }
 }
@@ -968,33 +1109,93 @@ impl std::io::Write for TcpTransport {
 pub struct TcpStreamHandle {
     pub id: usize,
     pub stream: Arc<Mutex<Option<TcpTransport>>>,
+    raw_shutdown: Arc<Mutex<Option<std::net::TcpStream>>>,
     pub read_lock: Arc<Mutex<()>>,
     pub write_lock: Arc<Mutex<()>>,
+    pub last_read_timed_out: Arc<AtomicBool>,
 }
 
 impl TcpStreamHandle {
     pub fn new(stream: std::net::TcpStream) -> Self {
+        let raw_shutdown = stream.try_clone().ok();
         Self {
             id: NEXT_NET_ID.fetch_add(1, Ordering::Relaxed),
             stream: Arc::new(Mutex::new(Some(TcpTransport::Plain(stream)))),
+            raw_shutdown: Arc::new(Mutex::new(raw_shutdown)),
             read_lock: Arc::new(Mutex::new(())),
             write_lock: Arc::new(Mutex::new(())),
+            last_read_timed_out: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn new_tls(tls_stream: crate::tls::TlsTcpStream) -> Self {
+        let raw_shutdown = tls_stream.try_clone_raw();
         Self {
             id: NEXT_NET_ID.fetch_add(1, Ordering::Relaxed),
             stream: Arc::new(Mutex::new(Some(TcpTransport::Tls(Arc::new(Mutex::new(
                 tls_stream,
             )))))),
+            raw_shutdown: Arc::new(Mutex::new(raw_shutdown)),
             read_lock: Arc::new(Mutex::new(())),
             write_lock: Arc::new(Mutex::new(())),
+            last_read_timed_out: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    pub fn set_read_timeout(&self, ms: i64) -> Result<(), String> {
+        if !(0..=86_400_000).contains(&ms) {
+            return Err("TCP read timeout must be between 0 and 86400000 ms".to_string());
+        }
+        let dur = if ms == 0 {
+            None
+        } else {
+            Some(std::time::Duration::from_millis(ms as u64))
+        };
+        let raw = lock_unpoison(&self.raw_shutdown);
+        if let Some(s) = raw.as_ref() {
+            s.set_read_timeout(dur)
+                .map_err(|e| format!("setReadTimeout failed: {e}"))
+        } else {
+            Err("cannot set read timeout on a closed TCP stream".to_string())
+        }
+    }
+
+    pub fn set_write_timeout(&self, ms: i64) -> Result<(), String> {
+        if !(0..=86_400_000).contains(&ms) {
+            return Err("TCP write timeout must be between 0 and 86400000 ms".to_string());
+        }
+        let dur = if ms == 0 {
+            None
+        } else {
+            Some(std::time::Duration::from_millis(ms as u64))
+        };
+        let raw = lock_unpoison(&self.raw_shutdown);
+        if let Some(s) = raw.as_ref() {
+            s.set_write_timeout(dur)
+                .map_err(|e| format!("setWriteTimeout failed: {e}"))
+        } else {
+            Err("cannot set write timeout on a closed TCP stream".to_string())
+        }
+    }
+
+    pub fn peer_addr(&self) -> String {
+        let raw = lock_unpoison(&self.raw_shutdown);
+        raw.as_ref()
+            .and_then(|s| s.peer_addr().ok())
+            .map(|a| a.to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn local_addr(&self) -> String {
+        let raw = lock_unpoison(&self.raw_shutdown);
+        raw.as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .map(|a| a.to_string())
+            .unwrap_or_default()
+    }
+
     pub fn try_clone_stream(&self) -> std::io::Result<TcpTransport> {
-        let lock = self.stream.lock().unwrap();
+        let lock = lock_unpoison(&self.stream);
         match lock.as_ref() {
             Some(TcpTransport::Plain(s)) => Ok(TcpTransport::Plain(s.try_clone()?)),
             Some(TcpTransport::Tls(t)) => Ok(TcpTransport::Tls(Arc::clone(t))),
@@ -1010,14 +1211,16 @@ impl TcpStreamHandle {
         host: &str,
         ca_pem_path: Option<&std::path::Path>,
     ) -> Result<(), String> {
-        let mut lock = self.stream.lock().unwrap();
+        let mut lock = lock_unpoison(&self.stream);
         let current = lock.take();
         match current {
             Some(TcpTransport::Plain(stream)) => {
                 let timeout = std::time::Duration::from_secs(15);
                 let _ = stream.set_read_timeout(Some(timeout));
                 let _ = stream.set_write_timeout(Some(timeout));
+                let raw_clone = stream.try_clone().ok();
                 let tls = crate::tls::TlsTcpStream::upgrade(stream, host, ca_pem_path)?;
+                *lock_unpoison(&self.raw_shutdown) = raw_clone;
                 *lock = Some(TcpTransport::Tls(Arc::new(Mutex::new(tls))));
                 Ok(())
             }
@@ -1034,15 +1237,47 @@ impl TcpStreamHandle {
         cert_pem_path: &std::path::Path,
         key_pem_path: &std::path::Path,
     ) -> Result<(), String> {
-        let mut lock = self.stream.lock().unwrap();
+        let mut lock = lock_unpoison(&self.stream);
         let current = lock.take();
         match current {
             Some(TcpTransport::Plain(stream)) => {
-                let server_ctx = crate::tls::TlsServerContext::new(cert_pem_path, key_pem_path)?;
+                type TlsServerCtxCache =
+                    Mutex<HashMap<(String, String), Arc<crate::tls::TlsServerContext>>>;
+                static SERVER_CTX_CACHE: OnceLock<TlsServerCtxCache> = OnceLock::new();
+                let cache = SERVER_CTX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                let key = (
+                    cert_pem_path.to_string_lossy().into_owned(),
+                    key_pem_path.to_string_lossy().into_owned(),
+                );
+                let server_ctx = {
+                    let guard = lock_unpoison(cache);
+                    guard.get(&key).cloned()
+                };
+                let server_ctx = match server_ctx {
+                    Some(ctx) => ctx,
+                    None => {
+                        let created = Arc::new(crate::tls::TlsServerContext::new(
+                            cert_pem_path,
+                            key_pem_path,
+                        )?);
+                        let mut guard = lock_unpoison(cache);
+                        if guard.len() >= 16 {
+                            guard.clear();
+                        }
+                        guard.insert(key, Arc::clone(&created));
+                        created
+                    }
+                };
                 let timeout = std::time::Duration::from_secs(10);
                 let _ = stream.set_read_timeout(Some(timeout));
                 let _ = stream.set_write_timeout(Some(timeout));
+                let raw_clone = stream.try_clone().ok();
                 let tls = crate::tls::TlsTcpStream::accept(stream, &server_ctx)?;
+                if let Some(ref raw) = raw_clone {
+                    let _ = raw.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let _ = raw.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+                }
+                *lock_unpoison(&self.raw_shutdown) = raw_clone;
                 *lock = Some(TcpTransport::Tls(Arc::new(Mutex::new(tls))));
                 Ok(())
             }
@@ -1055,18 +1290,24 @@ impl TcpStreamHandle {
     }
 
     pub fn close(&self) {
-        let mut lock = self.stream.lock().unwrap();
-        if let Some(transport) = lock.as_ref() {
+        // Shut down the cloned raw socket handle OUTSIDE the TLS mutex first so any thread
+        // blocked inside SSL_read/SSL_write wakes immediately without deadlocking on `tls.lock()`.
+        if let Some(raw) = lock_unpoison(&self.raw_shutdown).take() {
+            let _ = raw.shutdown(std::net::Shutdown::Both);
+        }
+        let transport = lock_unpoison(&self.stream).take();
+        if let Some(transport) = transport {
             match transport {
                 TcpTransport::Plain(stream) => {
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                 }
                 TcpTransport::Tls(tls) => {
-                    tls.lock().unwrap().shutdown();
+                    if let Ok(mut guard) = tls.try_lock() {
+                        guard.shutdown();
+                    }
                 }
             }
         }
-        *lock = None;
     }
 }
 
@@ -1103,58 +1344,106 @@ pub enum Value {
     TcpListener(TcpListenerHandle),
     TcpStream(TcpStreamHandle),
     Arena(ArenaHandle),
+    Mutex(SyntraMutexHandle),
+    AtomicInt(AtomicIntHandle),
     Lambda {
         params: Vec<String>,
         body_expr: Option<Box<Expr>>,
         body_block: Option<Block>,
-        captured_scopes: Vec<HashMap<String, Value>>,
+        captured_scopes: Vec<ScopeMap>,
     },
     Void,
 }
 
+fn value_eq_inner(
+    lhs: &Value,
+    rhs: &Value,
+    seen: &mut HashSet<(usize, usize)>,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_VALUE_RECURSION_DEPTH {
+        return false;
+    }
+    match (lhs, rhs) {
+        (Value::Int(a), Value::Int(b)) => a == b,
+        (Value::Float(a), Value::Float(b)) => a == b,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Array(a), Value::Array(b)) => {
+            if Arc::ptr_eq(a, b) {
+                return true;
+            }
+            let pair = (Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize);
+            if !seen.insert(pair) {
+                return true;
+            }
+            let left = lock_unpoison(a).clone();
+            let right = lock_unpoison(b).clone();
+            let eq = left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right.iter())
+                    .all(|(x, y)| value_eq_inner(x, y, seen, depth + 1));
+            seen.remove(&pair);
+            eq
+        }
+        (Value::Map(a), Value::Map(b)) => {
+            if Arc::ptr_eq(a, b) {
+                return true;
+            }
+            let pair = (Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize);
+            if !seen.insert(pair) {
+                return true;
+            }
+            let left = lock_unpoison(a).clone();
+            let right = lock_unpoison(b).clone();
+            let eq = left.len() == right.len()
+                && left.iter().all(|(k, lv)| {
+                    right
+                        .get(k)
+                        .is_some_and(|rv| value_eq_inner(lv, rv, seen, depth + 1))
+                });
+            seen.remove(&pair);
+            eq
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            if Arc::ptr_eq(a, b) {
+                return true;
+            }
+            let pair = (Arc::as_ptr(a) as usize, Arc::as_ptr(b) as usize);
+            if !seen.insert(pair) {
+                return true;
+            }
+            let left = lock_unpoison(a).clone();
+            let right = lock_unpoison(b).clone();
+            let eq = left.class_name == right.class_name
+                && left.fields.len() == right.fields.len()
+                && left.fields.iter().all(|(k, lv)| {
+                    right
+                        .fields
+                        .get(k)
+                        .is_some_and(|rv| value_eq_inner(lv, rv, seen, depth + 1))
+                });
+            seen.remove(&pair);
+            eq
+        }
+        (Value::Task(a), Value::Task(b)) => a == b,
+        (Value::Channel(a), Value::Channel(b)) => a == b,
+        (Value::ThreadPool(a), Value::ThreadPool(b)) => a == b,
+        (Value::TcpListener(a), Value::TcpListener(b)) => a == b,
+        (Value::TcpStream(a), Value::TcpStream(b)) => a == b,
+        (Value::Arena(a), Value::Arena(b)) => a == b,
+        (Value::Mutex(a), Value::Mutex(b)) => a == b,
+        (Value::AtomicInt(a), Value::AtomicInt(b)) => a == b,
+        (Value::Void, Value::Void) => true,
+        _ => false,
+    }
+}
+
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Value::Int(a), Value::Int(b)) => a == b,
-            (Value::Float(a), Value::Float(b)) => a == b,
-            (Value::Bool(a), Value::Bool(b)) => a == b,
-            (Value::String(a), Value::String(b)) => a == b,
-            (Value::Array(a), Value::Array(b)) => {
-                if Arc::ptr_eq(a, b) {
-                    true
-                } else {
-                    let left = a.lock().unwrap().clone();
-                    let right = b.lock().unwrap().clone();
-                    left == right
-                }
-            }
-            (Value::Map(a), Value::Map(b)) => {
-                if Arc::ptr_eq(a, b) {
-                    true
-                } else {
-                    let left = a.lock().unwrap().clone();
-                    let right = b.lock().unwrap().clone();
-                    left == right
-                }
-            }
-            (Value::Object(a), Value::Object(b)) => {
-                if Arc::ptr_eq(a, b) {
-                    true
-                } else {
-                    let left = a.lock().unwrap().clone();
-                    let right = b.lock().unwrap().clone();
-                    left == right
-                }
-            }
-            (Value::Task(a), Value::Task(b)) => a == b,
-            (Value::Channel(a), Value::Channel(b)) => a == b,
-            (Value::ThreadPool(a), Value::ThreadPool(b)) => a == b,
-            (Value::TcpListener(a), Value::TcpListener(b)) => a == b,
-            (Value::TcpStream(a), Value::TcpStream(b)) => a == b,
-            (Value::Arena(a), Value::Arena(b)) => a == b,
-            (Value::Void, Value::Void) => true,
-            _ => false,
-        }
+        let mut seen = HashSet::new();
+        value_eq_inner(self, other, &mut seen, 0)
     }
 }
 
@@ -1165,8 +1454,8 @@ impl Value {
             Value::Int(i) => *i != 0,
             Value::Float(f) => *f != 0.0,
             Value::String(s) => !s.is_empty(),
-            Value::Array(arr) => !arr.lock().unwrap().is_empty(),
-            Value::Map(m) => !m.lock().unwrap().is_empty(),
+            Value::Array(arr) => !lock_unpoison(arr).is_empty(),
+            Value::Map(m) => !lock_unpoison(m).is_empty(),
             Value::Object(_) => true,
             Value::Task(_) => true,
             Value::Channel(_) => true,
@@ -1174,36 +1463,68 @@ impl Value {
             Value::TcpListener(_) => true,
             Value::TcpStream(_) => true,
             Value::Arena(_) => true,
+            Value::Mutex(_) => true,
+            Value::AtomicInt(_) => true,
             Value::Lambda { .. } => true,
             Value::Void => false,
         }
     }
-}
 
-impl fmt::Display for Value {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt_with_seen(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        seen: &mut HashSet<usize>,
+        depth: usize,
+    ) -> fmt::Result {
+        if depth >= MAX_VALUE_RECURSION_DEPTH {
+            return write!(f, "[MaxDepth]");
+        }
         match self {
             Value::Int(i) => write!(f, "{i}"),
             Value::Float(fl) => write!(f, "{fl}"),
             Value::Bool(b) => write!(f, "{b}"),
             Value::String(s) => write!(f, "{s}"),
             Value::Array(arr) => {
-                let elems: Vec<String> =
-                    arr.lock().unwrap().iter().map(|v| v.to_string()).collect();
-                write!(f, "[{}]", elems.join(", "))
+                let id = Arc::as_ptr(arr) as usize;
+                if !seen.insert(id) {
+                    return write!(f, "[Circular]");
+                }
+                let snapshot = lock_unpoison(arr).clone();
+                write!(f, "[")?;
+                for (i, v) in snapshot.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    v.fmt_with_seen(f, seen, depth + 1)?;
+                }
+                write!(f, "]")?;
+                seen.remove(&id);
+                Ok(())
             }
             Value::Map(m) => {
-                let mut entries: Vec<String> = m
-                    .lock()
-                    .unwrap()
+                let id = Arc::as_ptr(m) as usize;
+                if !seen.insert(id) {
+                    return write!(f, "{{Circular}}");
+                }
+                let mut entries: Vec<(String, Value)> = lock_unpoison(m)
                     .iter()
-                    .map(|(k, v)| format!("\"{k}\": {v}"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                entries.sort();
-                write!(f, "{{{}}}", entries.join(", "))
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                write!(f, "{{")?;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "\"{k}\": ")?;
+                    v.fmt_with_seen(f, seen, depth + 1)?;
+                }
+                write!(f, "}}")?;
+                seen.remove(&id);
+                Ok(())
             }
             Value::Object(obj) => {
-                let inst = obj.lock().unwrap();
+                let inst = lock_unpoison(obj);
                 write!(f, "<{} instance>", inst.class_name)
             }
             Value::Task(t) => write!(f, "<Task #{}>", t.id),
@@ -1217,10 +1538,19 @@ impl fmt::Display for Value {
                 a.id,
                 a.allocated_bytes()
             ),
+            Value::Mutex(m) => write!(f, "<Mutex #{}>", m.id),
+            Value::AtomicInt(a) => write!(f, "<AtomicInt #{}>", a.id),
             Value::Lambda { params, .. } => {
                 write!(f, "<lambda({})>", params.join(", "))
             }
             Value::Void => write!(f, "void"),
         }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut seen = HashSet::new();
+        self.fmt_with_seen(f, &mut seen, 0)
     }
 }

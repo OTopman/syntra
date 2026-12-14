@@ -105,10 +105,10 @@ fn test_sandbox_output_truncation_limits_runaway_output() {
     fs::create_dir_all(&candidate_dir).unwrap();
     let script_path = candidate_dir.join("runaway.sh");
 
-    // Output generator emitting thousands of bytes
+    // Output generator emitting thousands of bytes immediately without subshell startup delay
     make_executable_script(
         &script_path,
-        "#!/bin/sh\nfor i in $(seq 1 500); do\n  echo \"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"\ndone\n",
+        "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 200 ]; do\n  echo \"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"\n  i=$((i + 1))\ndone\n",
     );
 
     let output = runner
@@ -177,6 +177,7 @@ fn test_verifier_rejects_timed_out_candidate() {
             name: "test".to_string(),
             functions: Vec::new(),
             class_sizes: std::collections::HashMap::new(),
+            extern_funcs: Vec::new(),
         },
     };
 

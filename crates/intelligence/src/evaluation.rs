@@ -145,10 +145,23 @@ impl ModelEvaluator {
         };
 
         // Specification 08 Section 5 Gate: Must not regress compared to baseline on held-out test data
+        // Fail closed on any non-finite (NaN / Inf) evaluation metric.
         let mut passed_gate = true;
         let mut rejection_reason = None;
 
-        if rmse > base_rmse * 1.05 {
+        if !rmse.is_finite()
+            || !mae.is_finite()
+            || !base_rmse.is_finite()
+            || !spearman.is_finite()
+            || !ece.is_finite()
+            || !relative_improvement.is_finite()
+        {
+            passed_gate = false;
+            rejection_reason = Some(
+                "Non-finite evaluation metric (NaN/Inf) detected: failing promotion gate closed"
+                    .to_string(),
+            );
+        } else if rmse > base_rmse * 1.05 {
             passed_gate = false;
             rejection_reason = Some(format!(
                 "Regression detected: Candidate RMSE ({rmse:.2}) exceeds baseline RMSE ({base_rmse:.2}) by >5%"

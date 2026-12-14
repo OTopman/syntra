@@ -22,7 +22,12 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RT_C = ROOT / "crates" / "runtime" / "native" / "syntra_rt.c"
+RT_DIR = ROOT / "crates" / "runtime" / "native"
+RT_C = RT_DIR / "syntra_rt.c"
+CRYPTO_C = RT_DIR / "syntra_crypto.c"
+TLS_C = RT_DIR / "syntra_tls.c"
+DB_C = RT_DIR / "syntra_db.c"
+FFI_C = RT_DIR / "syntra_ffi.c"
 FUZZ_DIR = ROOT / "tests" / "fuzz"
 
 
@@ -48,14 +53,14 @@ def run_checked(cmd, env=None, label=""):
 
 
 def run_asan_ubsan_fuzzers(tmp: Path, fuzz_iters: int):
-    print(f"=== [1/3] C Runtime Fuzzers under ASan + UBSan ({fuzz_iters} inputs each) ===")
-    targets = ["fuzz_json.c", "fuzz_strings.c", "fuzz_http_ws.c", "fuzz_map_gc.c"]
+    print(f"=== [1/4] C Runtime & Crypto Fuzzers under ASan + UBSan ({fuzz_iters} inputs each) ===")
+    rt_targets = ["fuzz_json.c", "fuzz_strings.c", "fuzz_http_ws.c", "fuzz_map_gc.c"]
     env = os.environ.copy()
     env["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=1"
     env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
 
     total_inputs = 0
-    for target in targets:
+    for target in rt_targets:
         src = FUZZ_DIR / target
         bin_path = tmp / target.replace(".c", "_asan")
         run_checked(
@@ -80,6 +85,62 @@ def run_asan_ubsan_fuzzers(tmp: Path, fuzz_iters: int):
         out, _, dt = run_checked([str(bin_path), str(fuzz_iters)], env=env, label=f"run {target}")
         total_inputs += fuzz_iters
         print(f"  PASS {target:16s} ({fuzz_iters:,} inputs, {dt:.2f}s) | {out.strip()}")
+
+    # Phase 5A native crypto fuzzer (AEAD ChaCha20-Poly1305, AES-256-GCM, Ed25519, HKDF, PBKDF2, SHA-256/512)
+    crypto_fuzz = FUZZ_DIR / "fuzz_crypto.c"
+    if crypto_fuzz.exists():
+        bin_path = tmp / "fuzz_crypto_asan"
+        run_checked(
+            [
+                "clang",
+                "-O2",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-DSYNTRA_FUZZ_STANDALONE",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-fno-omit-frame-pointer",
+                str(crypto_fuzz),
+                str(CRYPTO_C),
+                "-o",
+                str(bin_path),
+            ]
+            + link_flags(),
+            label="compile fuzz_crypto.c",
+        )
+        out, _, dt = run_checked([str(bin_path), str(fuzz_iters)], env=env, label="run fuzz_crypto.c")
+        total_inputs += fuzz_iters
+        print(f"  PASS {'fuzz_crypto.c':16s} ({fuzz_iters:,} inputs, {dt:.2f}s) | {out.strip()}")
+
+    # Phase 3E native constant-time crypto vectors under ASan + UBSan (default + portable SHA-256 fallback)
+    crypto_test = FUZZ_DIR / "test_hardening_phase3_crypto.c"
+    if crypto_test.exists():
+        for tag, extra_defs in [("p3_crypto_vec", []), ("p3_crypto_fb", ["-DSYNTRA_FORCE_SHA256_FALLBACK"])]:
+            crypto_bin = tmp / f"{tag}_asan"
+            run_checked(
+                [
+                    "clang",
+                    "-O2",
+                    "-g",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    *extra_defs,
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=all",
+                    "-fno-omit-frame-pointer",
+                    str(crypto_test),
+                    "-o",
+                    str(crypto_bin),
+                ]
+                + link_flags(),
+                label=f"compile {tag}",
+            )
+            out, _, dt = run_checked([str(crypto_bin)], env=env, label=f"run {tag}")
+            print(f"  PASS {tag:16s} (RFC/NIST vectors, {dt:.2f}s) | {out.strip()}")
+
     print(f"  Total ASan+UBSan mutated inputs passed: {total_inputs:,} (0 findings)\n")
 
 
@@ -216,7 +277,7 @@ int main(void) {
 
 
 def run_tsan_stress(tmp: Path):
-    print("=== [2/3] Multithreaded Concurrency & STW GC under ThreadSanitizer (TSan) ===")
+    print("=== [2/4] Multithreaded Concurrency & STW GC under ThreadSanitizer (TSan) ===")
     src = tmp / "tsan_stress.c"
     bin_path = tmp / "tsan_stress"
     src.write_text(TSAN_HARNESS_C)
@@ -446,7 +507,7 @@ int main(void) {
 
 
 def run_zero_leak_soak(tmp: Path):
-    print("=== [3/3] Sustained Zero-Leak Soak Test (Single-Threaded + 4-Thread, Zero System.free()) ===")
+    print("=== [3/4] Sustained Zero-Leak Soak Test (Single-Threaded + 4-Thread, Zero System.free()) ===")
     src = tmp / "soak_test.c"
     bin_path = tmp / "soak_test"
     src.write_text(SOAK_HARNESS_C)
@@ -468,8 +529,66 @@ def run_zero_leak_soak(tmp: Path):
     print(f"  PASS Sustained zero-leak soak test ({dt:.2f}s)\n")
 
 
+def run_phase1_hardening_torture(tmp: Path, skip_tsan: bool):
+    print("=== [4/4] Hardening Phase 1 C Adversarial Torture Suite (ASan+UBSan & TSan) ===")
+    src = FUZZ_DIR / "test_hardening_phase1.c"
+    c_sources = [str(src), str(RT_C), str(TLS_C), str(DB_C), str(FFI_C)]
+
+    asan_bin = tmp / "test_hardening_phase1_asan"
+    run_checked(
+        [
+            "clang",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-fno-omit-frame-pointer",
+            *c_sources,
+            "-o",
+            str(asan_bin),
+        ]
+        + link_flags(),
+        label="compile phase1 torture (ASan+UBSan)",
+    )
+    env_asan = os.environ.copy()
+    env_asan["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=1"
+    env_asan["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+    out, _, dt = run_checked([str(asan_bin)], env=env_asan, label="run phase1 torture (ASan+UBSan)")
+    print(f"  PASS Phase 1 C Torture under ASan+UBSan ({dt:.2f}s)")
+    for line in out.strip().splitlines():
+        if "[PASS]" in line:
+            print(f"  {line}")
+
+    if not skip_tsan:
+        tsan_bin = tmp / "test_hardening_phase1_tsan"
+        run_checked(
+            [
+                "clang",
+                "-O1",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=thread",
+                "-fno-omit-frame-pointer",
+                *c_sources,
+                "-o",
+                str(tsan_bin),
+            ]
+            + link_flags(),
+            label="compile phase1 torture (TSan)",
+        )
+        env_tsan = os.environ.copy()
+        env_tsan["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+        out, _, dt = run_checked([str(tsan_bin)], env=env_tsan, label="run phase1 torture (TSan)")
+        print(f"  PASS Phase 1 C Torture under TSan ({dt:.2f}s)\n")
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Syntra Phase 2 Fuzzing, Sanitizer & Soak Suite")
+    parser = argparse.ArgumentParser(description="Syntra Fuzzing, Sanitizer & Soak Suite")
     parser.add_argument("--fuzz-iters", type=int, default=50000, help="Mutated inputs per C fuzzer")
     parser.add_argument("--skip-tsan", action="store_true", help="Skip TSan step")
     args = parser.parse_args()
@@ -484,8 +603,9 @@ def main():
         if not args.skip_tsan:
             run_tsan_stress(tmp)
         run_zero_leak_soak(tmp)
+        run_phase1_hardening_torture(tmp, args.skip_tsan)
 
-    print("ALL PHASE 2 FUZZING, SANITIZER, AND SOAK GATES PASSED.")
+    print("ALL FUZZING, SANITIZER, HARDENING, AND SOAK GATES PASSED.")
 
 
 if __name__ == "__main__":

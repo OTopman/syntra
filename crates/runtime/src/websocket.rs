@@ -148,10 +148,18 @@ pub mod opcodes {
     pub const PONG: u8 = 0xA;
 }
 
-/// Read a single RFC 6455 WebSocket frame from a stream, decoding client XOR masking,
-/// handling Ping/Pong heartbeats transparently, and returning the unmasked text payload.
-pub fn read_websocket_frame<R: Read + Write>(stream: &mut R) -> std::io::Result<Option<String>> {
-    let mut fragmented_text: Option<Vec<u8>> = None;
+/// Read a complete RFC 6455 WebSocket message (handling fragmentation and interleaved Ping/Pong).
+/// `expect_masked = true` for server receiving client frames; `false` for client receiving server frames.
+/// `expect_binary = true` for BINARY (`0x02`); `false` for TEXT (`0x01`, validated UTF-8).
+pub fn read_websocket_message_ex<R: Read + Write>(
+    stream: &mut R,
+    expect_masked: bool,
+    expect_binary: bool,
+) -> std::io::Result<Option<Vec<u8>>> {
+    const MAX_CONSECUTIVE_CONTROL_FRAMES: usize = 16;
+    let mut consecutive_control_frames: usize = 0;
+    let mut fragmented: Option<Vec<u8>> = None;
+    let send_masked = !expect_masked;
     loop {
         let mut header = [0u8; 2];
         match stream.read(&mut header[..1]) {
@@ -169,10 +177,16 @@ pub fn read_websocket_frame<R: Read + Write>(stream: &mut R) -> std::io::Result<
         }
         let opcode = header[0] & 0x0F;
         let masked = (header[1] & 0x80) != 0;
-        if !masked {
+        if expect_masked && !masked {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "incoming client WebSocket frames must be masked",
+            ));
+        }
+        if !expect_masked && masked {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "incoming server WebSocket frames must not be masked",
             ));
         }
         let mut payload_len = (header[1] & 0x7F) as u64;
@@ -234,7 +248,9 @@ pub fn read_websocket_frame<R: Read + Write>(stream: &mut R) -> std::io::Result<
         })?;
 
         let mut mask = [0u8; 4];
-        stream.read_exact(&mut mask)?;
+        if masked {
+            stream.read_exact(&mut mask)?;
+        }
 
         let mut payload = Vec::new();
         payload.try_reserve_exact(payload_len).map_err(|_| {
@@ -246,25 +262,32 @@ pub fn read_websocket_frame<R: Read + Write>(stream: &mut R) -> std::io::Result<
         payload.resize(payload_len, 0);
         stream.read_exact(&mut payload)?;
 
-        // Client-to-server frames are always masked (RFC 6455 §5.1).
-        for (i, byte) in payload.iter_mut().enumerate() {
-            *byte ^= mask[i % 4];
+        if masked {
+            for (i, byte) in payload.iter_mut().enumerate() {
+                *byte ^= mask[i % 4];
+            }
         }
 
         match opcode {
             opcodes::PING => {
-                // Control-frame size was validated above, so the short length form is valid.
-                let pong_header = [0x8A, payload.len() as u8];
-                stream.write_all(&pong_header)?;
-                if !payload.is_empty() {
-                    stream.write_all(&payload)?;
+                consecutive_control_frames += 1;
+                if consecutive_control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "too many consecutive WebSocket control frames",
+                    ));
                 }
-                stream.flush()?;
-                // Loop to read next data frame
+                write_websocket_raw_frame(stream, opcodes::PONG, send_masked, &payload)?;
                 continue;
             }
             opcodes::PONG => {
-                // Ignore Pong response and read next frame
+                consecutive_control_frames += 1;
+                if consecutive_control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "too many consecutive WebSocket control frames",
+                    ));
+                }
                 continue;
             }
             opcodes::CLOSE => {
@@ -289,32 +312,43 @@ pub fn read_websocket_frame<R: Read + Write>(stream: &mut R) -> std::io::Result<
                         ));
                     }
                 }
-                let mut close_reply = Vec::with_capacity(payload.len() + 2);
-                close_reply.extend_from_slice(&[0x88, payload.len() as u8]);
-                close_reply.extend_from_slice(&payload);
-                stream.write_all(&close_reply)?;
-                stream.flush()?;
+                write_websocket_raw_frame(stream, opcodes::CLOSE, send_masked, &payload)?;
                 return Ok(None);
             }
-            opcodes::TEXT => {
-                if fragmented_text.is_some() {
+            opcodes::TEXT | opcodes::BINARY => {
+                consecutive_control_frames = 0;
+                if fragmented.is_some() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "new WebSocket data frame arrived before fragmented message completed",
                     ));
                 }
+                if (expect_binary && opcode != opcodes::BINARY)
+                    || (!expect_binary && opcode != opcodes::TEXT)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        if expect_binary {
+                            "expected binary WebSocket frame"
+                        } else {
+                            "binary WebSocket messages are not supported by the text API"
+                        },
+                    ));
+                }
                 if fin {
-                    return String::from_utf8(payload).map(Some).map_err(|_| {
-                        std::io::Error::new(
+                    if !expect_binary && std::str::from_utf8(&payload).is_err() {
+                        return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             "WebSocket text message is not valid UTF-8",
-                        )
-                    });
+                        ));
+                    }
+                    return Ok(Some(payload));
                 }
-                fragmented_text = Some(payload);
+                fragmented = Some(payload);
             }
             opcodes::CONTINUATION => {
-                let Some(message) = fragmented_text.as_mut() else {
+                consecutive_control_frames = 0;
+                let Some(message) = fragmented.as_mut() else {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "WebSocket continuation frame has no initial data frame",
@@ -340,27 +374,149 @@ pub fn read_websocket_frame<R: Read + Write>(stream: &mut R) -> std::io::Result<
                 })?;
                 message.extend_from_slice(&payload);
                 if fin {
-                    return String::from_utf8(fragmented_text.take().unwrap())
-                        .map(Some)
-                        .map_err(|_| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "WebSocket text message is not valid UTF-8",
-                            )
-                        });
+                    let full = fragmented.take().unwrap();
+                    if !expect_binary && std::str::from_utf8(&full).is_err() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "WebSocket text message is not valid UTF-8",
+                        ));
+                    }
+                    return Ok(Some(full));
                 }
-            }
-            opcodes::BINARY => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "binary WebSocket messages are not supported by the text API",
-                ));
             }
             _ => {
                 unreachable!("opcodes were validated before payload read");
             }
         }
     }
+}
+
+pub fn write_websocket_raw_frame<W: Write>(
+    stream: &mut W,
+    opcode: u8,
+    masked: bool,
+    payload: &[u8],
+) -> std::io::Result<usize> {
+    if payload.len() > MAX_WEBSOCKET_MESSAGE_SIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "WebSocket outbound frame exceeds 16 MiB limit",
+        ));
+    }
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(0x80 | (opcode & 0x0F));
+    let mask_bit = if masked { 0x80u8 } else { 0x00u8 };
+    let len = payload.len();
+    if len < 126 {
+        frame.push(mask_bit | (len as u8));
+    } else if len <= 0xFFFF {
+        frame.push(mask_bit | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(mask_bit | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    if masked {
+        let mask_vec = crate::value::secure_random_bytes(4)
+            .map_err(|e| std::io::Error::other(format!("WebSocket mask RNG failed: {e}")))?;
+        let mask = [mask_vec[0], mask_vec[1], mask_vec[2], mask_vec[3]];
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+    } else {
+        frame.extend_from_slice(payload);
+    }
+    stream.write_all(&frame)?;
+    stream.flush()?;
+    Ok(frame.len())
+}
+
+/// Read a single RFC 6455 WebSocket text frame from a client (masked).
+pub fn read_websocket_frame<R: Read + Write>(stream: &mut R) -> std::io::Result<Option<String>> {
+    match read_websocket_message_ex(stream, true, false)? {
+        Some(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8")),
+        None => Ok(None),
+    }
+}
+
+/// Read a single RFC 6455 WebSocket text frame from a server (unmasked).
+pub fn read_websocket_client_frame<R: Read + Write>(
+    stream: &mut R,
+) -> std::io::Result<Option<String>> {
+    match read_websocket_message_ex(stream, false, false)? {
+        Some(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid UTF-8")),
+        None => Ok(None),
+    }
+}
+
+pub fn read_websocket_binary_frame<R: Read + Write>(
+    stream: &mut R,
+) -> std::io::Result<Option<Vec<u8>>> {
+    read_websocket_message_ex(stream, true, true)
+}
+
+pub fn read_websocket_client_binary_frame<R: Read + Write>(
+    stream: &mut R,
+) -> std::io::Result<Option<Vec<u8>>> {
+    read_websocket_message_ex(stream, false, true)
+}
+
+pub fn write_websocket_binary_frame<W: Write>(
+    stream: &mut W,
+    data: &[u8],
+) -> std::io::Result<usize> {
+    write_websocket_raw_frame(stream, opcodes::BINARY, false, data)
+}
+
+pub fn write_websocket_client_binary_frame<W: Write>(
+    stream: &mut W,
+    data: &[u8],
+) -> std::io::Result<usize> {
+    write_websocket_raw_frame(stream, opcodes::BINARY, true, data)
+}
+
+pub fn write_websocket_ping<W: Write>(stream: &mut W, data: &str) -> std::io::Result<usize> {
+    if data.len() > 125 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "WebSocket ping payload must be <= 125 bytes",
+        ));
+    }
+    write_websocket_raw_frame(stream, opcodes::PING, false, data.as_bytes())
+}
+
+pub fn write_websocket_pong<W: Write>(stream: &mut W, data: &str) -> std::io::Result<usize> {
+    if data.len() > 125 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "WebSocket pong payload must be <= 125 bytes",
+        ));
+    }
+    write_websocket_raw_frame(stream, opcodes::PONG, false, data.as_bytes())
+}
+
+pub fn write_websocket_close<W: Write>(
+    stream: &mut W,
+    code: i64,
+    reason: &str,
+) -> std::io::Result<usize> {
+    if !(1000..=4999).contains(&code) || !valid_websocket_close_status(code as u16) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid WebSocket close status code",
+        ));
+    }
+    let reason_bytes = reason.as_bytes();
+    let take = reason_bytes.len().min(123);
+    let mut payload = Vec::with_capacity(2 + take);
+    payload.extend_from_slice(&(code as u16).to_be_bytes());
+    payload.extend_from_slice(&reason_bytes[..take]);
+    write_websocket_raw_frame(stream, opcodes::CLOSE, false, &payload)
 }
 
 fn valid_websocket_close_status(status: u16) -> bool {

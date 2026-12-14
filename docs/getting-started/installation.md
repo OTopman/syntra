@@ -1,83 +1,90 @@
 # Installation Guide
 
-This guide covers building and installing the Syntra compiler and runtime toolchain (`syn`) on your machine.
+This guide covers installing the Syntra `v1.0.0` compiler and runtime toolchain (`syn`) via prebuilt SHA-256 verified installers or from source.
 
 ---
 
-## 💻 System Requirements
+## ⚡ Quick Install (SHA-256 Verified Prebuilt Archives)
 
-The current workspace has been built and tested on macOS x86_64. Native Linux and Windows sandbox acceptance is still open, so this guide does not claim those targets are fully verified.
+### macOS & Linux (`x86_64` and `arm64`)
+Compatible with POSIX `/bin/sh` (`dash`), `bash`, and `zsh`:
 
-### Prerequisites
+```sh
+curl -fsSL https://raw.githubusercontent.com/OTopman/syntra/main/scripts/install.sh | sh
+```
 
-To compile the Syntra toolchain from source, ensure you have:
-* **Rust & Cargo:** Install a current stable toolchain via [rustup.rs](https://rustup.rs):
-  ```bash
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-  ```
-* **Git:** Version 2.30+
-* **C Compiler / Linker:** `clang` or `gcc` (macOS Xcode Command Line Tools: `xcode-select --install`)
+The installer verifies `SHA256SUMS.txt` before extracting, rejects archive traversal entries, installs `syn` (and `syntra-sandbox-supervisor` on Linux) atomically into `$HOME/.syntra/bin`, and installs the standard library into `$HOME/.syntra/share/syntra/stdlib`.
+
+### Windows (`x86_64`)
+```powershell
+irm https://raw.githubusercontent.com/OTopman/syntra/main/scripts/install.ps1 | iex
+```
+
+---
+
+## 💻 Platform Support Notes
+
+* **macOS (`x86_64`, `arm64`) & Linux (`x86_64`, `arm64`):** Full native toolchain (`syn run`, `syn build`, `syn build --release`), verified OpenSSL TLS 1.2/1.3, SQLite3, PostgreSQL v3.0, constant-time cryptography, LSP, and DAP.
+  * **Linux SECE Strict Sandbox:** Supported on hosts with delegated cgroup v2 and unprivileged user namespaces via the bundled `bin/syntra-sandbox-supervisor`.
+  * **macOS SECE Sandbox:** Runs in best-effort `Guarded` mode (Strict mode fails closed).
+* **Windows (`x86_64` MSVC):** Supported CLI/interpreter/package/crypto/LSP/DAP workflows; SECE sandbox runs in `Guarded` mode (Job Objects), and native verified TLS on Windows is not yet implemented (fails closed).
 
 ---
 
 ## 🔨 Building the Toolchain from Source
 
-1. Clone the Syntra repository:
+### Prerequisites
+* **Rust & Cargo:** Stable toolchain (`1.75+`) via [rustup.rs](https://rustup.rs)
+* **Git:** Version 2.30+
+* **C Compiler / Linker:** `clang` (recommended for `--release` LLVM ThinLTO builds) or `gcc` on Unix; MSVC Build Tools on Windows
+
+### Build Steps
+1. Clone the repository:
    ```bash
-   git clone https://github.com/syntra-lang/syntra.git
+   git clone https://github.com/OTopman/syntra.git
    cd syntra
    ```
 
-2. Build the unified driver binary (`syn`):
+2. Build the release `syn` binary (and `syntra-sandbox-supervisor` on Linux):
    ```bash
    cargo build --release --bin syn
+   # On Linux, also build the Tier-1 strict sandbox supervisor:
+   cargo build --release -p syntra_sandbox --bin syntra-sandbox-supervisor
    ```
 
-   The resulting executable will be placed in `target/release/syn`.
-
-3. Verify the CLI starts:
+3. Verify the CLI:
    ```bash
-   ./target/release/syn --help
+   ./target/release/syn --version
+   # Output: syn 1.0.0
    ```
 
 ---
 
 ## 🌐 Adding `syn` to Your System PATH
 
-To invoke `syn` from any terminal session without specifying its absolute path, install it to your user binary directory:
-
-### On macOS / Linux:
+### macOS / Linux
 ```bash
-# Option A: Copy to Cargo bin directory (if ~/.cargo/bin is in your PATH)
+export PATH="$HOME/.syntra/bin:$PATH"
+# Or if built from source:
 cp target/release/syn ~/.cargo/bin/
-
-# Option B: Symlink to /usr/local/bin (requires administrator privileges)
-sudo ln -sf "$(pwd)/target/release/syn" /usr/local/bin/syn
 ```
 
-Confirm that the binary is discoverable:
-```bash
-which syn
-# Output: /Users/<user>/.cargo/bin/syn
-syn --help
-```
-
-### On Windows:
+### Windows (PowerShell — User PATH, avoids `setx` 1024-char truncation)
 ```powershell
-# Copy to Cargo bin folder
-Copy-Item target\release\syn.exe "$env:USERPROFILE\.cargo\bin\syn.exe"
+$bin = "$HOME\.syntra\bin"
+$u = [Environment]::GetEnvironmentVariable('Path', 'User')
+if ($u -notlike "*$bin*") {
+    [Environment]::SetEnvironmentVariable('Path', "$bin;$u", 'User')
+}
 ```
 
 ---
 
 ## 🧪 Validating Your Installation
 
-Run the workspace test suite on your system:
-
 ```bash
-cargo test --workspace
+cargo test --workspace --all-targets -- --test-threads=1
+python3 tests/run_soak_and_fuzz.py --fuzz-iters 50000
 ```
 
-The workspace contains 12 crates. Test coverage and platform-specific acceptance continue to evolve; the current passing test count is reported by Cargo rather than hard-coded here.
-
-Next, continue to the [**Quickstart Tutorial**](quickstart.md) to create your first Syntra project.
+Next, continue to the [**Quickstart Tutorial**](quickstart.md) or [**Production Deployment Guide**](../PRODUCTION_GUIDE.md).

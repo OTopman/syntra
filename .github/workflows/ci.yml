@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main, develop]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_MIN_STACK: 16777216
@@ -50,13 +53,19 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
-      - name: C runtime syntax & warning check (Unix)
+      - name: Strict C runtime syntax & warning check (Unix)
         if: runner.os != 'Windows'
         run: |
-          cc -fsyntax-only -Wall -Wextra -DSYNTRA_ENABLE_TLS \
+          cc -fsyntax-only -Wall -Wextra -Werror \
             crates/runtime/native/syntra_rt.c \
             crates/runtime/native/syntra_tls.c \
-            crates/runtime/native/syntra_jit.c
+            crates/runtime/native/syntra_jit.c \
+            crates/runtime/native/syntra_ffi.c \
+            crates/runtime/native/syntra_db.c \
+            crates/runtime/native/syntra_crypto.c
+          cc -fsyntax-only -Wall -Wextra -Werror -DSYNTRA_FORCE_SHA256_FALLBACK \
+            crates/runtime/native/syntra_rt.c \
+            crates/runtime/native/syntra_crypto.c
 
       - name: Clippy lint check
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -64,7 +73,7 @@ jobs:
       - name: Build workspace
         run: cargo build --workspace --all-targets
 
-      - name: Run workspace test suite
+      - name: Run workspace test suite (Unix)
         if: runner.os != 'Windows'
         run: cargo test --workspace --all-targets -- --test-threads=1
 
@@ -74,20 +83,41 @@ jobs:
           cargo test -p syntra_diagnostics -p syntra_syntax -p syntra_frontend -p syntra_sir -p syntra_analysis -p syntra_opt -p syntra_provenance -p syntra_intelligence -p syntra_runtime --all-targets -- --test-threads=1
           cargo test -p syntra_sandbox --lib -- --test-threads=1
           cargo test -p syntra_cli --lib -- --test-threads=1
+          cargo test -p syntra_cli --test test_cli_sprint3 --test test_ffi_and_security --test test_provenance_manifest --test test_stdlib_sprint4 -- --test-threads=1
 
       - name: Run self-hosting SIR smoke example
         shell: bash
-        run: ./target/debug/syn run examples/self_hosting_sir_test.syn
+        run: |
+          if [ -f "./target/debug/syn.exe" ]; then
+            ./target/debug/syn.exe run examples/self_hosting_sir_test.syn
+          else
+            ./target/debug/syn run examples/self_hosting_sir_test.syn
+          fi
 
       - name: Run DAP debugger protocol test
         run: python tests/test_dap.py
 
   vscode-extension:
-    name: VS Code Extension Offline Tests
+    name: VS Code Extension & Live LSP/DAP Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: Linux-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build syn binary for live LSP & DAP integration tests
+        run: cargo build -p syntra_cli --bin syn
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -100,6 +130,8 @@ jobs:
         working-directory: editors/vscode/syntra-lang
         run: npm ci --offline || npm ci
 
-      - name: Compile & run VS Code extension test suite
+      - name: Compile & run VS Code extension test suite (live LSP/DAP required)
         working-directory: editors/vscode/syntra-lang
+        env:
+          SYNTRA_REQUIRE_LIVE_BIN: '1'
         run: npm test

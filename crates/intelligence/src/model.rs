@@ -326,11 +326,7 @@ impl SupervisedEnsembleModel {
             });
         }
 
-        predictions.sort_by(|a, b| {
-            b.predicted_speedup_pct
-                .partial_cmp(&a.predicted_speedup_pct)
-                .unwrap()
-        });
+        predictions.sort_by(|a, b| b.predicted_speedup_pct.total_cmp(&a.predicted_speedup_pct));
 
         // 5. Resource and Compile-Time Cost Prediction
         let resource_cost = ResourceCostEstimate {

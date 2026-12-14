@@ -26,35 +26,53 @@ class Hex {
     /// @since v0.1.0
     public static func encode(int[] bytes): string {
         string hexChars = "0123456789abcdef";
-        string res = "";
+        string[] parts = [];
         int i = 0;
         while (i < bytes.length()) {
             int b = bytes[i] & 255;
             int hi = (b >> 4) & 15;
             int lo = b & 15;
-            res = res + hexChars.charAt(hi) + hexChars.charAt(lo);
+            parts.push(hexChars.charAt(hi));
+            parts.push(hexChars.charAt(lo));
             i = i + 1;
         }
-        return res;
+        return parts.join("");
     }
 
     /// Decodes a hexadecimal string into an array of integer byte values.
     ///
     /// Handles both uppercase (`A-F`) and lowercase (`a-f`) characters.
+    /// Rejects odd-length strings and non-hexadecimal characters.
     ///
     /// @param hex The hexadecimal string to decode.
     /// @returns Array of integer byte values (0-255).
     /// @since v0.1.0
     public static func decode(string hex): int[] {
+        int n = hex.length();
+        if ((n % 2) != 0) {
+            throw "Hex.decode: hex string must have even length";
+        }
         int[] bytes = [];
         int i = 0;
-        while (i + 1 < hex.length()) {
-            int hi = Hex.hexDigit(hex.charCodeAt(i));
-            int lo = Hex.hexDigit(hex.charCodeAt(i + 1));
+        while (i < n) {
+            int c0 = hex.charCodeAt(i);
+            int c1 = hex.charCodeAt(i + 1);
+            int hi = Hex.hexDigitStrict(c0);
+            int lo = Hex.hexDigitStrict(c1);
+            if (hi < 0 || lo < 0) {
+                throw "Hex.decode: invalid hexadecimal character";
+            }
             bytes.push((hi << 4) | lo);
             i = i + 2;
         }
         return bytes;
+    }
+
+    private static func hexDigitStrict(int c): int {
+        if (c >= 48 && c <= 57) { return c - 48; }
+        if (c >= 97 && c <= 102) { return c - 97 + 10; }
+        if (c >= 65 && c <= 70) { return c - 65 + 10; }
+        return -1;
     }
 
     /// Converts an ASCII character code into its corresponding numeric nibble (0-15).
@@ -94,7 +112,7 @@ class Base64 {
     /// @since v0.1.0
     public static func encode(int[] data): string {
         string table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        string res = "";
+        string[] parts = [];
         int len = data.length();
         int i = 0;
 
@@ -116,24 +134,24 @@ class Base64 {
 
             int triple = (b0 << 16) | (b1 << 8) | b2;
 
-            res = res + table.charAt((triple >> 18) & 63);
-            res = res + table.charAt((triple >> 12) & 63);
+            parts.push(table.charAt((triple >> 18) & 63));
+            parts.push(table.charAt((triple >> 12) & 63));
 
             if (hasB1) {
-                res = res + table.charAt((triple >> 6) & 63);
+                parts.push(table.charAt((triple >> 6) & 63));
             } else {
-                res = res + "=";
+                parts.push("=");
             }
 
             if (hasB2) {
-                res = res + table.charAt(triple & 63);
+                parts.push(table.charAt(triple & 63));
             } else {
-                res = res + "=";
+                parts.push("=");
             }
 
             i = i + 3;
         }
-        return res;
+        return parts.join("");
     }
 
     /// Encodes an input UTF-8 string into RFC 4648 Base64.
@@ -174,45 +192,79 @@ class Base64 {
         return Base64.encode(bytes);
     }
 
+    private static func decodeB64Char(int c): int {
+        if (c >= 65 && c <= 90) { return c - 65; }          // A-Z
+        if (c >= 97 && c <= 122) { return c - 97 + 26; }    // a-z
+        if (c >= 48 && c <= 57) { return c - 48 + 52; }     // 0-9
+        if (c == 43) { return 62; }                         // +
+        if (c == 47) { return 63; }                         // /
+        return -1;
+    }
+
     /// Decodes an RFC 4648 Base64 string into an array of integer byte values.
+    ///
+    /// Rejects invalid Base64 characters, malformed padding, and impossible lengths (`len % 4 == 1`).
     ///
     /// @param b64 The Base64 string to decode.
     /// @returns Array of integer byte values.
     /// @since v0.1.0
     public static func decode(string b64): int[] {
-        int[] table = Base64.buildReverseTable();
         int[] out = [];
         int len = b64.length();
+        if (len == 0) {
+            return out;
+        }
+        if ((len % 4) == 1) {
+            throw "Base64.decode: invalid length (mod 4 == 1)";
+        }
         int i = 0;
-
         while (i < len) {
             int c0 = b64.charCodeAt(i);
-            int c1 = 0;
-            int c2 = 0;
-            int c3 = 0;
-            if (i + 1 < len) { c1 = b64.charCodeAt(i + 1); }
-            if (i + 2 < len) { c2 = b64.charCodeAt(i + 2); }
-            if (i + 3 < len) { c3 = b64.charCodeAt(i + 3); }
+            int c1 = b64.charCodeAt(i + 1);
+            int v0 = Base64.decodeB64Char(c0);
+            int v1 = Base64.decodeB64Char(c1);
+            if (v0 < 0 || v1 < 0) {
+                throw "Base64.decode: invalid base64 character";
+            }
 
-            int v0 = 0;
-            int v1 = 0;
+            bool hasC2 = (i + 2 < len);
+            bool hasC3 = (i + 3 < len);
+            int c2 = 61;
+            int c3 = 61;
+            if (hasC2) { c2 = b64.charCodeAt(i + 2); }
+            if (hasC3) { c3 = b64.charCodeAt(i + 3); }
+
             int v2 = 0;
             int v3 = 0;
-            if (c0 < table.length()) { v0 = table[c0]; }
-            if (c1 < table.length()) { v1 = table[c1]; }
-            if (c2 < table.length()) { v2 = table[c2]; }
-            if (c3 < table.length()) { v3 = table[c3]; }
+            if (c2 == 61) {
+                if (c3 != 61 || i + 4 < len) {
+                    throw "Base64.decode: invalid padding";
+                }
+            } else {
+                v2 = Base64.decodeB64Char(c2);
+                if (v2 < 0) {
+                    throw "Base64.decode: invalid base64 character";
+                }
+                if (c3 == 61) {
+                    if (i + 4 < len) {
+                        throw "Base64.decode: invalid padding";
+                    }
+                } else {
+                    v3 = Base64.decodeB64Char(c3);
+                    if (v3 < 0) {
+                        throw "Base64.decode: invalid base64 character";
+                    }
+                }
+            }
 
             int triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
-
             out.push((triple >> 16) & 255);
-            if (c2 != 61 && i + 2 < len) { // not '='
+            if (c2 != 61) {
                 out.push((triple >> 8) & 255);
             }
-            if (c3 != 61 && i + 3 < len) { // not '='
+            if (c3 != 61) {
                 out.push(triple & 255);
             }
-
             i = i + 4;
         }
         return out;
@@ -225,32 +277,32 @@ class Base64 {
     /// @since v0.1.0
     public static func decodeString(string b64): string {
         int[] bytes = Base64.decode(b64);
-        string res = "";
+        string[] parts = [];
         int i = 0;
         int n = bytes.length();
         while (i < n) {
             int b0 = bytes[i];
             if (b0 < 128) {
-                res = res + String.fromCharCode(b0);
+                parts.push(String.fromCharCode(b0));
                 i = i + 1;
             } else if ((b0 & 224) == 192 && i + 1 < n && (bytes[i + 1] & 192) == 128) {
                 int cp2 = ((b0 & 31) << 6) | (bytes[i + 1] & 63);
-                res = res + String.fromCharCode(cp2);
+                parts.push(String.fromCharCode(cp2));
                 i = i + 2;
             } else if ((b0 & 240) == 224 && i + 2 < n && (bytes[i + 1] & 192) == 128 && (bytes[i + 2] & 192) == 128) {
                 int cp3 = ((b0 & 15) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63);
-                res = res + String.fromCharCode(cp3);
+                parts.push(String.fromCharCode(cp3));
                 i = i + 3;
             } else if ((b0 & 248) == 240 && i + 3 < n && (bytes[i + 1] & 192) == 128 && (bytes[i + 2] & 192) == 128 && (bytes[i + 3] & 192) == 128) {
                 int cp4 = ((b0 & 7) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63);
-                res = res + String.fromCharCode(cp4);
+                parts.push(String.fromCharCode(cp4));
                 i = i + 4;
             } else {
-                res = res + String.fromCharCode(65533);
+                parts.push(String.fromCharCode(65533));
                 i = i + 1;
             }
         }
-        return res;
+        return parts.join("");
     }
 
     /// Builds a 256-element reverse lookup table for fast Base64 decoding.
@@ -389,127 +441,7 @@ class Sha256 {
     /// @returns Array of exactly 32 integer byte values representing the hash.
     /// @since v0.1.0
     public static func digest(int[] data): int[] {
-        int mask = 4294967295;
-        int[] K = Sha256.getK();
-
-        // 1. Initial Hash Values (H0..H7)
-        int h0 = 1779033703;
-        int h1 = 3144134277;
-        int h2 = 1013904242;
-        int h3 = 2773480762;
-        int h4 = 1359893119;
-        int h5 = 2600822924;
-        int h6 = 528734635;
-        int h7 = 1541459225;
-
-        // 2. Padding: message + 0x80 + zeros + 64-bit length
-        int origLenBytes = data.length();
-        int[] padded = [];
-        int i = 0;
-        while (i < origLenBytes) {
-            padded.push(data[i] & 255);
-            i = i + 1;
-        }
-
-        padded.push(128); // 0x80 byte
-
-        while ((padded.length() + 8) % 64 != 0) {
-            padded.push(0);
-        }
-
-        // Append 64-bit length in bits (big-endian)
-        int bitLen = origLenBytes * 8;
-        int hiLen = (bitLen >> 32) & mask;
-        int loLen = bitLen & mask;
-
-        padded.push((hiLen >> 24) & 255);
-        padded.push((hiLen >> 16) & 255);
-        padded.push((hiLen >> 8) & 255);
-        padded.push(hiLen & 255);
-        padded.push((loLen >> 24) & 255);
-        padded.push((loLen >> 16) & 255);
-        padded.push((loLen >> 8) & 255);
-        padded.push(loLen & 255);
-
-        // 3. Process 64-byte chunks
-        int chunkIdx = 0;
-        while (chunkIdx < padded.length()) {
-            int[] W = [];
-            int t = 0;
-            while (t < 16) {
-                int offset = chunkIdx + t * 4;
-                int word = ((padded[offset] & 255) << 24) |
-                           ((padded[offset + 1] & 255) << 16) |
-                           ((padded[offset + 2] & 255) << 8) |
-                           (padded[offset + 3] & 255);
-                W.push(word & mask);
-                t = t + 1;
-            }
-
-            while (t < 64) {
-                int s1 = Sha256.gamma1(W[t - 2]);
-                int s0 = Sha256.gamma0(W[t - 15]);
-                int w = (s1 + W[t - 7] + s0 + W[t - 16]) & mask;
-                W.push(w);
-                t = t + 1;
-            }
-
-            int a = h0;
-            int b = h1;
-            int c = h2;
-            int d = h3;
-            int e = h4;
-            int f = h5;
-            int g = h6;
-            int h = h7;
-
-            int round = 0;
-            while (round < 64) {
-                int S1 = Sha256.sigma1(e);
-                int chVal = Sha256.ch(e, f, g);
-                int temp1 = (h + S1 + chVal + K[round] + W[round]) & mask;
-                int S0 = Sha256.sigma0(a);
-                int majVal = Sha256.maj(a, b, c);
-                int temp2 = (S0 + majVal) & mask;
-
-                h = g;
-                g = f;
-                f = e;
-                e = (d + temp1) & mask;
-                d = c;
-                c = b;
-                b = a;
-                a = (temp1 + temp2) & mask;
-
-                round = round + 1;
-            }
-
-            h0 = (h0 + a) & mask;
-            h1 = (h1 + b) & mask;
-            h2 = (h2 + c) & mask;
-            h3 = (h3 + d) & mask;
-            h4 = (h4 + e) & mask;
-            h5 = (h5 + f) & mask;
-            h6 = (h6 + g) & mask;
-            h7 = (h7 + h) & mask;
-
-            chunkIdx = chunkIdx + 64;
-        }
-
-        // 4. Output 32 bytes
-        int[] outBytes = [];
-        int[] words = [h0, h1, h2, h3, h4, h5, h6, h7];
-        int wIdx = 0;
-        while (wIdx < words.length()) {
-            int w = words[wIdx];
-            outBytes.push((w >> 24) & 255);
-            outBytes.push((w >> 16) & 255);
-            outBytes.push((w >> 8) & 255);
-            outBytes.push(w & 255);
-            wIdx = wIdx + 1;
-        }
-
-        return outBytes;
+        return Crypto.sha256Bytes(data);
     }
 
     /// Computes the 64-character lowercase hexadecimal SHA-256 digest of a string.
@@ -575,61 +507,7 @@ class HmacSha256 {
     /// @returns Array of exactly 32 MAC digest bytes.
     /// @since v0.1.0
     public static func computeBytes(int[] keyBytes, int[] msgBytes): int[] {
-        // If key > 64 bytes, hash it first
-        int[] key = [];
-        if (keyBytes.length() > 64) {
-            key = Sha256.digest(keyBytes);
-        } else {
-            int k = 0;
-            while (k < keyBytes.length()) {
-                key.push(keyBytes[k] & 255);
-                k = k + 1;
-            }
-        }
-
-        // Pad key with zeros to 64 bytes
-        while (key.length() < 64) {
-            key.push(0);
-        }
-
-        // Inner and Outer padded keys
-        int[] k_ipad = [];
-        int[] k_opad = [];
-        int i = 0;
-        while (i < 64) {
-            k_ipad.push(key[i] ^ 54);  // 0x36 = 54
-            k_opad.push(key[i] ^ 92);  // 0x5c = 92
-            i = i + 1;
-        }
-
-        // Inner hash: Sha256(k_ipad + msgBytes)
-        int[] innerMsg = [];
-        int p = 0;
-        while (p < 64) {
-            innerMsg.push(k_ipad[p]);
-            p = p + 1;
-        }
-        int m = 0;
-        while (m < msgBytes.length()) {
-            innerMsg.push(msgBytes[m]);
-            m = m + 1;
-        }
-        int[] innerHash = Sha256.digest(innerMsg);
-
-        // Outer hash: Sha256(k_opad + innerHash)
-        int[] outerMsg = [];
-        int o = 0;
-        while (o < 64) {
-            outerMsg.push(k_opad[o]);
-            o = o + 1;
-        }
-        int h = 0;
-        while (h < innerHash.length()) {
-            outerMsg.push(innerHash[h]);
-            h = h + 1;
-        }
-
-        return Sha256.digest(outerMsg);
+        return Crypto.hmacSha256(keyBytes, msgBytes);
     }
 
     /// Computes the 64-character lowercase hex HMAC-SHA256 signature for a string key and message.
@@ -693,53 +571,31 @@ class SecureRandom {
     }
 }
 
-/// Legacy comparison and integer-selection helpers.
-///
-/// These operations do not provide a constant-time execution guarantee. Use a vetted
-/// cryptographic provider when timing resistance is required.
+/// Constant-time comparison and branchless integer-selection helpers backed by native C.
 ///
 /// @since v0.1.0
 class ConstantTime {
-    /// Compares two byte arrays for equality.
+    /// Compares two byte arrays in constant time (volatile accumulator barrier).
     ///
     /// @param a First byte array.
     /// @param b Second byte array.
     /// @returns `true` if arrays have identical length and identical elements; `false` otherwise.
     /// @since v0.1.0
     public static func equals(int[] a, int[] b): bool {
-        if (a.length() != b.length()) {
-            return false;
-        }
-        int diff = 0;
-        int i = 0;
-        while (i < a.length()) {
-            diff = diff | (a[i] ^ b[i]);
-            i = i + 1;
-        }
-        return diff == 0;
+        return Crypto.ctEquals(a, b);
     }
 
-    /// Compares two strings for equality.
+    /// Compares two strings in constant time.
     ///
     /// @param a First string.
     /// @param b Second string.
     /// @returns `true` if strings are identical; `false` otherwise.
     /// @since v0.1.0
     public static func equalsHex(string a, string b): bool {
-        if (a.length() != b.length()) {
-            return false;
-        }
-        int diff = 0;
-        int i = 0;
-        while (i < a.length()) {
-            diff = diff | (a.charCodeAt(i) ^ b.charCodeAt(i));
-            i = i + 1;
-        }
-        return diff == 0;
+        return Crypto.ctEqualsStr(a, b);
     }
 
-    /// Selects `x` when `cond != 0`, otherwise `y`.
-    /// This ordinary integer selection is not a constant-time primitive.
+    /// Selects `x` when `cond != 0`, otherwise `y`, using branchless native masking.
     ///
     /// @param cond Non-zero for truthy selection; zero for falsy selection.
     /// @param x Value returned when condition is true.
@@ -747,28 +603,124 @@ class ConstantTime {
     /// @returns The selected 64-bit integer value.
     /// @since v0.1.0
     public static func select(int cond, int x, int y): int {
-        if (cond != 0) {
-            return x;
-        }
-        return y;
+        return Crypto.ctSelect(cond, x, y);
     }
 }
 
-/// Sensitive Memory Buffer Overwrite Subsystem.
-///
-/// Securely overwrites cryptographic keys, nonces, and passwords with zeros in memory.
+/// Sensitive Memory Buffer Overwrite Subsystem backed by native C volatile/SecureZeroMemory barriers.
 ///
 /// @since v0.1.0
 class Zeroize {
-    /// Overwrites all elements of an integer byte buffer with zero values.
+    /// Overwrites all elements of an integer byte buffer with zeros using a compiler-barrier wipe.
     ///
     /// @param arr The buffer array to wipe.
     /// @since v0.1.0
     public static func wipe(int[] arr): void {
-        int i = 0;
-        while (i < arr.length()) {
-            arr[i] = 0;
-            i = i + 1;
+        Crypto.zeroize(arr);
+    }
+}
+
+/// FIPS 180-4 SHA-512 Cryptographic Hash backed by native C.
+///
+/// @since v1.0.0
+class Sha512 {
+    public static func digest(int[] data): int[] {
+        return Crypto.sha512Bytes(data);
+    }
+
+    public static func hash(string input): string {
+        return Crypto.sha512Hex(input);
+    }
+}
+
+/// PBKDF2-HMAC-SHA256 Key Derivation (RFC 2898 / RFC 6070 / RFC 7677 SCRAM-SHA-256) backed by native C.
+///
+/// @since v1.0.0
+class Pbkdf2Sha256 {
+    /// Derives a 32-byte key from `passwordBytes` and `saltBytes` using `iterations` rounds.
+    public static func derive32(int[] passwordBytes, int[] saltBytes, int iterations): int[] {
+        return Crypto.pbkdf2Sha256(passwordBytes, saltBytes, iterations, 32);
+    }
+
+    /// Derives an arbitrary-length (`dkLen` bytes) key using PBKDF2-HMAC-SHA256.
+    public static func derive(int[] passwordBytes, int[] saltBytes, int iterations, int dkLen): int[] {
+        return Crypto.pbkdf2Sha256(passwordBytes, saltBytes, iterations, dkLen);
+    }
+}
+
+/// HKDF-SHA256 Key Derivation (RFC 5869) backed by native C.
+///
+/// @since v1.0.0
+class HkdfSha256 {
+    public static func extract(int[] salt, int[] ikm): int[] {
+        return Crypto.hkdfExtract(salt, ikm);
+    }
+
+    public static func expand(int[] prk, int[] info, int okmLen): int[] {
+        return Crypto.hkdfExpand(prk, info, okmLen);
+    }
+
+    public static func derive(int[] salt, int[] ikm, int[] info, int okmLen): int[] {
+        int[] prk = Crypto.hkdfExtract(salt, ikm);
+        try {
+            return Crypto.hkdfExpand(prk, info, okmLen);
+        } finally {
+            Zeroize.wipe(prk);
         }
+    }
+}
+
+/// RFC 8439 ChaCha20-Poly1305 Authenticated Encryption (AEAD) backed by constant-time native C.
+///
+/// @since v1.0.0
+class ChaCha20Poly1305 {
+    /// Encrypts `plaintext` and returns `ciphertext || tag16`.
+    public static func seal(int[] key32, int[] nonce12, int[] aad, int[] plaintext): int[] {
+        return Crypto.chacha20Poly1305Seal(key32, nonce12, aad, plaintext);
+    }
+
+    /// Verifies the 16-byte Poly1305 tag in constant time and decrypts `ciphertextAndTag`.
+    public static func open(int[] key32, int[] nonce12, int[] aad, int[] ciphertextAndTag): int[] {
+        return Crypto.chacha20Poly1305Open(key32, nonce12, aad, ciphertextAndTag);
+    }
+}
+
+/// NIST SP 800-38D Constant-Time Bitsliced AES-256-GCM AEAD (zero S-box tables) backed by native C.
+///
+/// @since v1.0.0
+class Aes256Gcm {
+    /// Encrypts `plaintext` and returns `ciphertext || tag16`.
+    public static func seal(int[] key32, int[] nonce12, int[] aad, int[] plaintext): int[] {
+        return Crypto.aes256GcmSeal(key32, nonce12, aad, plaintext);
+    }
+
+    /// Verifies the 16-byte GHASH tag in constant time and decrypts `ciphertextAndTag`.
+    public static func open(int[] key32, int[] nonce12, int[] aad, int[] ciphertextAndTag): int[] {
+        return Crypto.aes256GcmOpen(key32, nonce12, aad, ciphertextAndTag);
+    }
+}
+
+/// RFC 8032 Constant-Time Ed25519 Digital Signatures (canonical S < L) backed by native C.
+///
+/// @since v1.0.0
+class Ed25519 {
+    /// Generates a 32-byte private seed from the OS CSPRNG.
+    public static func generateSeed(): int[] {
+        return SecureRandom.bytes(32);
+    }
+
+    /// Derives the 32-byte Ed25519 public key from a 32-byte private seed.
+    public static func publicKey(int[] seed32): int[] {
+        return Crypto.ed25519PublicKey(seed32);
+    }
+
+    /// Produces a deterministic 64-byte RFC 8032 signature over `message`.
+    public static func sign(int[] seed32, int[] message): int[] {
+        return Crypto.ed25519Sign(seed32, message);
+    }
+
+    /// Verifies a 64-byte signature over `message`, rejecting non-canonical `S >= L`.
+    public static func verify(int[] publicKey32, int[] message, int[] signature64): bool {
+        return Crypto.ed25519Verify(publicKey32, message, signature64);
     }
 }

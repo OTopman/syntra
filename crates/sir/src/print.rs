@@ -99,6 +99,7 @@ fn format_op(op: &Op, ty: &syntra_frontend::Type) -> String {
         Op::ConstBool(b) => format!("bconst {b}"),
         Op::ConstString(s) => format!("sconst {s:?}"),
         Op::ConstNull => format!("null.{ty}"),
+        Op::IntToFloat(val) => format!("int_to_float {val}"),
         Op::Binary { op, left, right } => format!("{op:?} {left}, {right}"),
         Op::Alloc { domain, ty } => format!("alloc.{domain} {ty}"),
         Op::Load { ptr } => format!("load {ptr}"),

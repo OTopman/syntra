@@ -19,7 +19,7 @@ fn sleepMs(int ms): void {
 /// Creates a FIFO synchronization channel with a bounded 1024-item buffer.
 ///
 /// Channels provide thread-safe communication between concurrent tasks. Use
-/// `Channel.new(capacity)` to choose a buffer size from 1 through 65536.
+/// `new Channel(capacity)` to choose a buffer size from 1 through 65536.
 ///
 /// ```syntra
 /// Channel ch = createChannel();
@@ -38,11 +38,11 @@ fn createChannel(): Channel {
 /// Creates a bounded worker thread pool for parallel CPU-bound compute tasks.
 ///
 /// Each pool has a bounded pending-job queue. Submission returns a task handle;
-/// a full or shut down pool reports a runtime error.
+/// use `pool.trySubmit(fn, arg)` for non-blocking load shedding.
 ///
 /// ```syntra
 /// ThreadPool pool = createThreadPool(4);
-/// for i in 0..10 {
+/// for (int i = 0; i < 10; i = i + 1) {
 ///     Task task = pool.submit(() => {
 ///         computeItem(i);
 ///     });
@@ -56,6 +56,23 @@ fn createChannel(): Channel {
 /// @since v0.1.0
 fn createThreadPool(int workers): ThreadPool {
     return new ThreadPool(workers);
+}
+
+/// Creates a GC-safe mutual exclusion lock (`Mutex`).
+///
+/// @return A new unlocked `Mutex` instance.
+/// @since v1.0.0
+fn createMutex(): Mutex {
+    return new Mutex();
+}
+
+/// Creates a lock-free 64-bit atomic integer (`AtomicInt`) initialized to `initial`.
+///
+/// @param initial Initial 64-bit integer value.
+/// @return A new `AtomicInt` instance.
+/// @since v1.0.0
+fn createAtomicInt(int initial): AtomicInt {
+    return new AtomicInt(initial);
 }
 
 /// Non-blocking multiplexer over an array of channels.

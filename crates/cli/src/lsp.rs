@@ -1043,16 +1043,40 @@ impl LspServer {
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| std::path::PathBuf::from("."));
 
-        // Locate nearest stdlib/ directory walking up from base_dir or CWD
+        // Locate nearest workspace root (Package.syn / syntra.toml) and stdlib/ directories.
+        let mut workspace_root: Option<std::path::PathBuf> = None;
         let mut stdlib_dirs = Vec::new();
         let mut cur = Some(base_dir.as_path());
         while let Some(dir) = cur {
+            if workspace_root.is_none()
+                && (dir.join("Package.syn").is_file() || dir.join("syntra.toml").is_file())
+            {
+                workspace_root = Some(dir.to_path_buf());
+            }
             let candidate = dir.join("stdlib");
-            if candidate.is_dir() {
+            if candidate.is_dir() && !stdlib_dirs.contains(&candidate) {
                 stdlib_dirs.push(candidate);
-                break;
             }
             cur = dir.parent();
+        }
+        if let Ok(env_dir) = std::env::var("SYNTRA_STDLIB_DIR") {
+            let candidate = std::path::PathBuf::from(env_dir);
+            if candidate.is_dir() && !stdlib_dirs.contains(&candidate) {
+                stdlib_dirs.push(candidate);
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                for candidate in [
+                    exe_dir.join("stdlib"),
+                    exe_dir.join("../share/syntra/stdlib"),
+                    exe_dir.join("../stdlib"),
+                ] {
+                    if candidate.is_dir() && !stdlib_dirs.contains(&candidate) {
+                        stdlib_dirs.push(candidate);
+                    }
+                }
+            }
         }
         if let Ok(cwd) = std::env::current_dir() {
             let candidate = cwd.join("stdlib");
@@ -1060,6 +1084,13 @@ impl LspServer {
                 stdlib_dirs.push(candidate);
             }
         }
+
+        let canonical_base = base_dir.canonicalize().unwrap_or_else(|_| base_dir.clone());
+        let canonical_workspace = workspace_root.as_ref().and_then(|r| r.canonicalize().ok());
+        let canonical_stdlibs: Vec<std::path::PathBuf> = stdlib_dirs
+            .iter()
+            .filter_map(|d| d.canonicalize().ok())
+            .collect();
 
         let mut queue: Vec<String> = prog
             .items
@@ -1080,13 +1111,29 @@ impl LspServer {
             }
             depth += 1;
 
-            let with_ext = if imp_path.ends_with(".syn") {
-                imp_path.clone()
+            // Reject absolute paths or NUL bytes in import specifiers.
+            if imp_path.starts_with('/') || imp_path.starts_with('\\') || imp_path.contains('\0') {
+                continue;
+            }
+
+            let stripped = imp_path.strip_prefix("std/").unwrap_or(&imp_path);
+            let with_ext = if stripped.ends_with(".syn") {
+                stripped.to_string()
             } else {
-                format!("{imp_path}.syn")
+                format!("{stripped}.syn")
             };
 
             let mut candidates = vec![base_dir.join(&with_ext)];
+            if let Some(ref ws_root) = workspace_root {
+                candidates.push(ws_root.join("src").join(&with_ext));
+                candidates.push(ws_root.join(&with_ext));
+                let pkg_store = ws_root.join(".syntra").join("packages");
+                if pkg_store.is_dir() {
+                    let pkg_name = stripped.split('/').next().unwrap_or(stripped);
+                    candidates.push(pkg_store.join(pkg_name).join("src").join(&with_ext));
+                    candidates.push(pkg_store.join(pkg_name).join(&with_ext));
+                }
+            }
             for sd in &stdlib_dirs {
                 candidates.push(sd.join(&with_ext));
             }
@@ -1095,7 +1142,18 @@ impl LspServer {
             let Some(resolved_path) = resolved else {
                 continue;
             };
-            let canonical = resolved_path.canonicalize().unwrap_or(resolved_path);
+            let Ok(canonical) = resolved_path.canonicalize() else {
+                continue;
+            };
+            // Enforce strict root containment inside workspace root, document base_dir, or stdlib.
+            let within_allowed_root = canonical.starts_with(&canonical_base)
+                || canonical_workspace
+                    .as_ref()
+                    .is_some_and(|w| canonical.starts_with(w))
+                || canonical_stdlibs.iter().any(|s| canonical.starts_with(s));
+            if !within_allowed_root {
+                continue;
+            }
             if !visited.insert(canonical.clone()) {
                 continue;
             }
@@ -1169,9 +1227,59 @@ impl LspServer {
                         }
                     }
                     Err(type_diags) => {
+                        // Isolate diagnostics that originate inside imported modules so they are never
+                        // misattributed to unrelated byte spans in the active document.
+                        let mut imported_diag_keys: std::collections::HashSet<(
+                            String,
+                            usize,
+                            usize,
+                        )> = std::collections::HashSet::new();
+                        if imported_count > 0 {
+                            let imported_only = syntra_syntax::ast::Program {
+                                items: merged_program.items[..imported_count].to_vec(),
+                            };
+                            if let Err(imp_diags) =
+                                syntra_frontend::check_with_domains(&imported_only, strict_domains)
+                            {
+                                for id in imp_diags {
+                                    imported_diag_keys.insert((
+                                        id.message.clone(),
+                                        id.span.start,
+                                        id.span.end,
+                                    ));
+                                }
+                            }
+                        }
+                        let first_import_span = program.items.iter().find_map(|item| {
+                            if let syntra_syntax::ast::Item::Import(imp) = item {
+                                Some(imp.span)
+                            } else {
+                                None
+                            }
+                        });
+                        let mut reported_import_err = false;
                         for d in type_diags {
-                            // Skip diagnostics originating solely in imported stdlib files when out-of-range
-                            if imported_count > 0 && d.span.end > text.len() {
+                            let is_from_import = imported_count > 0
+                                && (d.span.end > text.len()
+                                    || imported_diag_keys.contains(&(
+                                        d.message.clone(),
+                                        d.span.start,
+                                        d.span.end,
+                                    )));
+                            if is_from_import {
+                                if !reported_import_err {
+                                    if let Some(imp_span) = first_import_span {
+                                        diag_items.push(self.create_diagnostic(
+                                            text,
+                                            &format!("Error in imported module: {}", d.message),
+                                            Some(d.code),
+                                            imp_span.start,
+                                            imp_span.end,
+                                            1,
+                                        ));
+                                        reported_import_err = true;
+                                    }
+                                }
                                 continue;
                             }
                             diag_items.push(self.create_diagnostic(
@@ -1335,16 +1443,25 @@ impl LspServer {
             "abs" => return Some("```syntra\nfunc abs(int | float x): int | float\n```\nReturns the absolute value of a numeric argument.".to_string()),
             "Task" => return Some("```syntra\nclass Task\n```\nSyntra Task concurrency primitive (`Task.spawn`, `Task.sleep`, `join()`).".to_string()),
             "Channel" => return Some("```syntra\nclass Channel<T>\n```\nSyntra thread-safe synchronization channel (`send`, `recv`, `trySend`, `tryRecv`, `Channel.select`, `close`, `len`).".to_string()),
-            "ThreadPool" => return Some("```syntra\nclass ThreadPool\n```\nSyntra thread pool task executor (`new ThreadPool(workers)`, `submit(fn, arg)`, `shutdown()`, `workers()`).".to_string()),
+            "ThreadPool" => return Some("```syntra\nclass ThreadPool\n```\nSyntra thread pool task executor (`new ThreadPool(workers)`, `submit(fn, arg)`, `trySubmit(fn, arg)`, `shutdown()`, `workers()`).".to_string()),
+            "Mutex" => return Some("```syntra\nclass Mutex\n```\nGC-safe mutual exclusion lock (`new Mutex()`, `lock()`, `unlock()`, `tryLock()`).".to_string()),
+            "AtomicInt" => return Some("```syntra\nclass AtomicInt\n```\nLock-free 64-bit atomic integer (`new AtomicInt(initial)`, `load()`, `store(v)`, `fetchAdd(d)`, `fetchSub(d)`, `compareExchange(expected, desired)`).".to_string()),
+            "Crypto" => return Some("```syntra\nnamespace Crypto\n```\nConstant-time native cryptography (`sha256`, `sha512`, `hmacSha256`, `hmacSha512`, `pbkdf2Sha256`, `hkdfSha256`, `constantTimeEquals`, `aeadEncrypt`/`Decrypt`, `aesGcmEncrypt`/`Decrypt`, `ed25519Keypair`/`Sign`/`Verify`, `randomBytes`).".to_string()),
+            "Dir" => return Some("```syntra\nnamespace Dir\n```\nDirectory operations (`Dir.exists`, `Dir.create`, `Dir.list`, `Dir.remove`).".to_string()),
+            "Signal" => return Some("```syntra\nnamespace Signal\n```\nAsync-signal-safe OS shutdown signal handling (`Signal.trapShutdown`, `Signal.shouldShutdown`, `Signal.reset`).".to_string()),
+            "TcpListener" => return Some("```syntra\nclass TcpListener\n```\nIPv4/IPv6 TCP & TLS server socket (`bind`, `bindTls`, `listen`, `listenTls`, `accept`, `acceptRaw`, `close`).".to_string()),
+            "TcpStream" => return Some("```syntra\nclass TcpStream\n```\nTCP/TLS/WebSocket client & peer socket (`connect`, `connectTls`, `startTls`, `startTlsWithCa`, `acceptTls`, `setReadTimeout`, `setWriteTimeout`, `peerAddr`, `localAddr`, `lastReadTimedOut`, `read`, `readBytes`, `write`, `writeBytes`, `readWsFrame`, `writeWsFrame`, `close`).".to_string()),
             "Map" => return Some("```syntra\nclass Map<K, V>\n```\nSyntra high-performance hash map collection (`set`, `get`, `has`, `delete`, `remove`, `len`, `keys`, `values`, `clear`).".to_string()),
-            "File" => return Some("```syntra\nclass File\n```\nSyntra File I/O subsystem (`readText`, `writeText`, `appendText`, `exists`, `delete`, `size`, `readLines`).".to_string()),
-            "System" => return Some("```syntra\nnamespace System\n```\nSyntra operating system interface (`println`, `print`, `args`, `exit`, `getEnv`, `timeMs`, `monotonicMs`, `arch`).".to_string()),
+            "File" => return Some("```syntra\nclass File\n```\nSyntra File I/O subsystem (`readText`, `writeText`, `appendText`, `readBytes`, `writeBytes`, `exists`, `isFile`, `isDir`, `delete`, `size`, `modifiedMs`, `readLines`, `canonicalPath`).".to_string()),
+            "System" => return Some("```syntra\nnamespace System\n```\nSyntra operating system interface (`println`, `print`, `args`, `exit`, `getEnv`, `timeMs`, `monotonicMs`, `arch`, `secureRandomBytes`).".to_string()),
             "Math" => return Some("```syntra\nnamespace Math\n```\nSyntra standard mathematical utilities (`min`, `max`, `abs`, `clamp`, `pow`, `sqrt`).".to_string()),
-            "Json" => return Some("```syntra\nnamespace Json\n```\nSyntra JSON serialization engine (`Json.parse`, `Json.stringify`).".to_string()),
+            "Json" => return Some("```syntra\nnamespace Json\n```\nSyntra RFC 8259 JSON serialization engine (`Json.parse`, `Json.parseObject`, `Json.parseArray`, `Json.parseValue`, `Json.stringify`).".to_string()),
             "CliArgs" => return Some("```syntra\nclass CliArgs (stdlib/cli.syn)\n```\nTyped CLI flag, option, and positional argument parser (`CliArgs.parse(argv)`).".to_string()),
             "DateTime" => return Some("```syntra\nclass DateTime (stdlib/datetime.syn)\n```\nUTC calendar, ISO-8601 parsing/formatting, and duration arithmetic.".to_string()),
             "Regex" => return Some("```syntra\nclass Regex (stdlib/regex.syn)\n```\nLinear-time Thompson-NFA regular expression matcher (ReDoS-immune).".to_string()),
             "Crc32" | "Adler32" | "LzCodec" => return Some(format!("```syntra\nclass {word} (stdlib/compress.syn)\n```\nPure-Syntra checksum and bounded SLZ1 stream compression codec.")),
+            "Sqlite" | "SqliteDb" | "SqliteStmt" => return Some(format!("```syntra\nclass {word} (std/sqlite.syn)\n```\nProduction native SQLite3 driver with parameterized prepared statements, WAL mode, and ACID transactions.")),
+            "PgClient" | "PgPool" | "PgResult" => return Some(format!("```syntra\nclass {word} (std/postgres.syn)\n```\nPure-Syntra PostgreSQL v3.0 wire driver with TLS, SCRAM-SHA-256 authentication, Extended Query binding, and connection pooling.")),
             "int" | "float" | "bool" | "string" | "void" => {
                 return Some(format!("```syntra\nprimitive type {word}\n```"));
             }
@@ -1737,8 +1854,199 @@ impl LspServer {
                         "ThreadPool" => {
                             for (l, d, k) in [
                                 ("submit", "pool.submit(fn, arg): Task", 2),
+                                ("trySubmit", "pool.trySubmit(fn, arg): bool", 2),
                                 ("shutdown", "pool.shutdown(): void", 2),
                                 ("workers", "pool.workers(): int", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "Mutex" => {
+                            for (l, d, k) in [
+                                ("lock", "mutex.lock(): void", 2),
+                                ("unlock", "mutex.unlock(): void", 2),
+                                ("tryLock", "mutex.tryLock(): bool", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "AtomicInt" => {
+                            for (l, d, k) in [
+                                ("load", "atomic.load(): int", 2),
+                                ("store", "atomic.store(value): void", 2),
+                                ("fetchAdd", "atomic.fetchAdd(delta): int", 2),
+                                ("fetchSub", "atomic.fetchSub(delta): int", 2),
+                                (
+                                    "compareExchange",
+                                    "atomic.compareExchange(expected, desired): bool",
+                                    2,
+                                ),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "Crypto" => {
+                            for (l, d, k) in [
+                                ("sha256", "Crypto.sha256(text): string", 2),
+                                ("sha256Bytes", "Crypto.sha256Bytes(data): int[]", 2),
+                                ("sha512", "Crypto.sha512(text): string", 2),
+                                ("sha512Bytes", "Crypto.sha512Bytes(data): int[]", 2),
+                                ("hmacSha256", "Crypto.hmacSha256(key, msg): string", 2),
+                                ("hmacSha256Bytes", "Crypto.hmacSha256Bytes(key, msg): int[]", 2),
+                                ("hmacSha512", "Crypto.hmacSha512(key, msg): string", 2),
+                                (
+                                    "pbkdf2Sha256",
+                                    "Crypto.pbkdf2Sha256(password, salt, iterations, dkLen): int[]",
+                                    2,
+                                ),
+                                (
+                                    "hkdfSha256",
+                                    "Crypto.hkdfSha256(ikm, salt, info, outLen): int[]",
+                                    2,
+                                ),
+                                (
+                                    "constantTimeEquals",
+                                    "Crypto.constantTimeEquals(a, b): bool",
+                                    2,
+                                ),
+                                (
+                                    "aeadEncrypt",
+                                    "Crypto.aeadEncrypt(key, nonce, plaintext, aad): int[]",
+                                    2,
+                                ),
+                                (
+                                    "aeadDecrypt",
+                                    "Crypto.aeadDecrypt(key, nonce, ciphertextAndTag, aad): int[]",
+                                    2,
+                                ),
+                                (
+                                    "aesGcmEncrypt",
+                                    "Crypto.aesGcmEncrypt(key, nonce, plaintext, aad): int[]",
+                                    2,
+                                ),
+                                (
+                                    "aesGcmDecrypt",
+                                    "Crypto.aesGcmDecrypt(key, nonce, ciphertextAndTag, aad): int[]",
+                                    2,
+                                ),
+                                ("ed25519Keypair", "Crypto.ed25519Keypair(seed): int[]", 2),
+                                ("ed25519Sign", "Crypto.ed25519Sign(seed, msg): int[]", 2),
+                                (
+                                    "ed25519Verify",
+                                    "Crypto.ed25519Verify(pubKey, msg, sig): bool",
+                                    2,
+                                ),
+                                ("randomBytes", "Crypto.randomBytes(len): int[]", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "Dir" => {
+                            for (l, d, k) in [
+                                ("exists", "Dir.exists(path): bool", 2),
+                                ("create", "Dir.create(path): bool", 2),
+                                ("list", "Dir.list(path): string[]", 2),
+                                ("remove", "Dir.remove(path): bool", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "Signal" => {
+                            for (l, d, k) in [
+                                ("trapShutdown", "Signal.trapShutdown(): void", 2),
+                                ("shouldShutdown", "Signal.shouldShutdown(): bool", 2),
+                                ("reset", "Signal.reset(): void", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "TcpListener" => {
+                            for (l, d, k) in [
+                                ("bind", "TcpListener.bind(host, port): TcpListener", 2),
+                                (
+                                    "bindTls",
+                                    "TcpListener.bindTls(host, port, certPem, keyPem): TcpListener",
+                                    2,
+                                ),
+                                ("listen", "TcpListener.listen(port): TcpListener", 2),
+                                (
+                                    "listenTls",
+                                    "TcpListener.listenTls(port, certPem, keyPem): TcpListener",
+                                    2,
+                                ),
+                                ("accept", "listener.accept(): TcpStream", 2),
+                                ("acceptRaw", "listener.acceptRaw(): TcpStream", 2),
+                                ("close", "listener.close(): void", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "TcpStream" => {
+                            for (l, d, k) in [
+                                ("connect", "TcpStream.connect(host, port): TcpStream", 2),
+                                (
+                                    "connectTls",
+                                    "TcpStream.connectTls(host, port): TcpStream",
+                                    2,
+                                ),
+                                ("startTls", "stream.startTls(host): bool", 2),
+                                (
+                                    "startTlsWithCa",
+                                    "stream.startTlsWithCa(host, caPem): bool",
+                                    2,
+                                ),
+                                ("acceptTls", "stream.acceptTls(certPem, keyPem): bool", 2),
+                                ("setReadTimeout", "stream.setReadTimeout(ms): void", 2),
+                                ("setWriteTimeout", "stream.setWriteTimeout(ms): void", 2),
+                                ("peerAddr", "stream.peerAddr(): string", 2),
+                                ("localAddr", "stream.localAddr(): string", 2),
+                                ("lastReadTimedOut", "stream.lastReadTimedOut(): bool", 2),
+                                ("read", "stream.read(maxBytes): string", 2),
+                                ("readBytes", "stream.readBytes(maxBytes): int[]", 2),
+                                ("write", "stream.write(text): int", 2),
+                                ("writeBytes", "stream.writeBytes(data): int", 2),
+                                ("readWsFrame", "stream.readWsFrame(): string", 2),
+                                (
+                                    "writeWsFrame",
+                                    "stream.writeWsFrame(opcode, payload): bool",
+                                    2,
+                                ),
+                                ("close", "stream.close(): void", 2),
+                            ] {
+                                push_unique(l, d, k);
+                            }
+                            return results;
+                        }
+                        "Sqlite" => {
+                            for (l, d, k) in [
+                                ("open", "Sqlite.open(path): int", 2),
+                                ("close", "Sqlite.close(db): void", 2),
+                                ("exec", "Sqlite.exec(db, sql): bool", 2),
+                                ("prepare", "Sqlite.prepare(db, sql): int", 2),
+                                ("bindInt", "Sqlite.bindInt(stmt, idx, val): bool", 2),
+                                ("bindFloat", "Sqlite.bindFloat(stmt, idx, val): bool", 2),
+                                ("bindText", "Sqlite.bindText(stmt, idx, val): bool", 2),
+                                ("bindBlob", "Sqlite.bindBlob(stmt, idx, bytes): bool", 2),
+                                ("bindNull", "Sqlite.bindNull(stmt, idx): bool", 2),
+                                ("step", "Sqlite.step(stmt): int", 2),
+                                ("columnInt", "Sqlite.columnInt(stmt, col): int", 2),
+                                ("columnFloat", "Sqlite.columnFloat(stmt, col): float", 2),
+                                ("columnText", "Sqlite.columnText(stmt, col): string", 2),
+                                ("columnBlob", "Sqlite.columnBlob(stmt, col): int[]", 2),
+                                ("columnIsNull", "Sqlite.columnIsNull(stmt, col): bool", 2),
+                                ("columnCount", "Sqlite.columnCount(stmt): int", 2),
+                                ("columnName", "Sqlite.columnName(stmt, col): string", 2),
+                                ("reset", "Sqlite.reset(stmt): void", 2),
+                                ("finalize", "Sqlite.finalize(stmt): void", 2),
+                                ("changes", "Sqlite.changes(db): int", 2),
+                                ("lastInsertRowId", "Sqlite.lastInsertRowId(db): int", 2),
                             ] {
                                 push_unique(l, d, k);
                             }
@@ -1754,6 +2062,11 @@ impl LspServer {
                                 ("timeMs", "System.timeMs(): int", 2),
                                 ("monotonicMs", "System.monotonicMs(): int", 2),
                                 ("arch", "System.arch(): string", 2),
+                                (
+                                    "secureRandomBytes",
+                                    "System.secureRandomBytes(len): int[]",
+                                    2,
+                                ),
                             ] {
                                 push_unique(l, d, k);
                             }
@@ -1790,10 +2103,16 @@ impl LspServer {
                                 ("readText", "File.readText(path): string", 2),
                                 ("writeText", "File.writeText(path, text): bool", 2),
                                 ("appendText", "File.appendText(path, text): bool", 2),
+                                ("readBytes", "File.readBytes(path): int[]", 2),
+                                ("writeBytes", "File.writeBytes(path, data): bool", 2),
                                 ("exists", "File.exists(path): bool", 2),
+                                ("isFile", "File.isFile(path): bool", 2),
+                                ("isDir", "File.isDir(path): bool", 2),
                                 ("delete", "File.delete(path): bool", 2),
                                 ("size", "File.size(path): int", 2),
+                                ("modifiedMs", "File.modifiedMs(path): int", 2),
                                 ("readLines", "File.readLines(path): string[]", 2),
+                                ("canonicalPath", "File.canonicalPath(path): string", 2),
                             ] {
                                 push_unique(l, d, k);
                             }
@@ -1802,6 +2121,13 @@ impl LspServer {
                         "Json" => {
                             for (l, d, k) in [
                                 ("parse", "Json.parse(jsonStr): any", 2),
+                                (
+                                    "parseObject",
+                                    "Json.parseObject(jsonStr): Map<string, any>",
+                                    2,
+                                ),
+                                ("parseArray", "Json.parseArray(jsonStr): any[]", 2),
+                                ("parseValue", "Json.parseValue(jsonStr): any", 2),
                                 ("stringify", "Json.stringify(value): string", 2),
                             ] {
                                 push_unique(l, d, k);
@@ -1862,6 +2188,26 @@ impl LspServer {
                     syntra_syntax::ast::Item::Namespace(ns) => {
                         push_unique(&ns.name, &format!("namespace {}", ns.name), 9);
                     }
+                    syntra_syntax::ast::Item::ExternFunc(ext) => {
+                        let params_str = ext
+                            .params
+                            .iter()
+                            .map(|param| format!("{} {}", param.ty.name, param.name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let ret_str = ext
+                            .return_type
+                            .as_ref()
+                            .map_or_else(|| "void".to_string(), |r| r.name.clone());
+                        push_unique(
+                            &ext.name,
+                            &format!(
+                                "extern \"{}\" func {}({params_str}): {ret_str}",
+                                ext.abi, ext.name
+                            ),
+                            3,
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -1916,6 +2262,14 @@ impl LspServer {
             ("finally", "Finally block", 14),
             ("throw", "Throw exception", 14),
             ("ThreadPool", "Thread pool task executor", 7),
+            ("Mutex", "GC-safe mutual exclusion lock", 7),
+            ("AtomicInt", "Lock-free 64-bit atomic integer", 7),
+            ("Crypto", "Constant-time native cryptography", 9),
+            ("Dir", "Directory filesystem operations", 9),
+            ("Signal", "OS shutdown signal trap", 9),
+            ("TcpListener", "TCP/TLS server socket listener", 7),
+            ("TcpStream", "TCP/TLS/WebSocket network stream", 7),
+            ("Sqlite", "Native SQLite3 database bindings", 9),
             ("Task", "Concurrency task runner", 7),
             ("Channel", "Synchronization channel", 7),
             ("Map", "Key-value hash map", 7),
@@ -2225,6 +2579,20 @@ impl LspServer {
         if is_keyword(word) {
             return Vec::new();
         }
+        // Scope-aware check: if `word` resolves to a local variable or parameter inside an
+        // enclosing function/method/constructor, restrict references strictly to that scope.
+        if let Some(scope_span) = find_local_symbol_scope(text, offset, word) {
+            return find_identifier_occurrences_in_range(
+                text,
+                word,
+                scope_span.start,
+                scope_span.end,
+                true,
+            )
+            .into_iter()
+            .map(|(s, e)| self.create_location(uri, text, s, e))
+            .collect();
+        }
         let mut locations = Vec::new();
         for (doc_uri, doc_text) in &self.documents {
             for (s, e) in find_identifier_occurrences(doc_text, word) {
@@ -2247,8 +2615,12 @@ impl LspServer {
         if is_keyword(word) {
             return Vec::new();
         }
-        find_identifier_occurrences(text, word)
-            .into_iter()
+        let occs = if let Some(scope_span) = find_local_symbol_scope(text, offset, word) {
+            find_identifier_occurrences_in_range(text, word, scope_span.start, scope_span.end, true)
+        } else {
+            find_identifier_occurrences(text, word)
+        };
+        occs.into_iter()
             .map(|(s, e)| {
                 let (sl, sc) = offset_to_position(text, s);
                 let (el, ec) = offset_to_position(text, e);
@@ -2285,11 +2657,12 @@ impl LspServer {
         col: u32,
         new_name: &str,
     ) -> Option<JsonValue> {
-        if new_name.is_empty()
+        let first_byte = *new_name.as_bytes().first()?;
+        if !(first_byte.is_ascii_alphabetic() || first_byte == b'_')
             || is_keyword(new_name)
             || !new_name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
             return None;
         }
@@ -2300,6 +2673,36 @@ impl LspServer {
         }
 
         let mut changes = HashMap::new();
+        // Scope-aware rename: local variables/parameters only rename within their declaring scope!
+        if let Some(scope_span) = find_local_symbol_scope(text, offset, word) {
+            let edits: Vec<JsonValue> = find_identifier_occurrences_in_range(
+                text,
+                word,
+                scope_span.start,
+                scope_span.end,
+                true,
+            )
+            .into_iter()
+            .map(|(s, e)| {
+                let (sl, sc) = offset_to_position(text, s);
+                let (el, ec) = offset_to_position(text, e);
+                let mut edit = HashMap::new();
+                edit.insert("range".to_string(), make_range(sl, sc, el, ec));
+                edit.insert(
+                    "newText".to_string(),
+                    JsonValue::String(new_name.to_string()),
+                );
+                JsonValue::Object(edit)
+            })
+            .collect();
+            if !edits.is_empty() {
+                changes.insert(uri.to_string(), JsonValue::Array(edits));
+            }
+            let mut workspace_edit = HashMap::new();
+            workspace_edit.insert("changes".to_string(), JsonValue::Object(changes));
+            return Some(JsonValue::Object(workspace_edit));
+        }
+
         for (doc_uri, doc_text) in &self.documents {
             let edits: Vec<JsonValue> = find_identifier_occurrences(doc_text, word)
                 .into_iter()
@@ -2906,6 +3309,10 @@ fn is_keyword(word: &str) -> bool {
             | "fn"
             | "class"
             | "interface"
+            | "namespace"
+            | "package"
+            | "struct"
+            | "enum"
             | "import"
             | "return"
             | "if"
@@ -2915,11 +3322,24 @@ fn is_keyword(word: &str) -> bool {
             | "while"
             | "break"
             | "continue"
+            | "match"
+            | "select"
+            | "case"
+            | "default"
             | "new"
             | "this"
+            | "super"
+            | "extends"
+            | "implements"
+            | "override"
             | "public"
             | "private"
             | "static"
+            | "const"
+            | "let"
+            | "mut"
+            | "extern"
+            | "custom"
             | "async"
             | "await"
             | "try"
@@ -2947,14 +3367,160 @@ fn find_name_in_span(
     if start >= end || name.is_empty() {
         return None;
     }
-    let slice = &text[start..end];
-    let rel = slice.find(name)?;
-    let abs = start + rel;
-    let (line, col) = offset_to_position(text, abs);
-    Some((line, col, name.encode_utf16().count() as u32))
+    let bytes = text.as_bytes();
+    let nbytes = name.as_bytes();
+    let nlen = nbytes.len();
+    let mut i = start;
+    while i + nlen <= end {
+        if &bytes[i..i + nlen] == nbytes {
+            let before_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let after_ok = i + nlen >= bytes.len()
+                || !(bytes[i + nlen].is_ascii_alphanumeric() || bytes[i + nlen] == b'_');
+            if before_ok && after_ok {
+                let (line, col) = offset_to_position(text, i);
+                return Some((line, col, name.encode_utf16().count() as u32));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_local_symbol_scope(
+    text: &str,
+    offset: usize,
+    word: &str,
+) -> Option<syntra_diagnostics::Span> {
+    // Do not treat `obj.word` member access as a local variable occurrence.
+    if let Some((word_start, _, _)) = extract_word_span_at(text, offset) {
+        if text[..word_start].trim_end().ends_with('.') {
+            return None;
+        }
+    }
+    if let Some(prog) = parse_with_recovery(text, offset) {
+        let (_, locals) = collect_scope_at_offset(&prog, offset);
+        if locals.iter().any(|l| l.name == word) {
+            return find_enclosing_callable_span(&prog.items, offset);
+        }
+        return None;
+    }
+    // Recovery fallback when another function in the file has a syntax error:
+    // locate the enclosing top-level/class callable block around `offset` and parse just that callable.
+    let bytes = text.as_bytes();
+    let clamped = offset.min(bytes.len());
+    // Scan backward for the opening brace of the enclosing function/method/constructor.
+    let mut depth = 0i32;
+    let mut open_brace = None;
+    let mut i = clamped;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'}' => depth += 1,
+            b'{' => {
+                if depth == 0 {
+                    // Check if the line before `{` looks like a callable header (`func`/`fn`/`new`).
+                    let line_start = text[..i].rfind('\n').map_or(0, |n| n + 1);
+                    let header = text[line_start..i].trim();
+                    if header.contains("func ")
+                        || header.contains("fn ")
+                        || header.starts_with("new(")
+                        || header.contains(" new(")
+                    {
+                        open_brace = Some((line_start, i));
+                        break;
+                    }
+                    // Continue outward past inner `if`/`while`/`for` blocks.
+                } else {
+                    depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let (fn_start, brace_pos) = open_brace?;
+    let mut d = 0i32;
+    let mut fn_end = bytes.len();
+    for (idx, &b) in bytes.iter().enumerate().skip(brace_pos) {
+        if b == b'{' {
+            d += 1;
+        } else if b == b'}' {
+            d -= 1;
+            if d == 0 {
+                fn_end = idx + 1;
+                break;
+            }
+        }
+    }
+    if clamped < fn_start || clamped > fn_end {
+        return None;
+    }
+    let slice = &text[fn_start..fn_end];
+    let sub_prog = syntra_syntax::parse(slice).ok()?;
+    let rel_offset = clamped.saturating_sub(fn_start);
+    let (_, locals) = collect_scope_at_offset(&sub_prog, rel_offset);
+    if locals.iter().any(|l| l.name == word) {
+        Some(syntra_diagnostics::Span::new(fn_start, fn_end))
+    } else {
+        None
+    }
+}
+
+fn find_enclosing_callable_span(
+    items: &[syntra_syntax::ast::Item],
+    offset: usize,
+) -> Option<syntra_diagnostics::Span> {
+    for item in items {
+        match item {
+            syntra_syntax::ast::Item::Function(f)
+                if f.span.start <= offset && offset <= f.span.end =>
+            {
+                return Some(f.span);
+            }
+            syntra_syntax::ast::Item::Class(cls)
+                if cls.span.start <= offset && offset <= cls.span.end =>
+            {
+                for m in &cls.members {
+                    match m {
+                        syntra_syntax::ast::ClassMember::Constructor(ctor)
+                            if ctor.span.start <= offset && offset <= ctor.span.end =>
+                        {
+                            return Some(ctor.span);
+                        }
+                        syntra_syntax::ast::ClassMember::Method(method)
+                            if method.func.span.start <= offset
+                                && offset <= method.func.span.end =>
+                        {
+                            return Some(method.func.span);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            syntra_syntax::ast::Item::Namespace(ns)
+                if ns.span.start <= offset && offset <= ns.span.end =>
+            {
+                if let Some(span) = find_enclosing_callable_span(&ns.items, offset) {
+                    return Some(span);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn find_identifier_occurrences(text: &str, word: &str) -> Vec<(usize, usize)> {
+    find_identifier_occurrences_in_range(text, word, 0, text.len(), false)
+}
+
+fn find_identifier_occurrences_in_range(
+    text: &str,
+    word: &str,
+    range_start: usize,
+    range_end: usize,
+    skip_dot_members: bool,
+) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let wbytes = word.as_bytes();
@@ -2965,9 +3531,12 @@ fn find_identifier_occurrences(text: &str, word: &str) -> Vec<(usize, usize)> {
 
     let mut i = 0;
     let mut in_str = false;
+    let mut in_interp_str = false;
+    let mut interp_brace_depth = 0usize;
+    let mut in_interp_inner_str = false;
     let mut escape = false;
     let mut in_line_comment = false;
-    let mut in_block_comment = false;
+    let mut block_comment_depth = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -2978,9 +3547,14 @@ fn find_identifier_occurrences(text: &str, word: &str) -> Vec<(usize, usize)> {
             i += 1;
             continue;
         }
-        if in_block_comment {
+        if block_comment_depth > 0 {
+            if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
             if i + 1 < bytes.len() && b == b'*' && bytes[i + 1] == b'/' {
-                in_block_comment = false;
+                block_comment_depth -= 1;
                 i += 2;
                 continue;
             }
@@ -2998,28 +3572,95 @@ fn find_identifier_occurrences(text: &str, word: &str) -> Vec<(usize, usize)> {
             i += 1;
             continue;
         }
-        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
-            in_line_comment = true;
-            i += 2;
-            continue;
-        }
-        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
-            in_block_comment = true;
-            i += 2;
-            continue;
-        }
-        if b == b'"' {
-            in_str = true;
-            i += 1;
-            continue;
+        if in_interp_str {
+            if interp_brace_depth == 0 {
+                if escape {
+                    escape = false;
+                    i += 1;
+                    continue;
+                }
+                if b == b'\\' {
+                    escape = true;
+                    i += 1;
+                    continue;
+                }
+                if i + 1 < bytes.len() && b == b'{' && bytes[i + 1] == b'{' {
+                    i += 2;
+                    continue;
+                }
+                if i + 1 < bytes.len() && b == b'}' && bytes[i + 1] == b'}' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'{' {
+                    interp_brace_depth = 1;
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' {
+                    in_interp_str = false;
+                }
+                i += 1;
+                continue;
+            } else if in_interp_inner_str {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_interp_inner_str = false;
+                }
+                i += 1;
+                continue;
+            } else if b == b'"' {
+                in_interp_inner_str = true;
+                i += 1;
+                continue;
+            } else if b == b'{' {
+                interp_brace_depth += 1;
+                i += 1;
+                continue;
+            } else if b == b'}' {
+                interp_brace_depth -= 1;
+                i += 1;
+                continue;
+            }
+            // Fall through to match identifiers inside `$"...{expr}..."`!
+        } else {
+            if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+                block_comment_depth = 1;
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && b == b'$' && bytes[i + 1] == b'"' {
+                in_interp_str = true;
+                interp_brace_depth = 0;
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = true;
+                i += 1;
+                continue;
+            }
         }
 
-        if i + wlen <= bytes.len() && &bytes[i..i + wlen] == wbytes {
+        if i >= range_start
+            && i + wlen <= range_end
+            && i + wlen <= bytes.len()
+            && &bytes[i..i + wlen] == wbytes
+        {
             let before_ok =
                 i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let after_ok = i + wlen == bytes.len()
                 || !(bytes[i + wlen].is_ascii_alphanumeric() || bytes[i + wlen] == b'_');
-            if before_ok && after_ok {
+            let dot_member = skip_dot_members && text[..i].trim_end().ends_with('.');
+            if before_ok && after_ok && !dot_member {
                 out.push((i, i + wlen));
                 i += wlen;
                 continue;
@@ -3165,57 +3806,66 @@ fn parse_with_recovery(text: &str, offset: usize) -> Option<syntra_syntax::ast::
 
     // Fallback 3: sanitize incomplete lines anywhere in the buffer (e.g. `    hero.`)
     // and close any unclosed blocks so AST scopes remain available mid-edit.
-    let mut sanitized = String::with_capacity(text.len() + 16);
-    let mut open_braces = 0i32;
-    let mut cur_offset = 0usize;
-    for raw_line in text.split_inclusive('\n') {
-        let line_len = raw_line.len();
-        let line_body = raw_line.trim_end_matches(['\r', '\n']);
-        let trimmed = line_body.trim();
-        let is_cursor_line = cur_offset <= clamped && clamped <= cur_offset + line_len;
-        let looks_incomplete = is_cursor_line
-            || trimmed.ends_with('.')
-            || (!trimmed.is_empty()
-                && !trimmed.starts_with("//")
-                && !trimmed.starts_with("/*")
-                && !trimmed.starts_with('*')
-                && !trimmed.ends_with(';')
-                && !trimmed.ends_with('{')
-                && !trimmed.ends_with('}')
-                && !trimmed.ends_with(','));
+    // First pass preserves the cursor line if it looks syntactically complete (so renaming/
+    // hovering a declaration on the cursor line keeps its AST node when another function is
+    // mid-edit); second pass also blanks the cursor line if needed.
+    for blank_cursor_line in [false, true] {
+        let mut sanitized = String::with_capacity(text.len() + 16);
+        let mut open_braces = 0i32;
+        let mut cur_offset = 0usize;
+        for raw_line in text.split_inclusive('\n') {
+            let line_len = raw_line.len();
+            let line_body = raw_line.trim_end_matches(['\r', '\n']);
+            let line_ending = &raw_line[line_body.len()..];
+            let trimmed = line_body.trim();
+            let is_cursor_line = cur_offset <= clamped && clamped <= cur_offset + line_len;
+            let looks_incomplete = (blank_cursor_line && is_cursor_line)
+                || trimmed.ends_with('.')
+                || (!trimmed.is_empty()
+                    && !trimmed.starts_with("//")
+                    && !trimmed.starts_with("/*")
+                    && !trimmed.starts_with('*')
+                    && !trimmed.ends_with(';')
+                    && !trimmed.ends_with('{')
+                    && !trimmed.ends_with('}')
+                    && !trimmed.ends_with(','));
 
-        if looks_incomplete {
-            for ch in line_body.chars() {
-                if ch == '{' {
-                    open_braces += 1;
-                    sanitized.push('{');
-                } else if ch == '}' {
-                    open_braces -= 1;
-                    sanitized.push('}');
-                } else {
-                    sanitized.push(' ');
+            if looks_incomplete {
+                for ch in line_body.chars() {
+                    if ch == '{' {
+                        open_braces += 1;
+                        sanitized.push('{');
+                    } else if ch == '}' {
+                        open_braces -= 1;
+                        sanitized.push('}');
+                    } else {
+                        for _ in 0..ch.len_utf8() {
+                            sanitized.push(' ');
+                        }
+                    }
                 }
-            }
-            if raw_line.ends_with('\n') {
-                sanitized.push('\n');
-            }
-        } else {
-            for ch in raw_line.chars() {
-                if ch == '{' {
-                    open_braces += 1;
-                } else if ch == '}' {
-                    open_braces -= 1;
+                sanitized.push_str(line_ending);
+            } else {
+                for ch in raw_line.chars() {
+                    if ch == '{' {
+                        open_braces += 1;
+                    } else if ch == '}' {
+                        open_braces -= 1;
+                    }
                 }
+                sanitized.push_str(raw_line);
             }
-            sanitized.push_str(raw_line);
+            cur_offset += line_len;
         }
-        cur_offset += line_len;
+        while open_braces > 0 {
+            sanitized.push_str("\n}");
+            open_braces -= 1;
+        }
+        if let Ok(prog) = syntra_syntax::parse(&sanitized) {
+            return Some(prog);
+        }
     }
-    while open_braces > 0 {
-        sanitized.push_str("\n}");
-        open_braces -= 1;
-    }
-    syntra_syntax::parse(&sanitized).ok()
+    None
 }
 
 fn infer_type_from_expr(expr: &syntra_syntax::ast::Expr) -> (String, bool) {
@@ -3356,14 +4006,13 @@ fn collect_block_locals(
     }
 }
 
-fn collect_scope_at_offset(
-    prog: &syntra_syntax::ast::Program,
+fn collect_scope_in_items(
+    items: &[syntra_syntax::ast::Item],
     offset: usize,
-) -> (Option<String>, Vec<LocalBinding>) {
-    let mut enclosing_class: Option<String> = None;
-    let mut locals: Vec<LocalBinding> = Vec::new();
-
-    for item in &prog.items {
+    enclosing_class: &mut Option<String>,
+    locals: &mut Vec<LocalBinding>,
+) {
+    for item in items {
         match item {
             syntra_syntax::ast::Item::Function(f)
                 if f.span.start <= offset && offset <= f.span.end =>
@@ -3378,12 +4027,12 @@ fn collect_scope_at_offset(
                         span: p.span,
                     });
                 }
-                collect_block_locals(&f.body, offset, &mut locals);
+                collect_block_locals(&f.body, offset, locals);
             }
             syntra_syntax::ast::Item::Class(cls)
                 if cls.span.start <= offset && offset <= cls.span.end =>
             {
-                enclosing_class = Some(cls.name.clone());
+                *enclosing_class = Some(cls.name.clone());
                 for m in &cls.members {
                     match m {
                         syntra_syntax::ast::ClassMember::Constructor(ctor)
@@ -3399,7 +4048,7 @@ fn collect_scope_at_offset(
                                     span: p.span,
                                 });
                             }
-                            collect_block_locals(&ctor.body, offset, &mut locals);
+                            collect_block_locals(&ctor.body, offset, locals);
                         }
                         syntra_syntax::ast::ClassMember::Method(method)
                             if method.func.span.start <= offset
@@ -3415,16 +4064,29 @@ fn collect_scope_at_offset(
                                     span: p.span,
                                 });
                             }
-                            collect_block_locals(&method.func.body, offset, &mut locals);
+                            collect_block_locals(&method.func.body, offset, locals);
                         }
                         _ => {}
                     }
                 }
             }
+            syntra_syntax::ast::Item::Namespace(ns)
+                if ns.span.start <= offset && offset <= ns.span.end =>
+            {
+                collect_scope_in_items(&ns.items, offset, enclosing_class, locals);
+            }
             _ => {}
         }
     }
+}
 
+fn collect_scope_at_offset(
+    prog: &syntra_syntax::ast::Program,
+    offset: usize,
+) -> (Option<String>, Vec<LocalBinding>) {
+    let mut enclosing_class: Option<String> = None;
+    let mut locals: Vec<LocalBinding> = Vec::new();
+    collect_scope_in_items(&prog.items, offset, &mut enclosing_class, &mut locals);
     (enclosing_class, locals)
 }
 
@@ -3487,6 +4149,24 @@ fn resolve_chain_type(
     let mut current = if first == "this" {
         ResolvedReceiver {
             type_name: enclosing_class?.to_string(),
+            is_array: false,
+            is_static_access: false,
+            is_this: true,
+        }
+    } else if first == "super" {
+        let cur_cls = enclosing_class?;
+        let parent_name = all_progs.iter().find_map(|p| {
+            p.items.iter().find_map(|item| {
+                if let syntra_syntax::ast::Item::Class(cls) = item {
+                    if cls.name == cur_cls {
+                        return cls.extends.clone();
+                    }
+                }
+                None
+            })
+        })?;
+        ResolvedReceiver {
+            type_name: parent_name,
             is_array: false,
             is_static_access: false,
             is_this: true,

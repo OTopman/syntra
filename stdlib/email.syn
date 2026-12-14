@@ -3,10 +3,10 @@
 // verified-TLS SMTP & authenticated cloud provider transports, and an in-memory test runner.
 //
 // Standards compliant:
-// - RFC 5321 / 3207 / 4616: SMTP delivery over implicit TLS (465) or mandatory STARTTLS + AUTH PLAIN
-// - RFC 5322: Internet Message Format (Headers, Date, Message-ID, Address specs)
-// - RFC 2045/2046/2047: MIME Multipart, Attachments, UTF-8 Encoded-Words
-// - RFC 6376: DomainKeys Identified Mail (DKIM) Canonicalization & Body Hashing
+// - RFC 5321 / 3207 / 4616: SMTP delivery over implicit TLS (465) or mandatory STARTTLS + AUTH PLAIN/LOGIN
+// - RFC 5322: Internet Message Format (Headers, Date, Message-ID, Address specs, Header Unfolding)
+// - RFC 2045/2046/2047: MIME Multipart, Attachments, Quoted-Printable, 76-char Base64, 75-char UTF-8 Encoded-Words
+// - RFC 6376: DomainKeys Identified Mail (DKIM) Relaxed/Simple Canonicalization & Body Hashing
 // - RFC 4648: Base64 Content-Transfer-Encoding for binary attachments
 
 import "crypto";
@@ -16,17 +16,9 @@ import "json";
 
 /// Represents a validated, structured RFC 5322 email address (display name and addr-spec).
 ///
-/// Handles formatting and parsing of address strings like `"Alice Smith <alice@example.com>"`
-/// or bare addresses like `"alice@example.com"`. Automatically sanitizes CRLF sequences
-/// to eliminate SMTP header injection vulnerabilities.
+/// Automatically sanitizes CR/LF/NUL and quotes or RFC 2047-encodes display names
+/// to eliminate SMTP envelope and header injection vulnerabilities.
 ///
-/// @example
-/// ```syntra
-/// let addr = EmailAddress.parse("Alice Smith <alice@example.com>");
-/// System.println("Name: " + addr.name);       // "Alice Smith"
-/// System.println("Email: " + addr.address);   // "alice@example.com"
-/// System.println("Formatted: " + addr.format()); // "Alice Smith <alice@example.com>"
-/// ```
 /// @since v0.1.0
 class EmailAddress {
     /// Optional human-readable display name (e.g. `"Alice Smith"`).
@@ -35,30 +27,21 @@ class EmailAddress {
     /// The mailbox address specification (e.g. `"alice@example.com"`).
     public string address;
 
-    /// Constructs an `EmailAddress` with an address and optional display name.
-    ///
-    /// @param address The email address string (e.g. `"user@domain.com"`).
-    /// @param name Optional display name string (e.g. `"User Name"`).
-    /// @since v0.1.0
+    new() {
+        this.name = "";
+        this.address = "";
+    }
+
     public static func of(string address, string name): EmailAddress {
         EmailAddress addr = new EmailAddress();
-        addr.address = EmailAddress.cleanHeader(address);
-        addr.name = EmailAddress.cleanHeader(name);
+        addr.address = EmailAddress.cleanHeader(address).trim();
+        addr.name = EmailAddress.cleanHeader(name).trim();
         return addr;
     }
 
-    /// Parses an RFC 5322 mailbox string into an `EmailAddress` structure.
-    ///
-    /// Accepts `"Name <email@domain.com>"` or `"email@domain.com"`.
-    ///
-    /// @param raw The raw mailbox input string.
-    /// @returns Parsed `EmailAddress` instance.
-    /// @since v0.1.0
     public static func parse(string raw): EmailAddress {
         string cleaned = EmailAddress.cleanHeader(raw).trim();
         EmailAddress addr = new EmailAddress();
-        addr.name = "";
-        addr.address = "";
 
         int openLt = cleaned.indexOf("<");
         int closeGt = cleaned.indexOf(">");
@@ -67,9 +50,9 @@ class EmailAddress {
             addr.address = cleaned.slice(openLt + 1, closeGt).trim();
             string n = cleaned.slice(0, openLt).trim();
             if (n.startsWith("\"") && n.endsWith("\"") && n.length() >= 2) {
-                n = n.slice(1, n.length() - 1).trim();
+                n = n.slice(1, n.length() - 1).replace("\\\"", "\"").replace("\\\\", "\\").trim();
             }
-            addr.name = n;
+            addr.name = EmailParser.decodeHeaderWords(n);
         } else {
             addr.address = cleaned;
             addr.name = "";
@@ -78,95 +61,139 @@ class EmailAddress {
         return addr;
     }
 
-    /// Formats the address according to RFC 5322 mailbox formatting rules.
-    ///
-    /// If `name` is present, returns `"Name <address>"`. Otherwise returns `"address"`.
-    ///
-    /// @returns Formatted RFC 5322 address string.
-    /// @since v0.1.0
+    /// Formats the address according to RFC 5322 / RFC 2047 mailbox formatting rules.
     public func format(): string {
-        if (this.name.length() > 0) {
-            return this.name + " <" + this.address + ">";
+        string safeAddr = EmailAddress.cleanHeader(this.address).trim();
+        string safeName = EmailAddress.cleanHeader(this.name).trim();
+        if (safeName.length() == 0) {
+            return safeAddr;
         }
-        return this.address;
-    }
-
-    /// Validates whether the email address format contains a valid local part and domain.
-    ///
-    /// @returns `true` if the address contains `@` and a valid domain dot; otherwise `false`.
-    /// @since v0.1.0
-    public func isValid(): bool {
-        if (this.address.length() < 3) {
-            return false;
-        }
-        int atIdx = this.address.indexOf("@");
-        if (atIdx <= 0 || atIdx == this.address.length() - 1) {
-            return false;
-        }
-        string domain = this.address.slice(atIdx + 1, this.address.length());
-        int dotIdx = domain.indexOf(".");
-        return dotIdx > 0 && dotIdx < domain.length() - 1;
-    }
-
-    /// Strips carriage returns (`\r`), newlines (`\n`), and NUL bytes (`\0`) from header strings.
-    ///
-    /// @param s Untrusted header input string.
-    /// @returns Sanitized single-line header string.
-    /// @since v0.1.0
-    public static func cleanHeader(string s): string {
-        string res = "";
+        bool hasNonAscii = false;
+        bool needsQuoting = false;
         int i = 0;
-        while (i < s.length()) {
-            int code = s.charCodeAt(i);
-            if (code != 13 && code != 10 && code != 0) {
-                res = res + s.charAt(i);
+        int len = safeName.length();
+        while (i < len) {
+            int ch = safeName.charCodeAt(i);
+            if (ch > 126 || ch < 32) {
+                hasNonAscii = true;
+            } else if (ch == 34 || ch == 40 || ch == 41 || ch == 44 || ch == 46 ||
+                ch == 58 || ch == 59 || ch == 60 || ch == 62 || ch == 64 ||
+                ch == 91 || ch == 92 || ch == 93) {
+                needsQuoting = true;
             }
             i = i + 1;
         }
-        return res;
+        if (hasNonAscii) {
+            return MimeSerializer.encodeHeaderWords(safeName) + " <" + safeAddr + ">";
+        }
+        if (needsQuoting) {
+            string escaped = safeName.replace("\\", "\\\\").replace("\"", "\\\"");
+            return "\"" + escaped + "\" <" + safeAddr + ">";
+        }
+        return safeName + " <" + safeAddr + ">";
+    }
+
+    /// Strictly validates RFC 5321 / RFC 5322 addr-spec (single `@`, no spaces/CTLs/`<`/`>`/`,`,
+    /// valid local-part and DNS domain label lengths).
+    public func isValid(): bool {
+        string a = this.address;
+        int len = a.length();
+        if (len < 3 || len > 254) {
+            return false;
+        }
+        int atIdx = -1;
+        int i = 0;
+        while (i < len) {
+            int ch = a.charCodeAt(i);
+            // Reject CTLs, whitespace, non-ASCII, and SMTP/header delimiter characters
+            if (ch <= 32 || ch >= 127 || ch == 60 || ch == 62 || ch == 44 ||
+                ch == 59 || ch == 58 || ch == 34 || ch == 92 || ch == 40 || ch == 41) {
+                return false;
+            }
+            if (ch == 64) { // '@'
+                if (atIdx >= 0) {
+                    return false; // Multiple '@'
+                }
+                atIdx = i;
+            }
+            i = i + 1;
+        }
+        if (atIdx <= 0 || atIdx > 64 || atIdx >= len - 3) {
+            return false;
+        }
+        string local = a.slice(0, atIdx);
+        string domain = a.slice(atIdx + 1, len);
+        if (domain.length() > 253) {
+            return false;
+        }
+        if (local.startsWith(".") || local.endsWith(".") || local.contains("..")) {
+            return false;
+        }
+        if (domain.startsWith(".") || domain.endsWith(".") || domain.contains("..")) {
+            return false;
+        }
+        string[] labels = domain.split(".");
+        if (labels.length() < 2) {
+            return false;
+        }
+        int li = 0;
+        while (li < labels.length()) {
+            string label = labels[li];
+            int lLen = label.length();
+            if (lLen < 1 || lLen > 63) {
+                return false;
+            }
+            int first = label.charCodeAt(0);
+            int last = label.charCodeAt(lLen - 1);
+            bool firstOk = (first >= 48 && first <= 57) || (first >= 65 && first <= 90) || (first >= 97 && first <= 122);
+            bool lastOk = (last >= 48 && last <= 57) || (last >= 65 && last <= 90) || (last >= 97 && last <= 122);
+            if (firstOk == false || lastOk == false) {
+                return false;
+            }
+            int ci = 0;
+            while (ci < lLen) {
+                int c = label.charCodeAt(ci);
+                bool ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45;
+                if (ok == false) {
+                    return false;
+                }
+                ci = ci + 1;
+            }
+            li = li + 1;
+        }
+        return true;
+    }
+
+    /// Strips CR (`\r`), LF (`\n`), NUL (`\0`), and disallowed ASCII control characters in O(N).
+    public static func cleanHeader(string s): string {
+        string[] parts = [];
+        int len = s.length();
+        int i = 0;
+        while (i < len) {
+            int code = s.charCodeAt(i);
+            if (code != 13 && code != 10 && code != 0 && (code >= 32 || code == 9) && code != 127) {
+                parts.push(s.slice(i, i + 1));
+            }
+            i = i + 1;
+        }
+        return parts.join("");
     }
 }
 
 /// Represents an email attachment or embedded inline MIME body part.
-///
-/// Supports binary files (encoded via RFC 4648 Base64) and text payloads.
-/// Can be referenced in HTML templates via Content-ID (`cid:imageId`).
-///
-/// @example
-/// ```syntra
-/// let doc = EmailAttachment.fromText("notes.txt", "Meeting notes...", "text/plain");
-/// let img = EmailAttachment.inline("logo", "logo.png", b64Data, "image/png");
-/// ```
-/// @since v0.1.0
 class EmailAttachment {
-    /// Attachment filename displayed in the recipient's mail client (e.g. `"invoice.pdf"`).
     public string filename;
-
-    /// Base64-encoded or raw text payload data.
     public string content;
-
-    /// MIME content type string (e.g. `"application/pdf"`, `"image/png"`, `"text/plain"`).
     public string contentType;
-
-    /// Optional Content-ID for referencing inline images within HTML (`cid:logo`).
     public string cid;
-
-    /// Flag indicating whether this part should be displayed inline rather than as a downloaded file.
     public bool isInline;
 
-    /// Constructs an attachment from a plain text string payload.
-    ///
-    /// @param filename Desired filename string.
-    /// @param text The text body payload.
-    /// @param contentType MIME content type (defaults to `"text/plain"` if empty).
-    /// @returns Configured `EmailAttachment`.
-    /// @since v0.1.0
     public static func fromText(string filename, string text, string contentType): EmailAttachment {
         EmailAttachment att = new EmailAttachment();
         att.filename = EmailAddress.cleanHeader(filename);
         att.content = Base64.encodeString(text);
         if (contentType.length() > 0) {
-            att.contentType = contentType;
+            att.contentType = EmailAddress.cleanHeader(contentType);
         } else {
             att.contentType = "text/plain";
         }
@@ -175,19 +202,12 @@ class EmailAttachment {
         return att;
     }
 
-    /// Constructs an attachment from a Base64-encoded binary payload.
-    ///
-    /// @param filename Desired filename string.
-    /// @param base64Content RFC 4648 Base64 encoded string data.
-    /// @param contentType MIME content type (e.g. `"application/pdf"`).
-    /// @returns Configured `EmailAttachment`.
-    /// @since v0.1.0
     public static func fromBase64(string filename, string base64Content, string contentType): EmailAttachment {
         EmailAttachment att = new EmailAttachment();
         att.filename = EmailAddress.cleanHeader(filename);
         att.content = base64Content;
         if (contentType.length() > 0) {
-            att.contentType = contentType;
+            att.contentType = EmailAddress.cleanHeader(contentType);
         } else {
             att.contentType = "application/octet-stream";
         }
@@ -196,20 +216,12 @@ class EmailAttachment {
         return att;
     }
 
-    /// Constructs an embedded inline image attachment accessible via `<img src="cid:id">`.
-    ///
-    /// @param cid Content-ID identifier string.
-    /// @param filename Asset filename string.
-    /// @param base64Content Base64 encoded image data.
-    /// @param contentType Image MIME type (e.g. `"image/png"`, `"image/jpeg"`).
-    /// @returns Configured inline `EmailAttachment`.
-    /// @since v0.1.0
     public static func inline(string cid, string filename, string base64Content, string contentType): EmailAttachment {
         EmailAttachment att = new EmailAttachment();
         att.filename = EmailAddress.cleanHeader(filename);
         att.content = base64Content;
         if (contentType.length() > 0) {
-            att.contentType = contentType;
+            att.contentType = EmailAddress.cleanHeader(contentType);
         } else {
             att.contentType = "image/png";
         }
@@ -218,80 +230,76 @@ class EmailAttachment {
         return att;
     }
 
-    /// Returns the estimated decoded byte length of the attachment content.
-    ///
-    /// @returns Size in bytes.
-    /// @since v0.1.0
     public func size(): int {
         return (this.content.length() * 3) / 4;
     }
 }
 
 /// Fluent builder and container for composing RFC 5322 email messages.
-///
-/// Supports multiple recipients (`to`, `cc`, `bcc`), `replyTo`, subject sanitization,
-/// HTML body, plain text alternative body, custom headers, attachments, and template merging.
-///
-/// @example
-/// ```syntra
-/// let msg = EmailMessage.create()
-///     .from("support@myapp.com", "My App Support")
-///     .to("alice@example.com", "Alice")
-///     .subject("Your Monthly Report")
-///     .html("<h1>Monthly Report</h1><p>See attached summary.</p>")
-///     .text("Monthly Report: See attached summary.")
-///     .attachText("summary.csv", "id,item,cost\n1,Pro Plan,49.00", "text/csv");
-/// ```
-/// @since v0.1.0
 class EmailMessage {
-    /// Originating sender address.
     public EmailAddress from;
-
-    /// Primary recipient addresses.
     public EmailAddress[] to;
-
-    /// Carbon copy recipient addresses.
     public EmailAddress[] cc;
-
-    /// Blind carbon copy recipient addresses (excluded from outgoing MIME headers).
     public EmailAddress[] bcc;
-
-    /// Optional Reply-To destination address.
     public EmailAddress replyTo;
-
-    /// Message subject header line (CRLF sanitized).
     public string subject;
-
-    /// Plain text fallback email body.
     public string text;
-
-    /// HTML formatted email body.
     public string html;
-
-    /// Custom email headers map (e.g. `X-Priority`, `X-Entity-ID`).
     public Map<string, string> headers;
-
-    /// List of file and inline attachments.
     public EmailAttachment[] attachments;
-
-    /// Globally unique Message-ID header (e.g. `<12345.67890@domain.com>`).
     public string messageId;
-
-    /// Creation timestamp string.
     public string date;
 
-    /// Instantiates a new, empty `EmailMessage` builder.
-    ///
-    /// @returns A fresh `EmailMessage` ready for fluent composition.
-    /// @since v0.1.0
+    public static func formatRfc5322UtcDate(int epochMs): string {
+        int totalSecs = epochMs / 1000;
+        if (totalSecs < 0) {
+            totalSecs = 0;
+        }
+        int sec = totalSecs % 60;
+        int totalMins = totalSecs / 60;
+        int min = totalMins % 60;
+        int totalHours = totalMins / 60;
+        int hour = totalHours % 24;
+        int days = totalHours / 24;
+
+        // Day of week: 1970-01-01 was Thursday (index 4)
+        string[] dows = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        string dow = dows[(days + 4) % 7];
+
+        // Howard Hinnant civil_from_days algorithm (exact proleptic Gregorian calendar)
+        int z = days + 719468;
+        int era = z / 146097;
+        int doe = z - era * 146097;
+        int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        int y = yoe + era * 400;
+        int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        int mp = (5 * doy + 2) / 153;
+        int d = doy - (153 * mp + 2) / 5 + 1;
+        int m = mp + 3;
+        if (mp >= 10) {
+            m = mp - 9;
+        }
+        if (m <= 2) {
+            y = y + 1;
+        }
+
+        string[] months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        string monName = months[m - 1];
+        string dd = "" + d;
+        if (d < 10) { dd = "0" + dd; }
+        string hh = "" + hour;
+        if (hour < 10) { hh = "0" + hh; }
+        string mm = "" + min;
+        if (min < 10) { mm = "0" + mm; }
+        string ss = "" + sec;
+        if (sec < 10) { ss = "0" + ss; }
+        return dow + ", " + dd + " " + monName + " " + y + " " + hh + ":" + mm + ":" + ss + " +0000";
+    }
+
     public static func create(): EmailMessage {
         EmailMessage m = new EmailMessage();
         m.from = new EmailAddress();
-        m.from.name = "";
-        m.from.address = "";
         m.replyTo = new EmailAddress();
-        m.replyTo.name = "";
-        m.replyTo.address = "";
         m.to = [];
         m.cc = [];
         m.bcc = [];
@@ -300,197 +308,131 @@ class EmailMessage {
         m.subject = "";
         m.text = "";
         m.html = "";
-        m.date = "";
-        m.messageId = "<syn." + System.timeMs() + "@syntra.local>";
+        m.date = EmailMessage.formatRfc5322UtcDate(System.timeMs());
+        m.messageId = "<syn." + SecureRandom.hex(16) + "@syntra.local>";
         return m;
     }
 
-    /// Sets the `From` sender address and optional display name.
-    ///
-    /// @param address Sender email address.
-    /// @param name Optional display name string.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func from(string address, string name): EmailMessage {
         this.from = EmailAddress.of(address, name);
         return this;
     }
 
-    /// Adds a primary recipient (`To`) address.
-    ///
-    /// @param address Recipient email address.
-    /// @param name Optional display name string.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func to(string address, string name): EmailMessage {
         this.to.push(EmailAddress.of(address, name));
         return this;
     }
 
-    /// Adds a primary recipient (`To`) from a raw address string.
-    ///
-    /// @param raw Recipient string (e.g. `"Alice <alice@domain.com>"`).
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func toRaw(string raw): EmailMessage {
         this.to.push(EmailAddress.parse(raw));
         return this;
     }
 
-    /// Adds a carbon copy (`Cc`) recipient address.
-    ///
-    /// @param address CC email address.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func cc(string address): EmailMessage {
         this.cc.push(EmailAddress.parse(address));
         return this;
     }
 
-    /// Adds a blind carbon copy (`Bcc`) recipient address.
-    ///
-    /// @param address BCC email address.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func bcc(string address): EmailMessage {
         this.bcc.push(EmailAddress.parse(address));
         return this;
     }
 
-    /// Sets the `Reply-To` address header.
-    ///
-    /// @param address Reply-To email address.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func replyTo(string address): EmailMessage {
         this.replyTo = EmailAddress.parse(address);
         return this;
     }
 
-    /// Sets the email subject line, automatically stripping CRLF to prevent injection attacks.
-    ///
-    /// @param subject Email subject string.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func subject(string subject): EmailMessage {
         this.subject = EmailAddress.cleanHeader(subject);
         return this;
     }
 
-    /// Sets the plain text version of the message body.
-    ///
-    /// @param text Plain text content string.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func text(string text): EmailMessage {
         this.text = text;
         return this;
     }
 
-    /// Sets the HTML formatted version of the message body.
-    ///
-    /// @param html HTML markup content string.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func html(string html): EmailMessage {
         this.html = html;
         return this;
     }
 
-    /// Sets a custom email header key and value.
-    ///
-    /// @param key Header field name (e.g. `"X-Campaign-ID"`).
-    /// @param value Header value string.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func header(string key, string value): EmailMessage {
         this.headers.set(EmailAddress.cleanHeader(key), EmailAddress.cleanHeader(value));
         return this;
     }
 
-    /// Attaches an `EmailAttachment` to the message.
-    ///
-    /// @param att Configured attachment instance.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func attach(EmailAttachment att): EmailMessage {
         this.attachments.push(att);
         return this;
     }
 
-    /// Ergonomic shortcut to attach a text file.
-    ///
-    /// @param filename File name.
-    /// @param text Text content.
-    /// @param contentType MIME type.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func attachText(string filename, string text, string contentType): EmailMessage {
         this.attachments.push(EmailAttachment.fromText(filename, text, contentType));
         return this;
     }
 
-    /// Ergonomic shortcut to attach a Base64-encoded binary file.
-    ///
-    /// @param filename File name.
-    /// @param base64Content Encoded byte data.
-    /// @param contentType MIME type.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func attachBase64(string filename, string base64Content, string contentType): EmailMessage {
         this.attachments.push(EmailAttachment.fromBase64(filename, base64Content, contentType));
         return this;
     }
 
-    /// Ergonomic shortcut to attach an embedded inline image.
-    ///
-    /// @param cid Content-ID.
-    /// @param filename File name.
-    /// @param base64Content Image byte data.
-    /// @param contentType Image MIME type.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
     public func attachInline(string cid, string filename, string base64Content, string contentType): EmailMessage {
         this.attachments.push(EmailAttachment.inline(cid, filename, base64Content, contentType));
         return this;
     }
 
-    /// Merges dynamic variables into an HTML template string (`{{key}}` syntax) and assigns it as `html`.
-    ///
-    /// @param template HTML template containing placeholders like `{{name}}` or `{{link}}`.
-    /// @param vars Key-value map of variable substitutions.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
+    /// Escapes HTML metacharacters (`&`, `<`, `>`, `"`, `'`) to prevent HTML/XSS injection.
+    public static func escapeHtml(string s): string {
+        string[] parts = [];
+        int len = s.length();
+        int i = 0;
+        while (i < len) {
+            int ch = s.charCodeAt(i);
+            if (ch == 38) {
+                parts.push("&amp;");
+            } else if (ch == 60) {
+                parts.push("&lt;");
+            } else if (ch == 62) {
+                parts.push("&gt;");
+            } else if (ch == 34) {
+                parts.push("&quot;");
+            } else if (ch == 39) {
+                parts.push("&#39;");
+            } else {
+                parts.push(s.slice(i, i + 1));
+            }
+            i = i + 1;
+        }
+        return parts.join("");
+    }
+
+    /// Merges dynamic variables into an HTML template string (`{{key}}` syntax) with automatic HTML escaping.
     public func renderHtml(string template, Map<string, string> vars): EmailMessage {
-        this.html = EmailMessage.interpolateTemplate(template, vars);
+        string res = template;
+        string[] keys = vars.keys();
+        int i = 0;
+        while (i < keys.length()) {
+            string k = keys[i];
+            string v = EmailMessage.escapeHtml(vars.get(k));
+            res = res.replace("{{" + k + "}}", v);
+            i = i + 1;
+        }
+        this.html = res;
         return this;
     }
 
-    /// Merges dynamic variables into a plain text template string (`{{key}}` syntax) and assigns it as `text`.
-    ///
-    /// @param template Plain text template string.
-    /// @param vars Key-value map of variable substitutions.
-    /// @returns `this` builder instance for chaining.
-    /// @since v0.1.0
+    /// Merges dynamic variables into a plain text template string (`{{key}}` syntax).
     public func renderText(string template, Map<string, string> vars): EmailMessage {
         this.text = EmailMessage.interpolateTemplate(template, vars);
         return this;
     }
 
-    /// Serializes this email message into complete RFC 5322 MIME wire format.
-    ///
-    /// @returns Full RFC 5322 compliant MIME document string.
-    /// @since v0.1.0
     public func toMime(): string {
         return MimeSerializer.serialize(this);
     }
 
-    /// Helper utility to substitute `{{key}}` placeholders with values from a map.
-    ///
-    /// @param tpl Input template string.
-    /// @param vars Variable substitution mapping.
-    /// @returns Resulting string with all matched placeholders replaced.
-    /// @since v0.1.0
     public static func interpolateTemplate(string tpl, Map<string, string> vars): string {
         string res = tpl;
         string[] keys = vars.keys();
@@ -498,228 +440,558 @@ class EmailMessage {
         while (i < keys.length()) {
             string k = keys[i];
             string v = vars.get(k);
-            string pattern = "{{" + k + "}}";
-            res = res.replace(pattern, v);
+            res = res.replace("{{" + k + "}}", v);
             i = i + 1;
         }
         return res;
     }
 }
 
-/// Serializes structured `EmailMessage` models into RFC 5322 and MIME (RFC 2045/2046) documents.
-///
-/// Automatically handles `multipart/mixed` for attachments, `multipart/alternative` for dual HTML/Text,
-/// and RFC 2047 UTF-8 encoded-word formatting for non-ASCII subjects.
-///
-/// @since v0.1.0
+/// Serializes structured `EmailMessage` models into RFC 5322 / RFC 2045 / RFC 2047 MIME documents.
 class MimeSerializer {
-    private static func cleanFilename(string name): string {
-        string cleaned = EmailAddress.cleanHeader(name);
-        string res = "";
+    private static func isValidFieldName(string name): bool {
+        int len = name.length();
+        if (len <= 0 || len > 128) {
+            return false;
+        }
         int i = 0;
-        while (i < cleaned.length()) {
-            string c = cleaned.charAt(i);
-            if (c != "/" && c != "\\" && c != "\"" && c != ";") {
-                res = res + c;
+        while (i < len) {
+            int ch = name.charCodeAt(i);
+            // RFC 5322 ftext: %d33-57 / %d59-126 (printable US-ASCII excluding ':')
+            if (ch < 33 || ch > 126 || ch == 58) {
+                return false;
             }
             i = i + 1;
         }
+        return true;
+    }
+
+    private static func isProtectedHeader(string lowerName): bool {
+        return lowerName == "from" || lowerName == "to" || lowerName == "cc" ||
+            lowerName == "bcc" || lowerName == "date" || lowerName == "message-id" ||
+            lowerName == "mime-version" || lowerName == "content-type" ||
+            lowerName == "content-transfer-encoding" || lowerName == "reply-to" ||
+            lowerName == "subject";
+    }
+
+    private static func cleanFilename(string name): string {
+        string cleaned = EmailAddress.cleanHeader(name);
+        string[] parts = [];
+        int i = 0;
+        while (i < cleaned.length()) {
+            int ch = cleaned.charCodeAt(i);
+            if (ch != 47 && ch != 92 && ch != 34 && ch != 59 && ch >= 32 && ch <= 126) {
+                parts.push(cleaned.slice(i, i + 1));
+            }
+            i = i + 1;
+        }
+        string res = parts.join("");
         if (res.length() == 0) {
             return "attachment.bin";
         }
         return res;
     }
 
-    /// Compiles an `EmailMessage` into an RFC 5322 formatted MIME string.
-    ///
-    /// @param msg The message to compile.
-    /// @returns Wire-format MIME text.
-    /// @since v0.1.0
-    public static func serialize(EmailMessage msg): string {
-        string mime = "";
+    private static func cleanMimeType(string ct): string {
+        string cleaned = EmailAddress.cleanHeader(ct).trim();
+        int semi = cleaned.indexOf(";");
+        if (semi >= 0) {
+            cleaned = cleaned.slice(0, semi).trim();
+        }
+        string[] parts = [];
+        int i = 0;
+        while (i < cleaned.length()) {
+            int ch = cleaned.charCodeAt(i);
+            bool ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
+                ch == 47 || ch == 45 || ch == 46 || ch == 43 || ch == 95;
+            if (ok) {
+                parts.push(cleaned.slice(i, i + 1));
+            }
+            i = i + 1;
+        }
+        string res = parts.join("");
+        if (res.indexOf("/") <= 0) {
+            return "application/octet-stream";
+        }
+        return res;
+    }
 
-        // Standard Headers
+    private static func cleanContentId(string cid): string {
+        string cleaned = EmailAddress.cleanHeader(cid).trim();
+        string[] parts = [];
+        int i = 0;
+        while (i < cleaned.length()) {
+            int ch = cleaned.charCodeAt(i);
+            if (ch > 32 && ch <= 126 && ch != 60 && ch != 62 && ch != 34 && ch != 59) {
+                parts.push(cleaned.slice(i, i + 1));
+            }
+            i = i + 1;
+        }
+        return parts.join("");
+    }
+
+    /// Strips any non-Base64 characters (preventing MIME boundary injection) and wraps at 76 chars per RFC 2045.
+    public static func wrapBase64(string b64): string {
+        string[] clean = [];
+        int len = b64.length();
+        int i = 0;
+        while (i < len) {
+            int ch = b64.charCodeAt(i);
+            bool valid = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
+                (ch >= 48 && ch <= 57) || ch == 43 || ch == 47 || ch == 61;
+            if (valid) {
+                clean.push(b64.slice(i, i + 1));
+            }
+            i = i + 1;
+        }
+        string compact = clean.join("");
+        int cLen = compact.length();
+        if (cLen <= 76) {
+            return compact;
+        }
+        string[] lines = [];
+        int pos = 0;
+        while (pos < cLen) {
+            int end = pos + 76;
+            if (end > cLen) {
+                end = cLen;
+            }
+            lines.push(compact.slice(pos, end));
+            pos = end;
+        }
+        return lines.join("\r\n");
+    }
+
+    /// Returns true if `body` is strictly 7-bit clean ASCII with all lines <= 998 chars.
+    private static func isClean7Bit(string body): bool {
+        int len = body.length();
+        int lineLen = 0;
+        int i = 0;
+        while (i < len) {
+            int ch = body.charCodeAt(i);
+            if (ch == 10) {
+                lineLen = 0;
+            } else if (ch == 13) {
+                // Allowed as part of CRLF
+            } else if (ch == 0 || ch > 126 || (ch < 32 && ch != 9)) {
+                return false;
+            } else {
+                lineLen = lineLen + 1;
+                if (lineLen > 998) {
+                    return false;
+                }
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    /// Encodes a UTF-8 body string into RFC 2045 §6.7 Quoted-Printable with <= 75-char soft breaks.
+    public static func encodeQuotedPrintable(string body): string {
+        int[] bytes = Sha256.utf8Bytes(body);
+        string hex = "0123456789ABCDEF";
+        string[] parts = [];
+        int lineLen = 0;
+        int n = bytes.length();
+        int i = 0;
+        while (i < n) {
+            int b = bytes[i];
+            if (b == 13 && i + 1 < n && bytes[i + 1] == 10) {
+                parts.push("\r\n");
+                lineLen = 0;
+                i = i + 2;
+            } else if (b == 10) {
+                parts.push("\r\n");
+                lineLen = 0;
+                i = i + 1;
+            } else if (b == 13) {
+                parts.push("\r\n");
+                lineLen = 0;
+                i = i + 1;
+            } else {
+                bool atLineEnd = (i + 1 >= n) || bytes[i + 1] == 10 || bytes[i + 1] == 13;
+                bool printable = (b >= 33 && b <= 60) || (b >= 62 && b <= 126) ||
+                    ((b == 32 || b == 9) && atLineEnd == false);
+                if (printable) {
+                    if (lineLen >= 75) {
+                        parts.push("=\r\n");
+                        lineLen = 0;
+                    }
+                    parts.push(String.fromCharCode(b));
+                    lineLen = lineLen + 1;
+                } else {
+                    if (lineLen + 3 > 75) {
+                        parts.push("=\r\n");
+                        lineLen = 0;
+                    }
+                    int hi = b / 16;
+                    int lo = b % 16;
+                    parts.push("=" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1));
+                    lineLen = lineLen + 3;
+                }
+                i = i + 1;
+            }
+        }
+        return parts.join("");
+    }
+
+    private static func appendTextPart(string[] parts, string contentType, string body, bool trailingBlank): void {
+        parts.push("Content-Type: ");
+        parts.push(contentType);
+        parts.push("; charset=UTF-8\r\n");
+        if (MimeSerializer.isClean7Bit(body)) {
+            parts.push("Content-Transfer-Encoding: 7bit\r\n\r\n");
+            parts.push(body);
+        } else {
+            parts.push("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+            parts.push(MimeSerializer.encodeQuotedPrintable(body));
+        }
+        if (trailingBlank) {
+            parts.push("\r\n\r\n");
+        } else {
+            parts.push("\r\n");
+        }
+    }
+
+    /// Compiles an `EmailMessage` into an RFC 5322 / RFC 2045 formatted MIME string in O(N).
+    public static func serialize(EmailMessage msg): string {
+        string[] parts = [];
+
         if (msg.from.address.length() > 0) {
-            mime = mime + "From: " + msg.from.format() + "\r\n";
+            parts.push("From: ");
+            parts.push(msg.from.format());
+            parts.push("\r\n");
         }
         if (msg.to.length() > 0) {
-            string toList = "";
+            string[] toArr = [];
             int i = 0;
             while (i < msg.to.length()) {
-                if (i > 0) {
-                    toList = toList + ", " + msg.to[i].format();
-                } else {
-                    toList = toList + msg.to[i].format();
-                }
+                toArr.push(msg.to[i].format());
                 i = i + 1;
             }
-            mime = mime + "To: " + toList + "\r\n";
+            parts.push("To: ");
+            parts.push(toArr.join(", "));
+            parts.push("\r\n");
         }
         if (msg.cc.length() > 0) {
-            string ccList = "";
+            string[] ccArr = [];
             int i = 0;
             while (i < msg.cc.length()) {
-                if (i > 0) {
-                    ccList = ccList + ", " + msg.cc[i].format();
-                } else {
-                    ccList = ccList + msg.cc[i].format();
-                }
+                ccArr.push(msg.cc[i].format());
                 i = i + 1;
             }
-            mime = mime + "Cc: " + ccList + "\r\n";
+            parts.push("Cc: ");
+            parts.push(ccArr.join(", "));
+            parts.push("\r\n");
         }
         if (msg.replyTo.address.length() > 0) {
-            mime = mime + "Reply-To: " + msg.replyTo.format() + "\r\n";
+            parts.push("Reply-To: ");
+            parts.push(msg.replyTo.format());
+            parts.push("\r\n");
         }
 
-        // Subject with RFC 2047 internationalized encoded-word support
-        mime = mime + "Subject: " + MimeSerializer.encodeHeaderWords(msg.subject) + "\r\n";
-        mime = mime + "Message-ID: " + msg.messageId + "\r\n";
-        mime = mime + "MIME-Version: 1.0\r\n";
+        string cleanSubject = EmailAddress.cleanHeader(msg.subject);
+        parts.push("Subject: ");
+        parts.push(MimeSerializer.encodeHeaderWords(cleanSubject));
+        parts.push("\r\n");
 
-        // Custom headers
+        string cleanDate = EmailAddress.cleanHeader(msg.date).trim();
+        if (cleanDate.length() == 0) {
+            cleanDate = EmailMessage.formatRfc5322UtcDate(System.timeMs());
+        }
+        parts.push("Date: ");
+        parts.push(cleanDate);
+        parts.push("\r\n");
+
+        string cleanMsgId = EmailAddress.cleanHeader(msg.messageId).trim();
+        if (cleanMsgId.length() == 0) {
+            cleanMsgId = "<syn." + SecureRandom.hex(16) + "@syntra.local>";
+        }
+        parts.push("Message-ID: ");
+        parts.push(cleanMsgId);
+        parts.push("\r\n");
+        parts.push("MIME-Version: 1.0\r\n");
+
+        // Custom headers: validate RFC 5322 ftext name & block overriding protected headers
         string[] customKeys = msg.headers.keys();
         int kIdx = 0;
         while (kIdx < customKeys.length()) {
             string rawK = customKeys[kIdx];
-            string cleanK = EmailAddress.cleanHeader(rawK).replace(":", "").trim();
+            string cleanK = EmailAddress.cleanHeader(rawK).trim();
             string cleanV = EmailAddress.cleanHeader(msg.headers.get(rawK));
-            if (cleanK.length() > 0) {
-                mime = mime + cleanK + ": " + cleanV + "\r\n";
+            if (MimeSerializer.isValidFieldName(cleanK) && MimeSerializer.isProtectedHeader(cleanK.toLower()) == false) {
+                parts.push(cleanK);
+                parts.push(": ");
+                parts.push(cleanV);
+                parts.push("\r\n");
             }
             kIdx = kIdx + 1;
         }
 
-        // Multipart boundary determination
         bool hasAttachments = msg.attachments.length() > 0;
         bool hasHtml = msg.html.length() > 0;
         bool hasText = msg.text.length() > 0;
 
-        string mixedBoundary = "====_syn_mixed_" + System.timeMs() + "_====";
-        string altBoundary = "====_syn_alt_" + System.timeMs() + "_====";
+        string mixedBoundary = "syn_mixed_" + SecureRandom.hex(16);
+        string altBoundary = "syn_alt_" + SecureRandom.hex(16);
 
         if (hasAttachments) {
-            mime = mime + "Content-Type: multipart/mixed; boundary=\"" + mixedBoundary + "\"\r\n\r\n";
-            mime = mime + "--" + mixedBoundary + "\r\n";
+            parts.push("Content-Type: multipart/mixed; boundary=\"" + mixedBoundary + "\"\r\n\r\n");
+            parts.push("--" + mixedBoundary + "\r\n");
 
-            // Body alternative block inside mixed
             if (hasHtml && hasText) {
-                mime = mime + "Content-Type: multipart/alternative; boundary=\"" + altBoundary + "\"\r\n\r\n";
-                mime = mime + "--" + altBoundary + "\r\n";
-                mime = mime + "Content-Type: text/plain; charset=UTF-8\r\n";
-                mime = mime + "Content-Transfer-Encoding: 7bit\r\n\r\n";
-                mime = mime + msg.text + "\r\n\r\n";
-
-                mime = mime + "--" + altBoundary + "\r\n";
-                mime = mime + "Content-Type: text/html; charset=UTF-8\r\n";
-                mime = mime + "Content-Transfer-Encoding: 7bit\r\n\r\n";
-                mime = mime + msg.html + "\r\n\r\n";
-                mime = mime + "--" + altBoundary + "--\r\n\r\n";
+                parts.push("Content-Type: multipart/alternative; boundary=\"" + altBoundary + "\"\r\n\r\n");
+                parts.push("--" + altBoundary + "\r\n");
+                MimeSerializer.appendTextPart(parts, "text/plain", msg.text, true);
+                parts.push("--" + altBoundary + "\r\n");
+                MimeSerializer.appendTextPart(parts, "text/html", msg.html, true);
+                parts.push("--" + altBoundary + "--\r\n\r\n");
             } else if (hasHtml) {
-                mime = mime + "Content-Type: text/html; charset=UTF-8\r\n";
-                mime = mime + "Content-Transfer-Encoding: 7bit\r\n\r\n";
-                mime = mime + msg.html + "\r\n\r\n";
+                MimeSerializer.appendTextPart(parts, "text/html", msg.html, true);
             } else {
-                mime = mime + "Content-Type: text/plain; charset=UTF-8\r\n";
-                mime = mime + "Content-Transfer-Encoding: 7bit\r\n\r\n";
-                mime = mime + msg.text + "\r\n\r\n";
+                MimeSerializer.appendTextPart(parts, "text/plain", msg.text, true);
             }
 
-            // Append Attachments
             int a = 0;
             while (a < msg.attachments.length()) {
                 EmailAttachment att = msg.attachments[a];
                 string safeName = MimeSerializer.cleanFilename(att.filename);
-                string safeCt = EmailAddress.cleanHeader(att.contentType);
-                string safeCid = EmailAddress.cleanHeader(att.cid);
-                mime = mime + "--" + mixedBoundary + "\r\n";
-                mime = mime + "Content-Type: " + safeCt + "; name=\"" + safeName + "\"\r\n";
-                mime = mime + "Content-Transfer-Encoding: base64\r\n";
+                string safeCt = MimeSerializer.cleanMimeType(att.contentType);
+                string safeCid = MimeSerializer.cleanContentId(att.cid);
+                parts.push("--" + mixedBoundary + "\r\n");
+                parts.push("Content-Type: " + safeCt + "; name=\"" + safeName + "\"\r\n");
+                parts.push("Content-Transfer-Encoding: base64\r\n");
 
                 if (att.isInline && safeCid.length() > 0) {
-                    mime = mime + "Content-ID: <" + safeCid + ">\r\n";
-                    mime = mime + "Content-Disposition: inline; filename=\"" + safeName + "\"\r\n\r\n";
+                    parts.push("Content-ID: <" + safeCid + ">\r\n");
+                    parts.push("Content-Disposition: inline; filename=\"" + safeName + "\"\r\n\r\n");
                 } else {
-                    mime = mime + "Content-Disposition: attachment; filename=\"" + safeName + "\"\r\n\r\n";
+                    parts.push("Content-Disposition: attachment; filename=\"" + safeName + "\"\r\n\r\n");
                 }
 
-                mime = mime + att.content + "\r\n\r\n";
+                parts.push(MimeSerializer.wrapBase64(att.content));
+                parts.push("\r\n\r\n");
                 a = a + 1;
             }
 
-            mime = mime + "--" + mixedBoundary + "--\r\n";
+            parts.push("--" + mixedBoundary + "--\r\n");
         } else if (hasHtml && hasText) {
-            mime = mime + "Content-Type: multipart/alternative; boundary=\"" + altBoundary + "\"\r\n\r\n";
-            mime = mime + "--" + altBoundary + "\r\n";
-            mime = mime + "Content-Type: text/plain; charset=UTF-8\r\n";
-            mime = mime + "Content-Transfer-Encoding: 7bit\r\n\r\n";
-            mime = mime + msg.text + "\r\n\r\n";
-
-            mime = mime + "--" + altBoundary + "\r\n";
-            mime = mime + "Content-Type: text/html; charset=UTF-8\r\n";
-            mime = mime + "Content-Transfer-Encoding: 7bit\r\n\r\n";
-            mime = mime + msg.html + "\r\n\r\n";
-            mime = mime + "--" + altBoundary + "--\r\n";
+            parts.push("Content-Type: multipart/alternative; boundary=\"" + altBoundary + "\"\r\n\r\n");
+            parts.push("--" + altBoundary + "\r\n");
+            MimeSerializer.appendTextPart(parts, "text/plain", msg.text, true);
+            parts.push("--" + altBoundary + "\r\n");
+            MimeSerializer.appendTextPart(parts, "text/html", msg.html, true);
+            parts.push("--" + altBoundary + "--\r\n");
         } else if (hasHtml) {
-            mime = mime + "Content-Type: text/html; charset=UTF-8\r\n";
-            mime = mime + "Content-Transfer-Encoding: 7bit\r\n\r\n";
-            mime = mime + msg.html + "\r\n";
+            MimeSerializer.appendTextPart(parts, "text/html", msg.html, false);
         } else {
-            mime = mime + "Content-Type: text/plain; charset=UTF-8\r\n";
-            mime = mime + "Content-Transfer-Encoding: 7bit\r\n\r\n";
-            mime = mime + msg.text + "\r\n";
+            MimeSerializer.appendTextPart(parts, "text/plain", msg.text, false);
         }
 
-        return mime;
+        return parts.join("");
     }
 
-    /// Encodes header text containing non-ASCII or special characters using RFC 2047 `=?UTF-8?B?...?=` words.
-    ///
-    /// @param s Raw header string.
-    /// @returns Encoded RFC 2047 string if non-ASCII detected, or original string if pure ASCII.
-    /// @since v0.1.0
+    /// Encodes header text containing non-ASCII or control characters using RFC 2047 `=?UTF-8?B?...?=`
+    /// folded at <= 75 chars per encoded-word (36 raw UTF-8 bytes -> 48 Base64 chars -> 60 chars total).
     public static func encodeHeaderWords(string s): string {
+        string clean = EmailAddress.cleanHeader(s);
         bool needsEncoding = false;
         int i = 0;
-        while (i < s.length() && needsEncoding == false) {
-            int code = s.charCodeAt(i);
-            if (code > 127 || code < 32) {
+        while (i < clean.length() && needsEncoding == false) {
+            int code = clean.charCodeAt(i);
+            if (code > 126 || code < 32) {
                 needsEncoding = true;
             }
             i = i + 1;
         }
-
-        if (needsEncoding) {
-            string b64 = Base64.encodeString(s);
-            return "=?UTF-8?B?" + b64 + "?=";
+        if (needsEncoding == false) {
+            return clean;
         }
-        return s;
+
+        int[] utf8 = Sha256.utf8Bytes(clean);
+        int total = utf8.length();
+        string[] words = [];
+        int pos = 0;
+        while (pos < total) {
+            int take = 36;
+            if (pos + take > total) {
+                take = total - pos;
+            } else {
+                // Never split a multi-byte UTF-8 sequence across RFC 2047 encoded-words (RFC 2047 §5)
+                while (take > 1 && utf8[pos + take] >= 128 && utf8[pos + take] <= 191) {
+                    take = take - 1;
+                }
+            }
+            int[] chunk = [];
+            int ci = 0;
+            while (ci < take) {
+                chunk.push(utf8[pos + ci]);
+                ci = ci + 1;
+            }
+            words.push("=?UTF-8?B?" + Base64.encode(chunk) + "?=");
+            pos = pos + take;
+        }
+        return words.join("\r\n ");
     }
 }
 
-/// Inbound RFC 5322 and MIME email parser.
-///
-/// Decodes raw `.eml` files or inbound webhooks (from SendGrid, AWS SES, Postmark, Mailgun)
-/// into structured `EmailMessage` models, extracting headers, text, HTML, and base64 attachments.
-///
-/// @example
-/// ```syntra
-/// let msg = EmailParser.parse(rawEmlString);
-/// System.println("From: " + msg.from.format());
-/// System.println("Subject: " + msg.subject);
-/// System.println("Attachments: " + msg.attachments.length());
-/// ```
-/// @since v0.1.0
+/// Inbound RFC 5322 and MIME email parser with header unfolding, comma-list address splitting,
+/// multi-word RFC 2047 `?B?` and `?Q?` decoding, and Quoted-Printable / Base64 CTE decoding.
 class EmailParser {
-    /// Parses an RFC 5322 / MIME text string into an `EmailMessage` object.
-    ///
-    /// @param rawMime The complete raw MIME document string.
-    /// @returns Fully populated `EmailMessage`.
-    /// @since v0.1.0
+    private static func hexVal(int ch): int {
+        if (ch >= 48 && ch <= 57) { return ch - 48; }
+        if (ch >= 65 && ch <= 70) { return ch - 55; }
+        if (ch >= 97 && ch <= 102) { return ch - 87; }
+        return -1;
+    }
+
+    private static func decodeUtf8IntBytes(int[] bytes): string {
+        string[] parts = [];
+        int n = bytes.length();
+        int i = 0;
+        while (i < n) {
+            int b0 = bytes[i];
+            if (b0 <= 127) {
+                parts.push(String.fromCharCode(b0));
+                i = i + 1;
+            } else if (b0 >= 194 && b0 <= 223 && i + 1 < n) {
+                int cp2 = (b0 - 192) * 64 + (bytes[i + 1] - 128);
+                parts.push(String.fromCharCode(cp2));
+                i = i + 2;
+            } else if (b0 >= 224 && b0 <= 239 && i + 2 < n) {
+                int cp3 = (b0 - 224) * 4096 + (bytes[i + 1] - 128) * 64 + (bytes[i + 2] - 128);
+                parts.push(String.fromCharCode(cp3));
+                i = i + 3;
+            } else if (b0 >= 240 && b0 <= 244 && i + 3 < n) {
+                int cp4 = (b0 - 240) * 262144 + (bytes[i + 1] - 128) * 4096 + (bytes[i + 2] - 128) * 64 + (bytes[i + 3] - 128);
+                parts.push(String.fromCharCode(cp4));
+                i = i + 4;
+            } else {
+                parts.push(String.fromCharCode(65533));
+                i = i + 1;
+            }
+        }
+        return parts.join("");
+    }
+
+    /// Decodes an RFC 2045 Quoted-Printable payload (soft line breaks `=\r\n` / `=\n` and `=XX` octets).
+    public static func decodeQuotedPrintable(string raw): string {
+        int[] out = [];
+        int len = raw.length();
+        int i = 0;
+        while (i < len) {
+            int ch = raw.charCodeAt(i);
+            if (ch == 61) { // '='
+                if (i + 2 < len && raw.charCodeAt(i + 1) == 13 && raw.charCodeAt(i + 2) == 10) {
+                    i = i + 3; // soft break =\r\n
+                } else if (i + 1 < len && raw.charCodeAt(i + 1) == 10) {
+                    i = i + 2; // soft break =\n
+                } else if (i + 2 < len) {
+                    int hi = EmailParser.hexVal(raw.charCodeAt(i + 1));
+                    int lo = EmailParser.hexVal(raw.charCodeAt(i + 2));
+                    if (hi >= 0 && lo >= 0) {
+                        out.push(hi * 16 + lo);
+                        i = i + 3;
+                    } else {
+                        out.push(61);
+                        i = i + 1;
+                    }
+                } else {
+                    out.push(61);
+                    i = i + 1;
+                }
+            } else {
+                out.push(ch);
+                i = i + 1;
+            }
+        }
+        return EmailParser.decodeUtf8IntBytes(out);
+    }
+
+    private static func decodeTransferEncoding(string body, string cte): string {
+        string norm = cte.toLower().trim();
+        if (norm == "quoted-printable") {
+            return EmailParser.decodeQuotedPrintable(body);
+        }
+        if (norm == "base64") {
+            string cleaned = body.replace("\r", "").replace("\n", "").replace(" ", "").replace("\t", "");
+            try {
+                return Base64.decodeString(cleaned);
+            } catch (e) {
+                return body;
+            }
+        }
+        return body;
+    }
+
+    /// Unfolds RFC 5322 folded header lines (lines beginning with SP or HTAB append to the previous header).
+    public static func unfoldHeaderLines(string headerSection): string[] {
+        string[] rawLines = EmailParser.splitLines(headerSection);
+        string[] unfolded = [];
+        int i = 0;
+        while (i < rawLines.length()) {
+            string line = rawLines[i];
+            if (line.length() > 0) {
+                int first = line.charCodeAt(0);
+                if ((first == 32 || first == 9) && unfolded.length() > 0) {
+                    int prevIdx = unfolded.length() - 1;
+                    unfolded[prevIdx] = unfolded[prevIdx] + " " + line.trim();
+                } else {
+                    unfolded.push(line);
+                }
+            }
+            i = i + 1;
+        }
+        return unfolded;
+    }
+
+    /// Splits a comma-separated RFC 5322 address list while respecting quoted display names.
+    public static func splitAddressList(string rawList): string[] {
+        string[] result = [];
+        string[] cur = [];
+        bool inQuotes = false;
+        bool escaped = false;
+        int angleDepth = 0;
+        int len = rawList.length();
+        int i = 0;
+        while (i < len) {
+            int ch = rawList.charCodeAt(i);
+            if (escaped) {
+                cur.push(rawList.slice(i, i + 1));
+                escaped = false;
+            } else if (ch == 92 && inQuotes) {
+                cur.push("\\");
+                escaped = true;
+            } else if (ch == 34) {
+                inQuotes = inQuotes == false;
+                cur.push("\"");
+            } else if (inQuotes == false && ch == 60) {
+                angleDepth = angleDepth + 1;
+                cur.push("<");
+            } else if (inQuotes == false && ch == 62 && angleDepth > 0) {
+                angleDepth = angleDepth - 1;
+                cur.push(">");
+            } else if (inQuotes == false && angleDepth == 0 && ch == 44) {
+                string item = cur.join("").trim();
+                if (item.length() > 0) {
+                    result.push(item);
+                }
+                cur = [];
+            } else {
+                cur.push(rawList.slice(i, i + 1));
+            }
+            i = i + 1;
+        }
+        string last = cur.join("").trim();
+        if (last.length() > 0) {
+            result.push(last);
+        }
+        return result;
+    }
+
     public static func parse(string rawMime): EmailMessage {
         EmailMessage msg = EmailMessage.create();
 
-        // Separate headers from body (first blank line \r\n\r\n or \n\n)
         int headerEnd = rawMime.indexOf("\r\n\r\n");
         int splitOffset = 4;
         if (headerEnd < 0) {
@@ -737,32 +1009,46 @@ class EmailParser {
             headerSection = rawMime;
         }
 
-        // Parse header lines
         string contentTypeHeader = "";
-        string[] rawLines = EmailParser.splitLines(headerSection);
+        string contentTransferEncoding = "";
+        string[] headerLines = EmailParser.unfoldHeaderLines(headerSection);
         int l = 0;
-        while (l < rawLines.length()) {
-            string line = rawLines[l].trim();
+        while (l < headerLines.length()) {
+            string line = headerLines[l].trim();
             int colon = line.indexOf(":");
             if (colon > 0) {
                 string name = line.slice(0, colon).trim();
                 string val = line.slice(colon + 1, line.length()).trim();
-                string lowerName = name.toLowerCase();
+                string lowerName = name.toLower();
 
                 if (lowerName == "from") {
                     msg.from = EmailAddress.parse(val);
                 } else if (lowerName == "to") {
-                    msg.to.push(EmailAddress.parse(val));
+                    string[] addrs = EmailParser.splitAddressList(val);
+                    int ai = 0;
+                    while (ai < addrs.length()) {
+                        msg.to.push(EmailAddress.parse(addrs[ai]));
+                        ai = ai + 1;
+                    }
                 } else if (lowerName == "cc") {
-                    msg.cc.push(EmailAddress.parse(val));
+                    string[] ccAddrs = EmailParser.splitAddressList(val);
+                    int ci = 0;
+                    while (ci < ccAddrs.length()) {
+                        msg.cc.push(EmailAddress.parse(ccAddrs[ci]));
+                        ci = ci + 1;
+                    }
                 } else if (lowerName == "reply-to") {
                     msg.replyTo = EmailAddress.parse(val);
                 } else if (lowerName == "subject") {
                     msg.subject = EmailParser.decodeHeaderWords(val);
                 } else if (lowerName == "message-id") {
                     msg.messageId = val;
+                } else if (lowerName == "date") {
+                    msg.date = val;
                 } else if (lowerName == "content-type") {
                     contentTypeHeader = val;
+                } else if (lowerName == "content-transfer-encoding") {
+                    contentTransferEncoding = val;
                 } else {
                     msg.headers.set(name, val);
                 }
@@ -770,30 +1056,25 @@ class EmailParser {
             l = l + 1;
         }
 
-        // Determine body structure
-        if (contentTypeHeader.toLowerCase().contains("multipart/")) {
+        if (contentTypeHeader.toLower().contains("multipart/")) {
             string boundary = EmailParser.extractBoundary(contentTypeHeader);
             if (boundary.length() > 0) {
                 EmailParser.parseMultipartBody(msg, bodySection, boundary);
             } else {
-                msg.text = bodySection;
+                msg.text = EmailParser.decodeTransferEncoding(bodySection, contentTransferEncoding);
             }
-        } else if (contentTypeHeader.toLowerCase().contains("text/html")) {
-            msg.html = bodySection;
+        } else if (contentTypeHeader.toLower().contains("text/html")) {
+            msg.html = EmailParser.decodeTransferEncoding(bodySection, contentTransferEncoding);
         } else {
-            msg.text = bodySection;
+            msg.text = EmailParser.decodeTransferEncoding(bodySection, contentTransferEncoding);
         }
 
         return msg;
     }
 
-    /// Extracts the MIME boundary parameter from a `Content-Type` header string.
-    ///
-    /// @param ct Header string like `multipart/mixed; boundary="====123===="`.
-    /// @returns Extracted boundary string, or `""` if missing.
-    /// @since v0.1.0
     public static func extractBoundary(string ct): string {
-        int bIdx = ct.indexOf("boundary=");
+        string lowerCt = ct.toLower();
+        int bIdx = lowerCt.indexOf("boundary=");
         if (bIdx < 0) {
             return "";
         }
@@ -812,12 +1093,6 @@ class EmailParser {
         return rem.trim();
     }
 
-    /// Splits a multipart body by boundary and extracts child parts.
-    ///
-    /// @param msg Output `EmailMessage` to populate.
-    /// @param body Full body content.
-    /// @param boundary Delimiter boundary string.
-    /// @since v0.1.0
     public static func parseMultipartBody(EmailMessage msg, string body, string boundary): void {
         string marker = "--" + boundary;
         int start = body.indexOf(marker);
@@ -837,11 +1112,6 @@ class EmailParser {
         }
     }
 
-    /// Processes a single extracted MIME part and updates the message.
-    ///
-    /// @param msg Destination `EmailMessage`.
-    /// @param partRaw Raw text of the MIME part.
-    /// @since v0.1.0
     public static func parseMimePart(EmailMessage msg, string partRaw): void {
         int blankIdx = partRaw.indexOf("\r\n\r\n");
         int offset = 4;
@@ -862,27 +1132,29 @@ class EmailParser {
 
         string ct = "";
         string cd = "";
-        string[] lines = EmailParser.splitLines(partHeaders);
+        string cte = "";
+        string[] lines = EmailParser.unfoldHeaderLines(partHeaders);
         int i = 0;
         while (i < lines.length()) {
             string line = lines[i].trim();
             int colon = line.indexOf(":");
             if (colon > 0) {
-                string name = line.slice(0, colon).trim().toLowerCase();
+                string name = line.slice(0, colon).trim().toLower();
                 string val = line.slice(colon + 1, line.length()).trim();
                 if (name == "content-type") {
                     ct = val;
                 } else if (name == "content-disposition") {
                     cd = val;
+                } else if (name == "content-transfer-encoding") {
+                    cte = val;
                 }
             }
             i = i + 1;
         }
 
-        // Check if attachment
-        if (cd.toLowerCase().contains("attachment") || cd.toLowerCase().contains("filename=")) {
+        if (cd.toLower().contains("attachment") || cd.toLower().contains("filename=")) {
             string filename = "attachment.bin";
-            int fIdx = cd.indexOf("filename=");
+            int fIdx = cd.toLower().indexOf("filename=");
             if (fIdx >= 0) {
                 string fRem = cd.slice(fIdx + 9, cd.length()).trim();
                 if (fRem.startsWith("\"")) {
@@ -900,186 +1172,282 @@ class EmailParser {
                     }
                 }
             }
-            msg.attachments.push(EmailAttachment.fromBase64(filename, partBody.trim(), ct));
-        } else if (ct.toLowerCase().contains("text/html")) {
-            msg.html = partBody.trim();
-        } else if (ct.toLowerCase().contains("text/plain")) {
-            msg.text = partBody.trim();
-        } else if (ct.toLowerCase().contains("multipart/")) {
+            string cleanB64 = partBody.replace("\r", "").replace("\n", "").trim();
+            msg.attachments.push(EmailAttachment.fromBase64(filename, cleanB64, ct));
+        } else if (ct.toLower().contains("multipart/")) {
             string subBoundary = EmailParser.extractBoundary(ct);
             if (subBoundary.length() > 0) {
                 EmailParser.parseMultipartBody(msg, partBody, subBoundary);
             }
+        } else if (ct.toLower().contains("text/html")) {
+            msg.html = EmailParser.decodeTransferEncoding(partBody.trim(), cte);
+        } else if (ct.toLower().contains("text/plain")) {
+            msg.text = EmailParser.decodeTransferEncoding(partBody.trim(), cte);
         }
     }
 
-    /// Decodes an RFC 2047 `=?UTF-8?B?...?=` encoded-word string.
-    ///
-    /// @param s Encoded or plaintext header string.
-    /// @returns Decoded human-readable UTF-8 string.
-    /// @since v0.1.0
+    private static func decodeSingleQWord(string encoded): string {
+        int[] bytes = [];
+        int len = encoded.length();
+        int i = 0;
+        while (i < len) {
+            int ch = encoded.charCodeAt(i);
+            if (ch == 95) { // '_' -> space in RFC 2047 Q-encoding
+                bytes.push(32);
+                i = i + 1;
+            } else if (ch == 61 && i + 2 < len) {
+                int hi = EmailParser.hexVal(encoded.charCodeAt(i + 1));
+                int lo = EmailParser.hexVal(encoded.charCodeAt(i + 2));
+                if (hi >= 0 && lo >= 0) {
+                    bytes.push(hi * 16 + lo);
+                    i = i + 3;
+                } else {
+                    bytes.push(61);
+                    i = i + 1;
+                }
+            } else {
+                bytes.push(ch);
+                i = i + 1;
+            }
+        }
+        return EmailParser.decodeUtf8IntBytes(bytes);
+    }
+
+    /// Decodes one or more RFC 2047 `=?charset?B?...?=` and `=?charset?Q?...?=` encoded-words
+    /// (ignoring linear whitespace between adjacent encoded-words per RFC 2047 §6.2).
     public static func decodeHeaderWords(string s): string {
-        if (s.startsWith("=?") && s.endsWith("?=")) {
-            string inner = s.slice(2, s.length() - 2);
-            int q1 = inner.indexOf("?");
-            if (q1 > 0) {
-                string remQ = inner.slice(q1 + 1, inner.length());
-                int q2 = remQ.indexOf("?");
-                if (q2 > 0) {
-                    string encType = remQ.slice(0, q2).toUpperCase();
-                    string encodedText = remQ.slice(q2 + 1, remQ.length());
-                    if (encType == "B") {
-                        return Base64.decodeString(encodedText);
+        if (s.indexOf("=?") < 0) {
+            return s;
+        }
+        string[] out = [];
+        int len = s.length();
+        int i = 0;
+        bool prevWasEncoded = false;
+        while (i < len) {
+            int wsStart = i;
+            while (i < len && (s.charCodeAt(i) == 32 || s.charCodeAt(i) == 9)) {
+                i = i + 1;
+            }
+            if (i + 1 < len && s.charCodeAt(i) == 61 && s.charCodeAt(i + 1) == 63) {
+                // Find charset?enc?text?=
+                int q1 = -1;
+                int q2 = -1;
+                int qEnd = -1;
+                int scan = i + 2;
+                while (scan < len) {
+                    if (s.charCodeAt(scan) == 63) {
+                        if (q1 < 0) {
+                            q1 = scan;
+                        } else if (q2 < 0) {
+                            q2 = scan;
+                        } else if (scan + 1 < len && s.charCodeAt(scan + 1) == 61) {
+                            qEnd = scan;
+                            scan = len;
+                        }
                     }
+                    scan = scan + 1;
+                }
+                if (q1 > i + 2 && q2 > q1 + 1 && qEnd >= q2 + 1) {
+                    string encType = s.slice(q1 + 1, q2).toUpper();
+                    string payload = s.slice(q2 + 1, qEnd);
+                    if (prevWasEncoded == false && i > wsStart) {
+                        out.push(s.slice(wsStart, i));
+                    }
+                    if (encType == "B") {
+                        try {
+                            out.push(Base64.decodeString(payload));
+                        } catch (e) {
+                            out.push(s.slice(i, qEnd + 2));
+                        }
+                    } else if (encType == "Q") {
+                        out.push(EmailParser.decodeSingleQWord(payload));
+                    } else {
+                        out.push(s.slice(i, qEnd + 2));
+                    }
+                    i = qEnd + 2;
+                    prevWasEncoded = true;
+                } else {
+                    if (i > wsStart) {
+                        out.push(s.slice(wsStart, i));
+                    }
+                    out.push("=?");
+                    i = i + 2;
+                    prevWasEncoded = false;
+                }
+            } else {
+                if (i > wsStart) {
+                    out.push(s.slice(wsStart, i));
+                }
+                int textStart = i;
+                while (i < len) {
+                    int ch = s.charCodeAt(i);
+                    if (ch == 32 || ch == 9) {
+                        break;
+                    }
+                    if (ch == 61 && i + 1 < len && s.charCodeAt(i + 1) == 63) {
+                        break;
+                    }
+                    i = i + 1;
+                }
+                if (i > textStart) {
+                    out.push(s.slice(textStart, i));
+                    prevWasEncoded = false;
                 }
             }
         }
-        return s;
+        return out.join("");
     }
 
-    /// Splits a string by newline delimiters (`\n`).
-    ///
-    /// @param s Input text.
-    /// @returns Array of line strings.
-    /// @since v0.1.0
+    /// Splits a string by newline delimiters (`\n`) in O(N), stripping trailing `\r`.
     public static func splitLines(string s): string[] {
         string[] lines = [];
-        string buf = "";
+        int len = s.length();
+        int lineStart = 0;
         int i = 0;
-        while (i < s.length()) {
-            string c = s.charAt(i);
-            if (c == "\n") {
-                lines.push(buf);
-                buf = "";
-            } else if (c != "\r") {
-                buf = buf + c;
+        while (i < len) {
+            if (s.charCodeAt(i) == 10) {
+                int lineEnd = i;
+                if (lineEnd > lineStart && s.charCodeAt(lineEnd - 1) == 13) {
+                    lineEnd = lineEnd - 1;
+                }
+                lines.push(s.slice(lineStart, lineEnd));
+                lineStart = i + 1;
             }
             i = i + 1;
         }
-        if (buf.length() > 0) {
-            lines.push(buf);
+        if (lineStart < len) {
+            int lineEnd = len;
+            if (lineEnd > lineStart && s.charCodeAt(lineEnd - 1) == 13) {
+                lineEnd = lineEnd - 1;
+            }
+            lines.push(s.slice(lineStart, lineEnd));
         }
         return lines;
     }
 
-    /// Verifies the HMAC-SHA256 signature of an inbound webhook payload.
-    ///
-    /// Checks an inbound webhook HMAC. This comparison does not guarantee constant-time execution.
-    ///
-    /// @param payload Raw HTTP request body string.
-    /// @param signature Expected hex HMAC signature provided in request headers.
-    /// @param secret Shared webhook signing secret key.
-    /// @returns `true` if signature matches; otherwise `false`.
-    /// @since v0.1.0
+    /// Verifies the HMAC-SHA256 signature of an inbound webhook payload in constant time.
     public static func verifyWebhookSignature(string payload, string signature, string secret): bool {
         return HmacSha256.verify(secret, payload, signature);
     }
 }
 
 /// RFC 6376 DomainKeys Identified Mail (DKIM) Canonicalization and Verification Engine.
-///
-/// Implements `relaxed/relaxed` and `simple/simple` canonicalization, SHA-256 body hashing (`bh=`),
-/// and builds RFC 6376 compliant `DKIM-Signature` header fields.
-///
-/// @example
-/// ```syntra
-/// let dkim = new DkimConfig("s1", "example.com", "rsa_private_key_pem");
-/// string bodyHash = dkim.computeBodyHash(msg.text, "relaxed");
-/// string dkimHeader = dkim.formatHeader("from:to:subject:date", bodyHash, "sig_b64");
-/// ```
-/// @since v0.1.0
 class DkimConfig {
-    /// DKIM DNS selector tag (`s=`).
     public string selector;
-
-    /// Signing domain tag (`d=`).
     public string domain;
-
-    /// Signing private key (PEM or hex).
     public string privateKey;
-
-    /// Canonicalization algorithm (e.g. `"relaxed/relaxed"` or `"simple/simple"`).
     public string canonicalization;
 
-    /// Constructs a DKIM configuration instance.
-    ///
-    /// @param selector DNS key selector (e.g. `"s1"`).
-    /// @param domain Domain name (e.g. `"example.com"`).
-    /// @param privateKey Private key string for cryptographic signing.
-    /// @since v0.1.0
     public static func of(string selector, string domain, string privateKey): DkimConfig {
         DkimConfig cfg = new DkimConfig();
-        cfg.selector = selector;
-        cfg.domain = domain;
+        cfg.selector = EmailAddress.cleanHeader(selector);
+        cfg.domain = EmailAddress.cleanHeader(domain);
         cfg.privateKey = privateKey;
         cfg.canonicalization = "relaxed/relaxed";
         return cfg;
     }
 
+    /// Collapses runs of SP/HTAB into a single SP and strips trailing WSP per RFC 6376 §3.4.4.
+    private static func canonicalizeRelaxedLine(string line): string {
+        int len = line.length();
+        int end = len;
+        while (end > 0 && (line.charCodeAt(end - 1) == 32 || line.charCodeAt(end - 1) == 9)) {
+            end = end - 1;
+        }
+        string[] parts = [];
+        bool inWsp = false;
+        int i = 0;
+        while (i < end) {
+            int ch = line.charCodeAt(i);
+            if (ch == 32 || ch == 9) {
+                if (inWsp == false) {
+                    parts.push(" ");
+                    inWsp = true;
+                }
+            } else {
+                parts.push(line.slice(i, i + 1));
+                inWsp = false;
+            }
+            i = i + 1;
+        }
+        return parts.join("");
+    }
+
     /// Computes the cryptographic RFC 6376 SHA-256 body hash (`bh=`) encoded in Base64.
-    ///
-    /// @param body Email body payload string.
-    /// @param mode Canonicalization mode (`"relaxed"` or `"simple"`).
-    /// @returns Base64 encoded SHA-256 body hash.
-    /// @since v0.1.0
     public func computeBodyHash(string body, string mode): string {
         string canonBody = body;
         if (mode == "relaxed") {
-            // Trim whitespace at end of lines and reduce trailing blank lines
-            canonBody = body.trim() + "\r\n";
+            string[] rawLines = EmailParser.splitLines(body);
+            string[] canonLines = [];
+            int i = 0;
+            while (i < rawLines.length()) {
+                canonLines.push(DkimConfig.canonicalizeRelaxedLine(rawLines[i]));
+                i = i + 1;
+            }
+            // RFC 6376 §3.4.4: ignore all empty lines at the end of the message body.
+            int lastNonEmpty = canonLines.length() - 1;
+            while (lastNonEmpty >= 0 && canonLines[lastNonEmpty].length() == 0) {
+                lastNonEmpty = lastNonEmpty - 1;
+            }
+            if (lastNonEmpty < 0) {
+                canonBody = "";
+            } else {
+                string[] kept = [];
+                int k = 0;
+                while (k <= lastNonEmpty) {
+                    kept.push(canonLines[k]);
+                    k = k + 1;
+                }
+                canonBody = kept.join("\r\n") + "\r\n";
+            }
+        } else {
+            // Simple body canonicalization (RFC 6376 §3.4.3): normalize trailing empty lines to single CRLF
+            string[] rawLines = EmailParser.splitLines(body);
+            int lastNonEmpty = rawLines.length() - 1;
+            while (lastNonEmpty >= 0 && rawLines[lastNonEmpty].length() == 0) {
+                lastNonEmpty = lastNonEmpty - 1;
+            }
+            if (lastNonEmpty < 0) {
+                canonBody = "\r\n";
+            } else {
+                string[] kept = [];
+                int k = 0;
+                while (k <= lastNonEmpty) {
+                    kept.push(rawLines[k]);
+                    k = k + 1;
+                }
+                canonBody = kept.join("\r\n") + "\r\n";
+            }
         }
-        string hexHash = Sha256.hash(canonBody);
-        int[] hashBytes = Hex.decode(hexHash);
+        int[] hashBytes = Sha256.digest(Sha256.utf8Bytes(canonBody));
         return Base64.encode(hashBytes);
     }
 
-    /// Canonicalizes a single header field line under relaxed rules (RFC 6376 §3.4.2).
-    ///
-    /// Lowercases header name, trims surrounding whitespace, and compresses multiple spaces.
-    ///
-    /// @param name Header key name.
-    /// @param value Header value.
-    /// @returns Canonicalized header string line.
-    /// @since v0.1.0
+    /// Canonicalizes a single header field under RFC 6376 §3.4.2 relaxed rules:
+    /// lowercases header name, unfolds CRLF+WSP, compresses WSP runs to single space, trims ends.
     public func canonicalizeRelaxedHeader(string name, string value): string {
-        return name.toLowerCase().trim() + ":" + value.trim();
+        string unfolded = value.replace("\r\n", " ").replace("\n", " ").replace("\r", " ");
+        string collapsed = DkimConfig.canonicalizeRelaxedLine(unfolded).trim();
+        return name.toLower().trim() + ":" + collapsed;
     }
 
-    /// Assembles an RFC 6376 formatted `DKIM-Signature` header value string.
-    ///
-    /// @param headerList Colon-separated signed header names (e.g. `"from:to:subject:date"`).
-    /// @param bodyHash Base64 body hash computed via `computeBodyHash`.
-    /// @param signatureBase64 Base64 cryptographic signature (`b=`).
-    /// @returns Formatted DKIM-Signature header string.
-    /// @since v0.1.0
     public func formatHeader(string headerList, string bodyHash, string signatureBase64): string {
-        return "v=1; a=rsa-sha256; c=" + this.canonicalization + "; d=" + this.domain + "; s=" + this.selector +
-               "; h=" + headerList + "; bh=" + bodyHash + "; b=" + signatureBase64;
+        return "v=1; a=rsa-sha256; c=" + EmailAddress.cleanHeader(this.canonicalization) +
+            "; d=" + EmailAddress.cleanHeader(this.domain) +
+            "; s=" + EmailAddress.cleanHeader(this.selector) +
+            "; h=" + EmailAddress.cleanHeader(headerList) +
+            "; bh=" + EmailAddress.cleanHeader(bodyHash) +
+            "; b=" + EmailAddress.cleanHeader(signatureBase64);
     }
 }
 
 /// Result envelope returned by email transports upon delivery attempt.
-///
-/// @since v0.1.0
 class EmailSendResult {
-    /// Flag indicating whether message was accepted by the remote transport.
     public bool success;
-
-    /// The Message-ID or provider confirmation identifier.
     public string messageId;
-
-    /// HTTP or SMTP response status code (e.g. 200, 250).
     public int statusCode;
-
-    /// Error description string if delivery failed.
     public string error;
 
-    /// Factory for successful delivery result.
-    ///
-    /// @param messageId Unique message identifier.
-    /// @param code Success status code (typically 250 for SMTP, 200 for HTTP).
-    /// @returns Initialized `EmailSendResult`.
-    /// @since v0.1.0
     public static func ok(string messageId, int code): EmailSendResult {
         EmailSendResult r = new EmailSendResult();
         r.success = true;
@@ -1089,12 +1457,6 @@ class EmailSendResult {
         return r;
     }
 
-    /// Factory for failed delivery result.
-    ///
-    /// @param errorMessage Descriptive failure message.
-    /// @param code Error status code.
-    /// @returns Initialized error `EmailSendResult`.
-    /// @since v0.1.0
     public static func fail(string errorMessage, int code): EmailSendResult {
         EmailSendResult r = new EmailSendResult();
         r.success = false;
@@ -1106,70 +1468,32 @@ class EmailSendResult {
 }
 
 /// Zero-network, in-memory email test inbox for automated unit testing.
-///
-/// Captures sent messages in memory, providing inspection assertions like
-/// `.count()`, `.last()`, `.containsTo()`, and `.containsSubject()`.
-///
-/// @example
-/// ```syntra
-/// let testInbox = new TestInboxTransport();
-/// authService.sendActivation(testInbox, "user@domain.com");
-///
-/// assert(testInbox.count() == 1);
-/// assert(testInbox.containsTo("user@domain.com"));
-/// ```
-/// @since v0.1.0
 class TestInboxTransport {
-    /// In-memory queue of captured messages.
     public EmailMessage[] messages;
 
-    /// Constructs an empty `TestInboxTransport`.
-    ///
-    /// @since v0.1.0
     public static func create(): TestInboxTransport {
         TestInboxTransport t = new TestInboxTransport();
         t.messages = [];
         return t;
     }
 
-    /// Captures the email message into memory and returns success.
-    ///
-    /// @param msg The email message being dispatched.
-    /// @returns Successful `EmailSendResult`.
-    /// @since v0.1.0
     public func send(EmailMessage msg): EmailSendResult {
         this.messages.push(msg);
         return EmailSendResult.ok(msg.messageId, 250);
     }
 
-    /// Returns the number of captured messages.
-    ///
-    /// @returns Total count of sent emails.
-    /// @since v0.1.0
     public func count(): int {
         return this.messages.length();
     }
 
-    /// Returns the most recently captured email message.
-    ///
-    /// @returns Latest `EmailMessage`.
-    /// @since v0.1.0
     public func last(): EmailMessage {
         return this.messages[this.messages.length() - 1];
     }
 
-    /// Clears all captured emails from the test inbox.
-    ///
-    /// @since v0.1.0
     public func clear(): void {
         this.messages = [];
     }
 
-    /// Checks if any captured message was addressed to the specified email address.
-    ///
-    /// @param targetEmail Email address to search for.
-    /// @returns `true` if at least one email contains recipient; otherwise `false`.
-    /// @since v0.1.0
     public func containsTo(string targetEmail): bool {
         int i = 0;
         while (i < this.messages.length()) {
@@ -1186,11 +1510,6 @@ class TestInboxTransport {
         return false;
     }
 
-    /// Checks if any captured message contains the specified substring in its subject.
-    ///
-    /// @param sub Substring to look for.
-    /// @returns `true` if matched; otherwise `false`.
-    /// @since v0.1.0
     public func containsSubject(string sub): bool {
         int i = 0;
         while (i < this.messages.length()) {
@@ -1204,47 +1523,20 @@ class TestInboxTransport {
 }
 
 /// Verified-TLS SMTP transport supporting implicit TLS (port 465) and mandatory STARTTLS.
-/// Fails closed before transmitting credentials or mail payloads if TLS or STARTTLS fails.
-///
-/// @example
-/// ```syntra
-/// let smtp = SmtpTransport.of("smtp.mailgun.org", 587, "user", "secret");
-/// let ok = smtp.verify();
-/// ```
-/// @since v0.1.0
+/// Enforces RFC 5321 address validation, AUTH PLAIN + AUTH LOGIN fallback, guaranteed
+/// `try/finally` socket cleanup, transient-only backoff retries, and O(N) dot-stuffing.
 class SmtpTransport {
-    /// Remote SMTP relay server hostname or IP address (e.g. `"smtp.mailgun.org"`).
     public string host;
-
-    /// Remote SMTP TCP port (conventionally 587 for STARTTLS submission, 465 for implicit SMTPS).
     public int port;
-
-    /// SMTP authentication username.
     public string username;
-
-    /// SMTP authentication password.
     public string password;
-
-    /// Optional custom CA PEM file path for private/test TLS verification.
     public string caPemPath;
-
-    /// Maximum retry attempts on transient network errors.
     public int maxRetries;
-
-    /// Initial delay in milliseconds for exponential backoff retries.
     public int retryDelayMs;
 
-    /// Constructs an `SmtpTransport` instance.
-    ///
-    /// @param host SMTP server hostname.
-    /// @param port Target TCP port number.
-    /// @param username Auth username (leave empty for unauthenticated relay).
-    /// @param password Auth password.
-    /// @returns Configured `SmtpTransport`.
-    /// @since v0.1.0
     public static func of(string host, int port, string username, string password): SmtpTransport {
         SmtpTransport t = new SmtpTransport();
-        t.host = EmailAddress.cleanHeader(host);
+        t.host = EmailAddress.cleanHeader(host).trim();
         t.port = port;
         t.username = username;
         t.password = password;
@@ -1254,27 +1546,33 @@ class SmtpTransport {
         return t;
     }
 
-    /// Configures a custom CA PEM bundle for verifying private SMTP servers.
     public func withCa(string caPemPath): SmtpTransport {
         this.caPemPath = caPemPath;
         return this;
     }
 
+    /// Reads a complete single-line or multi-line RFC 5321 SMTP reply (including 3-char final lines like `"250"`).
     private static func readSmtpResponse(TcpStream stream): string {
-        string buf = "";
+        string[] chunks = [];
+        int totalLen = 0;
         int reads = 0;
-        while (reads < 64 && buf.length() < 65536) {
+        while (reads < 64 && totalLen < 65536) {
             string chunk = stream.read();
             if (chunk.length() == 0) {
-                return buf;
+                return chunks.join("");
             }
-            buf = buf + chunk;
+            chunks.push(chunk);
+            totalLen = totalLen + chunk.length();
+            string buf = chunks.join("");
             if (buf.endsWith("\n")) {
-                string[] lines = buf.split("\n");
-                int lastIdx = lines.length() - 2;
-                if (lastIdx >= 0) {
-                    string lastLine = lines[lastIdx].trim();
-                    if (lastLine.length() >= 4 && lastLine.slice(3, 4) != "-") {
+                string[] lines = EmailParser.splitLines(buf);
+                int idx = lines.length() - 1;
+                while (idx >= 0 && lines[idx].trim().length() == 0) {
+                    idx = idx - 1;
+                }
+                if (idx >= 0) {
+                    string lastLine = lines[idx].trim();
+                    if (lastLine.length() == 3 || (lastLine.length() >= 4 && lastLine.slice(3, 4) != "-")) {
                         return buf;
                     }
                 } else {
@@ -1283,25 +1581,93 @@ class SmtpTransport {
             }
             reads = reads + 1;
         }
-        return buf;
+        return chunks.join("");
+    }
+
+    /// Extracts the 3-digit numeric SMTP status code from the final line of `reply`, or 0 on malformed input.
+    private static func replyStatusCode(string reply): int {
+        string[] lines = EmailParser.splitLines(reply);
+        int idx = lines.length() - 1;
+        while (idx >= 0 && lines[idx].trim().length() == 0) {
+            idx = idx - 1;
+        }
+        if (idx < 0) {
+            return 0;
+        }
+        string lastLine = lines[idx].trim();
+        if (lastLine.length() < 3) {
+            return 0;
+        }
+        int code = 0;
+        int i = 0;
+        while (i < 3) {
+            int d = lastLine.charCodeAt(i) - 48;
+            if (d < 0 || d > 9) {
+                return 0;
+            }
+            code = code * 10 + d;
+            i = i + 1;
+        }
+        return code;
     }
 
     private static func encodeSaslPlain(string user, string pass): string {
         int[] raw = [0];
-        int[] userBytes = Base64.decode(Base64.encodeString(user));
+        int[] userBytes = Sha256.utf8Bytes(user);
         int i = 0;
         while (i < userBytes.length()) {
             raw.push(userBytes[i]);
             i = i + 1;
         }
         raw.push(0);
-        int[] passBytes = Base64.decode(Base64.encodeString(pass));
+        int[] passBytes = Sha256.utf8Bytes(pass);
         int j = 0;
         while (j < passBytes.length()) {
             raw.push(passBytes[j]);
             j = j + 1;
         }
-        return Base64.encode(raw);
+        string tok = Base64.encode(raw);
+        Zeroize.wipe(raw);
+        Zeroize.wipe(passBytes);
+        return tok;
+    }
+
+    private func authenticateSession(TcpStream stream, string ehloCaps): void {
+        if (this.username.length() == 0 && this.password.length() == 0) {
+            return;
+        }
+        string upperCaps = ehloCaps.toUpper();
+        bool advertisesLoginOnly = upperCaps.contains("LOGIN") && upperCaps.contains("PLAIN") == false;
+
+        if (advertisesLoginOnly == false) {
+            string authTok = SmtpTransport.encodeSaslPlain(this.username, this.password);
+            stream.write("AUTH PLAIN " + authTok + "\r\n");
+            string authResp = SmtpTransport.readSmtpResponse(stream);
+            int code = SmtpTransport.replyStatusCode(authResp);
+            if (code == 235) {
+                return;
+            }
+            if (code != 504) {
+                throw "SMTP authentication failed (" + code + ")";
+            }
+        }
+
+        // Fallback to AUTH LOGIN
+        stream.write("AUTH LOGIN\r\n");
+        string loginResp = SmtpTransport.readSmtpResponse(stream);
+        if (SmtpTransport.replyStatusCode(loginResp) != 334) {
+            throw "SMTP AUTH LOGIN challenge rejected";
+        }
+        stream.write(Base64.encodeString(this.username) + "\r\n");
+        string userResp = SmtpTransport.readSmtpResponse(stream);
+        if (SmtpTransport.replyStatusCode(userResp) != 334) {
+            throw "SMTP AUTH LOGIN username rejected";
+        }
+        stream.write(Base64.encodeString(this.password) + "\r\n");
+        string passResp = SmtpTransport.readSmtpResponse(stream);
+        if (SmtpTransport.replyStatusCode(passResp) != 235) {
+            throw "SMTP AUTH LOGIN authentication failed";
+        }
     }
 
     private func connectImplicitTls(): TcpStream {
@@ -1317,106 +1683,109 @@ class SmtpTransport {
         }
         if (this.port == 465) {
             TcpStream tlsStream = this.connectImplicitTls();
-            string greet = SmtpTransport.readSmtpResponse(tlsStream);
-            if (greet.startsWith("220") == false) {
-                tlsStream.close();
-                throw "SMTP implicit TLS greeting rejected";
-            }
-            tlsStream.write("EHLO localhost\r\n");
-            string ehlo = SmtpTransport.readSmtpResponse(tlsStream);
-            if (ehlo.startsWith("250") == false) {
-                tlsStream.close();
-                throw "SMTP EHLO failed over TLS";
-            }
-            if (this.username.length() > 0 || this.password.length() > 0) {
-                string authTok = SmtpTransport.encodeSaslPlain(this.username, this.password);
-                tlsStream.write("AUTH PLAIN " + authTok + "\r\n");
-                string authResp = SmtpTransport.readSmtpResponse(tlsStream);
-                if (authResp.startsWith("235") == false) {
+            bool handedOff = false;
+            try {
+                string greet = SmtpTransport.readSmtpResponse(tlsStream);
+                if (SmtpTransport.replyStatusCode(greet) != 220) {
+                    throw "SMTP implicit TLS greeting rejected";
+                }
+                tlsStream.write("EHLO localhost\r\n");
+                string ehlo = SmtpTransport.readSmtpResponse(tlsStream);
+                if (SmtpTransport.replyStatusCode(ehlo) != 250) {
+                    throw "SMTP EHLO failed over TLS";
+                }
+                this.authenticateSession(tlsStream, ehlo);
+                handedOff = true;
+                return tlsStream;
+            } finally {
+                if (handedOff == false) {
                     tlsStream.close();
-                    throw "SMTP authentication failed";
                 }
             }
-            return tlsStream;
         }
 
         TcpStream stream = TcpStream.connect(this.host, this.port);
-        string greeting = SmtpTransport.readSmtpResponse(stream);
-        if (greeting.startsWith("220") == false) {
-            stream.close();
-            throw "SMTP greeting rejected";
-        }
-        stream.write("EHLO localhost\r\n");
-        string caps = SmtpTransport.readSmtpResponse(stream);
-        string upperCaps = caps.toUpper();
-        bool hasStartTls = upperCaps.contains("250-STARTTLS") || upperCaps.contains("250 STARTTLS");
-        if (caps.startsWith("250") == false || hasStartTls == false) {
-            stream.close();
-            throw "SMTP server does not advertise STARTTLS; aborted before sending credentials";
-        }
-        stream.write("STARTTLS\r\n");
-        string stlsResp = SmtpTransport.readSmtpResponse(stream);
-        if (stlsResp.startsWith("220") == false) {
-            stream.close();
-            throw "SMTP server rejected STARTTLS upgrade";
-        }
-        if (this.caPemPath.length() > 0) {
-            stream.startTlsWithCa(this.host, this.caPemPath);
-        } else {
-            stream.startTls(this.host);
-        }
-        stream.write("EHLO localhost\r\n");
-        string postEhlo = SmtpTransport.readSmtpResponse(stream);
-        if (postEhlo.startsWith("250") == false) {
-            stream.close();
-            throw "SMTP EHLO failed after STARTTLS";
-        }
-        if (this.username.length() > 0 || this.password.length() > 0) {
-            string authTok = SmtpTransport.encodeSaslPlain(this.username, this.password);
-            stream.write("AUTH PLAIN " + authTok + "\r\n");
-            string authResp = SmtpTransport.readSmtpResponse(stream);
-            if (authResp.startsWith("235") == false) {
+        bool handedOff = false;
+        try {
+            string greeting = SmtpTransport.readSmtpResponse(stream);
+            if (SmtpTransport.replyStatusCode(greeting) != 220) {
+                throw "SMTP greeting rejected";
+            }
+            stream.write("EHLO localhost\r\n");
+            string caps = SmtpTransport.readSmtpResponse(stream);
+            string upperCaps = caps.toUpper();
+            bool hasStartTls = upperCaps.contains("250-STARTTLS") || upperCaps.contains("250 STARTTLS");
+            if (SmtpTransport.replyStatusCode(caps) != 250 || hasStartTls == false) {
+                throw "SMTP server does not advertise STARTTLS; aborted before sending credentials";
+            }
+            stream.write("STARTTLS\r\n");
+            string stlsResp = SmtpTransport.readSmtpResponse(stream);
+            if (SmtpTransport.replyStatusCode(stlsResp) != 220) {
+                throw "SMTP server rejected STARTTLS upgrade";
+            }
+            if (this.caPemPath.length() > 0) {
+                stream.startTlsWithCa(this.host, this.caPemPath);
+            } else {
+                stream.startTls(this.host);
+            }
+            stream.write("EHLO localhost\r\n");
+            string postEhlo = SmtpTransport.readSmtpResponse(stream);
+            if (SmtpTransport.replyStatusCode(postEhlo) != 250) {
+                throw "SMTP EHLO failed after STARTTLS";
+            }
+            this.authenticateSession(stream, postEhlo);
+            handedOff = true;
+            return stream;
+        } finally {
+            if (handedOff == false) {
                 stream.close();
-                throw "SMTP authentication failed";
             }
         }
-        return stream;
     }
 
+    /// Performs RFC 5321 §4.5.2 transparency dot-stuffing in O(N).
     private static func dotStuffMime(string mime): string {
-        string[] lines = mime.split("\n");
-        string out = "";
+        string[] lines = EmailParser.splitLines(mime);
+        string[] out = [];
         int i = 0;
         while (i < lines.length()) {
-            string line = lines[i].replace("\r", "");
+            string line = lines[i];
             if (line.startsWith(".")) {
-                out = out + "." + line + "\r\n";
+                out.push("." + line);
             } else {
-                out = out + line + "\r\n";
+                out.push(line);
             }
             i = i + 1;
         }
-        return out;
+        return out.join("\r\n") + "\r\n";
     }
 
     /// Verifies verified-TLS / STARTTLS handshake and optional SMTP AUTH credentials.
     public func verify(): bool {
         try {
             TcpStream stream = this.openVerifiedTlsSession();
-            stream.write("QUIT\r\n");
-            stream.close();
+            try {
+                stream.write("QUIT\r\n");
+            } finally {
+                stream.close();
+            }
             return true;
         } catch (err) {
             return false;
         }
     }
 
-    /// Sends an `EmailMessage` over a verified TLS SMTP session with bounded retries.
+    /// Sends an `EmailMessage` over verified TLS SMTP with exponential backoff on transient errors only.
+    /// Permanent 5xx SMTP rejections and 400 validation errors are never retried.
     public func send(EmailMessage msg): EmailSendResult {
         int attempts = 0;
         int limit = this.maxRetries;
         if (limit < 1) {
             limit = 1;
+        }
+        int delay = this.retryDelayMs;
+        if (delay < 0) {
+            delay = 0;
         }
         EmailSendResult lastRes = EmailSendResult.fail("SMTP delivery failed", 503);
         while (attempts < limit) {
@@ -1424,69 +1793,106 @@ class SmtpTransport {
             if (lastRes.success) {
                 return lastRes;
             }
+            // Do not retry permanent client validation errors (400) or permanent SMTP 5xx (except 503 network error)
+            bool isPermanent = lastRes.statusCode == 400 || (lastRes.statusCode >= 500 && lastRes.statusCode != 503);
+            if (isPermanent) {
+                return lastRes;
+            }
             attempts = attempts + 1;
+            if (attempts < limit && delay > 0) {
+                Task.sleep(delay);
+                delay = delay * 2;
+                if (delay > 10000) {
+                    delay = 10000;
+                }
+            }
         }
         return lastRes;
     }
 
     /// Performs one SMTP delivery transaction over implicit TLS (465) or verified STARTTLS.
     public func sendOnce(EmailMessage msg): EmailSendResult {
+        int totalRecipients = msg.to.length() + msg.cc.length() + msg.bcc.length();
+        if (msg.from.isValid() == false) {
+            return EmailSendResult.fail("SMTP delivery rejected invalid sender address", 400);
+        }
+        if (totalRecipients == 0) {
+            return EmailSendResult.fail("SMTP delivery requires at least one recipient", 400);
+        }
+
+        string[] allRcpts = [];
+        int i = 0;
+        while (i < msg.to.length()) {
+            if (msg.to[i].isValid() == false) {
+                return EmailSendResult.fail("SMTP delivery rejected invalid To recipient address", 400);
+            }
+            allRcpts.push(msg.to[i].address);
+            i = i + 1;
+        }
+        int cIdx = 0;
+        while (cIdx < msg.cc.length()) {
+            if (msg.cc[cIdx].isValid() == false) {
+                return EmailSendResult.fail("SMTP delivery rejected invalid Cc recipient address", 400);
+            }
+            allRcpts.push(msg.cc[cIdx].address);
+            cIdx = cIdx + 1;
+        }
+        int bIdx = 0;
+        while (bIdx < msg.bcc.length()) {
+            if (msg.bcc[bIdx].isValid() == false) {
+                return EmailSendResult.fail("SMTP delivery rejected invalid Bcc recipient address", 400);
+            }
+            allRcpts.push(msg.bcc[bIdx].address);
+            bIdx = bIdx + 1;
+        }
+
         try {
-            int totalRecipients = msg.to.length() + msg.cc.length() + msg.bcc.length();
-            if (msg.from.address.length() == 0 || totalRecipients == 0) {
-                return EmailSendResult.fail("SMTP delivery requires sender and at least one recipient", 400);
-            }
             TcpStream stream = this.openVerifiedTlsSession();
-            string senderAddr = EmailAddress.cleanHeader(msg.from.address);
-            stream.write("MAIL FROM:<" + senderAddr + ">\r\n");
-            string mailResp = SmtpTransport.readSmtpResponse(stream);
-            if (mailResp.startsWith("250") == false) {
-                stream.close();
-                return EmailSendResult.fail("SMTP MAIL FROM rejected", 502);
-            }
-
-            string[] allRcpts = [];
-            int i = 0;
-            while (i < msg.to.length()) {
-                allRcpts.push(EmailAddress.cleanHeader(msg.to[i].address));
-                i = i + 1;
-            }
-            int cIdx = 0;
-            while (cIdx < msg.cc.length()) {
-                allRcpts.push(EmailAddress.cleanHeader(msg.cc[cIdx].address));
-                cIdx = cIdx + 1;
-            }
-            int bIdx = 0;
-            while (bIdx < msg.bcc.length()) {
-                allRcpts.push(EmailAddress.cleanHeader(msg.bcc[bIdx].address));
-                bIdx = bIdx + 1;
-            }
-            int rIdx = 0;
-            while (rIdx < allRcpts.length()) {
-                string rcpt = allRcpts[rIdx];
-                stream.write("RCPT TO:<" + rcpt + ">\r\n");
-                string rcptResp = SmtpTransport.readSmtpResponse(stream);
-                if (rcptResp.startsWith("250") == false) {
-                    stream.close();
-                    return EmailSendResult.fail("SMTP RCPT TO rejected", 502);
+            try {
+                stream.write("MAIL FROM:<" + msg.from.address + ">\r\n");
+                string mailResp = SmtpTransport.readSmtpResponse(stream);
+                int mailCode = SmtpTransport.replyStatusCode(mailResp);
+                if (mailCode != 250) {
+                    int errCode = mailCode;
+                    if (errCode == 0) { errCode = 502; }
+                    return EmailSendResult.fail("SMTP MAIL FROM rejected", errCode);
                 }
-                rIdx = rIdx + 1;
-            }
 
-            stream.write("DATA\r\n");
-            string dataResp = SmtpTransport.readSmtpResponse(stream);
-            if (dataResp.startsWith("354") == false) {
+                int rIdx = 0;
+                while (rIdx < allRcpts.length()) {
+                    string rcpt = allRcpts[rIdx];
+                    stream.write("RCPT TO:<" + rcpt + ">\r\n");
+                    string rcptResp = SmtpTransport.readSmtpResponse(stream);
+                    int rcptCode = SmtpTransport.replyStatusCode(rcptResp);
+                    if (rcptCode != 250 && rcptCode != 251) {
+                        int errCode = rcptCode;
+                        if (errCode == 0) { errCode = 502; }
+                        return EmailSendResult.fail("SMTP RCPT TO rejected", errCode);
+                    }
+                    rIdx = rIdx + 1;
+                }
+
+                stream.write("DATA\r\n");
+                string dataResp = SmtpTransport.readSmtpResponse(stream);
+                int dataCode = SmtpTransport.replyStatusCode(dataResp);
+                if (dataCode != 354) {
+                    int errCode = dataCode;
+                    if (errCode == 0) { errCode = 502; }
+                    return EmailSendResult.fail("SMTP DATA command rejected", errCode);
+                }
+                stream.write(SmtpTransport.dotStuffMime(msg.toMime()) + ".\r\n");
+                string sendResp = SmtpTransport.readSmtpResponse(stream);
+                stream.write("QUIT\r\n");
+                int sendCode = SmtpTransport.replyStatusCode(sendResp);
+                if (sendCode != 250) {
+                    int errCode = sendCode;
+                    if (errCode == 0) { errCode = 502; }
+                    return EmailSendResult.fail("SMTP server rejected message payload", errCode);
+                }
+                return EmailSendResult.ok(msg.messageId, 250);
+            } finally {
                 stream.close();
-                return EmailSendResult.fail("SMTP DATA command rejected", 502);
             }
-            stream.write(SmtpTransport.dotStuffMime(msg.toMime()) + ".\r\n");
-            string sendResp = SmtpTransport.readSmtpResponse(stream);
-            stream.write("QUIT\r\n");
-            stream.close();
-            if (sendResp.startsWith("250") == false) {
-                return EmailSendResult.fail("SMTP server rejected message payload", 502);
-            }
-            return EmailSendResult.ok(msg.messageId, 250);
         } catch (err) {
             return EmailSendResult.fail("SMTP verified TLS delivery failed: " + err, 503);
         }
@@ -1494,46 +1900,71 @@ class SmtpTransport {
 }
 
 class EmailJsonHelper {
+    /// RFC 8259 compliant JSON string escaping (including `\b`, `\f`, and `\u00xx` for all `< 0x20` CTLs) in O(N).
     public static func escape(string s): string {
-        return s.replace("\\", "\\\\")
-            .replace("\"", "\\\"")
-            .replace("\r", "\\r")
-            .replace("\n", "\\n")
-            .replace("\t", "\\t");
+        string[] parts = [];
+        string hex = "0123456789abcdef";
+        int len = s.length();
+        int i = 0;
+        while (i < len) {
+            int ch = s.charCodeAt(i);
+            if (ch == 34) {
+                parts.push("\\\"");
+            } else if (ch == 92) {
+                parts.push("\\\\");
+            } else if (ch == 8) {
+                parts.push("\\b");
+            } else if (ch == 12) {
+                parts.push("\\f");
+            } else if (ch == 10) {
+                parts.push("\\n");
+            } else if (ch == 13) {
+                parts.push("\\r");
+            } else if (ch == 9) {
+                parts.push("\\t");
+            } else if (ch < 32) {
+                int hi = ch / 16;
+                int lo = ch % 16;
+                parts.push("\\u00" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1));
+            } else {
+                parts.push(s.slice(i, i + 1));
+            }
+            i = i + 1;
+        }
+        return parts.join("");
     }
 
+    /// Full RFC 3986 / application/x-www-form-urlencoded UTF-8 byte percent-encoding in O(N).
     public static func urlEncodeBasic(string s): string {
-        return s.replace("%", "%25")
-            .replace("&", "%26")
-            .replace("=", "%3D")
-            .replace("+", "%2B");
+        int[] bytes = Sha256.utf8Bytes(s);
+        string hex = "0123456789ABCDEF";
+        string[] parts = [];
+        int i = 0;
+        int n = bytes.length();
+        while (i < n) {
+            int b = bytes[i];
+            bool unreserved = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+                b == 45 || b == 95 || b == 46 || b == 126;
+            if (unreserved) {
+                parts.push(String.fromCharCode(b));
+            } else {
+                int hi = b / 16;
+                int lo = b % 16;
+                parts.push("%" + hex.slice(hi, hi + 1) + hex.slice(lo, lo + 1));
+            }
+            i = i + 1;
+        }
+        return parts.join("");
     }
 }
 
 /// Resend API transport over verified HTTPS with Bearer authorization.
-///
-/// @example
-/// ```syntra
-/// let resend = ResendTransport.of("re_123456789");
-/// let res = resend.send(msg);
-/// ```
-/// @since v0.1.0
 class ResendTransport {
-    /// Resend API authorization token (`re_...`).
     public string apiKey;
-
-    /// Optional custom CA PEM path for private/test verification.
     public string caPemPath;
-
-    /// Target host and port (default: `"api.resend.com"`, `443`).
     public string endpointHost;
     public int endpointPort;
 
-    /// Constructs a `ResendTransport`.
-    ///
-    /// @param apiKey Resend API Bearer token.
-    /// @returns Configured `ResendTransport`.
-    /// @since v0.1.0
     public static func of(string apiKey): ResendTransport {
         ResendTransport r = new ResendTransport();
         r.apiKey = apiKey;
@@ -1550,7 +1981,6 @@ class ResendTransport {
         return this;
     }
 
-    /// Sends an email via the Resend HTTPS API using Bearer authentication.
     public func send(EmailMessage msg): EmailSendResult {
         if (this.apiKey.length() == 0) {
             return EmailSendResult.fail("Resend API key is required before network transmission", 401);
@@ -1560,27 +1990,29 @@ class ResendTransport {
             fromStr = msg.from.format();
         }
 
-        string toArrayJson = "[";
+        string[] toArr = [];
         int i = 0;
         while (i < msg.to.length()) {
-            string addrJson = "\"" + EmailJsonHelper.escape(msg.to[i].address) + "\"";
-            if (i > 0) {
-                toArrayJson = toArrayJson + "," + addrJson;
-            } else {
-                toArrayJson = toArrayJson + addrJson;
-            }
+            toArr.push("\"" + EmailJsonHelper.escape(msg.to[i].address) + "\"");
             i = i + 1;
         }
-        toArrayJson = toArrayJson + "]";
-
-        string payload = "{\"from\":\"" + EmailJsonHelper.escape(fromStr) + "\",\"to\":" + toArrayJson + ",\"subject\":\"" + EmailJsonHelper.escape(msg.subject) + "\"";
+        string[] payloadParts = [
+            "{\"from\":\"", EmailJsonHelper.escape(fromStr),
+            "\",\"to\":[", toArr.join(","),
+            "],\"subject\":\"", EmailJsonHelper.escape(msg.subject), "\""
+        ];
         if (msg.html.length() > 0) {
-            payload = payload + ",\"html\":\"" + EmailJsonHelper.escape(msg.html) + "\"";
+            payloadParts.push(",\"html\":\"");
+            payloadParts.push(EmailJsonHelper.escape(msg.html));
+            payloadParts.push("\"");
         }
         if (msg.text.length() > 0) {
-            payload = payload + ",\"text\":\"" + EmailJsonHelper.escape(msg.text) + "\"";
+            payloadParts.push(",\"text\":\"");
+            payloadParts.push(EmailJsonHelper.escape(msg.text));
+            payloadParts.push("\"");
         }
-        payload = payload + "}";
+        payloadParts.push("}");
+        string payload = payloadParts.join("");
 
         Map<string, string> headers = new Map<string, string>();
         headers.set("Authorization", "Bearer " + this.apiKey);
@@ -1603,25 +2035,12 @@ class ResendTransport {
 }
 
 /// SendGrid API transport over verified HTTPS with Bearer authorization.
-///
-/// @example
-/// ```syntra
-/// let sendgrid = SendGridTransport.of("SG.123456789");
-/// let res = sendgrid.send(msg);
-/// ```
-/// @since v0.1.0
 class SendGridTransport {
-    /// SendGrid API authorization token (`SG....`).
     public string apiKey;
     public string caPemPath;
     public string endpointHost;
     public int endpointPort;
 
-    /// Constructs a `SendGridTransport`.
-    ///
-    /// @param apiKey SendGrid Bearer API key.
-    /// @returns Configured `SendGridTransport`.
-    /// @since v0.1.0
     public static func of(string apiKey): SendGridTransport {
         SendGridTransport s = new SendGridTransport();
         s.apiKey = apiKey;
@@ -1638,7 +2057,6 @@ class SendGridTransport {
         return this;
     }
 
-    /// Sends an email via the SendGrid HTTPS API using Bearer authentication.
     public func send(EmailMessage msg): EmailSendResult {
         if (this.apiKey.length() == 0) {
             return EmailSendResult.fail("SendGrid API key is required before network transmission", 401);
@@ -1648,28 +2066,30 @@ class SendGridTransport {
             fromEmail = msg.from.address;
         }
 
-        string toListJson = "[";
+        string[] toEntries = [];
         int i = 0;
         while (i < msg.to.length()) {
-            string entry = "{\"email\":\"" + EmailJsonHelper.escape(msg.to[i].address) + "\"}";
-            if (i > 0) {
-                toListJson = toListJson + "," + entry;
-            } else {
-                toListJson = toListJson + entry;
-            }
+            toEntries.push("{\"email\":\"" + EmailJsonHelper.escape(msg.to[i].address) + "\"}");
             i = i + 1;
         }
-        toListJson = toListJson + "]";
 
-        string payload = "{\"personalizations\":[{\"to\":" + toListJson + ",\"subject\":\"" + EmailJsonHelper.escape(msg.subject) + "\"}],";
-        payload = payload + "\"from\":{\"email\":\"" + EmailJsonHelper.escape(fromEmail) + "\"},\"content\":[";
-
+        string[] payloadParts = [
+            "{\"personalizations\":[{\"to\":[", toEntries.join(","),
+            "],\"subject\":\"", EmailJsonHelper.escape(msg.subject),
+            "\"}],\"from\":{\"email\":\"", EmailJsonHelper.escape(fromEmail),
+            "\"},\"content\":["
+        ];
         if (msg.html.length() > 0) {
-            payload = payload + "{\"type\":\"text/html\",\"value\":\"" + EmailJsonHelper.escape(msg.html) + "\"}";
+            payloadParts.push("{\"type\":\"text/html\",\"value\":\"");
+            payloadParts.push(EmailJsonHelper.escape(msg.html));
+            payloadParts.push("\"}");
         } else {
-            payload = payload + "{\"type\":\"text/plain\",\"value\":\"" + EmailJsonHelper.escape(msg.text) + "\"}";
+            payloadParts.push("{\"type\":\"text/plain\",\"value\":\"");
+            payloadParts.push(EmailJsonHelper.escape(msg.text));
+            payloadParts.push("\"}");
         }
-        payload = payload + "]}";
+        payloadParts.push("]}");
+        string payload = payloadParts.join("");
 
         Map<string, string> headers = new Map<string, string>();
         headers.set("Authorization", "Bearer " + this.apiKey);
@@ -1692,25 +2112,12 @@ class SendGridTransport {
 }
 
 /// Postmark API transport over verified HTTPS with `X-Postmark-Server-Token`.
-///
-/// @example
-/// ```syntra
-/// let postmark = PostmarkTransport.of("postmark-server-token");
-/// let res = postmark.send(msg);
-/// ```
-/// @since v0.1.0
 class PostmarkTransport {
-    /// Postmark server API token.
     public string serverToken;
     public string caPemPath;
     public string endpointHost;
     public int endpointPort;
 
-    /// Constructs a `PostmarkTransport`.
-    ///
-    /// @param token Postmark server API token.
-    /// @returns Configured `PostmarkTransport`.
-    /// @since v0.1.0
     public static func of(string token): PostmarkTransport {
         PostmarkTransport p = new PostmarkTransport();
         p.serverToken = token;
@@ -1727,7 +2134,6 @@ class PostmarkTransport {
         return this;
     }
 
-    /// Sends an email via the Postmark HTTPS API with `X-Postmark-Server-Token`.
     public func send(EmailMessage msg): EmailSendResult {
         if (this.serverToken.length() == 0) {
             return EmailSendResult.fail("Postmark server token is required before network transmission", 401);
@@ -1737,25 +2143,30 @@ class PostmarkTransport {
             fromStr = msg.from.format();
         }
 
-        string toList = "";
+        string[] toArr = [];
         int i = 0;
         while (i < msg.to.length()) {
-            if (i > 0) {
-                toList = toList + ", " + msg.to[i].address;
-            } else {
-                toList = toList + msg.to[i].address;
-            }
+            toArr.push(msg.to[i].address);
             i = i + 1;
         }
 
-        string payload = "{\"From\":\"" + EmailJsonHelper.escape(fromStr) + "\",\"To\":\"" + EmailJsonHelper.escape(toList) + "\",\"Subject\":\"" + EmailJsonHelper.escape(msg.subject) + "\"";
+        string[] payloadParts = [
+            "{\"From\":\"", EmailJsonHelper.escape(fromStr),
+            "\",\"To\":\"", EmailJsonHelper.escape(toArr.join(", ")),
+            "\",\"Subject\":\"", EmailJsonHelper.escape(msg.subject), "\""
+        ];
         if (msg.html.length() > 0) {
-            payload = payload + ",\"HtmlBody\":\"" + EmailJsonHelper.escape(msg.html) + "\"";
+            payloadParts.push(",\"HtmlBody\":\"");
+            payloadParts.push(EmailJsonHelper.escape(msg.html));
+            payloadParts.push("\"");
         }
         if (msg.text.length() > 0) {
-            payload = payload + ",\"TextBody\":\"" + EmailJsonHelper.escape(msg.text) + "\"";
+            payloadParts.push(",\"TextBody\":\"");
+            payloadParts.push(EmailJsonHelper.escape(msg.text));
+            payloadParts.push("\"");
         }
-        payload = payload + "}";
+        payloadParts.push("}");
+        string payload = payloadParts.join("");
 
         Map<string, string> headers = new Map<string, string>();
         headers.set("X-Postmark-Server-Token", this.serverToken);
@@ -1777,33 +2188,39 @@ class PostmarkTransport {
     }
 }
 
-/// Mailgun API transport over verified HTTPS with HTTP Basic authentication.
-///
-/// @example
-/// ```syntra
-/// let mailgun = MailgunTransport.of("mg.example.com", "key-123456789");
-/// let res = mailgun.send(msg);
-/// ```
-/// @since v0.1.0
+/// Mailgun API transport over verified HTTPS with HTTP Basic authentication and strict domain validation.
 class MailgunTransport {
-    /// Mailgun verified sending domain.
     public string domain;
-
-    /// Mailgun API key.
     public string apiKey;
     public string caPemPath;
     public string endpointHost;
     public int endpointPort;
 
-    /// Constructs a `MailgunTransport`.
-    ///
-    /// @param domain Sending domain (e.g. `"mg.mydomain.com"`).
-    /// @param apiKey Mailgun API key.
-    /// @returns Configured `MailgunTransport`.
-    /// @since v0.1.0
+    private static func isValidDomain(string d): bool {
+        int len = d.length();
+        if (len < 3 || len > 253 || d.startsWith(".") || d.endsWith(".") || d.contains("..")) {
+            return false;
+        }
+        bool hasDot = false;
+        int i = 0;
+        while (i < len) {
+            int ch = d.charCodeAt(i);
+            if (ch == 46) {
+                hasDot = true;
+            } else {
+                bool ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 45;
+                if (ok == false) {
+                    return false;
+                }
+            }
+            i = i + 1;
+        }
+        return hasDot;
+    }
+
     public static func of(string domain, string apiKey): MailgunTransport {
         MailgunTransport m = new MailgunTransport();
-        m.domain = EmailAddress.cleanHeader(domain);
+        m.domain = EmailAddress.cleanHeader(domain).trim();
         m.apiKey = apiKey;
         m.caPemPath = "";
         m.endpointHost = "api.mailgun.net";
@@ -1818,38 +2235,41 @@ class MailgunTransport {
         return this;
     }
 
-    /// Sends an email via the Mailgun HTTPS API with HTTP Basic authentication.
     public func send(EmailMessage msg): EmailSendResult {
         if (this.apiKey.length() == 0 || this.domain.length() == 0) {
             return EmailSendResult.fail("Mailgun domain and API key are required before network transmission", 401);
+        }
+        if (MailgunTransport.isValidDomain(this.domain) == false) {
+            return EmailSendResult.fail("Mailgun rejected invalid sending domain", 400);
         }
         string fromStr = "postmaster@" + this.domain;
         if (msg.from.address.length() > 0) {
             fromStr = msg.from.format();
         }
 
-        string toList = "";
+        string[] toArr = [];
         int i = 0;
         while (i < msg.to.length()) {
-            if (i > 0) {
-                toList = toList + "," + msg.to[i].address;
-            } else {
-                toList = toList + msg.to[i].address;
-            }
+            toArr.push(msg.to[i].address);
             i = i + 1;
         }
 
-        string payload = "from=" + EmailJsonHelper.urlEncodeBasic(fromStr)
-            + "&to=" + EmailJsonHelper.urlEncodeBasic(toList)
-            + "&subject=" + EmailJsonHelper.urlEncodeBasic(msg.subject);
+        string[] payloadParts = [
+            "from=", EmailJsonHelper.urlEncodeBasic(fromStr),
+            "&to=", EmailJsonHelper.urlEncodeBasic(toArr.join(",")),
+            "&subject=", EmailJsonHelper.urlEncodeBasic(msg.subject)
+        ];
         if (msg.text.length() > 0) {
-            payload = payload + "&text=" + EmailJsonHelper.urlEncodeBasic(msg.text);
+            payloadParts.push("&text=");
+            payloadParts.push(EmailJsonHelper.urlEncodeBasic(msg.text));
         }
         if (msg.html.length() > 0) {
-            payload = payload + "&html=" + EmailJsonHelper.urlEncodeBasic(msg.html);
+            payloadParts.push("&html=");
+            payloadParts.push(EmailJsonHelper.urlEncodeBasic(msg.html));
         }
+        string payload = payloadParts.join("");
 
-        string path = "/v3/" + EmailAddress.cleanHeader(this.domain) + "/messages";
+        string path = "/v3/" + this.domain + "/messages";
         Map<string, string> headers = new Map<string, string>();
         headers.set("Authorization", "Basic " + Base64.encodeString("api:" + this.apiKey));
 

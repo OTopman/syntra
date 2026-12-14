@@ -1,8 +1,8 @@
 use crate::value::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepMode {
@@ -103,6 +103,9 @@ pub enum DebugEvent {
 
 pub struct DebugHookState {
     pub breakpoints: HashMap<String, HashSet<usize>>,
+    /// Lock-free-to-read live breakpoints shared with DAP/CLI so `setBreakpoints`
+    /// never blocks when the debuggee is running.
+    pub live_breakpoints: Arc<RwLock<HashMap<String, HashSet<usize>>>>,
     pub function_breakpoints: Arc<Mutex<HashSet<String>>>,
     pub step_mode: StepMode,
     pub cmd_rx: Receiver<DebugCommand>,
@@ -115,6 +118,8 @@ pub struct DebugHookState {
     pub capture_output: Arc<AtomicBool>,
     pub pause_requested: Arc<AtomicBool>,
     pub quit_requested: Arc<AtomicBool>,
+    pub is_paused: Arc<AtomicBool>,
+    pub active_thread_id: Arc<AtomicU64>,
 }
 
 pub struct DebugHandle {
@@ -150,6 +155,7 @@ pub fn create_debug_channel() -> (Arc<Mutex<DebugHookState>>, DebugHandle) {
     );
     let state = Arc::new(Mutex::new(DebugHookState {
         breakpoints: HashMap::new(),
+        live_breakpoints: Arc::new(RwLock::new(HashMap::new())),
         function_breakpoints: Arc::new(Mutex::new(HashSet::new())),
         step_mode: StepMode::StepInto,
         cmd_rx,
@@ -162,6 +168,8 @@ pub fn create_debug_channel() -> (Arc<Mutex<DebugHookState>>, DebugHandle) {
         capture_output: Arc::new(AtomicBool::new(false)),
         pause_requested: Arc::new(AtomicBool::new(false)),
         quit_requested: Arc::new(AtomicBool::new(false)),
+        is_paused: Arc::new(AtomicBool::new(false)),
+        active_thread_id: Arc::new(AtomicU64::new(1)),
     }));
     let handle = DebugHandle { cmd_tx, event_rx };
     (state, handle)

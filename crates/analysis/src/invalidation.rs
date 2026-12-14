@@ -99,15 +99,19 @@ impl AnalysisCache {
         report.invalidated_and_recomputed = to_invalidate.len();
         report.cache_hits = module.functions.len().saturating_sub(to_invalidate.len());
 
-        // 4. Recompute facts for invalidated functions
+        // 4. Recompute facts for invalidated functions (compute module effects ONCE -> O(N))
+        let module_effects = if to_invalidate.is_empty() {
+            None
+        } else {
+            Some(EffectAnalyzer::analyze_module(module, call_graph))
+        };
         for func in &module.functions {
             if to_invalidate.contains(&func.name) {
                 let escape_facts = EscapeAnalyzer::analyze_function(func, module);
-                let effects = EffectAnalyzer::analyze_module(module, call_graph)
-                    .function_effects
-                    .get(&func.name)
-                    .copied()
-                    .unwrap_or_default();
+                let effects = module_effects
+                    .as_ref()
+                    .map(|report| report.get_effects(&func.name))
+                    .unwrap_or_else(EffectSet::effectful);
 
                 let callees = call_graph
                     .nodes

@@ -29,7 +29,17 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_canonical_lower_hex(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 struct Sha256Encoder {
@@ -254,6 +264,10 @@ fn encode_op(enc: &mut Sha256Encoder, op: &Op) {
             enc.u8(15);
             enc.u64(array.0 as u64);
         }
+        Op::IntToFloat(val) => {
+            enc.u8(20);
+            enc.u64(val.0 as u64);
+        }
         Op::Call { func_name, args } => {
             enc.u8(16);
             enc.str(func_name);
@@ -415,6 +429,26 @@ pub fn compute_sir_digest(module: &SirModule) -> String {
     enc.u64(module.functions.len() as u64);
     for func in &module.functions {
         encode_function(&mut enc, func);
+    }
+
+    if !module.extern_funcs.is_empty() {
+        let mut exts: Vec<&syntra_sir::ir::SirExternFunc> = module.extern_funcs.iter().collect();
+        exts.sort_by(|a, b| {
+            (&a.name, &a.abi, &a.library, &a.symbol).cmp(&(&b.name, &b.abi, &b.library, &b.symbol))
+        });
+        enc.str("ffi_imports");
+        enc.u64(exts.len() as u64);
+        for ext in exts {
+            enc.str(&ext.name);
+            enc.str(&ext.abi);
+            enc.opt_str(ext.library.as_deref());
+            enc.str(&ext.symbol);
+            enc.u64(ext.params.len() as u64);
+            for p in &ext.params {
+                encode_type(&mut enc, p);
+            }
+            encode_type(&mut enc, &ext.return_type);
+        }
     }
     enc.finish_hex()
 }
@@ -592,6 +626,18 @@ impl BuildIdentity {
         self.verify()?;
         match (&self.signer_public_key, &self.signature) {
             (Some(pk_hex), Some(sig_hex)) => {
+                if !is_canonical_lower_hex(pk_hex, 64) {
+                    return Err(
+                        "non-canonical signer_public_key: expected 64 lowercase hex characters"
+                            .to_string(),
+                    );
+                }
+                if !is_canonical_lower_hex(sig_hex, 128) {
+                    return Err(
+                        "non-canonical manifest signature: expected 128 lowercase hex characters"
+                            .to_string(),
+                    );
+                }
                 let pk = parse_fixed_hex::<32>(pk_hex, "signer_public_key")?;
                 let sig = parse_fixed_hex::<64>(sig_hex, "manifest signature")?;
                 if let Some(exp_hex) = expected_signer_hex {
@@ -1078,6 +1124,7 @@ mod tests {
                 }],
             }],
             class_sizes,
+            extern_funcs: Vec::new(),
         }
     }
 

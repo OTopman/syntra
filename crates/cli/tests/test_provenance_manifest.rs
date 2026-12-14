@@ -533,6 +533,7 @@ func main(): int {
             name: "opt001_diff".to_string(),
             functions: vec![callee, main_fn],
             class_sizes: HashMap::new(),
+            extern_funcs: Vec::new(),
         };
         let mut pgo_module = unopt_module.clone();
 

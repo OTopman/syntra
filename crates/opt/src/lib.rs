@@ -51,9 +51,11 @@ impl OptimizationPass for DeadCodeEliminationWrapper {
         "DeadCodeElimination"
     }
     fn run(&self, module: &mut SirModule) -> Result<bool, Vec<Diagnostic>> {
+        let call_graph = syntra_analysis::CallGraph::build(module);
+        let effects = syntra_analysis::EffectAnalyzer::analyze_module(module, &call_graph);
         let mut changed = false;
         for func in &mut module.functions {
-            if self.0.run_on_function(func) {
+            if self.0.run_on_function_with_effects(func, Some(&effects)) {
                 changed = true;
             }
         }
@@ -227,6 +229,7 @@ mod tests {
                 entry_block: BlockId(0),
             }],
             class_sizes: std::collections::HashMap::new(),
+            extern_funcs: Vec::new(),
         };
 
         let pipeline = OptimizationPipeline::default_pipeline();
@@ -314,6 +317,7 @@ mod tests {
                 entry_block: BlockId(0),
             }],
             class_sizes: std::collections::HashMap::new(),
+            extern_funcs: Vec::new(),
         };
 
         let pipeline = OptimizationPipeline::constant_folding_dce();
@@ -369,6 +373,7 @@ mod tests {
                 entry_block: BlockId(0),
             }],
             class_sizes: std::collections::HashMap::new(),
+            extern_funcs: Vec::new(),
         };
         let original = module.clone();
         let pipeline = OptimizationPipeline {
@@ -441,6 +446,7 @@ mod tests {
                 entry_block: BlockId(0),
             }],
             class_sizes: std::collections::HashMap::new(),
+            extern_funcs: Vec::new(),
         };
 
         let mut mod_clone = loop_alloc_module;

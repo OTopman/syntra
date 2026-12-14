@@ -1421,6 +1421,11 @@ class TypeChecker {
                                 arr.isArray = true;
                                 return arr;
                             }
+                            if (memberName == "secureRandomBytes") {
+                                Type arr = Type.Int();
+                                arr.isArray = true;
+                                return arr;
+                            }
                             if (memberName == "timeMs" || memberName == "monotonicMs" || memberName == "exec" || memberName == "execArgs") {
                                 return Type.Int();
                             }
@@ -1431,6 +1436,21 @@ class TypeChecker {
                                 return Type.Void();
                             }
                             this.error("Unknown static method 'System." + memberName + "'", expr.span);
+                            return Type.Unknown();
+                        }
+                        if (prefix == "Signal") {
+                            int siga = 1;
+                            while (siga < expr.childCount()) {
+                                this.checkExpression(expr.getChild(siga));
+                                siga = siga + 1;
+                            }
+                            if (memberName == "trapShutdown" || memberName == "reset") {
+                                return Type.Void();
+                            }
+                            if (memberName == "shouldShutdown") {
+                                return Type.Bool();
+                            }
+                            this.error("Unknown static method 'Signal." + memberName + "'", expr.span);
                             return Type.Unknown();
                         }
                         if (prefix == "String") {
@@ -1553,6 +1573,15 @@ class TypeChecker {
                                 }
                                 if (objTy.extra.endsWith(",string")) {
                                     return Type.String();
+                                }
+                                if (objTy.extra.endsWith(",int")) {
+                                    return Type.Int();
+                                }
+                                if (objTy.extra.endsWith(",float")) {
+                                    return Type.Float();
+                                }
+                                if (objTy.extra.endsWith(",bool")) {
+                                    return Type.Bool();
                                 }
                                 return Type.Unknown();
                             }

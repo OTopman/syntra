@@ -429,6 +429,12 @@ impl IsolatedChild for WindowsChild {
                 self.exit_status = Some(parsed);
                 return Ok(self.exit_status);
             }
+            if wait != WAIT_TIMEOUT {
+                let err = GetLastError();
+                return Err(SandboxError::IoFailure(format!(
+                    "WaitForSingleObject failed (result={wait:#x}, Win32 error {err})"
+                )));
+            }
         }
         Ok(None)
     }

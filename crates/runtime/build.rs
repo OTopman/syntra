@@ -35,6 +35,13 @@ fn compile_c_archive(out_dir: &Path, src: &str, stem: &str, target: &str) {
 
         let mut cmd = Command::new(&cc);
         cmd.arg("-c").arg("-O2");
+        if target.contains("apple-darwin") {
+            if target.starts_with("x86_64-") {
+                cmd.arg("-arch").arg("x86_64");
+            } else if target.starts_with("aarch64-") {
+                cmd.arg("-arch").arg("arm64");
+            }
+        }
         if !target.contains("windows") {
             cmd.arg("-fPIC");
         }
@@ -67,6 +74,9 @@ fn main() {
 
     compile_c_archive(&out_dir, "native/syntra_tls.c", "syntra_tls", &target);
     compile_c_archive(&out_dir, "native/syntra_jit.c", "syntra_jit", &target);
+    compile_c_archive(&out_dir, "native/syntra_ffi.c", "syntra_ffi", &target);
+    compile_c_archive(&out_dir, "native/syntra_db.c", "syntra_db", &target);
+    compile_c_archive(&out_dir, "native/syntra_crypto.c", "syntra_crypto", &target);
 
     if target.contains("linux") {
         println!("cargo:rustc-link-lib=dl");

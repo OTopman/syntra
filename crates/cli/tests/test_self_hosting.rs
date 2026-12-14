@@ -59,6 +59,7 @@ fn test_self_hosting_loop_variable_codegen_and_execution() {
 
     let self_compile_status = Command::new(&syn_self_bin)
         .arg(&cf_src)
+        .arg("--emit-asm")
         .arg("-o")
         .arg(output_arg)
         .current_dir(&temp_dir)
@@ -717,6 +718,7 @@ fn test_self_hosting_stage2_and_stage3_bootstrap_convergence() {
     let stage2_asm_path = PathBuf::from(format!("{}.s", stage2_bin.display()));
     let stage2_out = Command::new(&stage1_bin)
         .arg("src/syn_self.syn")
+        .arg("--emit-asm")
         .arg("--rt")
         .arg("crates/runtime/native/syntra_rt.c")
         .arg("-o")
@@ -737,6 +739,7 @@ fn test_self_hosting_stage2_and_stage3_bootstrap_convergence() {
     let stage3_asm_path = PathBuf::from(format!("{}.s", stage3_bin.display()));
     let stage3_out = Command::new(&stage2_bin)
         .arg("src/syn_self.syn")
+        .arg("--emit-asm")
         .arg("--rt")
         .arg("crates/runtime/native/syntra_rt.c")
         .arg("-o")
@@ -1174,6 +1177,7 @@ func main(): int {{
     let self_build = Command::new(&syn_self_bin)
         .arg(&src_path)
         .arg("--release")
+        .arg("--emit-ir")
         .arg("--rt")
         .arg("crates/runtime/native/syntra_rt.c")
         .arg("-o")

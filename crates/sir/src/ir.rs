@@ -45,11 +45,53 @@ impl fmt::Display for MemoryDomain {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FfiCType {
+    Void,
+    I32,
+    U32,
+    I64,
+    F32,
+    F64,
+    Bool,
+    Ptr,
+    CString,
+}
+
+impl FfiCType {
+    pub fn from_type_name(name: &str) -> Self {
+        match name {
+            "void" => FfiCType::Void,
+            "i32" | "c_int" => FfiCType::I32,
+            "u32" | "c_uint" => FfiCType::U32,
+            "f32" => FfiCType::F32,
+            "float" | "f64" => FfiCType::F64,
+            "bool" | "c_bool" => FfiCType::Bool,
+            "c_ptr" | "ptr" => FfiCType::Ptr,
+            "string" => FfiCType::CString,
+            _ => FfiCType::I64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SirExternFunc {
+    pub name: String,
+    pub abi: String,
+    pub library: Option<String>,
+    pub symbol: String,
+    pub params: Vec<Type>,
+    pub return_type: Type,
+    pub param_c_types: Vec<FfiCType>,
+    pub return_c_type: FfiCType,
+}
+
 #[derive(Debug, Clone)]
 pub struct SirModule {
     pub name: String,
     pub functions: Vec<SirFunction>,
     pub class_sizes: HashMap<String, usize>,
+    pub extern_funcs: Vec<SirExternFunc>,
 }
 
 #[derive(Debug, Clone, Hash)]
@@ -91,6 +133,7 @@ pub enum Op {
     ConstBool(bool),
     ConstString(String),
     ConstNull,
+    IntToFloat(ValueId),
     Binary {
         op: BinaryOp,
         left: ValueId,
@@ -165,6 +208,7 @@ impl Hash for Op {
             Op::ConstBool(value) => value.hash(state),
             Op::ConstString(value) => value.hash(state),
             Op::ConstNull => {}
+            Op::IntToFloat(val) => val.hash(state),
             Op::Binary { op, left, right } => {
                 op.hash(state);
                 left.hash(state);

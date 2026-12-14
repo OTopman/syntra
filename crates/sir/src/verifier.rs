@@ -28,6 +28,9 @@ impl DominatorSets {
 
 pub struct SirVerifier<'a> {
     func: &'a SirFunction,
+    module: Option<&'a SirModule>,
+    class_parents: Option<&'a HashMap<String, String>>,
+    interface_implementors: Option<&'a HashMap<String, Vec<String>>>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -35,7 +38,100 @@ impl<'a> SirVerifier<'a> {
     pub fn new(func: &'a SirFunction) -> Self {
         Self {
             func,
+            module: None,
+            class_parents: None,
+            interface_implementors: None,
             diagnostics: Vec::new(),
+        }
+    }
+
+    pub fn with_module(mut self, module: &'a SirModule) -> Self {
+        self.module = Some(module);
+        self
+    }
+
+    pub fn with_hierarchy(
+        mut self,
+        class_parents: &'a HashMap<String, String>,
+        interface_implementors: &'a HashMap<String, Vec<String>>,
+    ) -> Self {
+        self.class_parents = Some(class_parents);
+        self.interface_implementors = Some(interface_implementors);
+        self
+    }
+
+    fn types_assignable(&self, from: &Type, to: &Type) -> bool {
+        if from.is_assignable_to(to) {
+            return true;
+        }
+        match (from, to) {
+            (Type::Class(sub), Type::Class(base)) => {
+                if self.class_parents.is_none() && self.interface_implementors.is_none() {
+                    return true;
+                }
+                if let Some(parents) = self.class_parents {
+                    let mut cur = parents.get(sub);
+                    let mut depth = 0;
+                    while let Some(p) = cur {
+                        if p == base {
+                            return true;
+                        }
+                        depth += 1;
+                        if depth > 64 {
+                            break;
+                        }
+                        cur = parents.get(p);
+                    }
+                }
+                if let Some(impls) = self.interface_implementors {
+                    if impls.get(base).is_some_and(|v| v.contains(sub)) {
+                        return true;
+                    }
+                    if let Some(parents) = self.class_parents {
+                        let mut cur = parents.get(sub);
+                        let mut depth = 0;
+                        while let Some(p) = cur {
+                            if impls.get(base).is_some_and(|v| v.contains(p)) {
+                                return true;
+                            }
+                            depth += 1;
+                            if depth > 64 {
+                                break;
+                            }
+                            cur = parents.get(p);
+                        }
+                    }
+                }
+                false
+            }
+            (Type::Class(cls), Type::Interface(iface)) => {
+                if let Some(impls) = self.interface_implementors {
+                    if impls.get(iface).is_some_and(|v| v.contains(cls)) {
+                        return true;
+                    }
+                    // Also check ancestors
+                    if let Some(parents) = self.class_parents {
+                        let mut cur = parents.get(cls);
+                        let mut depth = 0;
+                        while let Some(p) = cur {
+                            if impls.get(iface).is_some_and(|v| v.contains(p)) {
+                                return true;
+                            }
+                            depth += 1;
+                            if depth > 64 {
+                                break;
+                            }
+                            cur = parents.get(p);
+                        }
+                    }
+                    false
+                } else {
+                    // When standalone `verify_module` runs without hierarchy map, allow class->interface.
+                    true
+                }
+            }
+            (Type::Array(a), Type::Array(b)) => self.types_assignable(a, b),
+            _ => false,
         }
     }
 
@@ -154,7 +250,7 @@ impl<'a> SirVerifier<'a> {
                             *span,
                         );
                         if let Some(value_ty) = definitions.get(value).map(|d| &d.ty) {
-                            if !value_ty.is_assignable_to(&self.func.return_type) {
+                            if !self.types_assignable(value_ty, &self.func.return_type) {
                                 self.diagnostics.push(Diagnostic::error(
                                     "SIR-003",
                                     format!(
@@ -361,7 +457,7 @@ impl<'a> SirVerifier<'a> {
         }
         for (index, (arg, (_, param_ty))) in args.iter().zip(params).enumerate() {
             if let Some(arg_ty) = definitions.get(arg).map(|definition| &definition.ty) {
-                if !arg_ty.is_assignable_to(param_ty) {
+                if !self.types_assignable(arg_ty, param_ty) {
                     self.diagnostics.push(Diagnostic::error(
                         "SIR-003",
                         format!(
@@ -428,9 +524,17 @@ impl<'a> SirVerifier<'a> {
         };
 
         match &instruction.op {
-            // Lowering uses integer zero as a bit-level null/void sentinel in
-            // a few synthetic paths. Its declared SIR type is authoritative.
-            Op::ConstInt(_) => {}
+            Op::ConstInt(_) => {
+                if !matches!(instruction.ty, Type::Int | Type::Unknown) {
+                    self.push_type_error(
+                        format!(
+                            "ConstInt result type must be 'int', found '{}'",
+                            instruction.ty
+                        ),
+                        instruction.span,
+                    );
+                }
+            }
             Op::ConstFloat(_) => check_expected_result(self, Type::Float),
             Op::ConstBool(_) => check_expected_result(self, Type::Bool),
             Op::ConstString(_) => check_expected_result(self, Type::String),
@@ -446,6 +550,17 @@ impl<'a> SirVerifier<'a> {
                         ),
                         instruction.span,
                     );
+                }
+            }
+            Op::IntToFloat(val) => {
+                check_expected_result(self, Type::Float);
+                if let Some(ty) = op_ty(*val) {
+                    if !matches!(ty, Type::Int | Type::Unknown) {
+                        self.push_type_error(
+                            format!("IntToFloat operand must be 'int', found '{ty}'"),
+                            instruction.span,
+                        );
+                    }
                 }
             }
             Op::Binary { op, left, right } => {
@@ -464,6 +579,16 @@ impl<'a> SirVerifier<'a> {
                                     );
                                 }
                             }
+                        }
+                        if matches!(
+                            (l_ty, r_ty),
+                            (Some(Type::Int), Some(Type::Float))
+                                | (Some(Type::Float), Some(Type::Int))
+                        ) {
+                            self.push_type_error(
+                                "Arithmetic operands must have homogeneous types (insert Op::IntToFloat)",
+                                instruction.span,
+                            );
                         }
                         let expected = if matches!(l_ty, Some(Type::Float))
                             || matches!(r_ty, Some(Type::Float))
@@ -509,6 +634,16 @@ impl<'a> SirVerifier<'a> {
                                     );
                                 }
                             }
+                        }
+                        if matches!(
+                            (l_ty, r_ty),
+                            (Some(Type::Int), Some(Type::Float))
+                                | (Some(Type::Float), Some(Type::Int))
+                        ) {
+                            self.push_type_error(
+                                "Relational comparison operands must have homogeneous types (insert Op::IntToFloat)",
+                                instruction.span,
+                            );
                         }
                         check_expected_result(self, Type::Bool);
                     }
@@ -609,7 +744,7 @@ impl<'a> SirVerifier<'a> {
                             );
                         } else if *ptr_ty != Type::Unknown
                             && *val_ty != Type::Unknown
-                            && !val_ty.is_assignable_to(ptr_ty)
+                            && !self.types_assignable(val_ty, ptr_ty)
                         {
                             self.push_type_error(
                                 format!(
@@ -621,7 +756,7 @@ impl<'a> SirVerifier<'a> {
                     }
                 }
             }
-            Op::GetField { object, .. } => {
+            Op::GetField { object, offset, .. } => {
                 if instruction.ty == Type::Void {
                     self.push_type_error(
                         "GetField result cannot have type 'void'",
@@ -636,10 +771,26 @@ impl<'a> SirVerifier<'a> {
                             ),
                             instruction.span,
                         );
+                    } else if let (Some(module), Type::Class(cls_name)) = (self.module, obj_ty) {
+                        if let Some(&cls_size) = module.class_sizes.get(cls_name) {
+                            if *offset % 8 != 0 || offset.saturating_add(8) > cls_size {
+                                self.push_type_error(
+                                    format!(
+                                        "GetField offset {offset} out of bounds for class '{cls_name}' (size {cls_size})"
+                                    ),
+                                    instruction.span,
+                                );
+                            }
+                        }
                     }
                 }
             }
-            Op::SetField { object, val, .. } => {
+            Op::SetField {
+                object,
+                val,
+                offset,
+                ..
+            } => {
                 check_expected_result(self, Type::Void);
                 if let Some(obj_ty) = op_ty(*object) {
                     if !Self::is_object_like(obj_ty) {
@@ -649,6 +800,17 @@ impl<'a> SirVerifier<'a> {
                             ),
                             instruction.span,
                         );
+                    } else if let (Some(module), Type::Class(cls_name)) = (self.module, obj_ty) {
+                        if let Some(&cls_size) = module.class_sizes.get(cls_name) {
+                            if *offset % 8 != 0 || offset.saturating_add(8) > cls_size {
+                                self.push_type_error(
+                                    format!(
+                                        "SetField offset {offset} out of bounds for class '{cls_name}' (size {cls_size})"
+                                    ),
+                                    instruction.span,
+                                );
+                            }
+                        }
                     }
                 }
                 if let Some(val_ty) = op_ty(*val) {
@@ -834,12 +996,95 @@ impl<'a> SirVerifier<'a> {
                 }
             }
             Op::Guard { .. } => check_expected_result(self, Type::Void),
-            Op::Call { args, .. } => {
+            Op::Call { func_name, args } => {
                 for arg in args {
                     if let Some(arg_ty) = op_ty(*arg) {
                         if *arg_ty == Type::Void {
                             self.push_type_error(
                                 "Call argument cannot have type 'void'",
+                                instruction.span,
+                            );
+                        }
+                    }
+                }
+                if let Some(module) = self.module {
+                    let is_builtin_runtime = func_name.starts_with("syntra_")
+                        || matches!(
+                            func_name.as_str(),
+                            "File_new"
+                                | "File_readText"
+                                | "File_writeText"
+                                | "File_appendText"
+                                | "File_exists"
+                                | "File_delete"
+                                | "File_size"
+                                | "File_getPath"
+                                | "File_readLines"
+                        );
+                    if !is_builtin_runtime {
+                        if let Some(target_fn) =
+                            module.functions.iter().find(|f| f.name == *func_name)
+                        {
+                            if target_fn.params.len() != args.len() {
+                                self.push_type_error(
+                                    format!(
+                                        "Call to '{}' expects {} argument(s), found {}",
+                                        func_name,
+                                        target_fn.params.len(),
+                                        args.len()
+                                    ),
+                                    instruction.span,
+                                );
+                            } else {
+                                for (idx, (arg, param)) in
+                                    args.iter().zip(&target_fn.params).enumerate()
+                                {
+                                    if let Some(arg_ty) = op_ty(*arg) {
+                                        if *arg_ty != Type::Unknown
+                                            && param.ty != Type::Unknown
+                                            && !self.types_assignable(arg_ty, &param.ty)
+                                        {
+                                            // Allow passing subclass `this` into parent/impl method
+                                            let is_self_dispatch = idx == 0
+                                                && param.name == "this"
+                                                && matches!(
+                                                    (arg_ty, &param.ty),
+                                                    (Type::Interface(_), Type::Class(_))
+                                                        | (Type::Class(_), Type::Class(_))
+                                                );
+                                            if !is_self_dispatch {
+                                                self.push_type_error(
+                                                    format!(
+                                                        "Call to '{}' argument {} type '{}' is not assignable to '{}'",
+                                                        func_name,
+                                                        idx + 1,
+                                                        arg_ty,
+                                                        param.ty
+                                                    ),
+                                                    instruction.span,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(ext) =
+                            module.extern_funcs.iter().find(|e| e.name == *func_name)
+                        {
+                            if ext.params.len() != args.len() {
+                                self.push_type_error(
+                                    format!(
+                                        "Extern call to '{}' expects {} argument(s), found {}",
+                                        func_name,
+                                        ext.params.len(),
+                                        args.len()
+                                    ),
+                                    instruction.span,
+                                );
+                            }
+                        } else {
+                            self.push_type_error(
+                                format!("Call to undefined SIR function '{func_name}'"),
                                 instruction.span,
                             );
                         }
@@ -861,6 +1106,7 @@ fn instruction_operands(op: &Op) -> Vec<ValueId> {
         Op::GetIndex { array, index } => vec![*array, *index],
         Op::SetIndex { array, index, val } => vec![*array, *index, *val],
         Op::ArrayLength { array } => vec![*array],
+        Op::IntToFloat(val) => vec![*val],
         Op::Call { args, .. } | Op::NewObject { args, .. } => args.clone(),
         Op::Guard {
             cond, deopt_args, ..

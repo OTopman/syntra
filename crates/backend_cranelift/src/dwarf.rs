@@ -14,10 +14,14 @@ pub struct DebugSourceInfo {
     pub file_name: String,
     pub directory: String,
     pub source: String,
+    /// Optional per-function `(file_name, source_text)` mapping for multi-file/imported functions.
+    /// When empty, all functions whose spans fall within `source` map to `file_name`.
+    pub function_sources: HashMap<String, (String, String)>,
 }
 
 pub(crate) struct CompiledFuncDebug {
     pub name: String,
+    pub file_name: String,
     pub fid: FuncId,
     pub code_len: u64,
     pub srclocs: Vec<(u32, SourceLoc)>,
@@ -205,17 +209,30 @@ pub(crate) fn emit_dwarf_sections(
     }
 
     let dir_id = dwarf.unit.line_program.default_directory();
-    let file_id = dwarf.unit.line_program.add_file(
+    let default_file_id = dwarf.unit.line_program.add_file(
         LineString::String(debug_info.file_name.as_bytes().to_vec()),
         dir_id,
         None,
     );
+    let mut file_ids: HashMap<String, gimli::write::FileId> = HashMap::new();
+    file_ids.insert(debug_info.file_name.clone(), default_file_id);
 
     let mut sym_lookup: Vec<SymbolId> = Vec::with_capacity(compiled_funcs.len());
     for (idx, func) in compiled_funcs.iter().enumerate() {
         if func.code_len == 0 {
             continue;
         }
+        let file_id = if let Some(&fid_existing) = file_ids.get(&func.file_name) {
+            fid_existing
+        } else {
+            let new_fid = dwarf.unit.line_program.add_file(
+                LineString::String(func.file_name.as_bytes().to_vec()),
+                dir_id,
+                None,
+            );
+            file_ids.insert(func.file_name.clone(), new_fid);
+            new_fid
+        };
         let sym_id = product.function_symbol(func.fid);
         let sym_index = sym_lookup.len();
         sym_lookup.push(sym_id);
@@ -326,19 +343,22 @@ pub(crate) fn emit_dwarf_sections(
                     (sym, kind)
                 }
             };
-            let _ = product.object.add_relocation(
-                obj_sec_id,
-                Relocation {
-                    offset: reloc.offset,
-                    symbol,
-                    addend: reloc.addend,
-                    flags: RelocationFlags::Generic {
-                        kind,
-                        encoding: RelocationEncoding::Generic,
-                        size: reloc.size * 8,
+            product
+                .object
+                .add_relocation(
+                    obj_sec_id,
+                    Relocation {
+                        offset: reloc.offset,
+                        symbol,
+                        addend: reloc.addend,
+                        flags: RelocationFlags::Generic {
+                            kind,
+                            encoding: RelocationEncoding::Generic,
+                            size: reloc.size * 8,
+                        },
                     },
-                },
-            );
+                )
+                .map_err(|e| format!("failed to add DWARF relocation: {e}"))?;
         }
     }
 

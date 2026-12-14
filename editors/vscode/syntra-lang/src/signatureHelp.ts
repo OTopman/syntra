@@ -211,4 +211,68 @@ const SIGNATURE_REGISTRY: Record<string, vscode.SignatureInformation> = {
         { label: 'key: string', doc: 'Secret cryptographic key' },
         { label: 'message: string', doc: 'Data to authenticate' },
     ]),
+    'File.readBytes': createSig('File.readBytes(path: string): int[]', 'Reads raw binary file bytes (64 MiB cap)', [
+        { label: 'path: string', doc: 'Target file path' },
+    ]),
+    'File.writeBytes': createSig('File.writeBytes(path: string, data: int[]): bool', 'Writes binary byte array to disk', [
+        { label: 'path: string', doc: 'Destination file path' },
+        { label: 'data: int[]', doc: 'Byte array (0..255)' },
+    ]),
+    'Dir.create': createSig('Dir.create(path: string): bool', 'Creates directory recursively (mkdir -p)', [
+        { label: 'path: string', doc: 'Directory path' },
+    ]),
+    'Dir.list': createSig('Dir.list(path: string): string[]', 'Lists sorted directory entries', [
+        { label: 'path: string', doc: 'Directory path' },
+    ]),
+    'Channel.select': createSig('Channel.select(channels: Channel[]): int', 'Multiplexes over channels and returns ready index or -1', [
+        { label: 'channels: Channel[]', doc: 'Array of channels to poll' },
+    ]),
+    'Crypto.aeadEncrypt': createSig('Crypto.aeadEncrypt(key: int[], nonce: int[], plaintext: int[], aad: int[]): int[]', 'Encrypts using RFC 8439 ChaCha20-Poly1305 AEAD', [
+        { label: 'key: int[]', doc: '32-byte encryption key' },
+        { label: 'nonce: int[]', doc: '12-byte unique nonce' },
+        { label: 'plaintext: int[]', doc: 'Plaintext byte array' },
+        { label: 'aad: int[]', doc: 'Additional authenticated data bytes' },
+    ]),
+    'Crypto.aesGcmEncrypt': createSig('Crypto.aesGcmEncrypt(key: int[], nonce: int[], plaintext: int[], aad: int[]): int[]', 'Encrypts using constant-time AES-256-GCM AEAD', [
+        { label: 'key: int[]', doc: '32-byte AES-256 key' },
+        { label: 'nonce: int[]', doc: '12-byte unique IV/nonce' },
+        { label: 'plaintext: int[]', doc: 'Plaintext byte array' },
+        { label: 'aad: int[]', doc: 'Additional authenticated data bytes' },
+    ]),
+    'Crypto.pbkdf2Sha256': createSig('Crypto.pbkdf2Sha256(password: int[], salt: int[], iterations: int, dkLen: int): int[]', 'Derives key material via PBKDF2-HMAC-SHA256', [
+        { label: 'password: int[]', doc: 'Password bytes' },
+        { label: 'salt: int[]', doc: 'Salt bytes' },
+        { label: 'iterations: int', doc: 'Iteration count (>= 1)' },
+        { label: 'dkLen: int', doc: 'Desired derived key length in bytes' },
+    ]),
+    'Crypto.hkdfSha256': createSig('Crypto.hkdfSha256(ikm: int[], salt: int[], info: int[], outLen: int): int[]', 'Derives key material via RFC 5869 HKDF-SHA256', [
+        { label: 'ikm: int[]', doc: 'Input keying material' },
+        { label: 'salt: int[]', doc: 'Optional salt bytes' },
+        { label: 'info: int[]', doc: 'Context/application-specific info bytes' },
+        { label: 'outLen: int', doc: 'Output key length in bytes' },
+    ]),
+    'Crypto.ed25519Sign': createSig('Crypto.ed25519Sign(seed: int[], msg: int[]): int[]', 'Signs bytes using RFC 8032 Ed25519', [
+        { label: 'seed: int[]', doc: '32-byte Ed25519 secret seed' },
+        { label: 'msg: int[]', doc: 'Message bytes to sign' },
+    ]),
+    'Crypto.ed25519Verify': createSig('Crypto.ed25519Verify(pubKey: int[], msg: int[], sig: int[]): bool', 'Verifies an RFC 8032 Ed25519 signature', [
+        { label: 'pubKey: int[]', doc: '32-byte Ed25519 public key' },
+        { label: 'msg: int[]', doc: 'Original message bytes' },
+        { label: 'sig: int[]', doc: '64-byte Ed25519 signature' },
+    ]),
+    'TcpListener.bind': createSig('TcpListener.bind(host: string, port: int): TcpListener', 'Binds IPv4/IPv6 TCP listener socket', [
+        { label: 'host: string', doc: 'Bind address (e.g. "127.0.0.1", "0.0.0.0", "::1")' },
+        { label: 'port: int', doc: 'TCP port (0 for ephemeral)' },
+    ]),
+    'TcpListener.bindTls': createSig('TcpListener.bindTls(host: string, port: int, certPem: string, keyPem: string): TcpListener', 'Binds IPv4/IPv6 TLS listener socket', [
+        { label: 'host: string', doc: 'Bind address' },
+        { label: 'port: int', doc: 'TCP port' },
+        { label: 'certPem: string', doc: 'PEM certificate file path' },
+        { label: 'keyPem: string', doc: 'PEM private key file path' },
+    ]),
+    'Sqlite.bindBlob': createSig('Sqlite.bindBlob(stmt: int, idx: int, bytes: int[]): bool', 'Binds binary BLOB parameter to SQLite prepared statement', [
+        { label: 'stmt: int', doc: 'Prepared statement handle' },
+        { label: 'idx: int', doc: '1-based parameter index' },
+        { label: 'bytes: int[]', doc: 'Binary BLOB byte array' },
+    ]),
 };

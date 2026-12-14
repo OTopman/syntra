@@ -81,8 +81,9 @@ export class SyntraLspClient implements vscode.Disposable {
             );
         }
 
-        // 1. Check workspace target/debug/syn or target/release/syn
-        if (vscode.workspace.workspaceFolders) {
+        // 1. Check workspace target/debug/syn or target/release/syn ONLY in trusted workspaces
+        //    to prevent untrusted repositories from executing arbitrary local binaries.
+        if (vscode.workspace.isTrusted && vscode.workspace.workspaceFolders) {
             for (const folder of vscode.workspace.workspaceFolders) {
                 const debugBin = path.join(folder.uri.fsPath, 'target', 'debug', exeName);
                 if (fs.existsSync(debugBin)) return debugBin;
@@ -90,6 +91,10 @@ export class SyntraLspClient implements vscode.Disposable {
                 const releaseBin = path.join(folder.uri.fsPath, 'target', 'release', exeName);
                 if (fs.existsSync(releaseBin)) return releaseBin;
             }
+        } else if (!vscode.workspace.isTrusted && vscode.workspace.workspaceFolders) {
+            this.outputChannel.appendLine(
+                '[security] Workspace is untrusted; skipping workspace-local target/debug/syn and target/release/syn binaries.'
+            );
         }
 
         // 2. Check standard macOS / Unix install paths (Apple Silicon + Intel Homebrew)

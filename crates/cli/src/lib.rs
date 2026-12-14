@@ -15,6 +15,7 @@ pub mod learn;
 pub mod lsp;
 pub mod mail;
 pub mod package;
+pub mod safe_archive;
 
 use learn::{handle_learn_command, LearnCommand};
 use mail::{handle_mail_command, MailCommand};
@@ -46,6 +47,9 @@ enum Commands {
         /// Compile and execute via cached native Cranelift binary for near-instant native speed
         #[arg(long, alias = "native")]
         fast: bool,
+        /// Permit execution of declared `extern "C"` foreign function interface (FFI) calls
+        #[arg(long)]
+        allow_ffi: bool,
         /// Arguments passed to the Syntra program
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -78,6 +82,12 @@ enum Commands {
         /// Target CPU feature mode for --release builds: 'portable' (default) or 'native' (host SIMD/AVX2/NEON)
         #[arg(long, default_value = "portable", value_parser = ["portable", "native"])]
         cpu: String,
+        /// Permit compilation of declared `extern "C"` foreign function interface (FFI) calls
+        #[arg(long)]
+        allow_ffi: bool,
+        /// Link an additional native C library (repeatable, e.g. --link-lib m)
+        #[arg(long = "link-lib")]
+        link_libs: Vec<String>,
     },
     /// Check a Syntra source file for syntax and type errors
     Check {
@@ -191,6 +201,9 @@ enum Commands {
         /// Expected Ed25519 public key (64-hex) for signed registry packages (or SYNTRA_REGISTRY_SIGNER)
         #[arg(long)]
         expected_signer: Option<String>,
+        /// Explicitly allow installing packages signed by an unpinned signer key (insecure; local dev only)
+        #[arg(long)]
+        allow_untrusted_signer: bool,
     },
     /// Publish a cryptographically signed .synpkg release to a static registry directory
     Publish {
@@ -236,12 +249,15 @@ enum Commands {
     Test {
         /// Path to a specific .syn test file or directory (defaults to tests/ or current directory)
         path: Option<PathBuf>,
-        /// Only run test files whose path matches this substring
+        /// Only run test files or test functions matching this filter
         #[arg(long)]
         filter: Option<String>,
         /// Compile and execute tests as native binaries via Cranelift
         #[arg(long)]
         native: bool,
+        /// Permit execution of declared `extern "C"` foreign function interface (FFI) calls
+        #[arg(long)]
+        allow_ffi: bool,
     },
     /// Perform whole-program escape analysis and call-graph verification
     Analyze {
@@ -255,6 +271,9 @@ enum Commands {
         /// Number of benchmark sample iterations per verified candidate
         #[arg(short, long, default_value = "5")]
         iterations: usize,
+        /// Permit execution of declared `extern "C"` foreign function interface (FFI) calls
+        #[arg(long)]
+        allow_ffi: bool,
     },
     /// Commit an approved optimization candidate strategy for production builds
     Approve {
@@ -277,6 +296,9 @@ enum Commands {
         /// Write canonical, deterministic profile lockfile (profile.synlock)
         #[arg(long)]
         lock: bool,
+        /// Permit execution of declared `extern "C"` foreign function interface (FFI) calls
+        #[arg(long)]
+        allow_ffi: bool,
         /// Arguments passed to the Syntra program
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -291,6 +313,9 @@ enum Commands {
         /// Name of the output executable binary
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Permit execution of declared `extern "C"` foreign function interface (FFI) calls
+        #[arg(long)]
+        allow_ffi: bool,
         /// Arguments passed to program during profiling run
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -302,6 +327,9 @@ enum Commands {
         /// Run in Debug Adapter Protocol (DAP) server mode over stdio
         #[arg(long)]
         dap: bool,
+        /// Permit execution of declared `extern "C"` foreign function interface (FFI) calls
+        #[arg(long)]
+        allow_ffi: bool,
         /// Arguments passed to the Syntra program
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -500,91 +528,271 @@ fn lower_verify_and_check_strict_domains(
     sir_module
 }
 
-fn fast_run_cache_key(program_debug: &str, source: &str) -> String {
-    let mut h1: u64 = 0xcbf29ce484222325;
-    let mut h2: u64 = 0x84222325cbf29ce4;
-    for part in [
-        b"syntra_fast_run_v1".as_slice(),
-        env!("CARGO_PKG_VERSION").as_bytes(),
-        source.as_bytes(),
-        program_debug.as_bytes(),
-    ] {
-        for &b in part {
-            h1 ^= u64::from(b);
-            h1 = h1.wrapping_mul(0x100000001b3);
-            h2 = h2.wrapping_mul(0x9e3779b97f4a7c15) ^ u64::from(b);
-            h2 = h2.rotate_left(13);
-        }
+fn fast_run_cache_key(program_debug: &str, source: &str, link_libs: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"syntra_fast_run_v2\0");
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(b"\0");
+    hasher.update((source.len() as u64).to_le_bytes());
+    hasher.update(source.as_bytes());
+    hasher.update(b"\0");
+    hasher.update((program_debug.len() as u64).to_le_bytes());
+    hasher.update(program_debug.as_bytes());
+    hasher.update(b"\0");
+    for lib in link_libs {
+        hasher.update((lib.len() as u64).to_le_bytes());
+        hasher.update(lib.as_bytes());
+        hasher.update(b"\0");
     }
-    format!("{h1:016x}{h2:016x}")
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
-fn resolve_fast_run_cache_dir() -> PathBuf {
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid()` is a standard POSIX syscall with no pointer arguments or preconditions.
+    unsafe { geteuid() }
+}
+
+fn ensure_private_cache_dir(dir: &Path) -> Result<PathBuf, String> {
+    if let Some(parent) = dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("Failed to create cache parent '{}': {e}", parent.display())
+            })?;
+        }
+    }
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(format!(
+                "Failed to create cache dir '{}': {e}",
+                dir.display()
+            ))
+        }
+    }
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("Failed to stat cache dir '{}': {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "Cache path '{}' is a symlink or non-directory; refusing to execute cached binaries",
+            dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let uid = current_euid();
+        if meta.uid() != uid {
+            return Err(format!(
+                "Cache directory '{}' is owned by UID {} instead of current UID {}",
+                dir.display(),
+                meta.uid(),
+                uid
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                format!(
+                    "Failed to lock down cache directory '{}' to 0700: {e}",
+                    dir.display()
+                )
+            })?;
+        }
+    }
+    let probe = dir.join(format!(".probe_{}", std::process::id()));
+    fs::write(&probe, b"")
+        .map_err(|e| format!("Cache dir '{}' not writable: {e}", dir.display()))?;
+    let _ = fs::remove_file(&probe);
+    Ok(dir.to_path_buf())
+}
+
+fn resolve_fast_run_cache_dir() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var("SYNTRA_CACHE_DIR")
         .ok()
         .filter(|d| !d.trim().is_empty())
     {
         let p = PathBuf::from(dir).join("run");
-        if fs::create_dir_all(&p).is_ok() {
-            return p;
+        if let Ok(verified) = ensure_private_cache_dir(&p) {
+            return Ok(verified);
+        }
+    }
+    if let Some(xdg) = std::env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|d| !d.trim().is_empty())
+    {
+        let p = PathBuf::from(xdg).join("syntra/run");
+        if let Ok(verified) = ensure_private_cache_dir(&p) {
+            return Ok(verified);
         }
     }
     if let Some(home) = std::env::var("HOME").ok().filter(|h| !h.trim().is_empty()) {
         let p = PathBuf::from(home).join(".cache/syntra/run");
-        if fs::create_dir_all(&p).is_ok() {
-            let pid = std::process::id();
-            let probe = p.join(format!(".probe_{pid}"));
-            if fs::write(&probe, b"").is_ok() {
-                let _ = fs::remove_file(&probe);
-                return p;
-            }
+        if let Ok(verified) = ensure_private_cache_dir(&p) {
+            return Ok(verified);
         }
     }
-    let fallback = std::env::temp_dir().join("syntra_run_cache");
-    let _ = fs::create_dir_all(&fallback);
-    fallback
+    #[cfg(unix)]
+    let fallback_name = format!("syntra_run_cache_{}", current_euid());
+    #[cfg(not(unix))]
+    let fallback_name = format!("syntra_run_cache_{}", std::process::id());
+    let fallback = std::env::temp_dir().join(fallback_name);
+    ensure_private_cache_dir(&fallback)
 }
 
-fn execute_file_fast(file: &Path, args: Vec<String>) {
+pub(crate) fn check_ffi_capability(
+    program: &syntra_syntax::ast::Program,
+    manifest: Option<&syntra_frontend::PackageManifest>,
+    cli_allow_ffi: bool,
+) -> Result<(), String> {
+    let externs = syntra_frontend::collect_extern_funcs(program);
+    if externs.is_empty() {
+        return Ok(());
+    }
+    let manifest_allows = manifest.is_some_and(syntra_frontend::PackageManifest::allow_ffi);
+    if cli_allow_ffi || manifest_allows {
+        return Ok(());
+    }
+    let mut msg = String::from(
+        "[FFI-003] Security Gate: Program declares extern \"C\" FFI symbol(s) without explicit FFI permission:\n",
+    );
+    for ext in &externs {
+        let lib_desc = ext.library.as_deref().unwrap_or("<linked/process>");
+        msg.push_str(&format!(
+            "   • {} -> {} ({})\n",
+            ext.name, ext.symbol, lib_desc
+        ));
+    }
+    msg.push_str(
+        "Pass '--allow-ffi' on the command line or set '[security] allow_ffi = true' in syntra.toml to permit native C FFI.",
+    );
+    Err(msg)
+}
+
+fn enforce_ffi_capability(
+    program: &syntra_syntax::ast::Program,
+    manifest: Option<&syntra_frontend::PackageManifest>,
+    cli_allow_ffi: bool,
+) {
+    if let Err(msg) = check_ffi_capability(program, manifest, cli_allow_ffi) {
+        eprintln!("❌ {msg}");
+        exit(1);
+    }
+}
+
+fn validate_and_merge_link_libs(
+    cli_libs: &[String],
+    manifest: Option<&syntra_frontend::PackageManifest>,
+) -> Vec<String> {
+    let mut merged = Vec::new();
+    let mut push_checked = |lib: &str| {
+        if lib.is_empty()
+            || lib.len() > 128
+            || !lib
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            eprintln!(
+                "❌ [FFI-004] Invalid --link-lib name '{lib}': only [A-Za-z0-9_.-] characters are permitted."
+            );
+            exit(1);
+        }
+        if !merged.iter().any(|existing: &String| existing == lib) {
+            merged.push(lib.to_string());
+        }
+    };
+    if let Some(m) = manifest {
+        for lib in &m.build.link_libs {
+            push_checked(lib);
+        }
+    }
+    for lib in cli_libs {
+        push_checked(lib);
+    }
+    merged
+}
+
+fn execute_file_fast(file: &Path, args: Vec<String>, allow_ffi: bool) {
     let filename = file.display().to_string();
     let (program, source, manifest) = load_program_or_exit(file);
     let strict_domains =
         enforce_frontend_and_strict_domains(&filename, &program, &source, manifest.as_ref());
+    enforce_ffi_capability(&program, manifest.as_ref(), allow_ffi);
+    let resolved_link_libs = validate_and_merge_link_libs(&[], manifest.as_ref());
 
-    let cache_dir = resolve_fast_run_cache_dir();
-    let key = fast_run_cache_key(&format!("{program:?}"), &source);
+    let cache_dir = match resolve_fast_run_cache_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("❌ Secure Run Cache Error: {err}");
+            exit(1);
+        }
+    };
+    let key = fast_run_cache_key(&format!("{program:?}"), &source, &resolved_link_libs);
     let cached_bin = cache_dir.join(format!("syn_run_{key}"));
+    let mut exec_path = cached_bin.clone();
+    let mut cleanup_exec_path = false;
 
-    if !cached_bin
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() > 0)
-    {
+    let cached_valid = fs::symlink_metadata(&cached_bin)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0);
+    if !cached_valid {
         let mut sir_module = lower_verify_and_check_strict_domains(&program, strict_domains);
         let opt_pipeline = syntra_opt::OptimizationPipeline::default_pipeline();
         let _ = opt_pipeline.optimize(&mut sir_module);
 
         let pid = std::process::id();
-        let tmp_obj = cache_dir.join(format!("syn_run_{key}_{pid}.o"));
-        let tmp_bin = cache_dir.join(format!("syn_run_{key}_{pid}.bin"));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_obj = cache_dir.join(format!("syn_run_{key}_{pid}_{nonce}.o"));
+        let tmp_bin = cache_dir.join(format!("syn_run_{key}_{pid}_{nonce}.bin"));
         if let Err(err) =
             syntra_backend_cranelift::compile_module_to_object_target(&sir_module, &tmp_obj, None)
         {
             eprintln!("❌ Native JIT Compilation Error: {err}");
             exit(1);
         }
-        if let Err(err) = syntra_backend_cranelift::link_executable_target(&tmp_obj, &tmp_bin, None)
-        {
+        if let Err(err) = syntra_backend_cranelift::link_executable_with_libs(
+            &tmp_obj,
+            &tmp_bin,
+            None,
+            &resolved_link_libs,
+        ) {
             let _ = fs::remove_file(&tmp_obj);
+            let _ = fs::remove_file(&tmp_bin);
             eprintln!("❌ Native JIT Linker Error: {err}");
             exit(1);
         }
         let _ = fs::remove_file(&tmp_obj);
-        if fs::rename(&tmp_bin, &cached_bin).is_err() {
-            let _ = fs::remove_file(&tmp_bin);
+        if let Err(rename_err) = fs::rename(&tmp_bin, &cached_bin) {
+            if fs::symlink_metadata(&cached_bin)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
+            {
+                let _ = fs::remove_file(&tmp_bin);
+            } else {
+                eprintln!(
+                    "⚠️  Failed to atomically publish cached binary ({rename_err}); executing temporary binary directly."
+                );
+                exec_path = tmp_bin;
+                cleanup_exec_path = true;
+            }
         }
     }
 
-    let status = std::process::Command::new(&cached_bin).args(&args).status();
+    let status = std::process::Command::new(&exec_path).args(&args).status();
+    if cleanup_exec_path {
+        let _ = fs::remove_file(&exec_path);
+    }
     match status {
         Ok(s) => {
             if !s.success() {
@@ -598,11 +806,12 @@ fn execute_file_fast(file: &Path, args: Vec<String>) {
     }
 }
 
-fn execute_file(file: &Path, args: Vec<String>, sar: bool) {
+fn execute_file(file: &Path, args: Vec<String>, sar: bool, allow_ffi: bool) {
     let filename = file.display().to_string();
     let (program, source, manifest) = load_program_or_exit(file);
     let strict_domains =
         enforce_frontend_and_strict_domains(&filename, &program, &source, manifest.as_ref());
+    enforce_ffi_capability(&program, manifest.as_ref(), allow_ffi);
     if strict_domains {
         let _ = lower_verify_and_check_strict_domains(&program, true);
     }
@@ -671,9 +880,11 @@ struct PreparedBuild {
     sir_module: syntra_sir::ir::SirModule,
     effective_target: String,
     manifest: syntra_provenance::BuildIdentity,
+    package_manifest: Option<syntra_frontend::PackageManifest>,
     passes_applied: usize,
     pgo_applied: bool,
     primary_source: String,
+    sources: Vec<(String, String)>,
     source_path: String,
 }
 
@@ -928,9 +1139,11 @@ fn prepare_build_artifact(
         sir_module,
         effective_target,
         manifest,
+        package_manifest: loaded.manifest,
         passes_applied: opt_report.mutated_passes.len(),
         pgo_applied,
         primary_source: loaded.source,
+        sources: loaded.sources,
         source_path: filename,
     }
 }
@@ -1036,6 +1249,8 @@ struct NativeBuildOptions {
     debug_info: bool,
     release: bool,
     native_cpu: bool,
+    allow_ffi: bool,
+    link_libs: Vec<String>,
 }
 
 fn build_native_binary(file: &Path, opts: NativeBuildOptions) -> bool {
@@ -1048,6 +1263,8 @@ fn build_native_binary(file: &Path, opts: NativeBuildOptions) -> bool {
         debug_info,
         release,
         native_cpu,
+        allow_ffi,
+        link_libs,
     } = opts;
     let filename = file.display().to_string();
     let target_name = output.unwrap_or_else(|| {
@@ -1064,6 +1281,27 @@ fn build_native_binary(file: &Path, opts: NativeBuildOptions) -> bool {
     );
 
     let prepared = prepare_build_artifact(file, target, pgo, profile_override, false);
+    if !prepared.sir_module.extern_funcs.is_empty()
+        && !allow_ffi
+        && !prepared
+            .package_manifest
+            .as_ref()
+            .is_some_and(syntra_frontend::PackageManifest::allow_ffi)
+    {
+        eprintln!(
+            "❌ [FFI-003] Security Gate: Program declares extern \"C\" FFI symbol(s) without explicit FFI permission:"
+        );
+        for ext in &prepared.sir_module.extern_funcs {
+            let lib_desc = ext.library.as_deref().unwrap_or("<linked/process>");
+            eprintln!("   • {} -> {} ({})", ext.name, ext.symbol, lib_desc);
+        }
+        eprintln!(
+            "\nPass '--allow-ffi' on the command line or set '[security] allow_ffi = true' in syntra.toml to permit native C FFI."
+        );
+        exit(1);
+    }
+    let resolved_link_libs =
+        validate_and_merge_link_libs(&link_libs, prepared.package_manifest.as_ref());
     println!(
         "⚡ Optimization pipeline applied {} pass(es) with verified invariants.",
         prepared.passes_applied
@@ -1089,10 +1327,78 @@ fn build_native_binary(file: &Path, opts: NativeBuildOptions) -> bool {
                 }
             })
             .unwrap_or_else(|| ".".to_string());
+        let mut function_sources: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
+        for (logical_path, src_text) in &prepared.sources {
+            if let Ok(parsed) = syntra_syntax::parse(src_text) {
+                fn collect_debug_fn_names(
+                    items: &[syntra_syntax::ast::Item],
+                    prefix: Option<&str>,
+                    file: &str,
+                    src: &str,
+                    out: &mut std::collections::HashMap<String, (String, String)>,
+                ) {
+                    for item in items {
+                        match item {
+                            syntra_syntax::ast::Item::Function(f) => {
+                                let full = match prefix {
+                                    Some(p) => format!("{p}_{}", f.name),
+                                    None => f.name.clone(),
+                                };
+                                out.insert(full, (file.to_string(), src.to_string()));
+                            }
+                            syntra_syntax::ast::Item::Class(c) => {
+                                let cls_full = match prefix {
+                                    Some(p) => format!("{p}_{}", c.name),
+                                    None => c.name.clone(),
+                                };
+                                out.insert(
+                                    format!("{cls_full}_new"),
+                                    (file.to_string(), src.to_string()),
+                                );
+                                for m in &c.members {
+                                    match m {
+                                        syntra_syntax::ast::ClassMember::Method(method) => {
+                                            out.insert(
+                                                format!("{cls_full}_{}", method.func.name),
+                                                (file.to_string(), src.to_string()),
+                                            );
+                                        }
+                                        syntra_syntax::ast::ClassMember::Constructor(_) => {
+                                            out.insert(
+                                                format!("{cls_full}_new"),
+                                                (file.to_string(), src.to_string()),
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            syntra_syntax::ast::Item::Namespace(ns) => {
+                                let next = match prefix {
+                                    Some(p) => format!("{p}_{}", ns.name),
+                                    None => ns.name.clone(),
+                                };
+                                collect_debug_fn_names(&ns.items, Some(&next), file, src, out);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                collect_debug_fn_names(
+                    &parsed.items,
+                    None,
+                    logical_path,
+                    src_text,
+                    &mut function_sources,
+                );
+            }
+        }
         Some(syntra_backend_cranelift::DebugSourceInfo {
             file_name,
             directory,
             source: prepared.primary_source.clone(),
+            function_sources,
         })
     } else {
         None
@@ -1109,11 +1415,12 @@ fn build_native_binary(file: &Path, opts: NativeBuildOptions) -> bool {
         } else {
             println!("🚀 Compiling via UB-free LLVM IR (--release, clang -O3 + ThinLTO)...");
         }
-        match syntra_backend_cranelift::compile_and_link_llvm_release_with_options(
+        match syntra_backend_cranelift::compile_and_link_llvm_release_full(
             &prepared.sir_module,
             &target_name,
             Some(&prepared.effective_target),
             native_cpu,
+            &resolved_link_libs,
         ) {
             Ok(used_thinlto) => {
                 if used_thinlto {
@@ -1129,7 +1436,19 @@ fn build_native_binary(file: &Path, opts: NativeBuildOptions) -> bool {
         if release && debug_info {
             println!("ℹ️  -g/--debug-info requested: using Cranelift DWARF emitter.");
         }
-        let temp_obj = target_name.with_extension("o");
+        let obj_nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let stem = target_name
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("syntra_out");
+        let temp_obj = target_name
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".{stem}.{}.{obj_nonce}.o", std::process::id()));
         if let Err(err) = syntra_backend_cranelift::compile_module_to_object_with_debug(
             &prepared.sir_module,
             &temp_obj,
@@ -1140,10 +1459,11 @@ fn build_native_binary(file: &Path, opts: NativeBuildOptions) -> bool {
             exit(1);
         }
 
-        if let Err(err) = syntra_backend_cranelift::link_executable_target(
+        if let Err(err) = syntra_backend_cranelift::link_executable_with_libs(
             &temp_obj,
             &target_name,
             Some(&prepared.effective_target),
+            &resolved_link_libs,
         ) {
             eprintln!("❌ Linker Error: {err}");
             let _ = fs::remove_file(&temp_obj);
@@ -1410,9 +1730,80 @@ fn collect_syntra_test_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), S
     Ok(())
 }
 
+fn discover_zero_arg_test_functions(program: &syntra_syntax::ast::Program) -> Vec<String> {
+    program
+        .items
+        .iter()
+        .filter_map(|item| {
+            if let syntra_syntax::ast::Item::Function(f) = item {
+                if f.name.starts_with("test_") && f.params.is_empty() {
+                    return Some(f.name.clone());
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+fn program_has_main(program: &syntra_syntax::ast::Program) -> bool {
+    program
+        .items
+        .iter()
+        .any(|item| matches!(item, syntra_syntax::ast::Item::Function(f) if f.name == "main"))
+}
+
+fn synthesize_filtered_test_program(
+    program: &syntra_syntax::ast::Program,
+    selected_tests: &[String],
+) -> Result<syntra_syntax::ast::Program, String> {
+    let mut harness_src = String::from("func main(): int {\n");
+    for fn_name in selected_tests {
+        let ret_ty = program.items.iter().find_map(|item| {
+            if let syntra_syntax::ast::Item::Function(f) = item {
+                if &f.name == fn_name {
+                    return Some(
+                        f.return_type
+                            .as_ref()
+                            .map(|t| t.name.as_str())
+                            .unwrap_or("void"),
+                    );
+                }
+            }
+            None
+        });
+        match ret_ty {
+            Some("int") => {
+                harness_src.push_str(&format!(
+                    "    int __res_{fn_name} = {fn_name}();\n    if (__res_{fn_name} != 0) {{ return __res_{fn_name}; }}\n"
+                ));
+            }
+            Some("bool") => {
+                harness_src.push_str(&format!("    if (!{fn_name}()) {{ return 1; }}\n"));
+            }
+            _ => {
+                harness_src.push_str(&format!("    {fn_name}();\n"));
+            }
+        }
+    }
+    harness_src.push_str("    return 0;\n}\n");
+
+    let harness_prog = syntra_syntax::parse(&harness_src)
+        .map_err(|diags| format!("internal test harness parse failure: {diags:?}"))?;
+    let mut items: Vec<syntra_syntax::ast::Item> = program
+        .items
+        .iter()
+        .filter(|item| !matches!(item, syntra_syntax::ast::Item::Function(f) if f.name == "main"))
+        .cloned()
+        .collect();
+    items.extend(harness_prog.items);
+    Ok(syntra_syntax::ast::Program { items })
+}
+
 fn execute_single_test_file(
     file: &Path,
     native: bool,
+    allow_ffi: bool,
+    fn_filter: Option<&str>,
     temp_dir: Option<&Path>,
     index: usize,
 ) -> Result<(), String> {
@@ -1427,21 +1818,45 @@ fn execute_single_test_file(
             .join("; "),
     })?;
 
+    let test_fns = discover_zero_arg_test_functions(&loaded.program);
+    let effective_program = if let Some(pat) = fn_filter {
+        let matching: Vec<String> = test_fns
+            .iter()
+            .filter(|name| name.contains(pat))
+            .cloned()
+            .collect();
+        if !matching.is_empty() {
+            synthesize_filtered_test_program(&loaded.program, &matching)?
+        } else if program_has_main(&loaded.program) {
+            loaded.program.clone()
+        } else {
+            return Err(format!(
+                "no test_* function matching '{pat}' found in '{}'",
+                file.display()
+            ));
+        }
+    } else if !program_has_main(&loaded.program) && !test_fns.is_empty() {
+        synthesize_filtered_test_program(&loaded.program, &test_fns)?
+    } else {
+        loaded.program.clone()
+    };
+
     let strict_domains = loaded
         .manifest
         .as_ref()
         .is_some_and(syntra_frontend::PackageManifest::strict_memory_domains);
-    syntra_frontend::check_with_domains(&loaded.program, strict_domains).map_err(|diags| {
+    syntra_frontend::check_with_domains(&effective_program, strict_domains).map_err(|diags| {
         diags
             .into_iter()
             .map(|d| format!("[{}] {}", d.code, d.message))
             .collect::<Vec<_>>()
             .join("; ")
     })?;
+    check_ffi_capability(&effective_program, loaded.manifest.as_ref(), allow_ffi)?;
 
     if !native {
         if strict_domains {
-            let sir_module = syntra_sir::lower_and_verify(&loaded.program).map_err(|diags| {
+            let sir_module = syntra_sir::lower_and_verify(&effective_program).map_err(|diags| {
                 diags
                     .into_iter()
                     .map(|d| format!("[{}] {}", d.code, d.message))
@@ -1451,7 +1866,7 @@ fn execute_single_test_file(
             syntra_analysis::EscapeAnalyzer::verify_strict_domains(&sir_module)
                 .map_err(|errs| errs.join("; "))?;
         }
-        return match syntra_runtime::run_with_args(&loaded.program, Vec::new()) {
+        return match syntra_runtime::run_with_args(&effective_program, Vec::new()) {
             Ok(
                 syntra_runtime::Value::Void
                 | syntra_runtime::Value::Int(0)
@@ -1466,7 +1881,7 @@ fn execute_single_test_file(
         };
     }
 
-    let mut sir_module = syntra_sir::lower_and_verify(&loaded.program).map_err(|diags| {
+    let mut sir_module = syntra_sir::lower_and_verify(&effective_program).map_err(|diags| {
         diags
             .into_iter()
             .map(|d| format!("[{}] {}", d.code, d.message))
@@ -1521,7 +1936,7 @@ fn execute_single_test_file(
     }
 }
 
-fn run_tests(path: Option<PathBuf>, filter: Option<String>, native: bool) {
+fn run_tests(path: Option<PathBuf>, filter: Option<String>, native: bool, allow_ffi: bool) {
     let target_root = match path {
         Some(p) => p,
         None => {
@@ -1551,8 +1966,43 @@ fn run_tests(path: Option<PathBuf>, filter: Option<String>, native: bool) {
     }
 
     discovered.sort();
+    let mut fn_filter_active: Option<String> = None;
     if let Some(ref pat) = filter {
-        discovered.retain(|p| p.to_string_lossy().contains(pat.as_str()));
+        // Support `file::test_fn`, bare file substring, or bare `test_*` function name filtering.
+        if let Some((file_part, fn_part)) = pat.split_once("::") {
+            if !file_part.is_empty() {
+                discovered.retain(|p| p.to_string_lossy().contains(file_part));
+            }
+            if !fn_part.is_empty() {
+                fn_filter_active = Some(fn_part.to_string());
+            }
+        } else {
+            let path_matched: Vec<PathBuf> = discovered
+                .iter()
+                .filter(|p| p.to_string_lossy().contains(pat.as_str()))
+                .cloned()
+                .collect();
+            let fn_matched: Vec<PathBuf> = discovered
+                .iter()
+                .filter(|p| {
+                    fs::read_to_string(p)
+                        .ok()
+                        .and_then(|s| syntra_syntax::parse(&s).ok())
+                        .is_some_and(|prog| {
+                            discover_zero_arg_test_functions(&prog)
+                                .iter()
+                                .any(|name| name.contains(pat.as_str()))
+                        })
+                })
+                .cloned()
+                .collect();
+            if !fn_matched.is_empty() {
+                discovered = fn_matched;
+                fn_filter_active = Some(pat.clone());
+            } else {
+                discovered = path_matched;
+            }
+        }
     }
     if discovered.is_empty() {
         eprintln!("❌ No Syntra test files matched.");
@@ -1580,10 +2030,15 @@ fn run_tests(path: Option<PathBuf>, filter: Option<String>, native: bool) {
 
     for (idx, test_path) in discovered.iter().enumerate() {
         let start = std::time::Instant::now();
-        let display = test_path.display();
+        let display = match &fn_filter_active {
+            Some(fn_pat) => format!("{}::{fn_pat}", test_path.display()),
+            None => test_path.display().to_string(),
+        };
         match execute_single_test_file(
             test_path,
             native,
+            allow_ffi,
+            fn_filter_active.as_deref(),
             temp_dir.as_ref().map(|d| d.0.as_path()),
             idx,
         ) {
@@ -1670,12 +2125,17 @@ fn init_package(name: Option<String>) {
         exit(1);
     }
 
-    let pkg_name = name.unwrap_or_else(|| {
+    let raw_pkg_name = name.unwrap_or_else(|| {
         std::env::current_dir()
             .ok()
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
             .unwrap_or_else(|| "my_syntra_project".to_string())
     });
+    let pkg_name = sanitize_package_name(&raw_pkg_name);
+    if !valid_package_identifier(&pkg_name) {
+        eprintln!("❌ Error: Invalid package name '{raw_pkg_name}'. Use ASCII letters, digits, '_' or '-'.");
+        exit(1);
+    }
 
     let manifest_content = format!(
         r#"// Package.syn - Syntra Package Manifest
@@ -1736,10 +2196,15 @@ fn new_project(path: PathBuf) {
         exit(1);
     }
 
-    let pkg_name = path
+    let raw_pkg_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "my_syntra_project".to_string());
+    let pkg_name = sanitize_package_name(&raw_pkg_name);
+    if !valid_package_identifier(&pkg_name) {
+        eprintln!("❌ Error: Invalid project name '{raw_pkg_name}'. Use ASCII letters, digits, '_' or '-'.");
+        exit(1);
+    }
 
     let manifest_content = format!(
         r#"// Package.syn - Syntra Package Manifest
@@ -1941,10 +2406,55 @@ fn add_dependency(
         let mut in_deps = false;
         let mut replaced = false;
         let mut insert_idx = None;
+        let mut inline_empty_idx = None;
 
         for (i, line) in lines.iter_mut().enumerate() {
             let trimmed = line.trim();
-            if trimmed.contains("dependencies") && trimmed.contains('[') {
+            if trimmed.starts_with("dependencies") && trimmed.contains('[') {
+                if trimmed.contains(']') {
+                    // Handle single-line `dependencies = []` or `dependencies = [...]`.
+                    let inner = trimmed
+                        .split_once('[')
+                        .and_then(|(_, rest)| rest.rsplit_once(']').map(|(m, _)| m.trim()))
+                        .unwrap_or("");
+                    if inner.is_empty() {
+                        inline_empty_idx = Some(i);
+                        break;
+                    }
+                    // Expand inline entries onto multiple lines for clean updates.
+                    let indent = line[..line.len() - line.trim_start().len()].to_string();
+                    let existing_entries: Vec<String> = inner
+                        .split("),")
+                        .map(|s| s.trim().trim_end_matches(',').to_string())
+                        .filter(|s| !s.is_empty())
+                        .map(|mut s| {
+                            if !s.ends_with(')') {
+                                s.push(')');
+                            }
+                            format!("{indent}    {s},")
+                        })
+                        .collect();
+                    *line = format!("{indent}dependencies = [");
+                    let mut expanded = Vec::new();
+                    let mut found_inline = false;
+                    for entry in existing_entries {
+                        if dependency_line_matches_package(&entry, &package) {
+                            expanded.push(dep_entry.clone());
+                            found_inline = true;
+                        } else {
+                            expanded.push(entry);
+                        }
+                    }
+                    if !found_inline {
+                        expanded.push(dep_entry.clone());
+                    }
+                    expanded.push(format!("{indent}]"));
+                    let tail = lines.split_off(i + 1);
+                    lines.extend(expanded);
+                    lines.extend(tail);
+                    replaced = true;
+                    break;
+                }
                 in_deps = true;
                 continue;
             }
@@ -1953,7 +2463,7 @@ fn add_dependency(
                     insert_idx = Some(i);
                     break;
                 }
-                if trimmed.contains(&format!("\"{package}\"")) {
+                if dependency_line_matches_package(trimmed, &package) {
                     *line = dep_entry.clone();
                     replaced = true;
                     break;
@@ -1961,14 +2471,25 @@ fn add_dependency(
             }
         }
 
-        if !replaced {
+        if let Some(idx) = inline_empty_idx {
+            let indent = lines[idx][..lines[idx].len() - lines[idx].trim_start().len()].to_string();
+            lines[idx] = format!("{indent}dependencies = [");
+            lines.insert(idx + 1, dep_entry);
+            lines.insert(idx + 2, format!("{indent}]"));
+        } else if !replaced {
             if let Some(idx) = insert_idx {
                 lines.insert(idx, dep_entry);
             } else {
-                // If dependencies array not found, append it
-                lines.push("    dependencies = [".to_string());
-                lines.push(dep_entry);
-                lines.push("    ]".to_string());
+                // If dependencies array not found, insert before closing `}` of package Config
+                if let Some(close_idx) = lines.iter().rposition(|l| l.trim() == "}") {
+                    lines.insert(close_idx, "    ]".to_string());
+                    lines.insert(close_idx, dep_entry);
+                    lines.insert(close_idx, "    dependencies = [".to_string());
+                } else {
+                    lines.push("    dependencies = [".to_string());
+                    lines.push(dep_entry);
+                    lines.push("    ]".to_string());
+                }
             }
         }
     } else {
@@ -2081,7 +2602,7 @@ fn add_dependency(
                     .unwrap_or_else(|_| "HEAD".to_string());
                 println!("📦 Cloned into '{}'", cloned_path.display());
                 println!("🔒 Locked '{package}' to commit {commit}");
-                install_dependencies(None, None);
+                install_dependencies(None, None, false);
             }
             Err(e) => {
                 eprintln!("❌ Failed to resolve git dependency '{package}': {e}");
@@ -2089,6 +2610,38 @@ fn add_dependency(
             }
         }
     }
+}
+
+fn sanitize_package_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if valid_package_identifier(trimmed) {
+        return trimmed.to_string();
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    cleaned.trim_matches(|c| c == '-' || c == '_').to_string()
+}
+
+fn dependency_line_matches_package(trimmed: &str, package: &str) -> bool {
+    // Matches `Dependency.xxx("package", ...)` strictly on the first string argument.
+    let Some(paren_idx) = trimmed.find('(') else {
+        return false;
+    };
+    let after_paren = trimmed[paren_idx + 1..].trim_start();
+    let expected = format!("\"{package}\"");
+    if let Some(rest) = after_paren.strip_prefix(&expected) {
+        let next = rest.trim_start();
+        return next.is_empty() || next.starts_with(',') || next.starts_with(')');
+    }
+    false
 }
 
 fn valid_package_identifier(value: &str) -> bool {
@@ -2152,8 +2705,10 @@ fn remove_dependency(package: String) {
         let mut in_deps = false;
         lines.retain(|line| {
             let trimmed = line.trim();
-            if trimmed.contains("dependencies") && trimmed.contains('[') {
-                in_deps = true;
+            if trimmed.starts_with("dependencies") && trimmed.contains('[') {
+                if !trimmed.contains(']') {
+                    in_deps = true;
+                }
                 return true;
             }
             if in_deps {
@@ -2161,7 +2716,7 @@ fn remove_dependency(package: String) {
                     in_deps = false;
                     return true;
                 }
-                if trimmed.contains(&format!("\"{package}\"")) {
+                if dependency_line_matches_package(trimmed, &package) {
                     removed = true;
                     return false;
                 }
@@ -2220,7 +2775,11 @@ fn remove_dependency(package: String) {
     );
 }
 
-fn install_dependencies(registry: Option<PathBuf>, expected_signer: Option<String>) {
+fn install_dependencies(
+    registry: Option<PathBuf>,
+    expected_signer: Option<String>,
+    allow_untrusted_signer: bool,
+) {
     let manifest_path = match syntra_frontend::find_package_manifest(Path::new(".")) {
         Some(p) => p,
         None => {
@@ -2290,11 +2849,12 @@ fn install_dependencies(registry: Option<PathBuf>, expected_signer: Option<Strin
             }
         } else if dep.path.is_none() {
             if let Some(ref reg_dir) = resolved_registry {
-                if let Err(e) = package::install_registry_dependency(
+                if let Err(e) = package::install_registry_dependency_with_policy(
                     manifest_dir,
                     dep,
                     reg_dir,
                     resolved_signer.as_deref(),
+                    allow_untrusted_signer,
                 ) {
                     eprintln!(
                         "❌ Failed to install signed registry dependency '{}': {e}",
@@ -2390,7 +2950,7 @@ fn analyze_file(file: &Path) {
     println!("{}", report.print_summary());
 }
 
-fn experiment_file(file: &Path, iterations: usize) {
+fn experiment_file(file: &Path, iterations: usize, allow_ffi: bool) {
     let filename = file.display().to_string();
     println!("⚡ Launching Syntra Experimental Compilation Engine (SECE)...");
     println!("   Target: {filename}");
@@ -2399,6 +2959,7 @@ fn experiment_file(file: &Path, iterations: usize) {
     let (program, source, manifest) = load_program_or_exit(file);
     let strict_domains =
         enforce_frontend_and_strict_domains(&filename, &program, &source, manifest.as_ref());
+    enforce_ffi_capability(&program, manifest.as_ref(), allow_ffi);
 
     let sir_module = lower_verify_and_check_strict_domains(&program, strict_domains);
 
@@ -2435,13 +2996,20 @@ fn approve_candidate(candidate_id: String, dir_opt: Option<PathBuf>, source_opt:
     }
 }
 
-fn profile_file(file: &Path, output: Option<PathBuf>, lock: bool, args: Vec<String>) {
+fn profile_file(
+    file: &Path,
+    output: Option<PathBuf>,
+    lock: bool,
+    allow_ffi: bool,
+    args: Vec<String>,
+) {
     let filename = file.display().to_string();
     println!("⏱️ Profiling runtime execution for '{filename}'...\n");
 
     let (program, source, manifest) = load_program_or_exit(file);
     let strict_domains =
         enforce_frontend_and_strict_domains(&filename, &program, &source, manifest.as_ref());
+    enforce_ffi_capability(&program, manifest.as_ref(), allow_ffi);
     if strict_domains {
         let _ = lower_verify_and_check_strict_domains(&program, true);
     }
@@ -2509,7 +3077,13 @@ fn profile_file(file: &Path, output: Option<PathBuf>, lock: bool, args: Vec<Stri
     }
 }
 
-fn tune_file(file: &Path, iterations: usize, output: Option<PathBuf>, args: Vec<String>) {
+fn tune_file(
+    file: &Path,
+    iterations: usize,
+    output: Option<PathBuf>,
+    allow_ffi: bool,
+    args: Vec<String>,
+) {
     let filename = file.display().to_string();
     println!("═════════════════════════════════════════════════════════════════════════");
     println!("       Syntra Autonomous PGO Tuning Engine (syn tune)                    ");
@@ -2522,6 +3096,7 @@ fn tune_file(file: &Path, iterations: usize, output: Option<PathBuf>, args: Vec<
     let (program, source, manifest) = load_program_or_exit(file);
     let strict_domains =
         enforce_frontend_and_strict_domains(&filename, &program, &source, manifest.as_ref());
+    enforce_ffi_capability(&program, manifest.as_ref(), allow_ffi);
     if strict_domains {
         let _ = lower_verify_and_check_strict_domains(&program, true);
     }
@@ -2652,6 +3227,8 @@ fn tune_file(file: &Path, iterations: usize, output: Option<PathBuf>, args: Vec<
             debug_info: false,
             release: false,
             native_cpu: false,
+            allow_ffi: false,
+            link_libs: Vec::new(),
         },
     );
 
@@ -2673,12 +3250,13 @@ pub fn run() {
             file,
             sar,
             fast,
+            allow_ffi,
             args,
         }) => {
             if fast {
-                execute_file_fast(&file, args);
+                execute_file_fast(&file, args, allow_ffi);
             } else {
-                execute_file(&file, args, sar);
+                execute_file(&file, args, sar, allow_ffi);
             }
         }
         Some(Commands::Build {
@@ -2691,6 +3269,8 @@ pub fn run() {
             debug_info,
             release,
             cpu,
+            allow_ffi,
+            link_libs,
         }) => {
             build_native_binary(
                 &file,
@@ -2703,6 +3283,8 @@ pub fn run() {
                     debug_info,
                     release,
                     native_cpu: cpu == "native",
+                    allow_ffi,
+                    link_libs,
                 },
             );
         }
@@ -2783,8 +3365,9 @@ pub fn run() {
         Some(Commands::Install {
             registry,
             expected_signer,
+            allow_untrusted_signer,
         }) => {
-            install_dependencies(registry, expected_signer);
+            install_dependencies(registry, expected_signer, allow_untrusted_signer);
         }
         Some(Commands::Publish {
             registry,
@@ -2831,14 +3414,19 @@ pub fn run() {
             path,
             filter,
             native,
+            allow_ffi,
         }) => {
-            run_tests(path, filter, native);
+            run_tests(path, filter, native, allow_ffi);
         }
         Some(Commands::Analyze { file }) => {
             analyze_file(&file);
         }
-        Some(Commands::Experiment { file, iterations }) => {
-            experiment_file(&file, iterations);
+        Some(Commands::Experiment {
+            file,
+            iterations,
+            allow_ffi,
+        }) => {
+            experiment_file(&file, iterations, allow_ffi);
         }
         Some(Commands::Approve {
             candidate_id,
@@ -2851,23 +3439,34 @@ pub fn run() {
             file,
             output,
             lock,
+            allow_ffi,
             args,
         }) => {
-            profile_file(&file, output, lock, args);
+            profile_file(&file, output, lock, allow_ffi, args);
         }
         Some(Commands::Tune {
             file,
             iterations,
             output,
+            allow_ffi,
             args,
         }) => {
-            tune_file(&file, iterations, output, args);
+            tune_file(&file, iterations, output, allow_ffi, args);
         }
-        Some(Commands::Debug { file, dap, args }) => {
+        Some(Commands::Debug {
+            file,
+            dap,
+            allow_ffi,
+            args,
+        }) => {
             if dap {
-                debug::run_dap_server();
+                debug::run_dap_server_with_policy(allow_ffi);
             } else if let Some(file) = file {
-                if let Err(err) = debug::run_cli_debugger(file.to_str().unwrap_or(""), args) {
+                if let Err(err) = debug::run_cli_debugger_with_policy(
+                    file.to_str().unwrap_or(""),
+                    args,
+                    allow_ffi,
+                ) {
                     eprintln!("❌ Debugger error: {err}");
                     exit(1);
                 }
@@ -2887,7 +3486,7 @@ pub fn run() {
         }
         None => {
             if let Some(file) = cli.file {
-                execute_file(&file, cli.args, false);
+                execute_file(&file, cli.args, false, false);
             } else {
                 start_repl();
             }
@@ -2924,6 +3523,7 @@ mod tests {
                 sar,
                 fast,
                 args,
+                ..
             }) => {
                 assert_eq!(file, PathBuf::from("test.syn"));
                 assert!(sar);
@@ -2941,6 +3541,7 @@ mod tests {
                 sar,
                 fast,
                 args,
+                ..
             }) => {
                 assert_eq!(file, PathBuf::from("test.syn"));
                 assert!(!sar);
@@ -3076,10 +3677,12 @@ mod tests {
                 path,
                 filter,
                 native,
+                allow_ffi,
             }) => {
                 assert_eq!(path, Some(PathBuf::from("tests/")));
                 assert_eq!(filter.as_deref(), Some("smoke"));
                 assert!(native);
+                assert!(!allow_ffi);
             }
             _ => panic!("Expected Commands::Test"),
         }

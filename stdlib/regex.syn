@@ -1,5 +1,7 @@
 // Syntra Standard Library: Thompson-NFA Regular Expression Engine
 // Guaranteed linear-time O(n * m) pattern matching without backtracking (ReDoS-immune).
+// Supports literals, `.`, `^`, `$`, `\b`, `\B`, `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`,
+// `|` alternation, `(...)` and `(?:...)` grouping, character classes, and escapes.
 
 /// Represents a regex match span within a target string.
 ///
@@ -34,30 +36,24 @@ class RegexFrag {
 
 /// Compiled Thompson-NFA regular expression matcher.
 ///
-/// Supports literals, `.`, `^`, `$`, `*`, `+`, `?`, `|` alternation, `(...)`
-/// grouping, character classes (`[abc]`, `[a-z]`, `[^0-9]`), and escapes
-/// (`\d`, `\D`, `\w`, `\W`, `\s`, `\S`, `\n`, `\r`, `\t`, `\.`, etc.).
-/// Pattern length (1024 chars) and NFA state count (2048 states) are bounded fail-closed.
+/// Executes unanchored search (`findFirst`, `findFrom`, `findAll`) in guaranteed
+/// single-pass O(n * m) linear time with O(1) indexed epsilon stacks and O(k)
+/// per-class range tables. Pattern length (1024 chars), group nesting depth (64),
+/// and NFA state count (2048 states) are strictly bounded fail-closed.
 ///
-/// @example
-/// ```syntra
-/// import regex;
-///
-/// Regex rx = Regex.compile("[a-z]+-[0-9]+");
-/// RegexMatch m = rx.findFirst("id=item-42!");
-/// ```
 /// @since v0.1.0
 class Regex {
     // NFA state opcodes:
-    // 0 = literal charCode, 1 = any '.', 2 = split, 3 = char class,
-    // 4 = match, 5 = anchor '^', 6 = anchor '$'
+    // 0 = literal charCode, 1 = any '.', 2 = split/epsilon, 3 = char class,
+    // 4 = match, 5 = anchor '^', 6 = anchor '$', 7 = word boundary '\b', 8 = non-word boundary '\B'
     private int[] stateOp;
     private int[] stateVal;
     private int[] stateOut1;
     private int[] stateOut2;
 
     private bool[] classNegated;
-    private int[] rangeClassId;
+    private int[] classRangeStart;
+    private int[] classRangeEnd;
     private int[] rangeLo;
     private int[] rangeHi;
 
@@ -69,6 +65,7 @@ class Regex {
     private int[] patChars;
     private int patLen;
     private int cursor;
+    private int groupDepth;
 
     new(string pattern) {
         this.stateOp = [];
@@ -76,7 +73,8 @@ class Regex {
         this.stateOut1 = [];
         this.stateOut2 = [];
         this.classNegated = [];
-        this.rangeClassId = [];
+        this.classRangeStart = [];
+        this.classRangeEnd = [];
         this.rangeLo = [];
         this.rangeHi = [];
         this.startState = 0;
@@ -85,15 +83,10 @@ class Regex {
         this.patChars = [];
         this.patLen = 0;
         this.cursor = 0;
+        this.groupDepth = 0;
     }
 
     /// Compiles `pattern` into a bounded Thompson-NFA `Regex`.
-    ///
-    /// Throws on invalid regex syntax or if pattern/state limits are exceeded.
-    ///
-    /// @param pattern Regular expression pattern string.
-    /// @returns Compiled `Regex` instance.
-    /// @since v0.1.0
     public static func compile(string pattern): Regex {
         if (pattern.length() > 1024) {
             throw "Regex pattern exceeds maximum allowed length (1024 scalars)";
@@ -115,9 +108,10 @@ class Regex {
         return id;
     }
 
-    private func patchOuts(int[] outs, int target) {
+    private func patchOuts(int[] outs, int target): void {
         int i = 0;
-        while (i < outs.length()) {
+        int len = outs.length();
+        while (i < len) {
             int enc = outs[i];
             int sid = enc / 2;
             int which = enc % 2;
@@ -130,31 +124,35 @@ class Regex {
         }
     }
 
-    private func addRange(int cid, int lo, int hi) {
-        this.rangeClassId.push(cid);
+    private func addRange(int lo, int hi): void {
         this.rangeLo.push(lo);
         this.rangeHi.push(hi);
     }
 
-    private func newClass(bool negated): int {
+    private func beginClass(bool negated): int {
         int cid = this.classNegated.length();
+        int rStart = this.rangeLo.length();
         this.classNegated.push(negated);
+        this.classRangeStart.push(rStart);
+        this.classRangeEnd.push(rStart);
         return cid;
     }
 
-    private func addShorthandRanges(int cid, int escCode) {
+    private func finishClass(int cid): void {
+        this.classRangeEnd[cid] = this.rangeLo.length();
+    }
+
+    private func addShorthandRanges(int escCode): void {
         if (escCode == 100 || escCode == 68) { // \d or \D
-            this.addRange(cid, 48, 57);
+            this.addRange(48, 57);
         } else if (escCode == 119 || escCode == 87) { // \w or \W
-            this.addRange(cid, 48, 57);
-            this.addRange(cid, 65, 90);
-            this.addRange(cid, 97, 122);
-            this.addRange(cid, 95, 95);
-        } else if (escCode == 115 || escCode == 83) { // \s or \S
-            this.addRange(cid, 32, 32);
-            this.addRange(cid, 9, 9);
-            this.addRange(cid, 10, 10);
-            this.addRange(cid, 13, 13);
+            this.addRange(48, 57);
+            this.addRange(65, 90);
+            this.addRange(97, 122);
+            this.addRange(95, 95);
+        } else if (escCode == 115 || escCode == 83) { // \s or \S (space, \t, \n, \v, \f, \r)
+            this.addRange(32, 32);
+            this.addRange(9, 13);
         }
     }
 
@@ -166,10 +164,17 @@ class Regex {
         if (code == 110) { return 10; } // \n
         if (code == 114) { return 13; } // \r
         if (code == 116) { return 9; }  // \t
+        if (code == 102) { return 12; } // \f
+        if (code == 118) { return 11; } // \v
         return code;
     }
 
-    private func compileInternal(string pattern) {
+    private func isWordChar(int code): bool {
+        return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) ||
+            (code >= 97 && code <= 122) || code == 95;
+    }
+
+    private func compileInternal(string pattern): void {
         int i = 0;
         int len = pattern.length();
         while (i < len) {
@@ -178,6 +183,7 @@ class Regex {
         }
         this.patLen = len;
         this.cursor = 0;
+        this.groupDepth = 0;
 
         RegexFrag root = this.parseAlternation();
         if (this.cursor < this.patLen) {
@@ -241,33 +247,192 @@ class Regex {
         return acc;
     }
 
-    private func parseRepeat(): RegexFrag {
-        RegexFrag atom = this.parseAtom();
-        while (this.cursor < this.patLen) {
-            int q = this.patChars[this.cursor];
-            if (q == 42) { // '*'
-                this.cursor = this.cursor + 1;
-                int sp = this.addState(2, 0, atom.start, -1);
-                this.patchOuts(atom.outs, sp);
-                atom = new RegexFrag(sp, [sp * 2 + 1]);
-            } else if (q == 43) { // '+'
-                this.cursor = this.cursor + 1;
-                int sp = this.addState(2, 0, atom.start, -1);
-                this.patchOuts(atom.outs, sp);
-                atom = new RegexFrag(atom.start, [sp * 2 + 1]);
-            } else if (q == 63) { // '?'
-                this.cursor = this.cursor + 1;
-                int sp = this.addState(2, 0, atom.start, -1);
-                int[] merged = [];
-                int i = 0;
-                while (i < atom.outs.length()) {
-                    merged.push(atom.outs[i]);
-                    i = i + 1;
-                }
-                merged.push(sp * 2 + 1);
-                atom = new RegexFrag(sp, merged);
+    private func makeOptional(RegexFrag frag): RegexFrag {
+        int sp = this.addState(2, 0, frag.start, -1);
+        int[] merged = [];
+        int i = 0;
+        while (i < frag.outs.length()) {
+            merged.push(frag.outs[i]);
+            i = i + 1;
+        }
+        merged.push(sp * 2 + 1);
+        return new RegexFrag(sp, merged);
+    }
+
+    private func makeStar(RegexFrag frag): RegexFrag {
+        int sp = this.addState(2, 0, frag.start, -1);
+        this.patchOuts(frag.outs, sp);
+        return new RegexFrag(sp, [sp * 2 + 1]);
+    }
+
+    private func makePlus(RegexFrag frag): RegexFrag {
+        int sp = this.addState(2, 0, frag.start, -1);
+        this.patchOuts(frag.outs, sp);
+        return new RegexFrag(frag.start, [sp * 2 + 1]);
+    }
+
+    private func concatFrags(RegexFrag a, RegexFrag b): RegexFrag {
+        this.patchOuts(a.outs, b.start);
+        return new RegexFrag(a.start, b.outs);
+    }
+
+    private func cloneAtomRange(int atomStart, int atomEnd): RegexFrag {
+        int savedLen = this.patLen;
+        int savedCur = this.cursor;
+        this.cursor = atomStart;
+        this.patLen = atomEnd;
+        RegexFrag copy = this.parseAtom();
+        this.patLen = savedLen;
+        this.cursor = savedCur;
+        return copy;
+    }
+
+    private func startsCountedQuantifier(int pos): bool {
+        if (pos >= this.patLen || this.patChars[pos] != 123) {
+            return false;
+        }
+        return pos + 1 < this.patLen && this.patChars[pos + 1] >= 48 && this.patChars[pos + 1] <= 57;
+    }
+
+    private func parseCountedQuantifier(RegexFrag firstAtom, int atomStart, int atomEnd): RegexFrag {
+        // Consume '{'
+        this.cursor = this.cursor + 1;
+        int minCount = 0;
+        int digits = 0;
+        while (this.cursor < this.patLen && this.patChars[this.cursor] >= 48 && this.patChars[this.cursor] <= 57) {
+            minCount = minCount * 10 + (this.patChars[this.cursor] - 48);
+            if (minCount > 256) {
+                throw "Invalid regex: repetition count exceeds maximum (256)";
+            }
+            digits = digits + 1;
+            this.cursor = this.cursor + 1;
+        }
+        if (digits == 0) {
+            throw "Invalid regex: malformed repetition quantifier";
+        }
+        int maxCount = minCount;
+        bool unbounded = false;
+        if (this.cursor < this.patLen && this.patChars[this.cursor] == 44) { // ','
+            this.cursor = this.cursor + 1;
+            if (this.cursor < this.patLen && this.patChars[this.cursor] == 125) { // '}'
+                unbounded = true;
             } else {
-                return atom;
+                maxCount = 0;
+                int maxDigits = 0;
+                while (this.cursor < this.patLen && this.patChars[this.cursor] >= 48 && this.patChars[this.cursor] <= 57) {
+                    maxCount = maxCount * 10 + (this.patChars[this.cursor] - 48);
+                    if (maxCount > 256) {
+                        throw "Invalid regex: repetition upper bound exceeds maximum (256)";
+                    }
+                    maxDigits = maxDigits + 1;
+                    this.cursor = this.cursor + 1;
+                }
+                if (maxDigits == 0) {
+                    throw "Invalid regex: malformed repetition upper bound";
+                }
+                if (maxCount < minCount) {
+                    throw "Invalid regex: repetition max is less than min";
+                }
+            }
+        }
+        if (this.cursor >= this.patLen || this.patChars[this.cursor] != 125) { // '}'
+            throw "Invalid regex: unclosed '{m,n}' repetition quantifier";
+        }
+        this.cursor = this.cursor + 1;
+
+        if (minCount == 0 && unbounded == false && maxCount == 0) {
+            int eps = this.addState(2, 0, -1, -1);
+            return new RegexFrag(eps, [eps * 2]);
+        }
+
+        bool usedFirst = false;
+        bool hasAcc = false;
+        RegexFrag acc = new RegexFrag(-1, []);
+
+        // Mandatory minCount copies
+        int i = 0;
+        while (i < minCount) {
+            RegexFrag part = firstAtom;
+            if (usedFirst) {
+                part = this.cloneAtomRange(atomStart, atomEnd);
+            } else {
+                usedFirst = true;
+            }
+            if (hasAcc == false) {
+                acc = part;
+                hasAcc = true;
+            } else {
+                acc = this.concatFrags(acc, part);
+            }
+            i = i + 1;
+        }
+
+        if (unbounded) {
+            RegexFrag tailAtom = firstAtom;
+            if (usedFirst) {
+                tailAtom = this.cloneAtomRange(atomStart, atomEnd);
+            }
+            RegexFrag starPart = this.makeStar(tailAtom);
+            if (hasAcc == false) {
+                return starPart;
+            }
+            return this.concatFrags(acc, starPart);
+        }
+
+        // Optional (maxCount - minCount) copies
+        int optCount = maxCount - minCount;
+        int o = 0;
+        while (o < optCount) {
+            RegexFrag part = firstAtom;
+            if (usedFirst) {
+                part = this.cloneAtomRange(atomStart, atomEnd);
+            } else {
+                usedFirst = true;
+            }
+            RegexFrag optPart = this.makeOptional(part);
+            if (hasAcc == false) {
+                acc = optPart;
+                hasAcc = true;
+            } else {
+                acc = this.concatFrags(acc, optPart);
+            }
+            o = o + 1;
+        }
+        return acc;
+    }
+
+    private func parseRepeat(): RegexFrag {
+        int atomStart = this.cursor;
+        RegexFrag atom = this.parseAtom();
+        int atomEnd = this.cursor;
+
+        if (this.cursor >= this.patLen) {
+            return atom;
+        }
+
+        bool quantified = false;
+        int q = this.patChars[this.cursor];
+        if (q == 42) { // '*'
+            this.cursor = this.cursor + 1;
+            atom = this.makeStar(atom);
+            quantified = true;
+        } else if (q == 43) { // '+'
+            this.cursor = this.cursor + 1;
+            atom = this.makePlus(atom);
+            quantified = true;
+        } else if (q == 63) { // '?'
+            this.cursor = this.cursor + 1;
+            atom = this.makeOptional(atom);
+            quantified = true;
+        } else if (this.startsCountedQuantifier(this.cursor)) {
+            atom = this.parseCountedQuantifier(atom, atomStart, atomEnd);
+            quantified = true;
+        }
+
+        if (quantified && this.cursor < this.patLen) {
+            int nextCh = this.patChars[this.cursor];
+            if (nextCh == 42 || nextCh == 43 || nextCh == 63 || this.startsCountedQuantifier(this.cursor)) {
+                throw "Invalid regex: chained quantifier at position " + this.cursor;
             }
         }
         return atom;
@@ -278,13 +443,24 @@ class Regex {
         if (ch == 42 || ch == 43 || ch == 63) { // '*', '+', '?'
             throw "Invalid regex: quantifier with nothing to repeat at position " + this.cursor;
         }
-        if (ch == 40) { // '('
+        if (this.startsCountedQuantifier(this.cursor)) {
+            throw "Invalid regex: repetition quantifier with nothing to repeat at position " + this.cursor;
+        }
+        if (ch == 40) { // '(' or '(?:'
+            this.groupDepth = this.groupDepth + 1;
+            if (this.groupDepth > 64) {
+                throw "Invalid regex: maximum group nesting depth (64) exceeded";
+            }
             this.cursor = this.cursor + 1;
+            if (this.cursor + 1 < this.patLen && this.patChars[this.cursor] == 63 && this.patChars[this.cursor + 1] == 58) {
+                this.cursor = this.cursor + 2; // non-capturing group (?:...)
+            }
             RegexFrag inner = this.parseAlternation();
             if (this.cursor >= this.patLen || this.patChars[this.cursor] != 41) {
                 throw "Invalid regex: unclosed '(' group";
             }
             this.cursor = this.cursor + 1;
+            this.groupDepth = this.groupDepth - 1;
             return inner;
         }
         if (ch == 91) { // '['
@@ -312,10 +488,19 @@ class Regex {
             }
             int esc = this.patChars[this.cursor];
             this.cursor = this.cursor + 1;
+            if (esc == 98) { // \b word boundary
+                int st = this.addState(7, 0, -1, -1);
+                return new RegexFrag(st, [st * 2]);
+            }
+            if (esc == 66) { // \B non-word boundary
+                int st = this.addState(8, 0, -1, -1);
+                return new RegexFrag(st, [st * 2]);
+            }
             if (this.isShorthandEscape(esc)) {
                 bool neg = esc == 68 || esc == 87 || esc == 83;
-                int cid = this.newClass(neg);
-                this.addShorthandRanges(cid, esc);
+                int cid = this.beginClass(neg);
+                this.addShorthandRanges(esc);
+                this.finishClass(cid);
                 int st = this.addState(3, cid, -1, -1);
                 return new RegexFrag(st, [st * 2]);
             }
@@ -353,7 +538,7 @@ class Regex {
             negated = true;
             this.cursor = this.cursor + 1;
         }
-        int cid = this.newClass(negated);
+        int cid = this.beginClass(negated);
         bool hasAnyItem = false;
 
         while (this.cursor < this.patLen && (this.patChars[this.cursor] != 93 || hasAnyItem == false)) {
@@ -364,7 +549,7 @@ class Regex {
                     throw "Invalid regex: negated shorthand class unsupported inside [...]";
                 }
                 this.cursor = this.cursor + 2;
-                this.addShorthandRanges(cid, esc);
+                this.addShorthandRanges(esc);
                 hasAnyItem = true;
             } else {
                 int startCode = this.parseClassItemCode();
@@ -375,9 +560,9 @@ class Regex {
                     if (endCode < startCode) {
                         throw "Invalid regex: reversed character class range";
                     }
-                    this.addRange(cid, startCode, endCode);
+                    this.addRange(startCode, endCode);
                 } else {
-                    this.addRange(cid, startCode, startCode);
+                    this.addRange(startCode, startCode);
                 }
             }
         }
@@ -386,19 +571,22 @@ class Regex {
             throw "Invalid regex: unclosed '[' character class";
         }
         this.cursor = this.cursor + 1;
+        this.finishClass(cid);
         int st = this.addState(3, cid, -1, -1);
         return new RegexFrag(st, [st * 2]);
     }
 
     private func matchesClass(int cid, int code): bool {
         bool inRange = false;
-        int i = 0;
-        int n = this.rangeClassId.length();
-        while (i < n && inRange == false) {
-            if (this.rangeClassId[i] == cid && code >= this.rangeLo[i] && code <= this.rangeHi[i]) {
+        int i = this.classRangeStart[cid];
+        int end = this.classRangeEnd[cid];
+        while (i < end) {
+            if (code >= this.rangeLo[i] && code <= this.rangeHi[i]) {
                 inRange = true;
+                i = end;
+            } else {
+                i = i + 1;
             }
-            i = i + 1;
         }
         if (this.classNegated[cid]) {
             return inRange == false;
@@ -406,103 +594,173 @@ class Regex {
         return inRange;
     }
 
-    private func addEpsilon(int[] list, int[] visitedStamp, int listId, int sid, int pos, int textLen) {
-        int[] stack = [sid];
-        while (stack.length() > 0) {
-            int cur = stack[stack.length() - 1];
-            int[] nextStack = [];
-            int si = 0;
-            while (si < stack.length() - 1) {
-                nextStack.push(stack[si]);
-                si = si + 1;
-            }
-            stack = nextStack;
+    /// O(1)-stack-pop epsilon closure carrying earliest thread start offset per state.
+    private func addEpsilon(
+        int[] list,
+        int[] listStart,
+        int[] visitedGen,
+        int[] epsStack,
+        int gen,
+        int sid,
+        int threadStart,
+        int pos,
+        int[] textChars,
+        int textLen
+    ): void {
+        if (sid < 0) {
+            return;
+        }
+        int top = 0;
+        if (epsStack.length() == 0) {
+            epsStack.push(sid);
+        } else {
+            epsStack[0] = sid;
+        }
+        top = 1;
 
-            if (cur >= 0 && visitedStamp[cur] != listId) {
-                int op = this.stateOp[cur];
-                if (op == 2) { // epsilon split
-                    visitedStamp[cur] = listId;
-                    if (this.stateOut2[cur] >= 0) { stack.push(this.stateOut2[cur]); }
-                    if (this.stateOut1[cur] >= 0) { stack.push(this.stateOut1[cur]); }
-                } else if (op == 5) { // '^' anchor
-                    visitedStamp[cur] = listId;
-                    if (pos == 0 && this.stateOut1[cur] >= 0) {
-                        stack.push(this.stateOut1[cur]);
+        while (top > 0) {
+            top = top - 1;
+            int cur = epsStack[top];
+            if (cur >= 0) {
+                bool isNew = visitedGen[cur] != gen;
+                bool isEarlier = isNew == false && threadStart < listStart[cur];
+                if (isNew || isEarlier) {
+                    visitedGen[cur] = gen;
+                    listStart[cur] = threadStart;
+                    int op = this.stateOp[cur];
+                    if (op == 2) { // epsilon split
+                        int o2 = this.stateOut2[cur];
+                        int o1 = this.stateOut1[cur];
+                        if (o2 >= 0) {
+                            if (top < epsStack.length()) { epsStack[top] = o2; } else { epsStack.push(o2); }
+                            top = top + 1;
+                        }
+                        if (o1 >= 0) {
+                            if (top < epsStack.length()) { epsStack[top] = o1; } else { epsStack.push(o1); }
+                            top = top + 1;
+                        }
+                    } else if (op == 5) { // '^' anchor
+                        if (pos == 0 && this.stateOut1[cur] >= 0) {
+                            int o1 = this.stateOut1[cur];
+                            if (top < epsStack.length()) { epsStack[top] = o1; } else { epsStack.push(o1); }
+                            top = top + 1;
+                        }
+                    } else if (op == 6) { // '$' anchor
+                        if (pos == textLen && this.stateOut1[cur] >= 0) {
+                            int o1 = this.stateOut1[cur];
+                            if (top < epsStack.length()) { epsStack[top] = o1; } else { epsStack.push(o1); }
+                            top = top + 1;
+                        }
+                    } else if (op == 7 || op == 8) { // '\b' / '\B'
+                        bool leftW = pos > 0 && this.isWordChar(textChars[pos - 1]);
+                        bool rightW = pos < textLen && this.isWordChar(textChars[pos]);
+                        bool isBoundary = leftW != rightW;
+                        bool pass = (op == 7 && isBoundary) || (op == 8 && isBoundary == false);
+                        if (pass && this.stateOut1[cur] >= 0) {
+                            int o1 = this.stateOut1[cur];
+                            if (top < epsStack.length()) { epsStack[top] = o1; } else { epsStack.push(o1); }
+                            top = top + 1;
+                        }
+                    } else if (isNew) {
+                        list.push(cur);
                     }
-                } else if (op == 6) { // '$' anchor
-                    visitedStamp[cur] = listId;
-                    if (pos == textLen && this.stateOut1[cur] >= 0) {
-                        stack.push(this.stateOut1[cur]);
-                    }
-                } else {
-                    visitedStamp[cur] = listId;
-                    list.push(cur);
                 }
             }
         }
     }
 
-    private func listContainsMatch(int[] list): bool {
-        int i = 0;
-        while (i < list.length()) {
-            if (this.stateOp[list[i]] == 4) {
-                return true;
-            }
-            i = i + 1;
-        }
-        return false;
-    }
-
-    private func runAnchoredFrom(int[] textChars, int textLen, int startPos): int {
+    /// True O(n * m) single-pass unanchored leftmost-first, greedy-longest Thompson-NFA search.
+    private func searchLinear(int[] textChars, int textLen, int startOffset): int[] {
         int nStates = this.stateOp.length();
-        int[] visited = [];
+        int[] visitedGen = [];
+        int[] curStart = [];
+        int[] nextStart = [];
+        int[] epsStack = [];
         int k = 0;
         while (k < nStates) {
-            visited.push(0);
+            visitedGen.push(0);
+            curStart.push(0);
+            nextStart.push(0);
+            epsStack.push(0);
             k = k + 1;
         }
-
-        int listId = 1;
-        int[] cur = [];
-        this.addEpsilon(cur, visited, listId, this.startState, startPos, textLen);
-
-        int bestEnd = -1;
-        if (this.listContainsMatch(cur)) {
-            bestEnd = startPos;
+        // Extra stack headroom for epsilon fan-out
+        int extra = 0;
+        while (extra < nStates) {
+            epsStack.push(0);
+            extra = extra + 1;
         }
 
-        int pos = startPos;
-        while (pos < textLen && cur.length() > 0) {
+        int gen = 1;
+        int[] cur = [];
+        int bestStart = -1;
+        int bestEnd = -1;
+
+        int pos = startOffset;
+        if (pos < 0) {
+            pos = 0;
+        }
+
+        while (pos <= textLen) {
+            // Only spawn a new start thread if no earlier match has been recorded yet.
+            if (bestStart < 0) {
+                this.addEpsilon(cur, curStart, visitedGen, epsStack, gen, this.startState, pos, pos, textChars, textLen);
+            }
+
+            // Check if matchState was reached at `pos`.
+            if (visitedGen[this.matchState] == gen) {
+                int mStart = curStart[this.matchState];
+                if (bestStart < 0 || mStart < bestStart || (mStart == bestStart && pos > bestEnd)) {
+                    bestStart = mStart;
+                    bestEnd = pos;
+                }
+            }
+
+            if (pos == textLen) {
+                break;
+            }
+
             int code = textChars[pos];
             int[] next = [];
-            listId = listId + 1;
-
+            int nextGen = gen + 1;
             int ci = 0;
-            while (ci < cur.length()) {
+            int curLen = cur.length();
+            while (ci < curLen) {
                 int st = cur[ci];
-                int op = this.stateOp[st];
-                bool matchedChar = false;
-                if (op == 0 && this.stateVal[st] == code) {
-                    matchedChar = true;
-                } else if (op == 1 && code != 10) {
-                    matchedChar = true;
-                } else if (op == 3 && this.matchesClass(this.stateVal[st], code)) {
-                    matchedChar = true;
-                }
-                if (matchedChar) {
-                    this.addEpsilon(next, visited, listId, this.stateOut1[st], pos + 1, textLen);
+                int tStart = curStart[st];
+                // Prune threads starting strictly after an already-found leftmost match.
+                if (bestStart < 0 || tStart <= bestStart) {
+                    int op = this.stateOp[st];
+                    bool matchedChar = false;
+                    if (op == 0 && this.stateVal[st] == code) {
+                        matchedChar = true;
+                    } else if (op == 1 && code != 10) {
+                        matchedChar = true;
+                    } else if (op == 3 && this.matchesClass(this.stateVal[st], code)) {
+                        matchedChar = true;
+                    }
+                    if (matchedChar) {
+                        this.addEpsilon(next, nextStart, visitedGen, epsStack, nextGen, this.stateOut1[st], tStart, pos + 1, textChars, textLen);
+                    }
                 }
                 ci = ci + 1;
             }
 
-            pos = pos + 1;
-            cur = next;
-            if (this.listContainsMatch(cur)) {
-                bestEnd = pos;
+            // Early exit once we have a match and no active threads remain that could extend it.
+            if (bestStart >= 0 && next.length() == 0) {
+                break;
             }
+
+            // Swap cur/next start arrays without re-allocating
+            int[] tmpStart = curStart;
+            curStart = nextStart;
+            nextStart = tmpStart;
+            cur = next;
+            gen = nextGen;
+            pos = pos + 1;
         }
 
-        return bestEnd;
+        return [bestStart, bestEnd];
     }
 
     private func toCharArray(string text): int[] {
@@ -517,29 +775,16 @@ class Regex {
     }
 
     /// Returns `true` if `pattern` matches anywhere within `text`.
-    ///
-    /// @param text Input string to search.
-    /// @returns `true` if a match exists.
-    /// @since v0.1.0
     public func isMatch(string text): bool {
         return this.findFirst(text).matched;
     }
 
-    /// Searches `text` for the leftmost match.
-    ///
-    /// @param text Input string to search.
-    /// @returns `RegexMatch` describing the first match or `matched == false`.
-    /// @since v0.1.0
+    /// Searches `text` for the leftmost match in O(n * m) linear time.
     public func findFirst(string text): RegexMatch {
         return this.findFrom(text, 0);
     }
 
-    /// Searches `text` starting at scalar index `startOffset` for the leftmost match.
-    ///
-    /// @param text Input string to search.
-    /// @param startOffset 0-based Unicode scalar offset.
-    /// @returns `RegexMatch` result.
-    /// @since v0.1.0
+    /// Searches `text` starting at scalar index `startOffset` in O(n * m) linear time.
     public func findFrom(string text, int startOffset): RegexMatch {
         int[] chars = this.toCharArray(text);
         int textLen = chars.length();
@@ -547,68 +792,61 @@ class Regex {
         if (pos < 0) {
             pos = 0;
         }
-        while (pos <= textLen) {
-            int endPos = this.runAnchoredFrom(chars, textLen, pos);
-            if (endPos >= pos) {
-                return new RegexMatch(true, pos, endPos, text.substring(pos, endPos));
-            }
-            pos = pos + 1;
+        if (pos > textLen) {
+            return new RegexMatch(false, -1, -1, "");
+        }
+        int[] span = this.searchLinear(chars, textLen, pos);
+        if (span[0] >= 0) {
+            return new RegexMatch(true, span[0], span[1], text.substring(span[0], span[1]));
         }
         return new RegexMatch(false, -1, -1, "");
     }
 
-    /// Finds all non-overlapping matches in `text` from left to right.
-    ///
-    /// @param text Input string to scan.
-    /// @returns Ordered array of `RegexMatch` results.
-    /// @since v0.1.0
+    /// Finds all non-overlapping matches in `text` from left to right in O(n * m) time.
     public func findAll(string text): RegexMatch[] {
         RegexMatch[] results = [];
         int[] chars = this.toCharArray(text);
         int textLen = chars.length();
         int pos = 0;
         while (pos <= textLen) {
-            int endPos = this.runAnchoredFrom(chars, textLen, pos);
-            if (endPos >= pos) {
-                results.push(new RegexMatch(true, pos, endPos, text.substring(pos, endPos)));
-                if (endPos == pos) {
-                    pos = pos + 1;
+            int[] span = this.searchLinear(chars, textLen, pos);
+            int mStart = span[0];
+            int mEnd = span[1];
+            if (mStart >= 0) {
+                results.push(new RegexMatch(true, mStart, mEnd, text.substring(mStart, mEnd)));
+                if (mEnd == mStart) {
+                    pos = mEnd + 1;
                 } else {
-                    pos = endPos;
+                    pos = mEnd;
                 }
             } else {
-                pos = pos + 1;
+                break;
             }
         }
         return results;
     }
 
-    /// Replaces every non-overlapping match in `text` with literal `replacement`.
-    ///
-    /// @param text Input string.
-    /// @param replacement Literal replacement text.
-    /// @returns String with all matches replaced.
-    /// @since v0.1.0
+    /// Replaces every non-overlapping match in `text` with literal `replacement` in O(N).
     public func replaceAll(string text, string replacement): string {
         RegexMatch[] matches = this.findAll(text);
         if (matches.length() == 0) {
             return text;
         }
-        string out = "";
+        string[] parts = [];
         int last = 0;
         int i = 0;
         while (i < matches.length()) {
             RegexMatch m = matches[i];
             if (m.start > last) {
-                out = out + text.substring(last, m.start);
+                parts.push(text.substring(last, m.start));
             }
-            out = out + replacement;
+            parts.push(replacement);
             last = m.end;
             i = i + 1;
         }
         if (last < text.length()) {
-            out = out + text.substring(last, text.length());
+            parts.push(text.substring(last, text.length()));
         }
-        return out;
+        return parts.join("");
     }
 }

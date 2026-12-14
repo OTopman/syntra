@@ -41,6 +41,7 @@ pub struct SandboxRunner {
     env_vars: Vec<(String, String)>,
     last_evidence: Mutex<Option<ExecutionEvidenceReport>>,
     last_overflow: Mutex<Option<(&'static str, usize)>>,
+    last_signal: Mutex<Option<i32>>,
 }
 
 impl SandboxRunner {
@@ -67,6 +68,7 @@ impl SandboxRunner {
             env_vars: Vec::new(),
             last_evidence: Mutex::new(None),
             last_overflow: Mutex::new(None),
+            last_signal: Mutex::new(None),
         }
     }
 
@@ -109,6 +111,10 @@ impl SandboxRunner {
 
     pub fn run_id(&self) -> &str {
         &self.run_id
+    }
+
+    pub fn last_exit_signal(&self) -> Option<i32> {
+        self.last_signal.lock().ok().and_then(|g| *g)
     }
 
     pub fn sandbox_base(&self) -> &Path {
@@ -212,6 +218,9 @@ impl SandboxRunner {
         if let Ok(mut guard) = self.last_overflow.lock() {
             *guard = supervised.stream_overflow;
         }
+        if let Ok(mut guard) = self.last_signal.lock() {
+            *guard = supervised.exit_signal;
+        }
 
         let exit_status = if let Some(ref tel_err) = supervised.telemetry_error {
             format!("TelemetryError({tel_err})")
@@ -219,6 +228,8 @@ impl SandboxRunner {
             "TimedOut".to_string()
         } else if let Some((s, lim)) = supervised.stream_overflow {
             format!("StreamOverflow({s}>{lim})")
+        } else if let Some(sig) = supervised.exit_signal {
+            format!("Signaled({sig})")
         } else if let Some(code) = supervised.exit_code {
             format!("Exited({code})")
         } else {

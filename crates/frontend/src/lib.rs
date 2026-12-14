@@ -13,13 +13,41 @@ pub use checker::TypeChecker;
 pub use domains::verify_strict_memory_domains;
 pub use loader::{
     find_package_manifest, find_syntra_toml, read_package_manifest, resolve_git_dependency,
-    ModuleLoader, PackageDependency, PackageManifest,
+    ModuleLoader, PackageDependency, PackageManifest, SecurityConfig,
 };
 pub use symbols::*;
 pub use types::Type;
 
 use syntra_diagnostics::Diagnostic;
-use syntra_syntax::ast::Program;
+use syntra_syntax::ast::{ExternFuncDecl, Item, Program};
+
+/// Collects all `extern "C"` declarations in a parsed program (including inside nested namespaces).
+pub fn collect_extern_funcs(program: &Program) -> Vec<ExternFuncDecl> {
+    fn collect_items(items: &[Item], prefix: Option<&str>, out: &mut Vec<ExternFuncDecl>) {
+        for item in items {
+            match item {
+                Item::ExternFunc(ext) => {
+                    let mut decl = ext.clone();
+                    if let Some(ns) = prefix {
+                        decl.name = format!("{ns}_{}", ext.name);
+                    }
+                    out.push(decl);
+                }
+                Item::Namespace(ns) => {
+                    let next_prefix = match prefix {
+                        Some(p) => format!("{p}_{}", ns.name),
+                        None => ns.name.clone(),
+                    };
+                    collect_items(&ns.items, Some(&next_prefix), out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect_items(&program.items, None, &mut out);
+    out
+}
 
 /// Validates the semantic correctness and static types of a parsed Syntra AST program.
 ///

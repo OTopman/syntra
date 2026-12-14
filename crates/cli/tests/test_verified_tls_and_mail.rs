@@ -309,7 +309,12 @@ func main(): int {{
 
     int caught = 0;
     try {{
-        HttpClient.requestTlsWithCa("GET", "127.0.0.1", {tcp_port}, "/", "", "", "{ca_str}");
+        TcpStream badHost = TcpStream.connect("127.0.0.1", {tcp_port});
+        try {{
+            badHost.startTlsWithCa("wrong.example.test", "{ca_str}");
+        }} finally {{
+            badHost.close();
+        }}
     }} catch (e) {{
         caught = caught + 1;
     }}

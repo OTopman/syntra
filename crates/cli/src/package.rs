@@ -330,15 +330,28 @@ pub fn hash_directory_tree_sha256(dir: &Path) -> Result<String, String> {
 
 /// Restores writable permissions across a package store directory so updates or
 /// cleanups can proceed safely after prior read-only hardening.
+/// Never follows symlinks.
 pub fn make_tree_writable(dir: &Path) -> Result<(), String> {
-    if !dir.exists() {
+    let root_meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Metadata error for '{}': {e}", dir.display())),
+    };
+    if root_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to modify permissions on symlink '{}'",
+            dir.display()
+        ));
+    }
+    if !root_meta.is_dir() {
         return Ok(());
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("Failed to restore permissions on '{}': {e}", dir.display()))?;
     }
 
     let entries = fs::read_dir(dir)
@@ -348,6 +361,9 @@ pub fn make_tree_writable(dir: &Path) -> Result<(), String> {
         let p = entry.path();
         let sym_meta = fs::symlink_metadata(&p)
             .map_err(|e| format!("Metadata error for '{}': {e}", p.display()))?;
+        if sym_meta.file_type().is_symlink() {
+            continue;
+        }
         if sym_meta.is_dir() {
             make_tree_writable(&p)?;
         } else if sym_meta.is_file() {
@@ -359,14 +375,18 @@ pub fn make_tree_writable(dir: &Path) -> Result<(), String> {
                 } else {
                     0o644
                 };
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode));
+                fs::set_permissions(&p, fs::Permissions::from_mode(mode)).map_err(|e| {
+                    format!("Failed to restore permissions on '{}': {e}", p.display())
+                })?;
             }
             #[cfg(not(unix))]
             #[allow(clippy::permissions_set_readonly_false)]
             {
                 let mut perms = sym_meta.permissions();
                 perms.set_readonly(false);
-                let _ = fs::set_permissions(&p, perms);
+                fs::set_permissions(&p, perms).map_err(|e| {
+                    format!("Failed to restore permissions on '{}': {e}", p.display())
+                })?;
             }
         }
     }
@@ -375,8 +395,25 @@ pub fn make_tree_writable(dir: &Path) -> Result<(), String> {
 
 /// Hardens an installed package tree by setting read-only permissions on all files and directories,
 /// mitigating Time-of-Check / Time-of-Use (TOCTOU) mutations between verification and compilation.
+/// Never follows symlinks.
 pub fn protect_package_store_readonly(dir: &Path) -> Result<(), String> {
-    if !dir.exists() {
+    let root_meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "Metadata read error during permission hardening for '{}': {e}",
+                dir.display()
+            ))
+        }
+    };
+    if root_meta.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to harden permissions on symlink '{}'",
+            dir.display()
+        ));
+    }
+    if !root_meta.is_dir() {
         return Ok(());
     }
 
@@ -393,13 +430,21 @@ pub fn protect_package_store_readonly(dir: &Path) -> Result<(), String> {
         let p = entry.path();
         let sym_meta = fs::symlink_metadata(&p)
             .map_err(|e| format!("Metadata read error during permission hardening: {e}"))?;
+        if sym_meta.file_type().is_symlink() {
+            continue;
+        }
 
         if sym_meta.is_dir() {
             protect_package_store_readonly(&p)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o555));
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o555)).map_err(|e| {
+                    format!(
+                        "Failed to set read-only permissions on '{}': {e}",
+                        p.display()
+                    )
+                })?;
             }
         } else if sym_meta.is_file() {
             let mut perms = sym_meta.permissions();
@@ -412,11 +457,21 @@ pub fn protect_package_store_readonly(dir: &Path) -> Result<(), String> {
                 } else {
                     0o444
                 };
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(mode));
+                fs::set_permissions(&p, fs::Permissions::from_mode(mode)).map_err(|e| {
+                    format!(
+                        "Failed to set read-only permissions on '{}': {e}",
+                        p.display()
+                    )
+                })?;
             }
             #[cfg(not(unix))]
             {
-                let _ = fs::set_permissions(&p, perms);
+                fs::set_permissions(&p, perms).map_err(|e| {
+                    format!(
+                        "Failed to set read-only permissions on '{}': {e}",
+                        p.display()
+                    )
+                })?;
             }
         }
     }
@@ -424,7 +479,12 @@ pub fn protect_package_store_readonly(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o555));
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).map_err(|e| {
+            format!(
+                "Failed to set read-only permissions on '{}': {e}",
+                dir.display()
+            )
+        })?;
     }
 
     Ok(())
@@ -433,6 +493,7 @@ pub fn protect_package_store_readonly(dir: &Path) -> Result<(), String> {
 /// Atomically writes raw bytes to a file using temporary file creation and atomic rename.
 /// Flushes and syncs contents to disk before atomic replacement.
 pub fn atomic_write_bytes(target_path: &Path, bytes: &[u8]) -> Result<(), io::Error> {
+    static ATOMIC_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let parent = target_path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -444,20 +505,38 @@ pub fn atomic_write_bytes(target_path: &Path, bytes: &[u8]) -> Result<(), io::Er
         .and_then(|n| n.to_str())
         .unwrap_or("file");
 
-    let tmp_name = format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let tmp_path = parent.join(tmp_name);
-
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
+    let mut last_err = None;
+    let mut created = None;
+    for _ in 0..32 {
+        let seq = ATOMIC_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{file_name}.tmp.{}.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            seq
+        );
+        let tmp_path = parent.join(tmp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "tmp collision"))
+    })?;
     let write_result = (|| {
         file.write_all(bytes)?;
         file.sync_all()
@@ -668,26 +747,51 @@ impl Lockfile {
     }
 
     pub fn to_canonical_string(&self) -> String {
+        fn escape_toml(s: &str) -> String {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for ch in s.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    '\u{08}' => out.push_str("\\b"),
+                    '\u{0C}' => out.push_str("\\f"),
+                    c if (c as u32) < 0x20 || c == '\u{7F}' => {
+                        out.push_str(&format!("\\u{:04X}", c as u32));
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+
         let mut out = String::new();
         out.push_str("# This file is automatically generated by Syntra package manager.\n");
         out.push_str("# Do not edit manually.\n\n");
         out.push_str(&format!("version = {}\n\n", self.version));
         out.push_str("[package]\n");
-        out.push_str(&format!("name = \"{}\"\n", self.package.name));
-        out.push_str(&format!("version = \"{}\"\n\n", self.package.version));
+        out.push_str(&format!("name = {}\n", escape_toml(&self.package.name)));
+        out.push_str(&format!(
+            "version = {}\n\n",
+            escape_toml(&self.package.version)
+        ));
 
         let mut pkgs = self.packages.clone();
         pkgs.sort_by(|a, b| a.name.cmp(&b.name));
 
         for p in &pkgs {
             out.push_str("[[packages]]\n");
-            out.push_str(&format!("name = \"{}\"\n", p.name));
-            out.push_str(&format!("version = \"{}\"\n", p.version));
-            out.push_str(&format!("source = \"{}\"\n", p.source));
+            out.push_str(&format!("name = {}\n", escape_toml(&p.name)));
+            out.push_str(&format!("version = {}\n", escape_toml(&p.version)));
+            out.push_str(&format!("source = {}\n", escape_toml(&p.source)));
             if let Some(commit) = &p.commit {
-                out.push_str(&format!("commit = \"{commit}\"\n"));
+                out.push_str(&format!("commit = {}\n", escape_toml(commit)));
             }
-            out.push_str(&format!("checksum = \"{}\"\n\n", p.checksum));
+            out.push_str(&format!("checksum = {}\n\n", escape_toml(&p.checksum)));
         }
         out
     }
@@ -1151,32 +1255,68 @@ struct TempStageDir(PathBuf);
 
 impl TempStageDir {
     fn create(parent: &Path, label: &str) -> Result<Self, String> {
+        static STAGE_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         fs::create_dir_all(parent).map_err(|e| {
             format!(
                 "Failed to create staging parent '{}': {e}",
                 parent.display()
             )
         })?;
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = parent.join(format!(".staging_{label}_{}_{nonce}", std::process::id()));
-        if dir.exists() {
-            let _ = make_tree_writable(&dir);
-            let _ = fs::remove_dir_all(&dir);
+        let safe_label: String = label
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(32)
+            .collect();
+        let safe_label = if safe_label.is_empty() {
+            "stage"
+        } else {
+            &safe_label
+        };
+
+        for _ in 0..32 {
+            let seq = STAGE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = parent.join(format!(
+                ".staging_{safe_label}_{}_{nonce}_{seq}",
+                std::process::id()
+            ));
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(
+                            |e| {
+                                let _ = fs::remove_dir(&dir);
+                                format!("Failed to lock down staging dir '{}': {e}", dir.display())
+                            },
+                        )?;
+                    }
+                    return Ok(Self(dir));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Failed to create staging dir '{}': {e}",
+                        dir.display()
+                    ))
+                }
+            }
         }
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("Failed to create staging dir '{}': {e}", dir.display()))?;
-        Ok(Self(dir))
+        Err("Failed to allocate unique private staging directory".to_string())
     }
 }
 
 impl Drop for TempStageDir {
     fn drop(&mut self) {
-        if self.0.exists() {
-            let _ = make_tree_writable(&self.0);
-            let _ = fs::remove_dir_all(&self.0);
+        if let Ok(meta) = fs::symlink_metadata(&self.0) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                let _ = make_tree_writable(&self.0);
+                let _ = fs::remove_dir_all(&self.0);
+            }
         }
     }
 }
@@ -1217,80 +1357,6 @@ fn absolutize_path(path: &Path) -> Result<PathBuf, String> {
             .map_err(|e| format!("Failed to resolve current working directory: {e}"))?
             .join(path))
     }
-}
-
-fn validate_tar_archive_entries(archive_path: &Path) -> Result<(), String> {
-    let output = std::process::Command::new("tar")
-        .arg("-tzf")
-        .arg(archive_path)
-        .output()
-        .map_err(|e| format!("Failed to inspect package archive with tar: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "Invalid or corrupted .synpkg archive '{}': {}",
-            archive_path.display(),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    let listing = String::from_utf8(output.stdout)
-        .map_err(|_| "Package archive contains non-UTF8 entry paths".to_string())?;
-    for raw_entry in listing.lines() {
-        let entry = raw_entry.trim_end_matches('\r');
-        if entry.is_empty() {
-            continue;
-        }
-        if entry.starts_with('/')
-            || entry.starts_with('\\')
-            || entry.starts_with('-')
-            || entry.contains('\0')
-            || entry.bytes().any(|b| b < 0x20)
-        {
-            return Err(format!(
-                "Unsafe path entry '{entry}' rejected inside package archive"
-            ));
-        }
-        for comp in Path::new(entry).components() {
-            match comp {
-                std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_) => {
-                    return Err(format!(
-                        "Path traversal component rejected inside package archive: '{entry}'"
-                    ));
-                }
-                std::path::Component::CurDir | std::path::Component::Normal(_) => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_extracted_symlinks(root_dir: &Path) -> Result<(), String> {
-    let mut stack = vec![root_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir)
-            .map_err(|e| format!("Failed to scan extracted dir '{}': {e}", dir.display()))?;
-        for entry_res in entries {
-            let entry = entry_res.map_err(|e| format!("Directory iteration error: {e}"))?;
-            let p = entry.path();
-            let meta = fs::symlink_metadata(&p)
-                .map_err(|e| format!("Failed to inspect extracted path '{}': {e}", p.display()))?;
-            if meta.is_dir() {
-                stack.push(p);
-            } else if meta.file_type().is_symlink() {
-                let target = fs::read_link(&p).map_err(|e| {
-                    format!("Failed to read extracted symlink '{}': {e}", p.display())
-                })?;
-                validate_and_normalize_symlink_target(root_dir, &p, &target)?;
-            } else if !meta.is_file() {
-                return Err(format!(
-                    "Unsupported special file rejected in extracted package: '{}'",
-                    p.display()
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn create_verified_package_archive(
@@ -1394,6 +1460,7 @@ fn create_verified_package_archive(
 
     let mut tar_cmd = std::process::Command::new("tar");
     tar_cmd
+        .env("COPYFILE_DISABLE", "1")
         .current_dir(manifest_dir)
         .arg("-czf")
         .arg(&abs_archive)
@@ -1450,6 +1517,14 @@ impl PackageReleaseManifest {
     }
 
     pub fn verify(&self, expected_signer: Option<&str>) -> Result<(), String> {
+        self.verify_with_policy(expected_signer, false)
+    }
+
+    pub fn verify_with_policy(
+        &self,
+        expected_signer: Option<&str>,
+        allow_untrusted_signer: bool,
+    ) -> Result<(), String> {
         if self.format_version != 1 {
             return Err(format!(
                 "Unsupported package release manifest version: {}",
@@ -1476,19 +1551,28 @@ impl PackageReleaseManifest {
             .as_deref()
             .ok_or_else(|| "Release manifest is unsigned (missing signature)".to_string())?;
 
-        if let Some(expected) = expected_signer {
-            let exp_bytes = syntra_provenance::ed25519::parse_fixed_hex::<32>(
-                expected.trim(),
-                "expected_signer",
-            )?;
-            let act_bytes =
-                syntra_provenance::ed25519::parse_fixed_hex::<32>(signer_hex, "signer_public_key")?;
-            if exp_bytes != act_bytes {
-                return Err(format!(
-                    "Untrusted package signer '{signer_hex}' (expected '{}')",
-                    syntra_provenance::ed25519::to_hex_bytes(&exp_bytes)
-                ));
+        match expected_signer.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(expected) => {
+                let exp_bytes =
+                    syntra_provenance::ed25519::parse_fixed_hex::<32>(expected, "expected_signer")?;
+                let act_bytes = syntra_provenance::ed25519::parse_fixed_hex::<32>(
+                    signer_hex,
+                    "signer_public_key",
+                )?;
+                if exp_bytes != act_bytes {
+                    return Err(format!(
+                        "Untrusted package signer '{signer_hex}' (expected '{}')",
+                        syntra_provenance::ed25519::to_hex_bytes(&exp_bytes)
+                    ));
+                }
             }
+            None if !allow_untrusted_signer => {
+                return Err(
+                    "Refusing to trust self-supplied package signer without an expected signer key (pass --expected-signer, set SYNTRA_REGISTRY_SIGNER, or pass --allow-untrusted-signer)"
+                        .to_string(),
+                );
+            }
+            None => {}
         }
 
         let pk =
@@ -1644,10 +1728,10 @@ pub fn publish_package(
         )
     })?;
 
-    let stage_root = TempStageDir::create(&std::env::temp_dir(), "publish")?;
+    let stage_root = TempStageDir::create(registry_dir, "publish")?;
     let archive_name = format!("{}-{}.synpkg", manifest.name, manifest.version);
     let stage_archive = stage_root.0.join(&archive_name);
-    let (_, archive_sha256) = create_verified_package_archive(
+    let (_, _) = create_verified_package_archive(
         manifest_dir,
         &manifest_path,
         &lock_path,
@@ -1655,24 +1739,14 @@ pub fn publish_package(
         vendor,
     )?;
 
-    validate_tar_archive_entries(&stage_archive)?;
+    let archive_bytes =
+        fs::read(&stage_archive).map_err(|e| format!("Failed to read staged archive: {e}"))?;
+    let archive_sha256 = hash_bytes_sha256(&archive_bytes);
+
     let extract_dir = stage_root.0.join("extracted");
-    fs::create_dir_all(&extract_dir)
+    fs::create_dir(&extract_dir)
         .map_err(|e| format!("Failed to create publish extraction dir: {e}"))?;
-    let extract_out = std::process::Command::new("tar")
-        .arg("-xzf")
-        .arg(&stage_archive)
-        .arg("-C")
-        .arg(&extract_dir)
-        .output()
-        .map_err(|e| format!("Failed to extract archive for tree hashing: {e}"))?;
-    if !extract_out.status.success() {
-        return Err(format!(
-            "Archive verification extract failed: {}",
-            String::from_utf8_lossy(&extract_out.stderr)
-        ));
-    }
-    validate_extracted_symlinks(&extract_dir)?;
+    crate::safe_archive::extract_verified_targz_bytes(&archive_bytes, &extract_dir)?;
     let tree_sha256 = hash_directory_tree_sha256(&extract_dir)?;
 
     let mut release = PackageReleaseManifest {
@@ -1692,8 +1766,6 @@ pub fn publish_package(
     let dest_archive = dest_dir.join(&archive_name);
     let dest_sig = dest_dir.join(format!("{archive_name}.sig.json"));
 
-    let archive_bytes =
-        fs::read(&stage_archive).map_err(|e| format!("Failed to read staged archive: {e}"))?;
     atomic_write_bytes(&dest_archive, &archive_bytes)
         .map_err(|e| format!("Failed to write '{}': {e}", dest_archive.display()))?;
     atomic_write_file(&dest_sig, &release.to_json())
@@ -1709,6 +1781,17 @@ pub fn install_registry_dependency(
     dep: &syntra_frontend::PackageDependency,
     registry_dir: &Path,
     expected_signer: Option<&str>,
+) -> Result<(), String> {
+    install_registry_dependency_with_policy(manifest_dir, dep, registry_dir, expected_signer, false)
+}
+
+/// Verifies and installs a signed package dependency with an explicit untrusted-signer policy.
+pub fn install_registry_dependency_with_policy(
+    manifest_dir: &Path,
+    dep: &syntra_frontend::PackageDependency,
+    registry_dir: &Path,
+    expected_signer: Option<&str>,
+    allow_untrusted_signer: bool,
 ) -> Result<(), String> {
     validate_package_name(&dep.name)?;
     let version = dep.version.as_deref().ok_or_else(|| {
@@ -1737,8 +1820,9 @@ pub fn install_registry_dependency(
             release.name, release.version, dep.name, version
         ));
     }
-    release.verify(expected_signer)?;
+    release.verify_with_policy(expected_signer, allow_untrusted_signer)?;
 
+    // Read archive bytes ONCE to prevent TOCTOU swaps between SHA-256 verification and extraction.
     let archive_bytes = fs::read(&archive_path)
         .map_err(|e| format!("Missing package archive '{}': {e}", archive_path.display()))?;
     let actual_archive_sha = hash_bytes_sha256(&archive_bytes);
@@ -1748,8 +1832,6 @@ pub fn install_registry_dependency(
             archive_name, release.archive_sha256, actual_archive_sha
         ));
     }
-
-    validate_tar_archive_entries(&archive_path)?;
 
     let packages_dir = manifest_dir.join(".syntra").join("packages");
     make_tree_writable(&packages_dir)?;
@@ -1761,22 +1843,8 @@ pub fn install_registry_dependency(
     })?;
 
     let stage_dir = TempStageDir::create(&packages_dir, &dep.name)?;
-    let extract_out = std::process::Command::new("tar")
-        .arg("-xzf")
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(&stage_dir.0)
-        .output()
-        .map_err(|e| format!("Failed to extract '{archive_name}' with tar: {e}"))?;
-    if !extract_out.status.success() {
-        return Err(format!(
-            "Failed to extract '{}': {}",
-            archive_name,
-            String::from_utf8_lossy(&extract_out.stderr)
-        ));
-    }
+    crate::safe_archive::extract_verified_targz_bytes(&archive_bytes, &stage_dir.0)?;
 
-    validate_extracted_symlinks(&stage_dir.0)?;
     let actual_tree_sha = hash_directory_tree_sha256(&stage_dir.0)?;
     if actual_tree_sha != release.tree_sha256 {
         return Err(format!(
@@ -1786,22 +1854,56 @@ pub fn install_registry_dependency(
     }
 
     let dest_dir = packages_dir.join(&dep.name);
-    if dest_dir.exists() {
+    let mut backup_dir: Option<PathBuf> = None;
+    if let Ok(meta) = fs::symlink_metadata(&dest_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to overwrite symlink package installation '{}'",
+                dest_dir.display()
+            ));
+        }
         make_tree_writable(&dest_dir)?;
-        fs::remove_dir_all(&dest_dir).map_err(|e| {
+        let backup = packages_dir.join(format!(
+            ".backup_{}_{}_{}",
+            dep.name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::rename(&dest_dir, &backup).map_err(|e| {
             format!(
-                "Failed to remove previous installation '{}': {e}",
+                "Failed to move previous installation '{}' to backup: {e}",
                 dest_dir.display()
             )
         })?;
+        backup_dir = Some(backup);
     }
-    fs::rename(&stage_dir.0, &dest_dir).map_err(|e| {
-        format!(
+
+    if let Err(e) = fs::rename(&stage_dir.0, &dest_dir) {
+        if let Some(ref backup) = backup_dir {
+            let _ = fs::rename(backup, &dest_dir);
+            let _ = protect_package_store_readonly(&dest_dir);
+        }
+        return Err(format!(
             "Failed to install staged package to '{}': {e}",
             dest_dir.display()
-        )
-    })?;
-    protect_package_store_readonly(&dest_dir)?;
+        ));
+    }
+    if let Err(e) = protect_package_store_readonly(&dest_dir) {
+        if let Some(ref backup) = backup_dir {
+            let _ = make_tree_writable(&dest_dir);
+            let _ = fs::remove_dir_all(&dest_dir);
+            let _ = fs::rename(backup, &dest_dir);
+            let _ = protect_package_store_readonly(&dest_dir);
+        }
+        return Err(e);
+    }
+    if let Some(backup) = backup_dir {
+        let _ = make_tree_writable(&backup);
+        let _ = fs::remove_dir_all(&backup);
+    }
     Ok(())
 }
 
@@ -1827,6 +1929,14 @@ pub fn pack_project(out: Option<PathBuf>, vendor: bool) {
     };
 
     let manifest = parse_manifest_or_exit(&content, &manifest_path);
+    if let Err(e) = validate_package_name(&manifest.name) {
+        eprintln!("❌ {e}");
+        exit(1);
+    }
+    if let Err(e) = validate_package_version(&manifest.version) {
+        eprintln!("❌ {e}");
+        exit(1);
+    }
     let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
 
     let is_syn = manifest_path
@@ -1839,7 +1949,22 @@ pub fn pack_project(out: Option<PathBuf>, vendor: bool) {
         "syntra.lock"
     };
     let lock_path = manifest_dir.join(primary_lock);
-    if !lock_path.exists() {
+    if lock_path.exists() {
+        let lock_str = match fs::read_to_string(&lock_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("❌ Failed to read '{}': {e}", lock_path.display());
+                exit(1);
+            }
+        };
+        if let Err(mismatches) = verify_locked_dependencies(manifest_dir, &manifest, &lock_str) {
+            eprintln!(
+                "❌ Lockfile verification failed before packaging: {}",
+                mismatches.join("; ")
+            );
+            exit(1);
+        }
+    } else {
         let (lock_content, _) = match generate_lock_content(manifest_dir, &manifest) {
             Ok(res) => res,
             Err(e) => {

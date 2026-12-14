@@ -40,10 +40,10 @@ pub fn parse(source: &str) -> Result<Program, Vec<Diagnostic>> {
     let end_span = Span::new(source.len(), source.len());
     let mut parser = Parser::new(&tokens, end_span);
 
-    match parser.parse_program() {
+    match parser.parse_program_recovering() {
         Ok(program) => Ok(program),
-        Err(diag) => {
-            diagnostics.push(diag);
+        Err(errs) => {
+            diagnostics.extend(errs);
             Err(diagnostics)
         }
     }

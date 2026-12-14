@@ -1,17 +1,262 @@
 // Syntra Standard Library: HTTP Client & Server Subsystem
 // Provides HttpRequest, HttpResponse, HttpServer, and HttpClient
-// Supports HTTP methods: GET, POST, PUT, PATCH, DELETE, OPTIONS
+// Supports HTTP methods: GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD
+// Enforces RFC 9110 / RFC 9112 framing, binary-safe payloads, and O(N) parsing.
 
 /// Outcome of RFC 9112 Transfer-Encoding: chunked decoding.
 class ChunkedDecodeResult {
     public bool ok;
     public bool complete;
     public string body;
+    public int[] bodyBytes;
     public int consumedChars;
     public int decodedBytes;
+
+    new() {
+        this.ok = true;
+        this.complete = false;
+        this.body = "";
+        this.bodyBytes = [];
+        this.consumedChars = 0;
+        this.decodedBytes = 0;
+    }
 }
 
-/// RFC 9112 HTTP/1.1 framing codec for exact UTF-8 byte slicing and bounded chunked decoding.
+/// Incremental RFC 9112 byte-level chunked transfer decoder (O(N) across socket reads).
+/// Maintains cursor state so multi-packet chunked bodies are never reparsed from byte 0.
+class ChunkedBytesDecoder {
+    public bool ok;
+    public bool complete;
+    public int[] decoded;
+    public int[] pending;
+    public int pendingPos;
+    public int state; // 0 = reading chunk size line, 1 = reading chunk data + CRLF, 2 = reading trailers, 3 = done
+    public int currentChunkRemaining;
+    public int trailerBytes;
+    public int maxBytes;
+
+    new(int maxPayloadBytes) {
+        this.ok = true;
+        this.complete = false;
+        this.decoded = [];
+        this.pending = [];
+        this.pendingPos = 0;
+        this.state = 0;
+        this.currentChunkRemaining = 0;
+        this.trailerBytes = 0;
+        this.maxBytes = maxPayloadBytes;
+    }
+
+    private func compactPending(): void {
+        if (this.pendingPos == 0) {
+            return;
+        }
+        int total = this.pending.length();
+        if (this.pendingPos >= total) {
+            this.pending = [];
+            this.pendingPos = 0;
+            return;
+        }
+        if (this.pendingPos >= 4096 || this.pendingPos * 2 >= total) {
+            int[] nextBuf = [];
+            int i = this.pendingPos;
+            while (i < total) {
+                nextBuf.push(this.pending[i]);
+                i = i + 1;
+            }
+            this.pending = nextBuf;
+            this.pendingPos = 0;
+        }
+    }
+
+    public func feed(int[] chunk): void {
+        if (this.ok == false || this.complete) {
+            return;
+        }
+        int ci = 0;
+        int cLen = chunk.length();
+        while (ci < cLen) {
+            this.pending.push(chunk[ci]);
+            ci = ci + 1;
+        }
+        this.advance();
+    }
+
+    public func remainingBytes(): int[] {
+        int[] tail = [];
+        int i = this.pendingPos;
+        int total = this.pending.length();
+        while (i < total) {
+            tail.push(this.pending[i]);
+            i = i + 1;
+        }
+        return tail;
+    }
+
+    public func advance(): void {
+        while (this.ok && this.complete == false) {
+            int total = this.pending.length();
+            if (this.state == 0) {
+                int lfIdx = -1;
+                int scan = this.pendingPos;
+                int limit = this.pendingPos + 1026;
+                if (limit > total) {
+                    limit = total;
+                }
+                while (scan < limit) {
+                    if (this.pending[scan] == 10) {
+                        lfIdx = scan;
+                        scan = limit;
+                    } else {
+                        scan = scan + 1;
+                    }
+                }
+                if (lfIdx < 0) {
+                    if (total - this.pendingPos > 1024) {
+                        this.ok = false;
+                    }
+                    this.compactPending();
+                    return;
+                }
+                if (lfIdx == this.pendingPos || this.pending[lfIdx - 1] != 13) {
+                    this.ok = false;
+                    return;
+                }
+                int lineStart = this.pendingPos;
+                int lineEnd = lfIdx - 1;
+                if (lineEnd == lineStart || lineEnd - lineStart > 1024) {
+                    this.ok = false;
+                    return;
+                }
+                // Split optional chunk extension at ';'
+                int semiIdx = lineEnd;
+                int si = lineStart;
+                while (si < lineEnd) {
+                    if (this.pending[si] == 59) {
+                        semiIdx = si;
+                        si = lineEnd;
+                    } else {
+                        si = si + 1;
+                    }
+                }
+                int sizeLen = semiIdx - lineStart;
+                if (sizeLen <= 0 || sizeLen > 8) {
+                    this.ok = false;
+                    return;
+                }
+                int chunkSize = 0;
+                int di = lineStart;
+                while (di < semiIdx) {
+                    int hv = HttpCodec.hexValue(this.pending[di]);
+                    if (hv < 0) {
+                        this.ok = false;
+                        return;
+                    }
+                    chunkSize = chunkSize * 16 + hv;
+                    if (chunkSize > this.maxBytes) {
+                        this.ok = false;
+                        return;
+                    }
+                    di = di + 1;
+                }
+                // Validate chunk extensions (no CTLs except HTAB)
+                if (semiIdx < lineEnd) {
+                    int ei = semiIdx + 1;
+                    while (ei < lineEnd) {
+                        int ech = this.pending[ei];
+                        if (ech > 126 || (ech < 32 && ech != 9)) {
+                            this.ok = false;
+                            return;
+                        }
+                        ei = ei + 1;
+                    }
+                }
+                this.pendingPos = lfIdx + 1;
+                if (chunkSize == 0) {
+                    this.state = 2;
+                } else {
+                    if (this.decoded.length() + chunkSize > this.maxBytes) {
+                        this.ok = false;
+                        return;
+                    }
+                    this.currentChunkRemaining = chunkSize;
+                    this.state = 1;
+                }
+            } else if (this.state == 1) {
+                int avail = total - this.pendingPos;
+                if (avail < this.currentChunkRemaining + 2) {
+                    this.compactPending();
+                    return;
+                }
+                int endData = this.pendingPos + this.currentChunkRemaining;
+                if (this.pending[endData] != 13 || this.pending[endData + 1] != 10) {
+                    this.ok = false;
+                    return;
+                }
+                int pi = this.pendingPos;
+                while (pi < endData) {
+                    this.decoded.push(this.pending[pi]);
+                    pi = pi + 1;
+                }
+                this.pendingPos = endData + 2;
+                this.currentChunkRemaining = 0;
+                this.state = 0;
+                this.compactPending();
+            } else if (this.state == 2) {
+                int lfIdx = -1;
+                int scan = this.pendingPos;
+                while (scan < total) {
+                    if (this.pending[scan] == 10) {
+                        lfIdx = scan;
+                        scan = total;
+                    } else {
+                        scan = scan + 1;
+                    }
+                }
+                if (lfIdx < 0) {
+                    if (this.trailerBytes + (total - this.pendingPos) > 16384) {
+                        this.ok = false;
+                    }
+                    this.compactPending();
+                    return;
+                }
+                if (lfIdx == this.pendingPos || this.pending[lfIdx - 1] != 13) {
+                    this.ok = false;
+                    return;
+                }
+                int lineLen = (lfIdx - 1) - this.pendingPos;
+                if (lineLen == 0) {
+                    this.pendingPos = lfIdx + 1;
+                    this.state = 3;
+                    this.complete = true;
+                    return;
+                }
+                this.trailerBytes = this.trailerBytes + lineLen + 2;
+                if (this.trailerBytes > 16384) {
+                    this.ok = false;
+                    return;
+                }
+                int ti = this.pendingPos;
+                int tEnd = lfIdx - 1;
+                while (ti < tEnd) {
+                    int tch = this.pending[ti];
+                    if (tch > 126 || (tch < 32 && tch != 9)) {
+                        this.ok = false;
+                        return;
+                    }
+                    ti = ti + 1;
+                }
+                this.pendingPos = lfIdx + 1;
+                this.compactPending();
+            } else {
+                return;
+            }
+        }
+    }
+}
+
+/// RFC 9110 / RFC 9112 HTTP/1.1 framing codec for validation, exact UTF-8 byte slicing,
+/// binary-safe byte helpers, and bounded O(N) chunked decoding.
 class HttpCodec {
     public static func hexValue(int ch): int {
         if (ch >= 48 && ch <= 57) {
@@ -37,6 +282,220 @@ class HttpCodec {
             return 3;
         }
         return 4;
+    }
+
+    /// RFC 9110 §5.6.2 `tchar` token character validation.
+    public static func isTokenChar(int ch): bool {
+        if ((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) {
+            return true;
+        }
+        return ch == 33 || ch == 35 || ch == 36 || ch == 37 || ch == 38 || ch == 39 ||
+            ch == 42 || ch == 43 || ch == 45 || ch == 46 || ch == 94 || ch == 95 ||
+            ch == 96 || ch == 124 || ch == 126;
+    }
+
+    /// Returns true if `s` is a non-empty RFC 9110 token (method name, header field-name).
+    public static func isValidToken(string s): bool {
+        int len = s.length();
+        if (len <= 0) {
+            return false;
+        }
+        int i = 0;
+        while (i < len) {
+            if (HttpCodec.isTokenChar(s.charCodeAt(i)) == false) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    /// Returns true if `v` is a valid RFC 9110 header field-value (no CR, LF, NUL, or CTLs except HTAB).
+    public static func isValidHeaderValue(string v): bool {
+        int len = v.length();
+        int i = 0;
+        while (i < len) {
+            int ch = v.charCodeAt(i);
+            if (ch == 0 || ch == 10 || ch == 13 || ch > 126 || (ch < 32 && ch != 9)) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    /// Returns true if `s` is a valid HTTP reason-phrase (no CR, LF, NUL, or CTLs except HTAB).
+    public static func isValidStatusText(string s): bool {
+        return HttpCodec.isValidHeaderValue(s);
+    }
+
+    /// Returns true if `target` is a valid non-empty HTTP request-target (visible ASCII, no spaces/CTLs).
+    public static func isValidRequestTarget(string target): bool {
+        int len = target.length();
+        if (len <= 0 || len > 8192) {
+            return false;
+        }
+        int i = 0;
+        while (i < len) {
+            int ch = target.charCodeAt(i);
+            if (ch < 33 || ch > 126) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    /// Trims only RFC 9110 OWS (SP 0x20 and HTAB 0x09) from both ends of `s`.
+    public static func trimOws(string s): string {
+        int len = s.length();
+        int start = 0;
+        while (start < len) {
+            int ch = s.charCodeAt(start);
+            if (ch == 32 || ch == 9) {
+                start = start + 1;
+            } else {
+                break;
+            }
+        }
+        int end = len;
+        while (end > start) {
+            int ch = s.charCodeAt(end - 1);
+            if (ch == 32 || ch == 9) {
+                end = end - 1;
+            } else {
+                break;
+            }
+        }
+        if (start == 0 && end == len) {
+            return s;
+        }
+        return s.slice(start, end);
+    }
+
+    /// Offset-based O(line-length) search for "\r\n" starting at `start` without slicing `s`.
+    /// Returns index of `\r`, or -1 if not found (or -2 if bare `\n` encountered first).
+    public static func indexOfCrlfFrom(string s, int start): int {
+        int len = s.length();
+        int i = start;
+        while (i < len) {
+            int ch = s.charCodeAt(i);
+            if (ch == 10) {
+                return -2;
+            }
+            if (ch == 13) {
+                if (i + 1 < len && s.charCodeAt(i + 1) == 10) {
+                    return i;
+                }
+                if (i + 1 >= len) {
+                    return -1;
+                }
+                return -2;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    /// Finds the byte offset of `\r\n\r\n` inside `data` starting at `start`, or -1 if not found.
+    public static func findBytesCrlfCrlf(int[] data, int start): int {
+        int len = data.length();
+        int i = start;
+        if (i < 0) {
+            i = 0;
+        }
+        while (i + 3 < len) {
+            if (data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10) {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    /// Converts an ASCII header byte slice `[start, end)` to a string in O(N).
+    /// Returns `""` if any non-header byte (`0` or `> 126` or CTL other than CR/LF/HTAB) is found.
+    public static func bytesToAsciiHeader(int[] data, int start, int end): string {
+        if (end <= start) {
+            return "";
+        }
+        string[] parts = [];
+        int i = start;
+        while (i < end) {
+            int b = data[i];
+            if (b == 0 || b > 126 || (b < 32 && b != 9 && b != 10 && b != 13)) {
+                return "";
+            }
+            parts.push(String.fromCharCode(b));
+            i = i + 1;
+        }
+        return parts.join("");
+    }
+
+    /// Decodes a UTF-8 byte range `[start, end)` into a string in O(N).
+    /// Returns `""` if the payload contains embedded NUL bytes (`0x00`) or invalid UTF-8
+    /// (callers handling binary payloads should read `bodyBytes` directly).
+    public static func decodeUtf8Bytes(int[] data, int start, int end): string {
+        if (end <= start) {
+            return "";
+        }
+        string[] parts = [];
+        int i = start;
+        while (i < end) {
+            int b0 = data[i];
+            if (b0 <= 0 || b0 > 255) {
+                return "";
+            }
+            if (b0 <= 127) {
+                parts.push(String.fromCharCode(b0));
+                i = i + 1;
+            } else if (b0 >= 194 && b0 <= 223) {
+                if (i + 1 >= end) {
+                    return "";
+                }
+                int b1 = data[i + 1];
+                if (b1 < 128 || b1 > 191) {
+                    return "";
+                }
+                int cp2 = (b0 - 192) * 64 + (b1 - 128);
+                parts.push(String.fromCharCode(cp2));
+                i = i + 2;
+            } else if (b0 >= 224 && b0 <= 239) {
+                if (i + 2 >= end) {
+                    return "";
+                }
+                int b1 = data[i + 1];
+                int b2 = data[i + 2];
+                if (b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191) {
+                    return "";
+                }
+                if ((b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160)) {
+                    return "";
+                }
+                int cp3 = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128);
+                parts.push(String.fromCharCode(cp3));
+                i = i + 3;
+            } else if (b0 >= 240 && b0 <= 244) {
+                if (i + 3 >= end) {
+                    return "";
+                }
+                int b1 = data[i + 1];
+                int b2 = data[i + 2];
+                int b3 = data[i + 3];
+                if (b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191) {
+                    return "";
+                }
+                if ((b0 == 240 && b1 < 144) || (b0 == 244 && b1 > 143)) {
+                    return "";
+                }
+                int cp4 = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128);
+                parts.push(String.fromCharCode(cp4));
+                i = i + 4;
+            } else {
+                return "";
+            }
+        }
+        return parts.join("");
     }
 
     /// Finds the ending character index in `s` starting at `startChar` that covers
@@ -70,93 +529,99 @@ class HttpCodec {
     }
 
     /// Consumes optional RFC 9112 chunked trailers starting at `startPos` until the
-    /// terminating empty CRLF line.
+    /// terminating empty CRLF line, using O(N) offset indexing and byte-measured 16 KiB cap.
     /// Returns ending char offset (>= 0) when complete, -1 if incomplete, or -2 on invalid syntax.
     public static func consumeChunkedTrailers(string raw, int startPos): int {
         int rawLen = raw.length();
         int trailerPos = startPos;
         int trailerBytes = 0;
         while (trailerPos < rawLen) {
-            string tRem = raw.slice(trailerPos, rawLen);
-            int tEndRel = tRem.indexOf("\r\n");
-            if (tEndRel < 0) {
-                if (rawLen - trailerPos > 16384) {
-                    return -2;
+            int crIdx = HttpCodec.indexOfCrlfFrom(raw, trailerPos);
+            if (crIdx == -2) {
+                return -2;
+            }
+            if (crIdx < 0) {
+                int remBytes = 0;
+                int ri = trailerPos;
+                while (ri < rawLen) {
+                    remBytes = remBytes + HttpCodec.utf8CharBytes(raw.charCodeAt(ri));
+                    if (trailerBytes + remBytes > 16384) {
+                        return -2;
+                    }
+                    ri = ri + 1;
                 }
                 return -1;
             }
-            if (tEndRel == 0) {
+            if (crIdx == trailerPos) {
                 return trailerPos + 2;
             }
-            trailerBytes = trailerBytes + tEndRel + 2;
-            if (trailerBytes > 16384) {
-                return -2;
-            }
-            int tIdx = 0;
-            while (tIdx < tEndRel) {
-                int tch = tRem.charCodeAt(tIdx);
+            int tIdx = trailerPos;
+            while (tIdx < crIdx) {
+                int tch = raw.charCodeAt(tIdx);
                 if (tch > 126 || (tch < 32 && tch != 9)) {
+                    return -2;
+                }
+                trailerBytes = trailerBytes + 1;
+                if (trailerBytes > 16384) {
                     return -2;
                 }
                 tIdx = tIdx + 1;
             }
-            trailerPos = trailerPos + tEndRel + 2;
+            trailerBytes = trailerBytes + 2;
+            if (trailerBytes > 16384) {
+                return -2;
+            }
+            trailerPos = crIdx + 2;
         }
         return -1;
     }
 
-    /// Strictly decodes an RFC 9112 §7.1 Transfer-Encoding: chunked body with O(N) assembly.
-    /// Rejects malformed hex lengths, CTL characters in chunk extensions/trailers, missing CRLFs,
-    /// mid-scalar byte splits, and decoded payloads exceeding `maxBytes`.
+    /// Strictly decodes an RFC 9112 §7.1 Transfer-Encoding: chunked body with O(N) offset cursor
+    /// (zero full-tail string slices per chunk).
     public static func decodeChunked(string raw, int maxBytes): ChunkedDecodeResult {
         ChunkedDecodeResult res = new ChunkedDecodeResult();
-        res.ok = true;
-        res.complete = false;
-        res.body = "";
-        res.consumedChars = 0;
-        res.decodedBytes = 0;
-
         int rawLen = raw.length();
         int pos = 0;
         int totalBytes = 0;
         string[] parts = [];
 
         while (pos < rawLen) {
-            string rem = raw.slice(pos, rawLen);
-            int lineEndRel = rem.indexOf("\r\n");
-            if (lineEndRel < 0) {
+            int crIdx = HttpCodec.indexOfCrlfFrom(raw, pos);
+            if (crIdx == -2) {
+                res.ok = false;
+                return res;
+            }
+            if (crIdx < 0) {
                 if (rawLen - pos > 1024) {
                     res.ok = false;
                 }
                 return res;
             }
-            if (lineEndRel == 0 || lineEndRel > 1024) {
+            int lineLen = crIdx - pos;
+            if (lineLen == 0 || lineLen > 1024) {
                 res.ok = false;
                 return res;
             }
-            string sizeLine = rem.slice(0, lineEndRel);
-            int semi = sizeLine.indexOf(";");
-            string sizePart = sizeLine;
-            if (semi >= 0) {
-                sizePart = sizeLine.slice(0, semi);
-                int extIdx = semi + 1;
-                while (extIdx < sizeLine.length()) {
-                    int extCh = sizeLine.charCodeAt(extIdx);
-                    if (extCh > 126 || (extCh < 32 && extCh != 9)) {
-                        res.ok = false;
-                        return res;
-                    }
-                    extIdx = extIdx + 1;
+            // Scan chunk size & optional ';ext' directly by index
+            int semiIdx = crIdx;
+            int si = pos;
+            while (si < crIdx) {
+                if (raw.charCodeAt(si) == 59) {
+                    semiIdx = si;
+                    si = crIdx;
+                } else {
+                    si = si + 1;
                 }
             }
-            if (sizePart.length() == 0 || sizePart.length() > 8) {
+            int sizeLen = semiIdx - pos;
+            if (sizeLen <= 0 || sizeLen > 8) {
                 res.ok = false;
                 return res;
             }
             int chunkSize = 0;
-            int dIdx = 0;
-            while (dIdx < sizePart.length()) {
-                int hv = HttpCodec.hexValue(sizePart.charCodeAt(dIdx));
+            int dIdx = pos;
+            while (dIdx < semiIdx) {
+                int hv = HttpCodec.hexValue(raw.charCodeAt(dIdx));
                 if (hv < 0) {
                     res.ok = false;
                     return res;
@@ -168,8 +633,19 @@ class HttpCodec {
                 }
                 dIdx = dIdx + 1;
             }
+            if (semiIdx < crIdx) {
+                int extIdx = semiIdx + 1;
+                while (extIdx < crIdx) {
+                    int extCh = raw.charCodeAt(extIdx);
+                    if (extCh > 126 || (extCh < 32 && extCh != 9)) {
+                        res.ok = false;
+                        return res;
+                    }
+                    extIdx = extIdx + 1;
+                }
+            }
 
-            int dataStart = pos + lineEndRel + 2;
+            int dataStart = crIdx + 2;
             if (chunkSize == 0) {
                 int trailerEnd = HttpCodec.consumeChunkedTrailers(raw, dataStart);
                 if (trailerEnd == -2) {
@@ -213,20 +689,34 @@ class HttpCodec {
         }
         return res;
     }
+
+    /// Byte-level RFC 9112 chunked decoder returning binary-safe `bodyBytes` and consumed byte offset.
+    public static func decodeChunkedBytes(int[] raw, int startPos, int maxBytes): ChunkedDecodeResult {
+        ChunkedDecodeResult res = new ChunkedDecodeResult();
+        ChunkedBytesDecoder dec = new ChunkedBytesDecoder(maxBytes);
+        int len = raw.length();
+        int i = startPos;
+        while (i < len) {
+            dec.pending.push(raw[i]);
+            i = i + 1;
+        }
+        dec.advance();
+        res.ok = dec.ok;
+        res.complete = dec.complete;
+        res.bodyBytes = dec.decoded;
+        res.decodedBytes = dec.decoded.length();
+        res.consumedChars = startPos + dec.pendingPos;
+        if (dec.ok && dec.complete) {
+            res.body = HttpCodec.decodeUtf8Bytes(dec.decoded, 0, dec.decoded.length());
+        }
+        return res;
+    }
 }
 
 /// Represents an incoming or outgoing HTTP/1.1 request message.
 ///
 /// Encapsulates the HTTP verb (method), request target URI path, HTTP version,
-/// key-value header mappings, and payload body.
-///
-/// ```syntra
-/// let req = new HttpRequest();
-/// req.method = "POST";
-/// req.path = "/api/v1/users";
-/// req.headers.set("Content-Type", "application/json");
-/// req.body = "{\"name\":\"Alex\"}";
-/// ```
+/// key-value header mappings, UTF-8 text body, and binary-safe `bodyBytes`.
 ///
 /// @since v0.1.0
 class HttpRequest {
@@ -244,6 +734,9 @@ class HttpRequest {
 
     /// UTF-8 encoded request payload body.
     public string body;
+
+    /// Raw binary-safe request payload bytes (preserves embedded NUL and non-UTF-8 bytes).
+    public int[] bodyBytes;
 
     /// Whether parsing found valid request syntax and supported framing.
     public bool isValid;
@@ -263,14 +756,40 @@ class HttpRequest {
     /// Character offset in raw buffer where body bytes begin (valid once headers are complete).
     public int bodyStartOffset;
 
-    /// Retrieves the value of an HTTP header by name.
-    ///
-    /// Returns an empty string `""` if the header is not present.
-    ///
-    /// @param name The case-insensitive header key (e.g. `"Content-Type"`).
-    /// @return The header string value or `""` if missing.
-    /// @since v0.1.0
+    new() {
+        this.method = "GET";
+        this.path = "/";
+        this.version = "HTTP/1.1";
+        this.headers = new Map<string, string>();
+        this.body = "";
+        this.bodyBytes = [];
+        this.isValid = true;
+        this.isComplete = false;
+        this.expectedBodyLength = 0;
+        this.isChunked = false;
+        this.consumedChars = 0;
+        this.bodyStartOffset = 0;
+    }
+
+    /// Sets binary payload bytes and updates `Content-Type` / `Content-Length`.
+    public func setBodyBytes(int[] data, string contentType): void {
+        if (contentType.length() > 0) {
+            if (HttpCodec.isValidHeaderValue(contentType) == false) {
+                throw "HttpRequest.setBodyBytes rejected invalid Content-Type";
+            }
+            this.headers.set("Content-Type", contentType);
+        }
+        this.bodyBytes = data;
+        this.body = HttpCodec.decodeUtf8Bytes(data, 0, data.length());
+        this.headers.set("Content-Length", "" + data.length());
+        this.expectedBodyLength = data.length();
+    }
+
+    /// Retrieves the value of an HTTP header by name (case-insensitive).
     public func getHeader(string name): string {
+        if (this.headers.has(name)) {
+            return this.headers.get(name);
+        }
         string[] keys = this.headers.keys();
         string target = name.toLower();
         int i = 0;
@@ -285,10 +804,6 @@ class HttpRequest {
     }
 
     /// Sets or clears the HTTP `Connection` keep-alive header.
-    ///
-    /// @param enable `true` sets `Connection: keep-alive`; `false` sets `Connection: close`.
-    /// @return void
-    /// @since v0.1.0
     public func setKeepAlive(bool enable): void {
         if (enable) {
             this.headers.set("Connection", "keep-alive");
@@ -297,118 +812,82 @@ class HttpRequest {
         }
     }
 
-    /// Returns `true` if this request method is `"GET"`.
-    ///
-    /// @return `true` for GET requests.
-    /// @since v0.1.0
     public func isGet(): bool {
         return this.method == "GET";
     }
 
-    /// Returns `true` if this request method is `"POST"`.
-    ///
-    /// @return `true` for POST requests.
-    /// @since v0.1.0
     public func isPost(): bool {
         return this.method == "POST";
     }
 
-    /// Returns `true` if this request method is `"PUT"`.
-    ///
-    /// @return `true` for PUT requests.
-    /// @since v0.1.0
     public func isPut(): bool {
         return this.method == "PUT";
     }
 
-    /// Returns `true` if this request method is `"PATCH"`.
-    ///
-    /// @return `true` for PATCH requests.
-    /// @since v0.1.0
     public func isPatch(): bool {
         return this.method == "PATCH";
     }
 
-    /// Returns `true` if this request method is `"DELETE"`.
-    ///
-    /// @return `true` for DELETE requests.
-    /// @since v0.1.0
     public func isDelete(): bool {
         return this.method == "DELETE";
     }
 
-    /// Returns `true` if this request method is `"OPTIONS"`.
-    ///
-    /// @return `true` for OPTIONS requests.
-    /// @since v0.1.0
     public func isOptions(): bool {
         return this.method == "OPTIONS";
     }
 
     /// Checks whether the connection should remain open for subsequent requests.
-    ///
-    /// Inspects the `Connection` header and HTTP version rules.
-    ///
-    /// @return `true` if connection is persistent; `false` if connection must be closed.
-    /// @since v0.1.0
     public func isKeepAlive(): bool {
         string conn = this.getHeader("Connection").toLower();
-        if (conn == "close") {
-            return false;
-        }
-        if (conn == "keep-alive") {
-            return true;
+        if (conn.length() > 0) {
+            string[] tokens = conn.split(",");
+            int ti = 0;
+            bool hasKeep = false;
+            while (ti < tokens.length()) {
+                string tok = HttpCodec.trimOws(tokens[ti]);
+                if (tok == "close") {
+                    return false;
+                }
+                if (tok == "keep-alive") {
+                    hasKeep = true;
+                }
+                ti = ti + 1;
+            }
+            if (hasKeep) {
+                return true;
+            }
         }
         return this.version == "HTTP/1.1";
     }
 
-    /// Parses a bounded HTTP/1 request. Duplicate headers, transfer encoding,
-    /// invalid or oversized Content-Length values, and non-ASCII bodies are rejected.
-    ///
-    /// Deconstructs request line, headers, and body according to RFC 7230.
-    ///
-    /// ```syntra
-    /// let raw = "GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    /// let req = HttpRequest.parse(raw);
-    /// System.println("Parsed path: " + req.path);
-    /// ```
-    ///
-    /// @param raw Raw HTTP wire request text.
-    /// @return Structured `HttpRequest` object.
-    /// @since v0.1.0
+    /// Parses a strict RFC 9110 / RFC 9112 HTTP/1.x request.
+    /// Rejects bare LF, obs-fold, whitespace before `:`, duplicate framing/Host headers,
+    /// Transfer-Encoding + Content-Length smuggling, invalid tokens, and oversized headers/bodies.
     public static func parse(string raw): HttpRequest {
         HttpRequest req = new HttpRequest();
-        req.headers = new Map<string, string>();
-        req.method = "GET";
-        req.path = "/";
-        req.version = "HTTP/1.1";
-        req.body = "";
-        req.isValid = true;
-        req.isComplete = false;
-        req.expectedBodyLength = 0;
-        req.isChunked = false;
-        req.consumedChars = 0;
-        req.bodyStartOffset = 0;
-
         if (raw.length() == 0) {
             return req;
         }
-
         if (raw.byteLength() > 8388608) {
             req.isValid = false;
             return req;
         }
 
-        int firstNewline = raw.indexOf("\n");
-        if (firstNewline < 0) {
-            if (raw.length() > 8192) {
+        int firstCr = HttpCodec.indexOfCrlfFrom(raw, 0);
+        if (firstCr == -2) {
+            req.isValid = false;
+            return req;
+        }
+        if (firstCr < 0) {
+            if (raw.byteLength() > 8192) {
                 req.isValid = false;
                 return req;
             }
             int partialIdx = 0;
-            while (partialIdx < raw.length()) {
+            int rawLen = raw.length();
+            while (partialIdx < rawLen) {
                 int ch = raw.charCodeAt(partialIdx);
-                bool trailingCr = ch == 13 && partialIdx == raw.length() - 1;
+                bool trailingCr = ch == 13 && partialIdx == rawLen - 1;
                 if (trailingCr == false && (ch < 32 || ch > 126)) {
                     req.isValid = false;
                     return req;
@@ -418,119 +897,144 @@ class HttpRequest {
             return req;
         }
 
-        // Fast Request Line parsing: GET /path HTTP/1.1
-        string requestLine = raw.slice(0, firstNewline).trim();
-        int requestIndex = 0;
-        while (requestIndex < requestLine.length()) {
-            int requestChar = requestLine.charCodeAt(requestIndex);
-            if (requestChar < 32 || requestChar > 126) {
-                req.isValid = false;
-                return req;
-            }
-            requestIndex = requestIndex + 1;
+        // Strict Request Line: METHOD SP REQUEST-TARGET SP HTTP-VERSION
+        string requestLine = raw.slice(0, firstCr);
+        int rlLen = requestLine.length();
+        if (rlLen <= 0 || rlLen > 8192) {
+            req.isValid = false;
+            return req;
         }
         int sp1 = requestLine.indexOf(" ");
         if (sp1 <= 0) {
             req.isValid = false;
             return req;
         }
-        req.method = requestLine.slice(0, sp1).toUpper();
-        string rem = requestLine.slice(sp1 + 1, requestLine.length()).trim();
-        int sp2 = rem.indexOf(" ");
-        if (sp2 <= 0) {
+        string rawMethod = requestLine.slice(0, sp1);
+        if (HttpCodec.isValidToken(rawMethod) == false) {
             req.isValid = false;
             return req;
         }
-        req.path = rem.slice(0, sp2);
-        req.version = rem.slice(sp2 + 1, rem.length()).trim();
-        if (req.path.length() == 0 || (req.version != "HTTP/1.1" && req.version != "HTTP/1.0")) {
-            req.isValid = false;
-            return req;
-        }
-
-        // Separate Headers and Body via standard HTTP delimiters (\r\n\r\n or \n\n)
-        int bodySep = raw.indexOf("\r\n\r\n");
-        int headerEnd = bodySep;
-        int bodyStart = 0;
-        if (bodySep >= 0) {
-            bodyStart = bodySep + 4;
-        } else {
-            int bodySepLf = raw.indexOf("\n\n");
-            if (bodySepLf >= 0) {
-                headerEnd = bodySepLf;
-                bodyStart = bodySepLf + 2;
+        int sp2 = -1;
+        int ri = sp1 + 1;
+        while (ri < rlLen) {
+            if (requestLine.charCodeAt(ri) == 32) {
+                sp2 = ri;
+                ri = rlLen;
             } else {
-                if (raw.length() > 65536) {
-                    req.isValid = false;
-                }
-                return req;
+                ri = ri + 1;
             }
         }
+        if (sp2 <= sp1 + 1) {
+            req.isValid = false;
+            return req;
+        }
+        string rawTarget = requestLine.slice(sp1 + 1, sp2);
+        string rawVersion = requestLine.slice(sp2 + 1, rlLen);
+        if (HttpCodec.isValidRequestTarget(rawTarget) == false) {
+            req.isValid = false;
+            return req;
+        }
+        if (rawVersion != "HTTP/1.1" && rawVersion != "HTTP/1.0") {
+            req.isValid = false;
+            return req;
+        }
+        req.method = rawMethod.toUpper();
+        req.path = rawTarget;
+        req.version = rawVersion;
 
-        if (headerEnd > 65536) {
+        // Strict RFC 9112 header terminator: MUST be \r\n\r\n
+        int bodySep = raw.indexOf("\r\n\r\n");
+        if (bodySep < 0) {
+            // Check for bare LF in partial headers already received
+            int scan = firstCr + 2;
+            while (scan < raw.length()) {
+                int lineEnd = HttpCodec.indexOfCrlfFrom(raw, scan);
+                if (lineEnd == -2) {
+                    req.isValid = false;
+                    return req;
+                }
+                if (lineEnd < 0) {
+                    break;
+                }
+                scan = lineEnd + 2;
+            }
+            if (raw.byteLength() > 65536) {
+                req.isValid = false;
+            }
+            return req;
+        }
+
+        // Measure header block in bytes (RFC cap: 64 KiB)
+        if (raw.slice(0, bodySep + 4).byteLength() > 65536) {
             req.isValid = false;
             return req;
         }
 
-        string headerSection = raw.slice(firstNewline + 1, headerEnd);
-        string[] headerLines = headerSection.split("\n");
+        int bodyStart = bodySep + 4;
+        int pos = firstCr + 2;
         int contentLength = -1;
         int transferEncodingCount = 0;
         bool hasChunkedTe = false;
-        int i = 0;
-        while (i < headerLines.length()) {
-            string line = headerLines[i];
-            if (line.endsWith("\r")) {
-                line = line.slice(0, line.length() - 1);
+        Map<string, string> lowerToKey = new Map<string, string>();
+
+        while (pos < bodySep) {
+            int lineCr = HttpCodec.indexOfCrlfFrom(raw, pos);
+            if (lineCr == -2 || lineCr < 0 || lineCr > bodySep) {
+                req.isValid = false;
+                return req;
             }
-            line = line.trim();
-            if (line.length() > 0) {
-                int colon = line.indexOf(":");
-                if (colon <= 0) {
+            if (lineCr == pos) {
+                req.isValid = false;
+                return req;
+            }
+            // Reject obs-fold (line starting with SP or HTAB)
+            int firstCh = raw.charCodeAt(pos);
+            if (firstCh == 32 || firstCh == 9) {
+                req.isValid = false;
+                return req;
+            }
+            // Find ':' in [pos, lineCr)
+            int colon = -1;
+            int ci = pos;
+            while (ci < lineCr) {
+                if (raw.charCodeAt(ci) == 58) {
+                    colon = ci;
+                    ci = lineCr;
+                } else {
+                    ci = ci + 1;
+                }
+            }
+            if (colon <= pos) {
+                req.isValid = false;
+                return req;
+            }
+            // Do NOT trim hKey — any whitespace before ':' fails isValidToken (RFC 9112 §5.1)
+            string hKey = raw.slice(pos, colon);
+            if (HttpCodec.isValidToken(hKey) == false) {
+                req.isValid = false;
+                return req;
+            }
+            string hVal = HttpCodec.trimOws(raw.slice(colon + 1, lineCr));
+            if (HttpCodec.isValidHeaderValue(hVal) == false) {
+                req.isValid = false;
+                return req;
+            }
+            string lowerKey = hKey.toLower();
+
+            if (lowerToKey.has(lowerKey)) {
+                // Reject duplicate single-value / framing-critical headers
+                if (lowerKey == "content-length" || lowerKey == "transfer-encoding" || lowerKey == "host") {
                     req.isValid = false;
                     return req;
                 }
-                string hKey = line.slice(0, colon).trim();
-                string hVal = line.slice(colon + 1, line.length()).trim();
-                string lowerKey = hKey.toLower();
-                if (hKey.length() == 0) {
-                    req.isValid = false;
-                    return req;
+                string origKey = lowerToKey.get(lowerKey);
+                string existingVal = req.headers.get(origKey);
+                string sep = ", ";
+                if (lowerKey == "cookie") {
+                    sep = "; ";
                 }
-                int keyIndex = 0;
-                while (keyIndex < hKey.length()) {
-                    int keyChar = hKey.charCodeAt(keyIndex);
-                    bool isAlphaNum = (keyChar >= 48 && keyChar <= 57) ||
-                        (keyChar >= 65 && keyChar <= 90) ||
-                        (keyChar >= 97 && keyChar <= 122);
-                    bool isTokenSymbol = keyChar == 33 || keyChar == 35 || keyChar == 36 ||
-                        keyChar == 37 || keyChar == 38 || keyChar == 39 || keyChar == 42 ||
-                        keyChar == 43 || keyChar == 45 || keyChar == 46 || keyChar == 94 ||
-                        keyChar == 95 || keyChar == 96 || keyChar == 124 || keyChar == 126;
-                    if (isAlphaNum == false && isTokenSymbol == false) {
-                        req.isValid = false;
-                        return req;
-                    }
-                    keyIndex = keyIndex + 1;
-                }
-                int valueIndex = 0;
-                while (valueIndex < hVal.length()) {
-                    int valueChar = hVal.charCodeAt(valueIndex);
-                    if (valueChar > 126 || (valueChar < 32 && valueChar != 9)) {
-                        req.isValid = false;
-                        return req;
-                    }
-                    valueIndex = valueIndex + 1;
-                }
-                string[] existingKeys = req.headers.keys();
-                int existingIndex = 0;
-                while (existingIndex < existingKeys.length()) {
-                    if (existingKeys[existingIndex].toLower() == lowerKey) {
-                        req.isValid = false;
-                        return req;
-                    }
-                    existingIndex = existingIndex + 1;
-                }
+                req.headers.set(origKey, existingVal + sep + hVal);
+            } else {
                 if (lowerKey == "content-length") {
                     if (hVal.length() == 0) {
                         req.isValid = false;
@@ -555,17 +1059,17 @@ class HttpRequest {
                 }
                 if (lowerKey == "transfer-encoding") {
                     transferEncodingCount = transferEncodingCount + 1;
-                    if (hVal.toLower().trim() == "chunked") {
+                    if (hVal.toLower() == "chunked") {
                         hasChunkedTe = true;
                     } else {
-                        // Reject non-chunked or stacked/obfuscated Transfer-Encoding values.
                         req.isValid = false;
                         return req;
                     }
                 }
+                lowerToKey.set(lowerKey, hKey);
                 req.headers.set(hKey, hVal);
             }
-            i = i + 1;
+            pos = lineCr + 2;
         }
 
         // RFC 9112 §6.3 anti-smuggling: reject Transfer-Encoding combined with Content-Length.
@@ -604,8 +1108,6 @@ class HttpRequest {
 
         if (contentLength < 0) {
             if (bodyStart < raw.length()) {
-                // Allow leftover bytes only for pipelined Keep-Alive consumers via consumedChars;
-                // direct single-request parse keeps req.body empty and reports consumedChars.
                 req.body = raw.slice(bodyStart, raw.length());
                 if (req.body.byteLength() > 0) {
                     req.isValid = false;
@@ -622,7 +1124,6 @@ class HttpRequest {
             req.body = raw.slice(bodyStart, raw.length());
         }
 
-        // Exact UTF-8 byte length validation (supports full multi-byte Unicode bodies).
         int bodyByteLen = req.body.byteLength();
         if (bodyByteLen > contentLength) {
             req.isValid = false;
@@ -639,11 +1140,6 @@ class HttpRequest {
 
 /// Represents an HTTP response message sent by an HTTP server or returned by a client.
 ///
-/// ```syntra
-/// let res = HttpResponse.ok("Hello, World!", "text/plain");
-/// client.write(res.toHttpString());
-/// ```
-///
 /// @since v0.1.0
 class HttpResponse {
     /// 3-digit HTTP status code (e.g. 200, 201, 400, 404, 500).
@@ -658,14 +1154,30 @@ class HttpResponse {
     /// Response payload body text.
     public string body;
 
-    /// Retrieves an HTTP response header by name.
-    ///
-    /// Header names are compared case-insensitively, as required by HTTP.
-    ///
-    /// @param name Header key string.
-    /// @return Header value or `""` if not set.
-    /// @since v0.1.0
+    /// Raw binary-safe response payload bytes (preserves embedded NUL and non-UTF-8 bytes).
+    public int[] bodyBytes;
+
+    /// Multi-value `Set-Cookie` headers emitted individually per RFC 9110.
+    public string[] setCookies;
+
+    /// Whether `HttpResponse.parse` validated the wire response successfully.
+    public bool isValid;
+
+    new() {
+        this.statusCode = 200;
+        this.statusText = "OK";
+        this.headers = new Map<string, string>();
+        this.body = "";
+        this.bodyBytes = [];
+        this.setCookies = [];
+        this.isValid = true;
+    }
+
+    /// Retrieves an HTTP response header by name (case-insensitive).
     public func getHeader(string name): string {
+        if (this.headers.has(name)) {
+            return this.headers.get(name);
+        }
         string[] keys = this.headers.keys();
         string target = name.toLower();
         int i = 0;
@@ -679,82 +1191,181 @@ class HttpResponse {
         return "";
     }
 
-    /// Sets an HTTP response header by name and value.
-    ///
-    /// @param name Header key string.
-    /// @param val Header value string.
-    /// @return void
-    /// @since v0.1.0
+    /// Sets an HTTP response header with strict RFC 9110 validation and case-insensitive deduplication.
     public func setHeader(string name, string val): void {
-        this.headers.set(name, val);
-    }
-
-    /// Sets or clears the `Connection` header on the response.
-    ///
-    /// @param enable `true` for `"keep-alive"`, `false` for `"close"`.
-    /// @return void
-    /// @since v0.1.0
-    public func setKeepAlive(bool enable): void {
-        if (enable) {
-            this.headers.set("Connection", "keep-alive");
-        } else {
-            this.headers.set("Connection", "close");
+        if (HttpCodec.isValidToken(name) == false) {
+            throw "HttpResponse.setHeader rejected invalid header name: " + name;
         }
-    }
-
-    /// Serializes this `HttpResponse` into standard RFC 7230 wire format.
-    ///
-    /// ```syntra
-    /// let rawHttp = res.toHttpString();
-    /// stream.write(rawHttp);
-    /// ```
-    ///
-    /// @return Formatted wire string (`HTTP/1.1 200 OK\r\n...`).
-    /// @since v0.1.0
-    public func toHttpString(): string {
-        string res = "HTTP/1.1 " + this.statusCode + " " + this.statusText + "\r\n";
+        if (HttpCodec.isValidHeaderValue(val) == false) {
+            throw "HttpResponse.setHeader rejected invalid header value for " + name;
+        }
+        string target = name.toLower();
         string[] keys = this.headers.keys();
         int i = 0;
         while (i < keys.length()) {
             string k = keys[i];
-            string v = this.headers.get(k);
-            res = res + k + ": " + v + "\r\n";
+            if (k.toLower() == target && k != name) {
+                this.headers.remove(k);
+            }
             i = i + 1;
         }
-        res = res + "\r\n" + this.body;
-        return res;
+        this.headers.set(name, val);
+    }
+
+    /// Appends a header value (preserves multiple `Set-Cookie` headers without clobbering).
+    public func addHeader(string name, string val): void {
+        if (HttpCodec.isValidToken(name) == false) {
+            throw "HttpResponse.addHeader rejected invalid header name: " + name;
+        }
+        if (HttpCodec.isValidHeaderValue(val) == false) {
+            throw "HttpResponse.addHeader rejected invalid header value for " + name;
+        }
+        string lower = name.toLower();
+        if (lower == "set-cookie") {
+            this.setCookies.push(val);
+            return;
+        }
+        string existing = this.getHeader(name);
+        if (existing.length() > 0) {
+            this.setHeader(name, existing + ", " + val);
+        } else {
+            this.setHeader(name, val);
+        }
+    }
+
+    /// Sets binary-safe response payload bytes and updates `Content-Type` / `Content-Length`.
+    public func setBodyBytes(int[] data, string contentType): void {
+        if (contentType.length() > 0) {
+            this.setHeader("Content-Type", contentType);
+        }
+        this.bodyBytes = data;
+        this.body = "";
+        this.setHeader("Content-Length", "" + data.length());
+    }
+
+    /// Sets or clears the `Connection` header on the response.
+    public func setKeepAlive(bool enable): void {
+        if (enable) {
+            this.setHeader("Connection", "keep-alive");
+        } else {
+            this.setHeader("Connection", "close");
+        }
+    }
+
+    /// Serializes only the RFC 9112 status line and validated headers (ending with `\r\n\r\n`).
+    public func toHttpHeaderString(): string {
+        if (this.statusCode < 100 || this.statusCode > 599) {
+            throw "HttpResponse rejected out-of-range status code: " + this.statusCode;
+        }
+        if (HttpCodec.isValidStatusText(this.statusText) == false) {
+            throw "HttpResponse rejected invalid statusText containing CR/LF or control characters";
+        }
+        bool bodylessStatus = this.statusCode == 204 || this.statusCode == 304 ||
+            (this.statusCode >= 100 && this.statusCode < 200);
+
+        int payloadBytes = this.body.byteLength();
+        if (this.bodyBytes.length() > 0) {
+            payloadBytes = this.bodyBytes.length();
+        }
+        if (bodylessStatus) {
+            payloadBytes = 0;
+        }
+
+        string[] parts = ["HTTP/1.1 ", "" + this.statusCode, " ", this.statusText, "\r\n"];
+        Map<string, bool> emitted = new Map<string, bool>();
+        string[] keys = this.headers.keys();
+        bool hasTransferEncoding = false;
+        int i = 0;
+        while (i < keys.length()) {
+            string k = keys[i];
+            string v = this.headers.get(k);
+            if (HttpCodec.isValidToken(k) == false) {
+                throw "HttpResponse rejected invalid header name during serialization: " + k;
+            }
+            if (HttpCodec.isValidHeaderValue(v) == false) {
+                throw "HttpResponse rejected invalid header value during serialization for " + k;
+            }
+            string lk = k.toLower();
+            if (lk == "transfer-encoding") {
+                hasTransferEncoding = true;
+            }
+            if (bodylessStatus && (lk == "content-length" || lk == "content-type")) {
+                // RFC 9110 §8.6 / §15.3.5: 204/304/1xx MUST NOT carry Content-Length / entity Content-Type
+            } else if (lk == "content-length") {
+                // Recomputed accurately below
+            } else if (emitted.has(lk) == false) {
+                emitted.set(lk, true);
+                parts.push(k);
+                parts.push(": ");
+                parts.push(v);
+                parts.push("\r\n");
+            }
+            i = i + 1;
+        }
+
+        int ci = 0;
+        while (ci < this.setCookies.length()) {
+            string cookieVal = this.setCookies[ci];
+            if (HttpCodec.isValidHeaderValue(cookieVal) == false) {
+                throw "HttpResponse rejected invalid Set-Cookie value";
+            }
+            parts.push("Set-Cookie: ");
+            parts.push(cookieVal);
+            parts.push("\r\n");
+            ci = ci + 1;
+        }
+
+        if (bodylessStatus == false && hasTransferEncoding == false) {
+            parts.push("Content-Length: ");
+            parts.push("" + payloadBytes);
+            parts.push("\r\n");
+        }
+        parts.push("\r\n");
+        return parts.join("");
+    }
+
+    /// Serializes this `HttpResponse` into standard RFC 9112 wire format in O(N).
+    public func toHttpString(): string {
+        string headerStr = this.toHttpHeaderString();
+        bool bodylessStatus = this.statusCode == 204 || this.statusCode == 304 ||
+            (this.statusCode >= 100 && this.statusCode < 200);
+        if (bodylessStatus) {
+            return headerStr;
+        }
+        return headerStr + this.body;
     }
 
     /// Constructs an `HTTP 200 OK` response with the specified body content.
-    ///
-    /// @param content Response payload string.
-    /// @param contentType MIME type (e.g. `"text/html"` or `"application/json"`).
-    /// @return Initialized `HttpResponse` instance.
-    /// @since v0.1.0
     public static func ok(string content, string contentType): HttpResponse {
         HttpResponse res = new HttpResponse();
         res.statusCode = 200;
         res.statusText = "OK";
-        res.headers = new Map<string, string>();
-        res.headers.set("Content-Type", contentType);
+        res.setHeader("Content-Type", contentType);
         res.headers.set("Content-Length", "" + content.byteLength());
         res.headers.set("Connection", "keep-alive");
         res.body = content;
         return res;
     }
 
+    /// Constructs an `HTTP 200 OK` response with binary-safe `int[]` bytes.
+    public static func bytes(int[] data, string contentType): HttpResponse {
+        HttpResponse res = new HttpResponse();
+        res.statusCode = 200;
+        res.statusText = "OK";
+        res.setHeader("Content-Type", contentType);
+        res.headers.set("Content-Length", "" + data.length());
+        res.headers.set("Connection", "keep-alive");
+        res.bodyBytes = data;
+        res.body = "";
+        return res;
+    }
+
     /// Constructs an `HTTP 201 Created` response.
-    ///
-    /// @param content Response payload string.
-    /// @param contentType MIME type.
-    /// @return Initialized `HttpResponse` instance.
-    /// @since v0.1.0
     public static func created(string content, string contentType): HttpResponse {
         HttpResponse res = new HttpResponse();
         res.statusCode = 201;
         res.statusText = "Created";
-        res.headers = new Map<string, string>();
-        res.headers.set("Content-Type", contentType);
+        res.setHeader("Content-Type", contentType);
         res.headers.set("Content-Length", "" + content.byteLength());
         res.headers.set("Connection", "keep-alive");
         res.body = content;
@@ -762,47 +1373,27 @@ class HttpResponse {
     }
 
     /// Constructs an `HTTP 204 No Content` response with an empty body.
-    ///
-    /// @return Initialized `HttpResponse` instance.
-    /// @since v0.1.0
     public static func noContent(): HttpResponse {
         HttpResponse res = new HttpResponse();
         res.statusCode = 204;
         res.statusText = "No Content";
-        res.headers = new Map<string, string>();
         res.headers.set("Connection", "keep-alive");
         res.body = "";
         return res;
     }
 
-    /// Constructs an `HTTP 200 OK` response with `text/plain` MIME type.
-    ///
-    /// @param content Plain text message.
-    /// @return `HttpResponse` with `Content-Type: text/plain`.
-    /// @since v0.1.0
     public static func text(string content): HttpResponse {
         return HttpResponse.ok(content, "text/plain");
     }
 
-    /// Constructs an `HTTP 200 OK` response with `application/json` MIME type.
-    ///
-    /// @param jsonContent Serialized JSON payload string.
-    /// @return `HttpResponse` with `Content-Type: application/json`.
-    /// @since v0.1.0
     public static func json(string jsonContent): HttpResponse {
         return HttpResponse.ok(jsonContent, "application/json");
     }
 
-    /// Constructs an `HTTP 400 Bad Request` error response.
-    ///
-    /// @param message Descriptive error message.
-    /// @return Initialized error `HttpResponse`.
-    /// @since v0.1.0
     public static func badRequest(string message): HttpResponse {
         HttpResponse res = new HttpResponse();
         res.statusCode = 400;
         res.statusText = "Bad Request";
-        res.headers = new Map<string, string>();
         res.headers.set("Content-Type", "text/plain");
         res.headers.set("Content-Length", "" + message.byteLength());
         res.headers.set("Connection", "close");
@@ -810,16 +1401,10 @@ class HttpResponse {
         return res;
     }
 
-    /// Constructs an `HTTP 404 Not Found` error response.
-    ///
-    /// @param message Resource not found message.
-    /// @return Initialized error `HttpResponse`.
-    /// @since v0.1.0
     public static func notFound(string message): HttpResponse {
         HttpResponse res = new HttpResponse();
         res.statusCode = 404;
         res.statusText = "Not Found";
-        res.headers = new Map<string, string>();
         res.headers.set("Content-Type", "text/plain");
         res.headers.set("Content-Length", "" + message.byteLength());
         res.headers.set("Connection", "close");
@@ -827,33 +1412,21 @@ class HttpResponse {
         return res;
     }
 
-    /// Constructs an `HTTP 405 Method Not Allowed` response with the `Allow` header.
-    ///
-    /// @param allowedMethods Comma-separated allowed methods (e.g. `"GET, POST"`).
-    /// @return Initialized error `HttpResponse`.
-    /// @since v0.1.0
     public static func methodNotAllowed(string allowedMethods): HttpResponse {
         HttpResponse res = new HttpResponse();
         res.statusCode = 405;
         res.statusText = "Method Not Allowed";
-        res.headers = new Map<string, string>();
-        res.headers.set("Allow", allowedMethods);
+        res.setHeader("Allow", allowedMethods);
         res.headers.set("Content-Length", "18");
         res.headers.set("Connection", "close");
         res.body = "Method Not Allowed";
         return res;
     }
 
-    /// Constructs an `HTTP 500 Internal Server Error` response.
-    ///
-    /// @param message Internal error description.
-    /// @return Initialized error `HttpResponse`.
-    /// @since v0.1.0
     public static func internalServerError(string message): HttpResponse {
         HttpResponse res = new HttpResponse();
         res.statusCode = 500;
         res.statusText = "Internal Server Error";
-        res.headers = new Map<string, string>();
         res.headers.set("Content-Type", "text/plain");
         res.headers.set("Content-Length", "" + message.byteLength());
         res.headers.set("Connection", "close");
@@ -861,95 +1434,295 @@ class HttpResponse {
         return res;
     }
 
-    /// Parses raw HTTP wire response text into a structured `HttpResponse`.
-    ///
-    /// @param raw Raw HTTP wire response text.
-    /// @return Structured `HttpResponse` instance.
-    /// @since v0.1.0
-    public static func parse(string raw): HttpResponse {
+    /// Parses and validates only the RFC 9112 status line and headers (ending with `\r\n\r\n`).
+    /// Sets `res.isValid = true` iff status line and all headers pass strict RFC 9110/9112 checks.
+    public static func parseHeadersOnly(string raw): HttpResponse {
         HttpResponse res = new HttpResponse();
-        res.headers = new Map<string, string>();
         res.statusCode = 0;
         res.statusText = "";
         res.body = "";
+        res.isValid = false;
 
-        if (raw.length() == 0) {
+        if (raw.length() == 0 || raw.byteLength() > 65536) {
             return res;
         }
-
-        int firstNewline = raw.indexOf("\n");
-        string statusLine = raw.trim();
-        if (firstNewline >= 0) {
-            statusLine = raw.slice(0, firstNewline).trim();
-        }
-        if (statusLine.startsWith("HTTP/") == false) {
+        int firstCr = HttpCodec.indexOfCrlfFrom(raw, 0);
+        if (firstCr <= 0) {
             return res;
         }
-        string[] parts = statusLine.split(" ");
-        if (parts.length() >= 2 && parts[1].length() > 0) {
-            string codeStr = parts[1];
-            bool allDigits = true;
-            int dIdx = 0;
-            while (dIdx < codeStr.length()) {
-                int ch = codeStr.charCodeAt(dIdx);
-                if (ch < 48 || ch > 57) {
-                    allDigits = false;
-                }
-                dIdx = dIdx + 1;
-            }
-            if (allDigits) {
-                int parsedCode = codeStr.toInt();
-                if (parsedCode >= 100 && parsedCode <= 599) {
-                    res.statusCode = parsedCode;
-                }
-            }
-        }
-        int firstSpace = statusLine.indexOf(" ");
-        if (firstSpace > 0) {
-            string rest = statusLine.slice(firstSpace + 1, statusLine.length()).trim();
-            int secondSpace = rest.indexOf(" ");
-            if (secondSpace > 0) {
-                res.statusText = rest.slice(secondSpace + 1, rest.length()).trim();
-            } else {
-                res.statusText = rest;
-            }
-        }
-
-        if (firstNewline < 0) {
+        string statusLine = raw.slice(0, firstCr);
+        int sp1 = statusLine.indexOf(" ");
+        if (sp1 <= 0) {
             return res;
         }
+        string ver = statusLine.slice(0, sp1);
+        if (ver != "HTTP/1.1" && ver != "HTTP/1.0") {
+            return res;
+        }
+        string rest = statusLine.slice(sp1 + 1, statusLine.length());
+        string codeStr = rest;
+        int sp2 = rest.indexOf(" ");
+        if (sp2 >= 0) {
+            codeStr = rest.slice(0, sp2);
+            res.statusText = rest.slice(sp2 + 1, rest.length());
+        } else {
+            res.statusText = "";
+        }
+        if (codeStr.length() != 3 || HttpCodec.isValidStatusText(res.statusText) == false) {
+            return res;
+        }
+        int parsedCode = 0;
+        int dIdx = 0;
+        while (dIdx < 3) {
+            int digit = codeStr.charCodeAt(dIdx) - 48;
+            if (digit < 0 || digit > 9) {
+                return res;
+            }
+            parsedCode = parsedCode * 10 + digit;
+            dIdx = dIdx + 1;
+        }
+        if (parsedCode < 100 || parsedCode > 599) {
+            return res;
+        }
+        res.statusCode = parsedCode;
 
         int bodySep = raw.indexOf("\r\n\r\n");
-        int headerEnd = bodySep;
-        int bodyStart = raw.length();
-        if (bodySep >= 0) {
-            bodyStart = bodySep + 4;
-        } else {
-            int bodySepLf = raw.indexOf("\n\n");
-            if (bodySepLf >= 0) {
-                headerEnd = bodySepLf;
-                bodyStart = bodySepLf + 2;
-            } else {
-                headerEnd = raw.length();
-            }
+        if (bodySep < 0) {
+            return res;
         }
+        int pos = firstCr + 2;
+        int contentLength = -1;
+        int teCount = 0;
+        Map<string, string> lowerToKey = new Map<string, string>();
 
-        if (headerEnd > firstNewline + 1) {
-            string headerBlock = raw.slice(firstNewline + 1, headerEnd);
-            string[] headerLines = headerBlock.split("\n");
-            int i = 0;
-            while (i < headerLines.length()) {
-                string line = headerLines[i].trim();
-                if (line.length() > 0) {
-                    int colonIdx = line.indexOf(":");
-                    if (colonIdx > 0) {
-                        string key = line.slice(0, colonIdx).trim();
-                        string val = line.slice(colonIdx + 1, line.length()).trim();
-                        res.headers.set(key, val);
+        while (pos < bodySep) {
+            int lineCr = HttpCodec.indexOfCrlfFrom(raw, pos);
+            if (lineCr <= pos || lineCr > bodySep) {
+                return res;
+            }
+            int firstCh = raw.charCodeAt(pos);
+            if (firstCh == 32 || firstCh == 9) {
+                return res;
+            }
+            int colon = -1;
+            int ci = pos;
+            while (ci < lineCr) {
+                if (raw.charCodeAt(ci) == 58) {
+                    colon = ci;
+                    ci = lineCr;
+                } else {
+                    ci = ci + 1;
+                }
+            }
+            if (colon <= pos) {
+                return res;
+            }
+            string hKey = raw.slice(pos, colon);
+            if (HttpCodec.isValidToken(hKey) == false) {
+                return res;
+            }
+            string hVal = HttpCodec.trimOws(raw.slice(colon + 1, lineCr));
+            if (HttpCodec.isValidHeaderValue(hVal) == false) {
+                return res;
+            }
+            string lowerKey = hKey.toLower();
+            if (lowerKey == "set-cookie") {
+                res.setCookies.push(hVal);
+                if (lowerToKey.has(lowerKey) == false) {
+                    lowerToKey.set(lowerKey, hKey);
+                    res.headers.set(hKey, hVal);
+                }
+            } else if (lowerToKey.has(lowerKey)) {
+                if (lowerKey == "content-length" || lowerKey == "transfer-encoding") {
+                    return res;
+                }
+                string origKey = lowerToKey.get(lowerKey);
+                res.headers.set(origKey, res.headers.get(origKey) + ", " + hVal);
+            } else {
+                if (lowerKey == "content-length") {
+                    if (hVal.length() == 0) {
+                        return res;
+                    }
+                    int cl = 0;
+                    int cdi = 0;
+                    while (cdi < hVal.length()) {
+                        int d = hVal.charCodeAt(cdi) - 48;
+                        if (d < 0 || d > 9 || cl > 838860) {
+                            return res;
+                        }
+                        cl = cl * 10 + d;
+                        if (cl > 8388608) {
+                            return res;
+                        }
+                        cdi = cdi + 1;
+                    }
+                    contentLength = cl;
+                }
+                if (lowerKey == "transfer-encoding") {
+                    teCount = teCount + 1;
+                    if (hVal.toLower() != "chunked") {
+                        return res;
                     }
                 }
-                i = i + 1;
+                lowerToKey.set(lowerKey, hKey);
+                res.headers.set(hKey, hVal);
             }
+            pos = lineCr + 2;
+        }
+        if (teCount > 0 && contentLength >= 0) {
+            return res;
+        }
+        res.isValid = true;
+        return res;
+    }
+
+    /// Strictly parses raw HTTP/1.x wire response text into a structured `HttpResponse`.
+    /// Sets `res.isValid = false` on malformed status line, bare LF, invalid headers,
+    /// `Transfer-Encoding` + `Content-Length` smuggling, or malformed/incomplete chunked payload.
+    public static func parse(string raw): HttpResponse {
+        HttpResponse res = new HttpResponse();
+        res.statusCode = 0;
+        res.statusText = "";
+        res.body = "";
+        res.isValid = false;
+
+        if (raw.length() == 0 || raw.byteLength() > 8388608) {
+            return res;
+        }
+
+        int firstCr = HttpCodec.indexOfCrlfFrom(raw, 0);
+        if (firstCr <= 0) {
+            return res;
+        }
+        string statusLine = raw.slice(0, firstCr);
+        int sp1 = statusLine.indexOf(" ");
+        if (sp1 <= 0) {
+            return res;
+        }
+        string ver = statusLine.slice(0, sp1);
+        if (ver != "HTTP/1.1" && ver != "HTTP/1.0") {
+            return res;
+        }
+        string rest = statusLine.slice(sp1 + 1, statusLine.length());
+        string codeStr = rest;
+        int sp2 = rest.indexOf(" ");
+        if (sp2 >= 0) {
+            codeStr = rest.slice(0, sp2);
+            res.statusText = rest.slice(sp2 + 1, rest.length());
+        } else {
+            res.statusText = "";
+        }
+        if (codeStr.length() != 3 || HttpCodec.isValidStatusText(res.statusText) == false) {
+            return res;
+        }
+        int parsedCode = 0;
+        int dIdx = 0;
+        while (dIdx < 3) {
+            int digit = codeStr.charCodeAt(dIdx) - 48;
+            if (digit < 0 || digit > 9) {
+                return res;
+            }
+            parsedCode = parsedCode * 10 + digit;
+            dIdx = dIdx + 1;
+        }
+        if (parsedCode < 100 || parsedCode > 599) {
+            return res;
+        }
+        res.statusCode = parsedCode;
+
+        int bodySep = raw.indexOf("\r\n\r\n");
+        if (bodySep < 0) {
+            return res;
+        }
+        if (raw.slice(0, bodySep + 4).byteLength() > 65536) {
+            return res;
+        }
+        int bodyStart = bodySep + 4;
+        int pos = firstCr + 2;
+        int contentLength = -1;
+        bool hasChunkedTe = false;
+        int teCount = 0;
+        Map<string, string> lowerToKey = new Map<string, string>();
+
+        while (pos < bodySep) {
+            int lineCr = HttpCodec.indexOfCrlfFrom(raw, pos);
+            if (lineCr <= pos || lineCr > bodySep) {
+                return res;
+            }
+            int firstCh = raw.charCodeAt(pos);
+            if (firstCh == 32 || firstCh == 9) {
+                return res;
+            }
+            int colon = -1;
+            int ci = pos;
+            while (ci < lineCr) {
+                if (raw.charCodeAt(ci) == 58) {
+                    colon = ci;
+                    ci = lineCr;
+                } else {
+                    ci = ci + 1;
+                }
+            }
+            if (colon <= pos) {
+                return res;
+            }
+            string hKey = raw.slice(pos, colon);
+            if (HttpCodec.isValidToken(hKey) == false) {
+                return res;
+            }
+            string hVal = HttpCodec.trimOws(raw.slice(colon + 1, lineCr));
+            if (HttpCodec.isValidHeaderValue(hVal) == false) {
+                return res;
+            }
+            string lowerKey = hKey.toLower();
+            if (lowerKey == "set-cookie") {
+                res.setCookies.push(hVal);
+                if (lowerToKey.has(lowerKey) == false) {
+                    lowerToKey.set(lowerKey, hKey);
+                    res.headers.set(hKey, hVal);
+                }
+            } else if (lowerToKey.has(lowerKey)) {
+                if (lowerKey == "content-length" || lowerKey == "transfer-encoding") {
+                    return res;
+                }
+                string origKey = lowerToKey.get(lowerKey);
+                res.headers.set(origKey, res.headers.get(origKey) + ", " + hVal);
+            } else {
+                if (lowerKey == "content-length") {
+                    if (hVal.length() == 0) {
+                        return res;
+                    }
+                    int cl = 0;
+                    int cdi = 0;
+                    while (cdi < hVal.length()) {
+                        int d = hVal.charCodeAt(cdi) - 48;
+                        if (d < 0 || d > 9 || cl > 838860) {
+                            return res;
+                        }
+                        cl = cl * 10 + d;
+                        if (cl > 8388608) {
+                            return res;
+                        }
+                        cdi = cdi + 1;
+                    }
+                    contentLength = cl;
+                }
+                if (lowerKey == "transfer-encoding") {
+                    teCount = teCount + 1;
+                    if (hVal.toLower() == "chunked") {
+                        hasChunkedTe = true;
+                    } else {
+                        return res;
+                    }
+                }
+                lowerToKey.set(lowerKey, hKey);
+                res.headers.set(hKey, hVal);
+            }
+            pos = lineCr + 2;
+        }
+
+        if (teCount > 0 && contentLength >= 0) {
+            return res;
         }
 
         string rawBody = "";
@@ -957,37 +1730,33 @@ class HttpResponse {
             rawBody = raw.slice(bodyStart, raw.length());
         }
 
-        string te = res.getHeader("Transfer-Encoding").toLower().trim();
-        if (te == "chunked") {
+        if (hasChunkedTe) {
             ChunkedDecodeResult cd = HttpCodec.decodeChunked(rawBody, 8388608);
-            if (cd.ok && cd.complete) {
-                res.body = cd.body;
-            } else {
-                res.body = "";
+            if (cd.ok == false || cd.complete == false) {
+                return res;
             }
-        } else {
-            res.body = rawBody;
+            res.body = cd.body;
+            res.isValid = true;
+            return res;
         }
+
+        if (contentLength >= 0) {
+            int bodyEnd = HttpCodec.advanceUtf8Bytes(rawBody, 0, contentLength);
+            if (bodyEnd < 0) {
+                return res;
+            }
+            res.body = rawBody.slice(0, bodyEnd);
+            res.isValid = true;
+            return res;
+        }
+
+        res.body = rawBody;
+        res.isValid = true;
         return res;
     }
 }
 
-/// A synchronous HTTP server with bounded request handling.
-///
-/// Listens on a local TCP port, accepts incoming client connections, parses
-/// requests, and transmits formatted responses.
-///
-/// ```syntra
-/// let server = new HttpServer();
-/// server.listen(8080);
-/// System.println("Serving on port 8080");
-///
-/// while (true) {
-///     let client = server.accept();
-///     let res = HttpResponse.ok("Hello from Syntra!", "text/plain");
-///     server.sendResponse(client, res);
-/// }
-/// ```
+/// A synchronous HTTP server with bounded binary-safe request/response handling.
 ///
 /// @since v0.1.0
 class HttpServer {
@@ -998,113 +1767,265 @@ class HttpServer {
     public TcpListener listener;
 
     /// Binds the server to the specified TCP port and starts listening for connections.
-    ///
-    /// @param port Local port number (1-65535).
-    /// @return void
-    /// @throws NetworkException If port is already in use.
-    /// @since v0.1.0
     public func listen(int port): void {
         this.port = port;
         this.listener = TcpListener.listen(port);
         this.port = this.listener.port();
     }
 
+    /// Binds the server to a specific host (IPv4 or IPv6) and port.
+    public func bind(string host, int port): void {
+        this.port = port;
+        this.listener = TcpListener.bind(host, port);
+        this.port = this.listener.port();
+    }
+
     /// Binds the server to `port` with native inbound TLS 1.2+ (`SSL_accept`).
-    ///
-    /// @param port Local port number (0 for ephemeral, or 1-65535).
-    /// @param certPemPath Path to the server X.509 certificate chain PEM file.
-    /// @param keyPemPath Path to the matching private key PEM file.
-    /// @return void
-    /// @throws NetworkException If PEM files are invalid/mismatched or binding fails.
-    /// @since v0.2.0
     public func listenTls(int port, string certPemPath, string keyPemPath): void {
         this.port = port;
         this.listener = TcpListener.listenTls(port, certPemPath, keyPemPath);
         this.port = this.listener.port();
     }
 
-    /// Accepts the next incoming client TCP connection.
-    ///
-    /// Blocks until a client connection arrives.
-    ///
-    /// @return An active `TcpStream` for the connected client.
-    /// @since v0.1.0
+    /// Binds the server to a specific host and port with native inbound TLS 1.2+.
+    public func bindTls(string host, int port, string certPemPath, string keyPemPath): void {
+        this.port = port;
+        this.listener = TcpListener.bindTls(host, port, certPemPath, keyPemPath);
+        this.port = this.listener.port();
+    }
+
+    /// Accepts the next incoming client TCP (or TLS) connection.
     public func accept(): TcpStream {
         return this.listener.accept();
     }
 
-    /// Sends an `HttpResponse` to a client stream without closing the connection.
-    ///
-    /// Suitable for persistent HTTP keep-alive connections.
-    ///
-    /// @param client Connected client stream.
-    /// @param res Response payload to transmit.
-    /// @return void
-    /// @since v0.1.0
-    public func send(TcpStream client, HttpResponse res): void {
-        string raw = res.toHttpString();
-        client.write(raw);
+    /// Accepts the next incoming raw TCP connection without running TLS handshake on the accept thread.
+    public func acceptRaw(): TcpStream {
+        return this.listener.acceptRaw();
     }
 
-    /// Sends an `HttpResponse` and immediately terminates the client connection.
-    /// Sets `Connection: close` on the response so wire headers match socket closure.
-    ///
-    /// @param client Connected client stream.
-    /// @param res Response payload to transmit.
-    /// @return void
-    /// @since v0.1.0
+    /// Sends an `HttpResponse` to a client stream without closing the connection (binary-safe).
+    public func send(TcpStream client, HttpResponse res): void {
+        bool bodylessStatus = res.statusCode == 204 || res.statusCode == 304 ||
+            (res.statusCode >= 100 && res.statusCode < 200);
+        if (bodylessStatus == false && res.bodyBytes.length() > 0) {
+            client.write(res.toHttpHeaderString());
+            client.writeBytes(res.bodyBytes);
+        } else {
+            client.write(res.toHttpString());
+        }
+    }
+
+    /// Sends an `HttpResponse` and immediately terminates the client connection (binary-safe).
     public func sendResponse(TcpStream client, HttpResponse res): void {
         res.setKeepAlive(false);
-        string raw = res.toHttpString();
-        client.write(raw);
+        this.send(client, res);
         client.close();
     }
 
     /// Closes a client stream socket.
-    ///
-    /// @param client Client stream to close.
-    /// @return void
-    /// @since v0.1.0
     public func closeClient(TcpStream client): void {
         client.close();
     }
 
     /// Closes the server listening socket and halts new incoming connections.
-    ///
-    /// @return void
-    /// @since v0.1.0
     public func close(): void {
         this.listener.close();
     }
 
-    /// Runs the limited macOS native reactor demo. Other targets return unsupported.
-    ///
-    /// @param port Port number to listen on.
-    /// @param workers Number of worker threads.
-    /// @return Reactor exit status code.
-    /// @since v0.1.0
+    /// Explicitly fail-closed legacy reactor entry point; use `App.listenConcurrent` instead.
     public static func serveReactor(int port, int workers): int {
         return TcpListener.serveReactor(port, workers);
     }
 }
 
 /// Synchronous HTTP/HTTPS client utility for making outgoing requests.
-/// Uses plain TCP for explicit non-443 HTTP requests and upgrades automatically to
-/// verified TLS (>=1.2 with certificate and hostname verification) on port 443 or
-/// via `*Tls*` methods. Rejects CR/LF control characters in request/header inputs.
-///
-/// ```syntra
-/// let res = HttpClient.get("example.com", 80, "/");
-/// System.println("Status: " + res.statusCode);
-/// System.println("Body: " + res.body);
-/// ```
+/// Enforces RFC 9110 header validation, exact Content-Length/chunked termination,
+/// timeout detection, binary-safe payloads, and guaranteed socket cleanup via `try/finally`.
 ///
 /// @since v0.1.0
 class HttpClient {
     private static func validateHeaderSegment(string value, string label): void {
-        if (value.contains("\r") || value.contains("\n")) {
-            throw "HttpClient rejected CR/LF control characters in " + label;
+        if (HttpCodec.isValidHeaderValue(value) == false) {
+            throw "HttpClient rejected CR/LF, NUL, or control characters in " + label;
         }
+    }
+
+    private static func readResponseFromStream(TcpStream stream, string method): HttpResponse {
+        int[] rawBytes = [];
+        int headerEnd = -1;
+
+        while (headerEnd < 0 && rawBytes.length() <= 65536) {
+            int[] chunk = stream.readBytes(65536);
+            if (chunk.length() == 0) {
+                if (stream.lastReadTimedOut()) {
+                    throw "HttpClient timed out waiting for HTTP response headers";
+                }
+                break;
+            }
+            int scanFrom = rawBytes.length() - 3;
+            if (scanFrom < 0) {
+                scanFrom = 0;
+            }
+            int ci = 0;
+            while (ci < chunk.length()) {
+                rawBytes.push(chunk[ci]);
+                ci = ci + 1;
+            }
+            headerEnd = HttpCodec.findBytesCrlfCrlf(rawBytes, scanFrom);
+        }
+
+        if (headerEnd < 0 || headerEnd + 4 > 65536) {
+            HttpResponse bad = new HttpResponse();
+            bad.statusCode = 0;
+            bad.isValid = false;
+            return bad;
+        }
+
+        string headerText = HttpCodec.bytesToAsciiHeader(rawBytes, 0, headerEnd + 4);
+        if (headerText.length() == 0) {
+            HttpResponse bad = new HttpResponse();
+            bad.statusCode = 0;
+            bad.isValid = false;
+            return bad;
+        }
+
+        // Parse status line + headers with strict RFC 9112 validation
+        HttpResponse meta = HttpResponse.parseHeadersOnly(headerText);
+        if (meta.isValid == false) {
+            return meta;
+        }
+
+        int bodyStart = headerEnd + 4;
+        string teHeader = meta.getHeader("Transfer-Encoding").toLower();
+        string clHeader = meta.getHeader("Content-Length");
+        bool isHead = method.toUpper() == "HEAD";
+        bool noBody = isHead || meta.statusCode == 204 || meta.statusCode == 304 ||
+            (meta.statusCode >= 100 && meta.statusCode < 200);
+
+        if (teHeader.length() > 0 && clHeader.length() > 0) {
+            meta.isValid = false;
+            return meta;
+        }
+
+        if (noBody) {
+            meta.body = "";
+            meta.bodyBytes = [];
+            meta.isValid = true;
+            return meta;
+        }
+
+        if (teHeader == "chunked") {
+            ChunkedBytesDecoder dec = new ChunkedBytesDecoder(8388608);
+            int[] initTail = [];
+            int ti = bodyStart;
+            while (ti < rawBytes.length()) {
+                initTail.push(rawBytes[ti]);
+                ti = ti + 1;
+            }
+            if (initTail.length() > 0) {
+                dec.feed(initTail);
+            }
+            while (dec.ok && dec.complete == false) {
+                int[] more = stream.readBytes(65536);
+                if (more.length() == 0) {
+                    if (stream.lastReadTimedOut()) {
+                        throw "HttpClient timed out waiting for chunked HTTP response body";
+                    }
+                    break;
+                }
+                dec.feed(more);
+            }
+            if (dec.ok == false || dec.complete == false) {
+                meta.body = "";
+                meta.bodyBytes = [];
+                meta.isValid = false;
+                return meta;
+            }
+            meta.bodyBytes = dec.decoded;
+            meta.body = HttpCodec.decodeUtf8Bytes(dec.decoded, 0, dec.decoded.length());
+            meta.isValid = true;
+            return meta;
+        }
+
+        if (clHeader.length() > 0) {
+            int expectedLen = 0;
+            int di = 0;
+            while (di < clHeader.length()) {
+                int digit = clHeader.charCodeAt(di) - 48;
+                if (digit < 0 || digit > 9 || expectedLen > 838860) {
+                    meta.isValid = false;
+                    return meta;
+                }
+                expectedLen = expectedLen * 10 + digit;
+                if (expectedLen > 8388608) {
+                    meta.isValid = false;
+                    return meta;
+                }
+                di = di + 1;
+            }
+            int[] bodyBuf = [];
+            int bi = bodyStart;
+            while (bi < rawBytes.length() && bodyBuf.length() < expectedLen) {
+                bodyBuf.push(rawBytes[bi]);
+                bi = bi + 1;
+            }
+            while (bodyBuf.length() < expectedLen) {
+                int need = expectedLen - bodyBuf.length();
+                int reqSize = need;
+                if (reqSize > 65536) {
+                    reqSize = 65536;
+                }
+                int[] more = stream.readBytes(reqSize);
+                if (more.length() == 0) {
+                    if (stream.lastReadTimedOut()) {
+                        throw "HttpClient timed out waiting for HTTP response body";
+                    }
+                    break;
+                }
+                int mi = 0;
+                while (mi < more.length() && bodyBuf.length() < expectedLen) {
+                    bodyBuf.push(more[mi]);
+                    mi = mi + 1;
+                }
+            }
+            if (bodyBuf.length() < expectedLen) {
+                meta.body = "";
+                meta.bodyBytes = [];
+                meta.isValid = false;
+                return meta;
+            }
+            meta.bodyBytes = bodyBuf;
+            meta.body = HttpCodec.decodeUtf8Bytes(bodyBuf, 0, bodyBuf.length());
+            meta.isValid = true;
+            return meta;
+        }
+
+        // Connection-close delimited response (no Content-Length or Transfer-Encoding)
+        int[] closeBody = [];
+        int cbi = bodyStart;
+        while (cbi < rawBytes.length()) {
+            closeBody.push(rawBytes[cbi]);
+            cbi = cbi + 1;
+        }
+        while (closeBody.length() < 8388608) {
+            int[] more = stream.readBytes(65536);
+            if (more.length() == 0) {
+                if (stream.lastReadTimedOut()) {
+                    throw "HttpClient timed out waiting for HTTP response EOF";
+                }
+                break;
+            }
+            int mi = 0;
+            while (mi < more.length() && closeBody.length() < 8388608) {
+                closeBody.push(more[mi]);
+                mi = mi + 1;
+            }
+        }
+        meta.bodyBytes = closeBody;
+        meta.body = HttpCodec.decodeUtf8Bytes(closeBody, 0, closeBody.length());
+        meta.isValid = true;
+        return meta;
     }
 
     private static func executeOnStreamWithHeaders(
@@ -1116,57 +2037,144 @@ class HttpClient {
         string contentType,
         Map<string, string> headers
     ): HttpResponse {
-        HttpClient.validateHeaderSegment(method, "method");
-        HttpClient.validateHeaderSegment(host, "host");
-        HttpClient.validateHeaderSegment(path, "path");
-        HttpClient.validateHeaderSegment(contentType, "content-type");
+        try {
+            if (HttpCodec.isValidToken(method) == false) {
+                throw "HttpClient rejected invalid HTTP method token: " + method;
+            }
+            HttpClient.validateHeaderSegment(host, "host");
+            if (HttpCodec.isValidRequestTarget(path) == false) {
+                throw "HttpClient rejected invalid request path: " + path;
+            }
+            if (contentType.length() > 0) {
+                HttpClient.validateHeaderSegment(contentType, "content-type");
+            }
 
-        string req = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\n";
-        if (contentType.length() > 0) {
-            req = req + "Content-Type: " + contentType + "\r\n";
-        }
-        string[] headerKeys = headers.keys();
-        int hi = 0;
-        while (hi < headerKeys.length()) {
-            string hk = headerKeys[hi];
-            string hv = headers.get(hk);
-            HttpClient.validateHeaderSegment(hk, "header name");
-            HttpClient.validateHeaderSegment(hv, "header value");
-            if (hk.length() > 0) {
-                string hkLower = hk.toLowerCase();
-                if (hkLower != "host" && hkLower != "content-length" && hkLower != "connection") {
-                    req = req + hk + ": " + hv + "\r\n";
+            string[] reqParts = [method, " ", path, " HTTP/1.1\r\nHost: ", host, "\r\n"];
+            if (contentType.length() > 0) {
+                reqParts.push("Content-Type: ");
+                reqParts.push(contentType);
+                reqParts.push("\r\n");
+            }
+            string[] headerKeys = headers.keys();
+            int hi = 0;
+            while (hi < headerKeys.length()) {
+                string hk = headerKeys[hi];
+                string hv = headers.get(hk);
+                if (hk.length() > 0) {
+                    if (HttpCodec.isValidToken(hk) == false) {
+                        throw "HttpClient rejected invalid header name: " + hk;
+                    }
+                    HttpClient.validateHeaderSegment(hv, "header value");
+                    string hkLower = hk.toLower();
+                    if (hkLower != "host" && hkLower != "content-length" && hkLower != "connection") {
+                        reqParts.push(hk);
+                        reqParts.push(": ");
+                        reqParts.push(hv);
+                        reqParts.push("\r\n");
+                    }
                 }
+                hi = hi + 1;
             }
-            hi = hi + 1;
-        }
-        if (body.byteLength() > 0) {
-            req = req + "Content-Length: " + body.byteLength() + "\r\n";
-        }
-        req = req + "Connection: close\r\n\r\n";
-        if (body.byteLength() > 0) {
-            req = req + body;
-        }
-        stream.write(req);
-        string[] chunks = [];
-        int totalBytes = 0;
-        bool reading = true;
-        while (reading && totalBytes < 8388608) {
-            string chunk = stream.read();
-            if (chunk.byteLength() == 0) {
-                reading = false;
-            } else {
-                chunks.push(chunk);
-                totalBytes = totalBytes + chunk.byteLength();
+            if (body.byteLength() > 0) {
+                reqParts.push("Content-Length: ");
+                reqParts.push("" + body.byteLength());
+                reqParts.push("\r\n");
             }
+            reqParts.push("Connection: close\r\n\r\n");
+            if (body.byteLength() > 0) {
+                reqParts.push(body);
+            }
+            stream.write(reqParts.join(""));
+            return HttpClient.readResponseFromStream(stream, method);
+        } finally {
+            stream.close();
         }
-        stream.close();
-        return HttpResponse.parse(chunks.join(""));
+    }
+
+    private static func executeBytesOnStreamWithHeaders(
+        TcpStream stream,
+        string method,
+        string host,
+        string path,
+        int[] bodyBytes,
+        string contentType,
+        Map<string, string> headers
+    ): HttpResponse {
+        try {
+            if (HttpCodec.isValidToken(method) == false) {
+                throw "HttpClient rejected invalid HTTP method token: " + method;
+            }
+            HttpClient.validateHeaderSegment(host, "host");
+            if (HttpCodec.isValidRequestTarget(path) == false) {
+                throw "HttpClient rejected invalid request path: " + path;
+            }
+            if (contentType.length() > 0) {
+                HttpClient.validateHeaderSegment(contentType, "content-type");
+            }
+            string[] reqParts = [method, " ", path, " HTTP/1.1\r\nHost: ", host, "\r\n"];
+            if (contentType.length() > 0) {
+                reqParts.push("Content-Type: ");
+                reqParts.push(contentType);
+                reqParts.push("\r\n");
+            }
+            string[] headerKeys = headers.keys();
+            int hi = 0;
+            while (hi < headerKeys.length()) {
+                string hk = headerKeys[hi];
+                string hv = headers.get(hk);
+                if (hk.length() > 0) {
+                    if (HttpCodec.isValidToken(hk) == false) {
+                        throw "HttpClient rejected invalid header name: " + hk;
+                    }
+                    HttpClient.validateHeaderSegment(hv, "header value");
+                    string hkLower = hk.toLower();
+                    if (hkLower != "host" && hkLower != "content-length" && hkLower != "connection") {
+                        reqParts.push(hk);
+                        reqParts.push(": ");
+                        reqParts.push(hv);
+                        reqParts.push("\r\n");
+                    }
+                }
+                hi = hi + 1;
+            }
+            reqParts.push("Content-Length: ");
+            reqParts.push("" + bodyBytes.length());
+            reqParts.push("\r\nConnection: close\r\n\r\n");
+            stream.write(reqParts.join(""));
+            if (bodyBytes.length() > 0) {
+                stream.writeBytes(bodyBytes);
+            }
+            return HttpClient.readResponseFromStream(stream, method);
+        } finally {
+            stream.close();
+        }
     }
 
     private static func executeOnStream(TcpStream stream, string method, string host, string path, string body, string contentType): HttpResponse {
         Map<string, string> emptyHeaders = new Map<string, string>();
         return HttpClient.executeOnStreamWithHeaders(stream, method, host, path, body, contentType, emptyHeaders);
+    }
+
+    public static func requestBytesWithHeaders(
+        string method,
+        string host,
+        int port,
+        string path,
+        int[] bodyBytes,
+        string contentType,
+        Map<string, string> headers
+    ): HttpResponse {
+        if (port == 443) {
+            TcpStream tlsStream = TcpStream.connectTls(host, port);
+            return HttpClient.executeBytesOnStreamWithHeaders(tlsStream, method, host, path, bodyBytes, contentType, headers);
+        }
+        TcpStream stream = TcpStream.connect(host, port);
+        return HttpClient.executeBytesOnStreamWithHeaders(stream, method, host, path, bodyBytes, contentType, headers);
+    }
+
+    public static func postBytes(string host, int port, string path, int[] bodyBytes, string contentType): HttpResponse {
+        Map<string, string> emptyHeaders = new Map<string, string>();
+        return HttpClient.requestBytesWithHeaders("POST", host, port, path, bodyBytes, contentType, emptyHeaders);
     }
 
     public static func requestWithHeaders(
@@ -1203,9 +2211,13 @@ class HttpClient {
         string contentType,
         Map<string, string> headers
     ): HttpResponse {
-        HttpClient.validateHeaderSegment(method, "method");
+        if (HttpCodec.isValidToken(method) == false) {
+            throw "HttpClient rejected invalid HTTP method token: " + method;
+        }
         HttpClient.validateHeaderSegment(host, "host");
-        HttpClient.validateHeaderSegment(path, "path");
+        if (HttpCodec.isValidRequestTarget(path) == false) {
+            throw "HttpClient rejected invalid request path: " + path;
+        }
         TcpStream stream = TcpStream.connectTls(host, port);
         return HttpClient.executeOnStreamWithHeaders(stream, method, host, path, body, contentType, headers);
     }
@@ -1221,27 +2233,39 @@ class HttpClient {
         Map<string, string> headers,
         string caPemPath
     ): HttpResponse {
-        HttpClient.validateHeaderSegment(method, "method");
+        if (HttpCodec.isValidToken(method) == false) {
+            throw "HttpClient rejected invalid HTTP method token: " + method;
+        }
         HttpClient.validateHeaderSegment(host, "host");
-        HttpClient.validateHeaderSegment(path, "path");
+        if (HttpCodec.isValidRequestTarget(path) == false) {
+            throw "HttpClient rejected invalid request path: " + path;
+        }
         TcpStream stream = TcpStream.connectTlsWithCa(host, port, caPemPath);
         return HttpClient.executeOnStreamWithHeaders(stream, method, host, path, body, contentType, headers);
     }
 
     /// Executes an HTTPS request with verified TLS certificate and hostname validation.
     public static func requestTls(string method, string host, int port, string path, string body, string contentType): HttpResponse {
-        HttpClient.validateHeaderSegment(method, "method");
+        if (HttpCodec.isValidToken(method) == false) {
+            throw "HttpClient rejected invalid HTTP method token: " + method;
+        }
         HttpClient.validateHeaderSegment(host, "host");
-        HttpClient.validateHeaderSegment(path, "path");
+        if (HttpCodec.isValidRequestTarget(path) == false) {
+            throw "HttpClient rejected invalid request path: " + path;
+        }
         TcpStream stream = TcpStream.connectTls(host, port);
         return HttpClient.executeOnStream(stream, method, host, path, body, contentType);
     }
 
     /// Executes an HTTPS request verifying the peer certificate chain against a custom PEM CA bundle.
     public static func requestTlsWithCa(string method, string host, int port, string path, string body, string contentType, string caPemPath): HttpResponse {
-        HttpClient.validateHeaderSegment(method, "method");
+        if (HttpCodec.isValidToken(method) == false) {
+            throw "HttpClient rejected invalid HTTP method token: " + method;
+        }
         HttpClient.validateHeaderSegment(host, "host");
-        HttpClient.validateHeaderSegment(path, "path");
+        if (HttpCodec.isValidRequestTarget(path) == false) {
+            throw "HttpClient rejected invalid request path: " + path;
+        }
         TcpStream stream = TcpStream.connectTlsWithCa(host, port, caPemPath);
         return HttpClient.executeOnStream(stream, method, host, path, body, contentType);
     }
@@ -1258,83 +2282,38 @@ class HttpClient {
         return HttpClient.requestTlsWithHeaders("POST", host, port, path, body, contentType, headers);
     }
 
-    /// Performs an HTTP GET request (upgrading to verified TLS on port 443).
     public static func get(string host, int port, string path): HttpResponse {
         return HttpClient.request("GET", host, port, path, "", "");
     }
 
-    /// Performs an HTTPS GET request with verified TLS on any port.
     public static func getTls(string host, int port, string path): HttpResponse {
         return HttpClient.requestTls("GET", host, port, path, "", "");
     }
 
-    /// Performs an HTTP POST request (upgrading to verified TLS on port 443).
     public static func post(string host, int port, string path, string body, string contentType): HttpResponse {
         return HttpClient.request("POST", host, port, path, body, contentType);
     }
 
-    /// Performs an HTTPS POST request with verified TLS on any port.
     public static func postTls(string host, int port, string path, string body, string contentType): HttpResponse {
         return HttpClient.requestTls("POST", host, port, path, body, contentType);
     }
 
-    /// Performs an HTTP PUT request.
-    ///
-    /// @param host Target host.
-    /// @param port Target port.
-    /// @param path URI path.
-    /// @param body Payload string.
-    /// @param contentType MIME type.
-    /// @return `HttpResponse` from server.
-    /// @since v0.1.0
     public static func put(string host, int port, string path, string body, string contentType): HttpResponse {
         return HttpClient.request("PUT", host, port, path, body, contentType);
     }
 
-    /// Performs an HTTP PATCH request.
-    ///
-    /// @param host Target host.
-    /// @param port Target port.
-    /// @param path URI path.
-    /// @param body Payload string.
-    /// @param contentType MIME type.
-    /// @return `HttpResponse` from server.
-    /// @since v0.1.0
     public static func patch(string host, int port, string path, string body, string contentType): HttpResponse {
         return HttpClient.request("PATCH", host, port, path, body, contentType);
     }
 
-    /// Performs an HTTP DELETE request without body.
-    ///
-    /// @param host Target host.
-    /// @param port Target port.
-    /// @param path URI path.
-    /// @return `HttpResponse` from server.
-    /// @since v0.1.0
     public static func delete(string host, int port, string path): HttpResponse {
         return HttpClient.request("DELETE", host, port, path, "", "");
     }
 
-    /// Performs an HTTP DELETE request with payload body.
-    ///
-    /// @param host Target host.
-    /// @param port Target port.
-    /// @param path URI path.
-    /// @param body Payload string.
-    /// @param contentType MIME type.
-    /// @return `HttpResponse` from server.
-    /// @since v0.1.0
     public static func deleteWithBody(string host, int port, string path, string body, string contentType): HttpResponse {
         return HttpClient.request("DELETE", host, port, path, body, contentType);
     }
 
-    /// Performs an HTTP OPTIONS request.
-    ///
-    /// @param host Target host.
-    /// @param port Target port.
-    /// @param path URI path.
-    /// @return `HttpResponse` from server.
-    /// @since v0.1.0
     public static func options(string host, int port, string path): HttpResponse {
         return HttpClient.request("OPTIONS", host, port, path, "", "");
     }

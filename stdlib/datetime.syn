@@ -24,8 +24,21 @@ class DateTime {
     /// Millisecond within second (`0`..`999`).
     public int millisecond;
 
-    /// Constructs a `DateTime` value without external mutation; prefer `fromYmdHms` or `fromUnixMs`.
+    /// Constructs a validated UTC `DateTime`; throws on out-of-range calendar or time fields.
     new(int year, int month, int day, int hour, int minute, int second, int millisecond) {
+        if (year < 0 || year > 9999) {
+            throw "DateTime year out of supported range [0..9999]: " + year;
+        }
+        int dim = DateTime.daysInMonth(year, month);
+        if (dim == 0 || day < 1 || day > dim) {
+            throw "Invalid calendar date: " + year + "-" + month + "-" + day;
+        }
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+            throw "Invalid time of day: " + hour + ":" + minute + ":" + second;
+        }
+        if (millisecond < 0 || millisecond > 999) {
+            throw "Invalid millisecond component: " + millisecond;
+        }
         this.year = year;
         this.month = month;
         this.day = day;
@@ -53,6 +66,9 @@ class DateTime {
     }
 
     private static func pad2(int v): string {
+        if (v < 0) {
+            return "-" + DateTime.pad2(-v);
+        }
         if (v < 10) {
             return "0" + v;
         }
@@ -60,6 +76,9 @@ class DateTime {
     }
 
     private static func pad3(int v): string {
+        if (v < 0) {
+            return "-" + DateTime.pad3(-v);
+        }
         if (v < 10) {
             return "00" + v;
         }
@@ -70,9 +89,12 @@ class DateTime {
     }
 
     private static func padYear4(int y): string {
-        if (y >= 0 && y < 10) { return "000" + y; }
-        if (y >= 0 && y < 100) { return "00" + y; }
-        if (y >= 0 && y < 1000) { return "0" + y; }
+        if (y < 0) {
+            return "-" + DateTime.padYear4(-y);
+        }
+        if (y < 10) { return "000" + y; }
+        if (y < 100) { return "00" + y; }
+        if (y < 1000) { return "0" + y; }
         return "" + y;
     }
 
@@ -262,7 +284,11 @@ class DateTime {
 
         DateTime baseDt = DateTime.fromYmdHmsMs(year, month, day, hour, minute, second, ms);
         if (offsetSeconds != 0) {
-            return DateTime.fromUnixMs(baseDt.toUnixMs() - offsetSeconds * 1000);
+            DateTime shifted = DateTime.fromUnixMs(baseDt.toUnixMs() - offsetSeconds * 1000);
+            if (shifted.year < 0 || shifted.year > 9999) {
+                throw "ISO-8601 timestamp year out of range [0..9999] after timezone normalization: '" + iso + "'";
+            }
+            return shifted;
         }
         return baseDt;
     }
@@ -313,28 +339,56 @@ class DateTime {
         return baseStr + "Z";
     }
 
+    private static func checkedMulAddMs(int baseMs, int count, int unitMs): int {
+        int maxI64 = 9223372036854775807;
+        int minI64 = -9223372036854775807 - 1;
+        int maxCount = maxI64 / unitMs;
+        int minCount = minI64 / unitMs;
+        if (count > maxCount || count < minCount) {
+            throw "DateTime duration arithmetic overflow";
+        }
+        int delta = count * unitMs;
+        if (delta > 0 && baseMs > maxI64 - delta) {
+            throw "DateTime addition overflow";
+        }
+        if (delta < 0 && baseMs < minI64 - delta) {
+            throw "DateTime subtraction underflow";
+        }
+        return baseMs + delta;
+    }
+
     /// Returns a new `DateTime` shifted by `seconds`.
     public func addSeconds(int seconds): DateTime {
-        return DateTime.fromUnixMs(this.toUnixMs() + seconds * 1000);
+        return DateTime.fromUnixMs(DateTime.checkedMulAddMs(this.toUnixMs(), seconds, 1000));
     }
 
     /// Returns a new `DateTime` shifted by `minutes`.
     public func addMinutes(int minutes): DateTime {
-        return DateTime.fromUnixMs(this.toUnixMs() + minutes * 60000);
+        return DateTime.fromUnixMs(DateTime.checkedMulAddMs(this.toUnixMs(), minutes, 60000));
     }
 
     /// Returns a new `DateTime` shifted by `hours`.
     public func addHours(int hours): DateTime {
-        return DateTime.fromUnixMs(this.toUnixMs() + hours * 3600000);
+        return DateTime.fromUnixMs(DateTime.checkedMulAddMs(this.toUnixMs(), hours, 3600000));
     }
 
     /// Returns a new `DateTime` shifted by `days`.
     public func addDays(int days): DateTime {
-        return DateTime.fromUnixMs(this.toUnixMs() + days * 86400000);
+        return DateTime.fromUnixMs(DateTime.checkedMulAddMs(this.toUnixMs(), days, 86400000));
     }
 
-    /// Returns the signed duration `this - other` in milliseconds.
+    /// Returns the signed duration `this - other` in milliseconds with overflow checking.
     public func diffMs(DateTime other): int {
-        return this.toUnixMs() - other.toUnixMs();
+        int a = this.toUnixMs();
+        int b = other.toUnixMs();
+        int maxI64 = 9223372036854775807;
+        int minI64 = -9223372036854775807 - 1;
+        if (b < 0 && a > maxI64 + b) {
+            throw "DateTime.diffMs overflow";
+        }
+        if (b > 0 && a < minI64 + b) {
+            throw "DateTime.diffMs underflow";
+        }
+        return a - b;
     }
 }

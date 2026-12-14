@@ -29,9 +29,22 @@ impl EffectSet {
         can_deopt: false,
     };
 
+    /// Conservative summary for unknown/external or non-converged functions.
+    pub const fn effectful() -> Self {
+        Self {
+            reads_memory: true,
+            writes_memory: true,
+            allocates: true,
+            io: true,
+            concurrency: true,
+            can_deopt: true,
+        }
+    }
+
     pub fn is_pure(&self) -> bool {
         !self.reads_memory
             && !self.writes_memory
+            && !self.allocates
             && !self.io
             && !self.concurrency
             && !self.can_deopt
@@ -101,7 +114,10 @@ impl EffectReport {
     }
 
     pub fn get_effects(&self, name: &str) -> EffectSet {
-        self.function_effects.get(name).copied().unwrap_or_default()
+        self.function_effects
+            .get(name)
+            .copied()
+            .unwrap_or_else(EffectSet::effectful)
     }
 }
 
@@ -152,6 +168,13 @@ impl EffectAnalyzer {
                     effects.insert(func.name.clone(), combined);
                     changed = true;
                 }
+            }
+        }
+
+        // If fixpoint did not converge, mark all functions conservatively effectful.
+        if changed {
+            for func in &module.functions {
+                effects.insert(func.name.clone(), EffectSet::effectful());
             }
         }
 
@@ -207,8 +230,19 @@ impl EffectAnalyzer {
                     Op::Alloc { domain, .. } if *domain != MemoryDomain::Stack => {
                         eff.allocates = true;
                     }
-                    Op::AllocArray { .. } | Op::NewObject { .. } => {
+                    Op::AllocArray { .. } => {
                         eff.allocates = true;
+                        eff.can_deopt = true;
+                    }
+                    Op::NewObject { .. } => {
+                        eff.allocates = true;
+                        eff.writes_memory = true;
+                    }
+                    Op::Binary {
+                        op: syntra_syntax::ast::BinaryOp::Div | syntra_syntax::ast::BinaryOp::Mod,
+                        ..
+                    } => {
+                        eff.can_deopt = true;
                     }
                     Op::Load { ptr } if !stack_slots.contains(ptr) => {
                         eff.reads_memory = true;
@@ -216,11 +250,19 @@ impl EffectAnalyzer {
                     Op::Store { ptr, .. } if !stack_slots.contains(ptr) => {
                         eff.writes_memory = true;
                     }
-                    Op::GetField { .. } | Op::GetIndex { .. } | Op::ArrayLength { .. } => {
+                    Op::GetField { .. } | Op::ArrayLength { .. } => {
                         eff.reads_memory = true;
                     }
-                    Op::SetField { .. } | Op::SetIndex { .. } => {
+                    Op::GetIndex { .. } => {
+                        eff.reads_memory = true;
+                        eff.can_deopt = true;
+                    }
+                    Op::SetField { .. } => {
                         eff.writes_memory = true;
+                    }
+                    Op::SetIndex { .. } => {
+                        eff.writes_memory = true;
+                        eff.can_deopt = true;
                     }
                     Op::Guard { .. } => {
                         eff.can_deopt = true;
@@ -288,8 +330,8 @@ impl EffectAnalyzer {
             | "syntra_bool_to_i64" => PURE,
 
             // Console, filesystem, process, environment, clock and entropy effects.
-            "syntra_println_int" | "syntra_println_str" | "syntra_print_str" => {
-                effect(true, true, false, true, false)
+            "syntra_println_int" | "syntra_println_str" | "syntra_print_str" | "syntra_readln" => {
+                effect(true, true, true, true, false)
             }
             "syntra_file_read_text"
             | "syntra_file_read_lines"
@@ -323,10 +365,20 @@ impl EffectAnalyzer {
             | "syntra_tcp_listen_tls"
             | "syntra_tcp_listener_port"
             | "syntra_tcp_read"
+            | "syntra_tcp_read_bytes"
             | "syntra_tcp_read_ws_frame"
+            | "syntra_tcp_read_ws_client_frame"
+            | "syntra_tcp_read_ws_binary_frame"
+            | "syntra_tcp_read_ws_client_binary_frame"
             | "syntra_tcp_write"
+            | "syntra_tcp_write_bytes"
             | "syntra_tcp_write_ws_client_frame"
-            | "syntra_tcp_write_ws_frame" => effect(true, true, true, true, true),
+            | "syntra_tcp_write_ws_frame"
+            | "syntra_tcp_write_ws_binary_frame"
+            | "syntra_tcp_write_ws_client_binary_frame"
+            | "syntra_tcp_write_ws_ping"
+            | "syntra_tcp_write_ws_pong"
+            | "syntra_tcp_write_ws_close" => effect(true, true, true, true, true),
 
             // Tasks, channels and thread pools have synchronization and scheduling effects.
             "syntra_task_spawn"
@@ -348,9 +400,18 @@ impl EffectAnalyzer {
             | "syntra_threadpool_submit_closure" => effect(true, true, true, false, true),
 
             "syntra_closure_new" => effect(false, false, true, false, false),
-            "syntra_invoke_fn0" | "syntra_invoke_fn1" | "syntra_invoke_fn2"
-            | "syntra_invoke_fn3" | "syntra_invoke_fn4" | "syntra_invoke_fn5"
-            | "syntra_invoke_fn6" => effect(true, true, true, true, true),
+            "syntra_invoke_fn0"
+            | "syntra_invoke_fn1"
+            | "syntra_invoke_fn2"
+            | "syntra_invoke_fn3"
+            | "syntra_invoke_fn4"
+            | "syntra_invoke_fn5"
+            | "syntra_invoke_fn6"
+            | "syntra_invoke_fn_var" => effect(true, true, true, true, true),
+            "syntra_static_get" => effect(true, false, false, false, false),
+            "syntra_static_set" => effect(false, true, false, false, false),
+            "syntra_obj_get_type" | "syntra_any_str_eq" => effect(true, false, false, false, false),
+            "syntra_obj_to_str" | "syntra_str_to_chars" => effect(true, false, true, false, false),
 
             // Mutable collections and arena management.
             "syntra_array_join"
@@ -405,6 +466,8 @@ impl EffectAnalyzer {
             | "syntra_str_trim"
             | "syntra_string_from_char_code"
             | "syntra_json_parse"
+            | "syntra_json_parse_array_root"
+            | "syntra_json_parse_value_root"
             | "syntra_json_stringify"
             | "syntra_json_stringify_int"
             | "syntra_json_stringify_float"

@@ -30,9 +30,12 @@ func printUsage() {
     println("Options:");
     println("  -o <path>       Specify the output executable name");
     println("  -S              Generate native assembly only (.s)");
+    println("  --emit-asm      Keep emitted assembly (.s) alongside executable");
     println("  --emit-llvm     Emit UB-free LLVM IR only (.ll)");
+    println("  --emit-ir       Keep emitted LLVM IR (.ll) alongside executable");
     println("  --release       Compile via LLVM IR with clang -O3 optimizations");
     println("  --arch <arch>   Target architecture (x86_64, aarch64; default: host)");
+    println("  --os <os>       Target OS (darwin, linux; default: host)");
     println("  --rt <path>     Path to syntra_rt.c when linking runtime calls");
     println("  --dump-ast      Print S-expression Abstract Syntax Tree");
     println("  --dump-sir      Print Syntra Intermediate Representation (SIR)");
@@ -88,9 +91,12 @@ func main(): int {
     string inputFile = "";
     string outputFile = "";
     string targetArch = System.arch();
+    string targetOs = "";
     string runtimeCPath = "";
     bool assemblyOnly = false;
+    bool keepAsm = false;
     bool emitLlvmOnly = false;
+    bool keepIr = false;
     bool releaseMode = false;
     bool dumpAst = false;
     bool dumpAir = false;
@@ -103,10 +109,23 @@ func main(): int {
             return 0;
         } else if (arg == "-S") {
             assemblyOnly = true;
+        } else if (arg == "--emit-asm") {
+            keepAsm = true;
         } else if (arg == "--emit-llvm") {
             emitLlvmOnly = true;
+        } else if (arg == "--emit-ir") {
+            keepIr = true;
         } else if (arg == "--release") {
             releaseMode = true;
+        } else if (arg == "--os") {
+            if (i + 1 >= args.length()) {
+                println("❌ Error: --os requires a value (darwin or linux).");
+                return 1;
+            }
+            i = i + 1;
+            targetOs = args[i];
+        } else if (arg.startsWith("--os=")) {
+            targetOs = arg.substring(5, arg.length());
         } else if (arg == "--arch") {
             if (i + 1 >= args.length()) {
                 println("❌ Error: --arch requires a value (x86_64 or aarch64).");
@@ -256,6 +275,9 @@ func main(): int {
             } else {
                 llStatus = System.execArgs("clang", ["-O3", "-Wno-override-module", "-o", outputFile, llPath]);
             }
+            if (keepIr == false) {
+                File.delete(llPath);
+            }
             if (llStatus != 0) {
                 println("❌ LLVM release compilation failed with exit code: " + llStatus);
                 compArena.reset();
@@ -272,6 +294,9 @@ func main(): int {
 
     NativeCodegen codegen = new NativeCodegen(sirMod);
     codegen.setTargetArch(targetArch);
+    if (targetOs.length() > 0) {
+        codegen.setTargetOs(targetOs);
+    }
     if (codegen.hasErrors()) {
         println("❌ Native code generation failed with " + codegen.errors.length() + " error(s).");
         compArena.reset();
@@ -315,6 +340,9 @@ func main(): int {
             linkStatus = System.execArgs("clang", ["-o", outputFile, asmPath, rtPath, "-lm", "-ldl", "-lpthread"]);
         } else {
             linkStatus = System.execArgs("clang", ["-o", outputFile, asmPath]);
+        }
+        if (keepAsm == false) {
+            File.delete(asmPath);
         }
         if (linkStatus != 0) {
             println("❌ Linker failed with exit code: " + linkStatus);

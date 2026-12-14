@@ -22,28 +22,44 @@ pub enum Type {
 
 impl Type {
     pub fn from_ast(type_ref: &TypeRef) -> Self {
-        let generic_args: Vec<Type> = type_ref.generic_args.iter().map(Type::from_ast).collect();
-        let base = match type_ref.name.as_str() {
-            "int" => Type::Int,
-            "float" => Type::Float,
-            "bool" => Type::Bool,
-            "string" => Type::String,
-            "void" => Type::Void,
-            "any" => Type::Unknown,
-            custom => {
-                if !generic_args.is_empty() {
-                    Type::GenericInstance(custom.to_string(), generic_args)
-                } else {
-                    Type::Class(custom.to_string())
+        let mut base = if let (Some(fn_params), Some(fn_ret)) =
+            (&type_ref.fn_params, &type_ref.fn_return)
+        {
+            Type::Function {
+                params: fn_params.iter().map(Type::from_ast).collect(),
+                return_type: Box::new(Type::from_ast(fn_ret)),
+            }
+        } else {
+            let generic_args: Vec<Type> =
+                type_ref.generic_args.iter().map(Type::from_ast).collect();
+            match type_ref.name.as_str() {
+                "int" | "i32" | "u32" | "i64" | "c_int" | "c_uint" | "c_ptr" | "ptr" => Type::Int,
+                "float" | "f32" | "f64" => Type::Float,
+                "bool" | "c_bool" => Type::Bool,
+                "string" => Type::String,
+                "void" => Type::Void,
+                "any" => Type::Unknown,
+                custom => {
+                    if !generic_args.is_empty() {
+                        Type::GenericInstance(custom.to_string(), generic_args)
+                    } else {
+                        Type::Class(custom.to_string())
+                    }
                 }
             }
         };
 
-        if type_ref.is_array {
-            Type::Array(Box::new(base))
+        let dims = if type_ref.array_dims > 0 {
+            type_ref.array_dims
+        } else if type_ref.is_array {
+            1
         } else {
-            base
+            0
+        };
+        for _ in 0..dims {
+            base = Type::Array(Box::new(base));
         }
+        base
     }
 
     pub fn is_numeric(&self) -> bool {
@@ -93,13 +109,11 @@ impl Type {
             return false;
         }
 
-        // Only legacy unparameterized built-in handles (Channel, Task, Map) erase between raw
-        // and parameterized forms (e.g. `Channel<int>[]` passed to `Channel.select(Channel[])`).
+        // Allow safe widening from parameterized built-in handles to raw unparameterized
+        // handles (e.g. `Channel<int>[]` passed to `Channel.select(Channel[])`), while
+        // rejecting unsound narrowing (`Channel -> Channel<int>`, `Task -> Task<int>`,
+        // `Map -> Map<string, int>`).
         if let (Type::GenericInstance(cls1, _), Type::Class(cls2)) = (self, target) {
-            return cls1 == cls2 && matches!(cls1.as_str(), "Channel" | "Task" | "Map");
-        }
-
-        if let (Type::Class(cls1), Type::GenericInstance(cls2, _)) = (self, target) {
             return cls1 == cls2 && matches!(cls1.as_str(), "Channel" | "Task" | "Map");
         }
 

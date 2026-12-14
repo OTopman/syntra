@@ -23,27 +23,33 @@
           "match": "//.*$"
         },
         {
-          "name": "comment.block.syntra",
-          "begin": "/\\*",
-          "end": "\\*/"
+          "include": "#block-comment"
         }
+      ]
+    },
+    "block-comment": {
+      "name": "comment.block.syntra",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        { "include": "#block-comment" }
       ]
     },
     "strings": {
       "patterns": [
         {
-          "name": "string.quoted.double.syntra",
-          "begin": "\"",
+          "name": "string.interpolated.double.syntra",
+          "begin": "\\$\"",
           "end": "\"",
           "patterns": [
             {
               "name": "constant.character.escape.syntra",
-              "match": "\\\\([nrt\\\\\"'0]|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\})"
+              "match": "\\\\([nrt\\\\\"'0]|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\})|\\{\\{|\\}\\}"
             },
             {
               "name": "meta.interpolation.syntra",
-              "begin": "\\\\{",
-              "end": "}",
+              "begin": "\\{",
+              "end": "\\}",
               "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.syntra" } },
               "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.syntra" } },
               "patterns": [
@@ -54,6 +60,17 @@
                 },
                 { "include": "$self" }
               ]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.syntra",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.syntra",
+              "match": "\\\\([nrt\\\\\"'0]|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\})"
             }
           ]
         }
@@ -72,6 +89,10 @@
         {
           "name": "constant.numeric.hex.syntra",
           "match": "\\b0x[0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.octal.syntra",
+          "match": "\\b0o[0-7_]+\\b"
         },
         {
           "name": "constant.numeric.binary.syntra",
@@ -103,7 +124,7 @@
         },
         {
           "name": "keyword.other.syntra",
-          "match": "\\b(import|new|this|super|public|private|static|override|const|let|mut|async|await|implements|extends)\\b"
+          "match": "\\b(import|new|this|super|public|private|static|override|const|let|mut|async|await|implements|extends|extern|custom)\\b"
         }
       ]
     },
@@ -115,7 +136,7 @@
         },
         {
           "name": "entity.name.type.class.builtin.syntra",
-          "match": "\\b(Array|Map|Task|Channel|ThreadPool|File|Math|System|Json|CliArgs|DateTime|Regex|RegexMatch|Crc32|Adler32|LzCodec|Dependency)\\b"
+          "match": "\\b(Array|Map|Task|Channel|ThreadPool|Mutex|AtomicInt|File|Dir|Signal|Crypto|Sqlite|TcpListener|TcpStream|Math|System|Json|CliArgs|DateTime|Regex|RegexMatch|Crc32|Adler32|LzCodec|HttpRequest|HttpResponse|HttpServer|HttpClient|WebSocket|WebSocketHub|PgClient|PgPool|PgResult|Dependency)\\b"
         },
         {
           "name": "entity.name.type.class.syntra",
@@ -149,12 +170,20 @@
           "match": "==|!=|<=|>=|<|>"
         },
         {
+          "name": "keyword.operator.assignment.compound.syntra",
+          "match": "<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^="
+        },
+        {
           "name": "keyword.operator.assignment.syntra",
           "match": "="
         },
         {
           "name": "keyword.operator.logical.syntra",
           "match": "&&|\\|\\||!"
+        },
+        {
+          "name": "keyword.operator.bitwise.syntra",
+          "match": "<<|>>|&|\\||\\^|~"
         },
         {
           "name": "keyword.operator.arithmetic.syntra",

@@ -10,9 +10,12 @@
 //! - Comprehensive profile-guided optimization (PGO) telemetry recorders
 
 pub mod code_cache;
+pub mod crypto;
+pub mod db;
 pub mod debug;
 pub mod deopt;
 pub mod eval;
+pub mod ffi;
 pub mod guards;
 pub mod jit;
 pub mod profile;

@@ -73,4 +73,47 @@ namespace File {
     func size(string path): int {
         return fileSize(path);
     }
+
+    /// Read raw binary bytes from a file (64 MiB safety cap).
+    ///
+    /// @param path Target file path.
+    /// @return Byte array (`int[]`).
+    /// @since v1.0.0
+    func readBytes(string path): int[] {
+        return readFileBytes(path);
+    }
+
+    /// Write raw binary bytes to a file.
+    ///
+    /// @param path Target file path.
+    /// @param data Byte array (`int[]`).
+    /// @return `true` on success.
+    /// @since v1.0.0
+    func writeBytes(string path, int[] data): bool {
+        return writeFileBytes(path, data);
+    }
+
+    /// Read a text file as an array of lines.
+    ///
+    /// @param path Target file path.
+    /// @return Array of lines.
+    /// @since v1.0.0
+    func readLines(string path): string[] {
+        return readFileLines(path);
+    }
+
+    /// Returns `true` if `path` is a regular file.
+    func isFile(string path): bool {
+        return isRegularFile(path);
+    }
+
+    /// Returns `true` if `path` is a directory.
+    func isDir(string path): bool {
+        return isDirectory(path);
+    }
+
+    /// Returns file modification timestamp in Unix epoch milliseconds.
+    func modifiedMs(string path): int {
+        return fileModifiedMs(path);
+    }
 }

@@ -2,10 +2,10 @@
   "name": "syntra-lang",
   "displayName": "Syntra Language Support",
   "description": "Full IntelliSense, LSP diagnostics, interactive DAP debugging, Test Explorer, formatting, tasks, and syntax support for the Syntra programming language.",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "publisher": "syntra-lang",
   "icon": "icons/syntra-logo.png",
-  "license": "MIT",
+  "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/OTopman/syntra"
