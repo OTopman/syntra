@@ -178,6 +178,7 @@ fn test_verifier_rejects_timed_out_candidate() {
             functions: Vec::new(),
             class_sizes: std::collections::HashMap::new(),
             extern_funcs: Vec::new(),
+            ..Default::default()
         },
     };
 

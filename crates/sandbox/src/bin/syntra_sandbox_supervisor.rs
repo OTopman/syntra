@@ -68,9 +68,18 @@ mod linux_supervisor {
             .map_err(|e| format!("Failed clearing evidence file: {e}"))?;
 
         // AUD-01: Pre-create and strictly verify every mandatory cgroup v2 control.
-        let cgroup_dir = resolve_cgroup_run_dir(&spec.run_id);
+        let spec_suffix = spec_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("tier1_spec"))
+            .and_then(|n| n.strip_suffix(".txt"))
+            .unwrap_or("");
+        let cgroup_leaf = format!("{}{}", spec.run_id, spec_suffix);
+        let cgroup_dir = resolve_cgroup_run_dir(&cgroup_leaf);
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let aligned_memory_max = (spec.memory_max / page_size).max(1) * page_size;
         let cgroup_spec = CgroupLimitsSpec {
-            memory_max: spec.memory_max,
+            memory_max: aligned_memory_max,
             swap_max: 0,
             oom_group: 1,
             pids_max: spec.pids_max,
@@ -135,14 +144,24 @@ mod linux_supervisor {
         drop(sync_r);
         drop(probe_w);
 
-        write_userns_maps(pid1_host, host_uid, host_gid)?;
-        write_all_fd(sync_w.as_raw_fd(), &[0x01])?;
+        let setup_res = write_userns_maps(pid1_host, host_uid, host_gid)
+            .and_then(|()| write_all_fd(sync_w.as_raw_fd(), &[0x01]));
         drop(sync_w);
+        if let Err(setup_err) = setup_res {
+            unsafe {
+                libc::kill(pid1_host, libc::SIGKILL);
+            }
+            let _ = wait_pidfd_and_reap(pidfd_pid1.as_raw_fd(), pid1_host);
+            return Err(setup_err);
+        }
 
+        const MAX_PROBE_BYTES: u64 = 256 * 1024;
         let mut probe_msg = String::new();
-        let mut probe_file = unsafe { fs::File::from_raw_fd(probe_r.as_raw_fd()) };
+        let probe_file = unsafe { fs::File::from_raw_fd(probe_r.as_raw_fd()) };
         std::mem::forget(probe_r);
-        let _ = probe_file.read_to_string(&mut probe_msg);
+        let _ = probe_file
+            .take(MAX_PROBE_BYTES)
+            .read_to_string(&mut probe_msg);
         fs::write(&spec.evidence_out, &probe_msg).map_err(|e| {
             format!(
                 "Failed writing evidence '{}': {e}",
@@ -151,6 +170,7 @@ mod linux_supervisor {
         })?;
 
         let status = wait_pidfd_and_reap(pidfd_pid1.as_raw_fd(), pid1_host)?;
+        // Append final truthful exit status if PID 1 did not already write a candidate_exit_* line.
         if probe_msg.contains("setup_error=") || (probe_msg.trim().is_empty() && status != 0) {
             return Err("Trusted PID 1 / Tier 2 isolation setup failed".to_string());
         }
@@ -347,20 +367,20 @@ mod linux_supervisor {
             unsafe { libc::waitpid(child_pid, &mut st, 0) };
             unsafe { libc::_exit(126) };
         }
-        evidence.push_str("fd_sanitized=verified\n");
-        let _ = write_all_fd(probe_w.as_raw_fd(), evidence.as_bytes());
-        drop(probe_w);
-
         // S7 -> S10: Trusted PID 1 reaps PID 2 and all orphaned descendants until ECHILD.
         let mut candidate_code = 1;
+        let mut candidate_signal: Option<i32> = None;
         loop {
             let mut status: libc::c_int = 0;
             let pid = unsafe { libc::waitpid(-1, &mut status, 0) };
             if pid == child_pid {
                 if libc::WIFEXITED(status) {
                     candidate_code = libc::WEXITSTATUS(status);
+                    candidate_signal = None;
                 } else if libc::WIFSIGNALED(status) {
-                    candidate_code = 128 + libc::WTERMSIG(status);
+                    let sig = libc::WTERMSIG(status);
+                    candidate_signal = Some(sig);
+                    candidate_code = 128 + sig;
                 }
             } else if pid < 0 {
                 let err = std::io::Error::last_os_error();
@@ -373,6 +393,14 @@ mod linux_supervisor {
                 break;
             }
         }
+        // Record truthful candidate termination status on probe pipe before closing it.
+        if let Some(sig) = candidate_signal {
+            evidence.push_str(&format!("candidate_exit_signal={sig}\n"));
+        } else {
+            evidence.push_str(&format!("candidate_exit_code={candidate_code}\n"));
+        }
+        let _ = write_all_fd(probe_w.as_raw_fd(), evidence.as_bytes());
+        drop(probe_w);
         unsafe { libc::_exit(candidate_code) };
     }
 
@@ -501,18 +529,58 @@ mod linux_supervisor {
             .map_err(|e| format!("create sysrq mask file failed: {e}"))?;
         fs::set_permissions(&sysrq_mask_source, fs::Permissions::from_mode(0o444))
             .map_err(|e| format!("restrict sysrq mask file failed: {e}"))?;
+        // Remount /dev read-only so mapped UID 0 candidate cannot create files or unlink masks.
+        unsafe {
+            let _ = libc::mount(
+                std::ptr::null(),
+                dev_c.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND
+                    | libc::MS_REMOUNT
+                    | libc::MS_RDONLY
+                    | libc::MS_NOSUID
+                    | libc::MS_NOEXEC,
+                std::ptr::null(),
+            );
+        }
 
-        // Copy single allowlisted candidate binary and lock permissions to 0555.
+        // Open candidate binary ONCE with O_NOFOLLOW | O_CLOEXEC and copy from the verified FD
+        // to eliminate TOCTOU symlink swaps between validation and execution.
         let target_bin = rootfs.join("candidate/bin");
-        fs::copy(&spec.binary, &target_bin).map_err(|e| {
-            format!(
-                "copy candidate '{}' to '{}' failed: {e}",
-                spec.binary.display(),
-                target_bin.display()
-            )
-        })?;
-        fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o555))
-            .map_err(|e| format!("chmod 0555 '{}' failed: {e}", target_bin.display()))?;
+        {
+            let bin_c =
+                CString::new(spec.binary.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+            let src_fd = unsafe {
+                libc::open(
+                    bin_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if src_fd < 0 {
+                return Err(format!(
+                    "open candidate '{}' with O_NOFOLLOW failed: {}",
+                    spec.binary.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut src_file = unsafe { fs::File::from_raw_fd(src_fd) };
+            let mut dst_file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o555)
+                .open(&target_bin)
+                .map_err(|e| format!("create '{}' failed: {e}", target_bin.display()))?;
+            std::io::copy(&mut src_file, &mut dst_file).map_err(|e| {
+                format!(
+                    "copy candidate '{}' to '{}' failed: {e}",
+                    spec.binary.display(),
+                    target_bin.display()
+                )
+            })?;
+            dst_file
+                .set_permissions(fs::Permissions::from_mode(0o555))
+                .map_err(|e| format!("fchmod 0555 '{}' failed: {e}", target_bin.display()))?;
+        }
 
         // Strictly mount every requested allowlisted runtime shared object read-only.
         let mut mounted_ro_libs: Vec<PathBuf> = Vec::new();
@@ -702,6 +770,26 @@ mod linux_supervisor {
         }
         let nl_fd = unsafe { OwnedFd::from_raw_fd(fd_raw) };
 
+        let tv = libc::timeval {
+            tv_sec: 2,
+            tv_usec: 0,
+        };
+        if unsafe {
+            libc::setsockopt(
+                nl_fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &tv as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            )
+        } < 0
+        {
+            return Err(format!(
+                "setsockopt(AF_NETLINK, SO_RCVTIMEO) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
         let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
         addr.nl_pid = 0;
@@ -721,14 +809,14 @@ mod linux_supervisor {
         }
 
         let links_req = build_netlink_getlink_request(1);
-        let link_dump = netlink_dump_exchange(nl_fd.as_raw_fd(), &links_req)?;
+        let link_dump = netlink_dump_exchange(nl_fd.as_raw_fd(), &links_req, 1)?;
         let (links, links_done) = parse_netlink_links(&link_dump)?;
         if !links_done {
             return Err("Incomplete Netlink RTM_GETLINK response (missing NLMSG_DONE)".to_string());
         }
 
         let routes_req = build_netlink_getroute_request(2);
-        let route_dump = netlink_dump_exchange(nl_fd.as_raw_fd(), &routes_req)?;
+        let route_dump = netlink_dump_exchange(nl_fd.as_raw_fd(), &routes_req, 2)?;
         let (routes, routes_done) = parse_netlink_routes(&route_dump)?;
         if !routes_done {
             return Err(
@@ -740,7 +828,11 @@ mod linux_supervisor {
         verify_netlink_isolation(&links, &routes)
     }
 
-    fn netlink_dump_exchange(fd: libc::c_int, req: &[u8]) -> Result<Vec<u8>, String> {
+    fn netlink_dump_exchange(
+        fd: libc::c_int,
+        req: &[u8],
+        expected_seq: u32,
+    ) -> Result<Vec<u8>, String> {
         let sent = unsafe { libc::send(fd, req.as_ptr() as *const libc::c_void, req.len(), 0) };
         if sent < 0 || sent as usize != req.len() {
             return Err(format!(
@@ -777,10 +869,28 @@ mod linux_supervisor {
                         as usize;
                 let msg_type =
                     u16::from_ne_bytes(all[parsed_off + 4..parsed_off + 6].try_into().unwrap());
-                if msg_len < 16 || parsed_off + msg_len > all.len() {
+                let msg_seq =
+                    u32::from_ne_bytes(all[parsed_off + 8..parsed_off + 12].try_into().unwrap());
+                if msg_len < 16 {
+                    return Err(format!("Corrupt netlink message length {msg_len} < 16"));
+                }
+                if msg_seq != expected_seq {
+                    return Err(format!(
+                        "Unexpected netlink sequence {msg_seq} (expected {expected_seq})"
+                    ));
+                }
+                let Some(end) = parsed_off.checked_add(msg_len) else {
+                    return Err("Netlink message length overflow".to_string());
+                };
+                if end > all.len() {
                     break;
                 }
-                parsed_off += (msg_len + 3) & !3;
+                let Some(aligned) = msg_len.checked_add(3).map(|v| v & !3) else {
+                    return Err("Netlink aligned length overflow".to_string());
+                };
+                parsed_off = parsed_off
+                    .checked_add(aligned)
+                    .ok_or_else(|| "Netlink offset overflow".to_string())?;
                 if msg_type == syntra_sandbox::security_checks::NLMSG_DONE
                     || msg_type == syntra_sandbox::security_checks::NLMSG_ERROR
                 {
@@ -1161,8 +1271,11 @@ mod linux_supervisor {
                         || env_key.contains('=')
                         || env_key.contains('\0')
                         || env_value.contains('\0')
+                        || syntra_sandbox::security_checks::is_blocked_sandbox_env_key(&env_key)
                     {
-                        return Err("Invalid environment key/value in supervisor spec".to_string());
+                        return Err(format!(
+                            "Invalid or protected environment key '{env_key}' in supervisor spec"
+                        ));
                     }
                     if !unique_env_keys.insert(env_key.clone()) {
                         return Err(format!(
@@ -1201,13 +1314,31 @@ mod linux_supervisor {
             return Err("Supervisor spec paths must be absolute".to_string());
         }
         let expected_base = ensure_private_sandbox_dir(&run_id)?;
-        if sandbox_base != expected_base
-            || path != expected_base.join("tier1_spec.txt")
-            || evidence_out != expected_base.join("tier1_evidence.txt")
-        {
+        let spec_name_ok = path.parent() == Some(expected_base.as_path())
+            && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                syntra_sandbox::security_checks::is_valid_tier1_run_filename(n, "tier1_spec")
+            });
+        let ev_name_ok = evidence_out.parent() == Some(expected_base.as_path())
+            && evidence_out
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| {
+                    syntra_sandbox::security_checks::is_valid_tier1_run_filename(
+                        n,
+                        "tier1_evidence",
+                    )
+                });
+        if sandbox_base != expected_base || !spec_name_ok || !ev_name_ok {
             return Err(
                 "Supervisor spec paths do not match the validated run directory".to_string(),
             );
+        }
+        let memory_max = memory_max.ok_or_else(|| "Missing memory_max".to_string())?;
+        let pids_max = pids_max.ok_or_else(|| "Missing pids_max".to_string())?;
+        let cpu_quota = cpu_quota.ok_or_else(|| "Missing cpu_quota".to_string())?;
+        let max_open_fds = max_open_fds.ok_or_else(|| "Missing max_open_fds".to_string())?;
+        if memory_max == 0 || pids_max == 0 || cpu_quota == 0 || max_open_fds == 0 {
+            return Err("Supervisor resource limits must be strictly positive".to_string());
         }
         let binary_meta = fs::symlink_metadata(&binary)
             .map_err(|e| format!("Inspect candidate binary failed: {e}"))?;
@@ -1231,10 +1362,10 @@ mod linux_supervisor {
             binary,
             sandbox_base,
             evidence_out,
-            memory_max: memory_max.ok_or_else(|| "Missing memory_max".to_string())?,
-            pids_max: pids_max.ok_or_else(|| "Missing pids_max".to_string())?,
-            cpu_quota: cpu_quota.ok_or_else(|| "Missing cpu_quota".to_string())?,
-            max_open_fds: max_open_fds.ok_or_else(|| "Missing max_open_fds".to_string())?,
+            memory_max,
+            pids_max,
+            cpu_quota,
+            max_open_fds,
             max_disk_bytes: max_disk_bytes.ok_or_else(|| "Missing max_disk_bytes".to_string())?,
             max_file_size: max_file_size.ok_or_else(|| "Missing max_file_size".to_string())?,
             strict: strict.ok_or_else(|| "Missing strict".to_string())?,
@@ -1344,20 +1475,35 @@ mod linux_supervisor {
     }
 
     fn wait_pidfd_and_reap(pidfd: libc::c_int, pid: libc::pid_t) -> Result<i32, String> {
-        let mut pfd = libc::pollfd {
-            fd: pidfd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut pfds = [
+            libc::pollfd {
+                fd: pidfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: 0, // Tier 0 control pipe: POLLHUP triggers immediate teardown on Tier 0 drop
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            },
+        ];
         loop {
-            let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
             if rc < 0 {
                 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
                 return Err("poll(pidfd) failed".to_string());
             }
-            break;
+            if (pfds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+                break;
+            }
+            if (pfds[1].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                break;
+            }
         }
         let mut status: libc::c_int = 0;
         loop {

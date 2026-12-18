@@ -520,14 +520,15 @@ impl ExperimentalCompilationEngine {
             ));
         }
 
-        let dataset =
-            syntra_intelligence::OptimizationDataset::load_validated_from_file(&dataset_path)
-                .map_err(|err| {
-                    format!(
-                        "Failed to load validated experiment records from '{}': {err}",
-                        dataset_path.display()
-                    )
-                })?;
+        let dataset = syntra_intelligence::OptimizationDataset::load_validated_strict_from_file(
+            &dataset_path,
+        )
+        .map_err(|err| {
+            format!(
+                "Failed to load validated experiment records from '{}': {err}",
+                dataset_path.display()
+            )
+        })?;
 
         let expected_program_digest = if let Some(source) = source_file {
             let key_path = target_dir
@@ -898,17 +899,33 @@ impl ApprovedStrategy {
     }
 
     pub fn load_from_path_checked(path: &Path) -> Result<Option<Self>, String> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        if !path.is_file() {
+        use std::io::Read;
+
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("failed to inspect '{}': {e}", path.display())),
+        };
+        if !meta.file_type().is_file() {
             return Err(format!(
                 "approval path '{}' is not a regular file",
                 path.display()
             ));
         }
-        let content = fs::read_to_string(path)
+        let file = fs::File::open(path)
+            .map_err(|err| format!("failed to open '{}': {err}", path.display()))?;
+        let mut raw = Vec::new();
+        file.take((MAX_APPROVED_STRATEGY_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
             .map_err(|err| format!("failed to read '{}': {err}", path.display()))?;
+        if raw.len() > MAX_APPROVED_STRATEGY_BYTES {
+            return Err(format!(
+                "approval manifest '{}' exceeds maximum size of {MAX_APPROVED_STRATEGY_BYTES} bytes",
+                path.display()
+            ));
+        }
+        let content = String::from_utf8(raw)
+            .map_err(|_| format!("approval manifest '{}' is not valid UTF-8", path.display()))?;
         Self::parse_checked(&content).map(Some)
     }
 
@@ -933,16 +950,20 @@ impl ApprovedStrategy {
     /// Checks whether this approval's recorded target OS/architecture matches `target_triple`.
     pub fn matches_target_triple(&self, target_triple: &str) -> bool {
         let lower = target_triple.to_ascii_lowercase();
+        let parts: Vec<&str> = lower.split('-').collect();
+        let triple_arch = parts.first().copied().unwrap_or("");
         let arch_ok = match self.target_arch.to_ascii_lowercase().as_str() {
-            "x86_64" | "amd64" => lower.contains("x86_64") || lower.contains("amd64"),
-            "aarch64" | "arm64" => lower.contains("aarch64") || lower.contains("arm64"),
-            other => lower.contains(other),
+            "x86_64" | "amd64" => matches!(triple_arch, "x86_64" | "amd64"),
+            "aarch64" | "arm64" => matches!(triple_arch, "aarch64" | "arm64"),
+            other => triple_arch == other,
         };
         let os_ok = match self.target_os.to_ascii_lowercase().as_str() {
-            "macos" | "darwin" => lower.contains("darwin") || lower.contains("macos"),
-            "linux" => lower.contains("linux"),
-            "windows" => lower.contains("windows"),
-            other => lower.contains(other),
+            "macos" | "darwin" => parts
+                .iter()
+                .any(|p| p.starts_with("darwin") || p.starts_with("macos")),
+            "linux" => parts.contains(&"linux"),
+            "windows" => parts.contains(&"windows"),
+            other => parts.contains(&other),
         };
         arch_ok && os_ok
     }

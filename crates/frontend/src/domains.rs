@@ -22,6 +22,7 @@ enum ValueOrigin {
     /// Closure value that captured one or more non-Send values (arenas, arena refs, or owned handles).
     ClosureCaptures {
         non_send_vars: Vec<String>,
+        captured_arena: Option<Box<ValueOrigin>>,
     },
 }
 
@@ -102,7 +103,11 @@ fn origin_priority(origin: &ValueOrigin, env: &ScopeEnv) -> (u8, usize) {
             arena_id,
             arena_var,
         } => (3, env.arena_depth(*arena_id, arena_var)),
-        ValueOrigin::ClosureCaptures { non_send_vars } if !non_send_vars.is_empty() => (2, 0),
+        ValueOrigin::ClosureCaptures {
+            captured_arena: Some(arena),
+            ..
+        } => origin_priority(arena, env),
+        ValueOrigin::ClosureCaptures { non_send_vars, .. } if !non_send_vars.is_empty() => (2, 0),
         ValueOrigin::ArenaHandle { .. } | ValueOrigin::OwnedHandle { .. } => (1, 0),
         ValueOrigin::ClosureCaptures { .. } | ValueOrigin::General => (0, 0),
     }
@@ -113,8 +118,14 @@ fn combine_origin(a: &ValueOrigin, b: &ValueOrigin, env: &ScopeEnv) -> ValueOrig
         return a.clone();
     }
     if let (
-        ValueOrigin::ClosureCaptures { non_send_vars: va },
-        ValueOrigin::ClosureCaptures { non_send_vars: vb },
+        ValueOrigin::ClosureCaptures {
+            non_send_vars: va,
+            captured_arena: aa,
+        },
+        ValueOrigin::ClosureCaptures {
+            non_send_vars: vb,
+            captured_arena: ab,
+        },
     ) = (a, b)
     {
         let mut merged = va.clone();
@@ -123,8 +134,15 @@ fn combine_origin(a: &ValueOrigin, b: &ValueOrigin, env: &ScopeEnv) -> ValueOrig
                 merged.push(v.clone());
             }
         }
+        let merged_arena = match (aa, ab) {
+            (Some(x), Some(y)) => Some(Box::new(combine_origin(x, y, env))),
+            (Some(x), None) => Some(x.clone()),
+            (None, Some(y)) => Some(y.clone()),
+            (None, None) => None,
+        };
         return ValueOrigin::ClosureCaptures {
             non_send_vars: merged,
+            captured_arena: merged_arena,
         };
     }
     if origin_priority(a, env) >= origin_priority(b, env) {
@@ -134,17 +152,25 @@ fn combine_origin(a: &ValueOrigin, b: &ValueOrigin, env: &ScopeEnv) -> ValueOrig
     }
 }
 
+fn extract_arena_origin(origin: &ValueOrigin) -> Option<&ValueOrigin> {
+    match origin {
+        ValueOrigin::ArenaAlloc { .. } | ValueOrigin::ScopedArenaAlloc { .. } => Some(origin),
+        ValueOrigin::ClosureCaptures {
+            captured_arena: Some(inner),
+            ..
+        } => Some(inner.as_ref()),
+        _ => None,
+    }
+}
+
 fn combine_arena_taint<'a>(
     origins: impl IntoIterator<Item = &'a ValueOrigin>,
     env: &ScopeEnv,
 ) -> ValueOrigin {
     let mut best = ValueOrigin::General;
     for origin in origins {
-        if matches!(
-            origin,
-            ValueOrigin::ArenaAlloc { .. } | ValueOrigin::ScopedArenaAlloc { .. }
-        ) {
-            best = combine_origin(&best, origin, env);
+        if let Some(arena_origin) = extract_arena_origin(origin) {
+            best = combine_origin(&best, arena_origin, env);
         }
     }
     best
@@ -177,6 +203,8 @@ struct DomainVerifier {
     primitive_return_fns: HashSet<String>,
     /// Method names known to ALWAYS return a primitive across all declarations in the program.
     primitive_return_methods: HashMap<String, bool>,
+    /// Field names known to ALWAYS have a primitive type across all class declarations.
+    primitive_fields: HashMap<String, bool>,
 }
 
 impl DomainVerifier {
@@ -187,6 +215,7 @@ impl DomainVerifier {
             next_handle_id: 1,
             primitive_return_fns: HashSet::new(),
             primitive_return_methods: HashMap::new(),
+            primitive_fields: HashMap::new(),
         }
     }
 
@@ -223,17 +252,27 @@ impl DomainVerifier {
                 }
                 Item::Class(cls) => {
                     for member in &cls.members {
-                        if let ClassMember::Method(m) = member {
-                            let is_prim = m
-                                .func
-                                .return_type
-                                .as_ref()
-                                .map(is_primitive_type_ref)
-                                .unwrap_or(true);
-                            self.primitive_return_methods
-                                .entry(m.func.name.clone())
-                                .and_modify(|prev| *prev = *prev && is_prim)
-                                .or_insert(is_prim);
+                        match member {
+                            ClassMember::Method(m) => {
+                                let is_prim = m
+                                    .func
+                                    .return_type
+                                    .as_ref()
+                                    .map(is_primitive_type_ref)
+                                    .unwrap_or(true);
+                                self.primitive_return_methods
+                                    .entry(m.func.name.clone())
+                                    .and_modify(|prev| *prev = *prev && is_prim)
+                                    .or_insert(is_prim);
+                            }
+                            ClassMember::Field(f) => {
+                                let is_prim = is_primitive_type_ref(&f.ty);
+                                self.primitive_fields
+                                    .entry(f.name.clone())
+                                    .and_modify(|prev| *prev = *prev && is_prim)
+                                    .or_insert(is_prim);
+                            }
+                            ClassMember::Constructor(_) => {}
                         }
                     }
                 }
@@ -333,6 +372,15 @@ impl DomainVerifier {
         env.concurrent_capture_forbidden = func.is_async;
         for p in &func.params {
             let st = self.param_state(&p.ty);
+            if func.is_async {
+                if let VarState::Live(ref origin) = st {
+                    self.check_concurrent_origin(
+                        origin,
+                        &format!("async fn {}", func.name),
+                        p.span,
+                    );
+                }
+            }
             env.declare(p.name.clone(), st);
         }
         self.verify_block(&func.body, &mut env);
@@ -414,7 +462,7 @@ impl DomainVerifier {
                     span,
                 );
             }
-            ValueOrigin::ClosureCaptures { non_send_vars } if !non_send_vars.is_empty() => {
+            ValueOrigin::ClosureCaptures { non_send_vars, .. } if !non_send_vars.is_empty() => {
                 self.emit(
                     "MEM-002",
                     format!(
@@ -483,8 +531,8 @@ impl DomainVerifier {
                 match target {
                     Expr::Variable(name, tspan) => {
                         let outer_depth = env.decl_depth.get(name).copied().unwrap_or(0);
-                        match &rhs_origin {
-                            ValueOrigin::ScopedArenaAlloc { scope_depth }
+                        match extract_arena_origin(&rhs_origin) {
+                            Some(ValueOrigin::ScopedArenaAlloc { scope_depth })
                                 if outer_depth < *scope_depth =>
                             {
                                 self.emit(
@@ -495,10 +543,10 @@ impl DomainVerifier {
                                     *span,
                                 );
                             }
-                            ValueOrigin::ArenaAlloc {
+                            Some(ValueOrigin::ArenaAlloc {
                                 arena_id,
                                 arena_var,
-                            } => {
+                            }) => {
                                 let arena_depth = env.arena_depth(*arena_id, arena_var);
                                 if outer_depth < arena_depth {
                                     self.emit(
@@ -520,10 +568,7 @@ impl DomainVerifier {
                     }
                     Expr::MemberAccess { object, member, .. } => {
                         let _ = self.verify_expr(object, env);
-                        if matches!(
-                            rhs_origin,
-                            ValueOrigin::ArenaAlloc { .. } | ValueOrigin::ScopedArenaAlloc { .. }
-                        ) {
+                        if extract_arena_origin(&rhs_origin).is_some() {
                             self.emit(
                                 "MEM-023",
                                 format!(
@@ -536,13 +581,10 @@ impl DomainVerifier {
                     Expr::Index { array, index, .. } => {
                         let _ = self.verify_expr(array, env);
                         let _ = self.verify_expr(index, env);
-                        if matches!(
-                            rhs_origin,
-                            ValueOrigin::ArenaAlloc { .. } | ValueOrigin::ScopedArenaAlloc { .. }
-                        ) {
+                        if let Some(arena_origin) = extract_arena_origin(&rhs_origin).cloned() {
                             if let Expr::Variable(arr_name, _) = array.as_ref() {
                                 let arr_depth = env.decl_depth.get(arr_name).copied().unwrap_or(0);
-                                match &rhs_origin {
+                                match &arena_origin {
                                     ValueOrigin::ScopedArenaAlloc { scope_depth }
                                         if arr_depth < *scope_depth =>
                                     {
@@ -568,6 +610,18 @@ impl DomainVerifier {
                                     }
                                     _ => {}
                                 }
+                                // Taint same-scope container so returning/sending/post-reset use is caught!
+                                if let Some(VarState::Live(cur)) = env.vars.get(arr_name).cloned() {
+                                    let combined = combine_origin(&cur, &arena_origin, env);
+                                    env.vars.insert(arr_name.clone(), VarState::Live(combined));
+                                }
+                            } else {
+                                // Storing arena ref into a field/expression container escapes!
+                                self.emit(
+                                    "MEM-023",
+                                    "Arena-allocated value cannot be stored into non-local container",
+                                    *span,
+                                );
                             }
                         }
                     }
@@ -690,13 +744,10 @@ impl DomainVerifier {
             Stmt::Return { value, span } => {
                 if let Some(v) = value {
                     let origin = self.verify_expr(v, env);
-                    if matches!(
-                        origin,
-                        ValueOrigin::ArenaAlloc { .. } | ValueOrigin::ScopedArenaAlloc { .. }
-                    ) {
+                    if extract_arena_origin(&origin).is_some() {
                         self.emit(
                             "MEM-023",
-                            "Arena-allocated reference cannot escape via 'return' under strict memory domains",
+                            "Arena-allocated reference (or closure capturing one) cannot escape via 'return' under strict memory domains",
                             *span,
                         );
                     }
@@ -713,7 +764,9 @@ impl DomainVerifier {
                 let mut try_env = env.clone();
                 self.verify_block(try_block, &mut try_env);
                 if let Some(cb) = catch_block {
-                    let mut catch_env = before.clone();
+                    // Any invalidation or arena taint that occurred before a throw in `try_block`
+                    // may already be in effect upon entering `catch_block`.
+                    let mut catch_env = ScopeEnv::merge_branches(&before, &try_env, &before);
                     if let Some(cp) = catch_param {
                         catch_env.declare(cp.clone(), VarState::Live(ValueOrigin::General));
                     }
@@ -726,7 +779,17 @@ impl DomainVerifier {
                     self.verify_block(fb, env);
                 }
             }
-            Stmt::Throw { expr, .. } | Stmt::Expr { expr, .. } => {
+            Stmt::Throw { expr, span } => {
+                let origin = self.verify_expr(expr, env);
+                if extract_arena_origin(&origin).is_some() {
+                    self.emit(
+                        "MEM-023",
+                        "Arena-allocated reference cannot escape via 'throw' under strict memory domains",
+                        *span,
+                    );
+                }
+            }
+            Stmt::Expr { expr, .. } => {
                 let _ = self.verify_expr(expr, env);
             }
         }
@@ -761,9 +824,17 @@ impl DomainVerifier {
                 let _ = self.verify_expr(inner, env);
                 ValueOrigin::General
             }
-            Expr::MemberAccess { object, .. } => {
-                let _ = self.verify_expr(object, env);
-                ValueOrigin::General
+            Expr::MemberAccess { object, member, .. } => {
+                let obj_origin = self.verify_expr(object, env);
+                let is_prim = self.primitive_fields.get(member).copied().unwrap_or(false)
+                    || matches!(member.as_str(), "length" | "len" | "size");
+                if is_prim {
+                    ValueOrigin::General
+                } else if let Some(arena_origin) = extract_arena_origin(&obj_origin) {
+                    arena_origin.clone()
+                } else {
+                    ValueOrigin::General
+                }
             }
             Expr::ArrayLit { elements, .. } => {
                 let origins: Vec<ValueOrigin> = elements
@@ -830,6 +901,32 @@ impl DomainVerifier {
                 // Static Arena.create / Arena.scoped / Task.spawn* / TcpStream.connect* / TcpListener.listen
                 if let Expr::MemberAccess { object, member, .. } = callee.as_ref() {
                     if let Expr::Variable(cls, _) = object.as_ref() {
+                        if cls == "System" && member == "free" {
+                            for a in args {
+                                let ao = self.verify_expr(a, env);
+                                if extract_arena_origin(&ao).is_some()
+                                    || matches!(ao, ValueOrigin::ArenaHandle { .. })
+                                {
+                                    self.emit(
+                                        "MEM-024",
+                                        "Cannot call System.free on an arena or arena-allocated reference under strict memory domains",
+                                        a.span(),
+                                    );
+                                }
+                                if let Expr::Variable(vname, _) = a {
+                                    if env.vars.contains_key(vname) {
+                                        env.vars.insert(
+                                            vname.clone(),
+                                            VarState::Invalidated(
+                                                "reference was explicitly freed via System.free"
+                                                    .to_string(),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            return ValueOrigin::General;
+                        }
                         if cls == "Arena" && member == "create" {
                             for a in args {
                                 let _ = self.verify_expr(a, env);
@@ -1009,37 +1106,55 @@ impl DomainVerifier {
                     }
 
                     if matches!(member.as_str(), "push" | "set") {
-                        if let Some(ref container_name) = obj_name {
-                            let container_depth =
-                                env.decl_depth.get(container_name).copied().unwrap_or(0);
-                            for ao in &arg_origins {
-                                match ao {
-                                    ValueOrigin::ScopedArenaAlloc { scope_depth }
-                                        if container_depth < *scope_depth =>
+                        for ao in &arg_origins {
+                            if let Some(arena_origin) = extract_arena_origin(ao).cloned() {
+                                if let Some(ref container_name) = obj_name {
+                                    let container_depth =
+                                        env.decl_depth.get(container_name).copied().unwrap_or(0);
+                                    match &arena_origin {
+                                        ValueOrigin::ScopedArenaAlloc { scope_depth }
+                                            if container_depth < *scope_depth =>
+                                        {
+                                            self.emit(
+                                                "MEM-023",
+                                                format!(
+                                                    "Scoped arena allocation cannot escape into outer container '{container_name}'"
+                                                ),
+                                                *span,
+                                            );
+                                        }
+                                        ValueOrigin::ArenaAlloc {
+                                            arena_id,
+                                            arena_var,
+                                        } if container_depth
+                                            < env.arena_depth(*arena_id, arena_var) =>
+                                        {
+                                            self.emit(
+                                                "MEM-023",
+                                                format!(
+                                                    "Allocation from '{arena_var}' cannot escape into longer-lived container '{container_name}'"
+                                                ),
+                                                *span,
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                    // Propagate arena taint into same-scope container!
+                                    if let Some(VarState::Live(cur)) =
+                                        env.vars.get(container_name).cloned()
                                     {
-                                        self.emit(
-                                            "MEM-023",
-                                            format!(
-                                                "Scoped arena allocation cannot escape into outer container '{container_name}'"
-                                            ),
-                                            *span,
+                                        let combined = combine_origin(&cur, &arena_origin, env);
+                                        env.vars.insert(
+                                            container_name.clone(),
+                                            VarState::Live(combined),
                                         );
                                     }
-                                    ValueOrigin::ArenaAlloc {
-                                        arena_id,
-                                        arena_var,
-                                    } if container_depth
-                                        < env.arena_depth(*arena_id, arena_var) =>
-                                    {
-                                        self.emit(
-                                            "MEM-023",
-                                            format!(
-                                                "Allocation from '{arena_var}' cannot escape into longer-lived container '{container_name}'"
-                                            ),
-                                            *span,
-                                        );
-                                    }
-                                    _ => {}
+                                } else {
+                                    self.emit(
+                                        "MEM-023",
+                                        "Arena-allocated value cannot be inserted into non-local container",
+                                        *span,
+                                    );
                                 }
                             }
                         }
@@ -1126,7 +1241,9 @@ impl DomainVerifier {
         scoped_arena_param: Option<&str>,
         span: Span,
     ) -> ValueOrigin {
+        let effective_concurrent = is_concurrent || outer_env.concurrent_capture_forbidden;
         let mut lambda_env = outer_env.clone();
+        lambda_env.concurrent_capture_forbidden = effective_concurrent;
         lambda_env.scope_depth += 1;
         let closure_depth = lambda_env.scope_depth;
         for p in params {
@@ -1150,13 +1267,42 @@ impl DomainVerifier {
         }
 
         let mut captured_non_send = Vec::new();
+        let mut captured_arena: Option<ValueOrigin> = None;
         for fv in &free_vars {
             match outer_env.vars.get(fv) {
-                Some(VarState::Live(ValueOrigin::ArenaHandle { .. }))
-                | Some(VarState::Live(ValueOrigin::ArenaAlloc { .. }))
-                | Some(VarState::Live(ValueOrigin::ScopedArenaAlloc { .. })) => {
+                Some(VarState::Live(origin @ ValueOrigin::ArenaHandle { id })) => {
                     captured_non_send.push(fv.clone());
-                    if is_concurrent {
+                    let arena_taint = if let Some(&d) = outer_env.scoped_arena_params.get(id) {
+                        ValueOrigin::ScopedArenaAlloc { scope_depth: d }
+                    } else {
+                        ValueOrigin::ArenaAlloc {
+                            arena_id: *id,
+                            arena_var: fv.clone(),
+                        }
+                    };
+                    captured_arena = Some(match captured_arena {
+                        Some(prev) => combine_origin(&prev, &arena_taint, outer_env),
+                        None => arena_taint,
+                    });
+                    let _ = origin;
+                    if effective_concurrent {
+                        self.emit(
+                            "MEM-002",
+                            format!(
+                                "Arena or arena-allocated reference '{fv}' cannot cross asynchronous task boundaries under strict memory domains"
+                            ),
+                            span,
+                        );
+                    }
+                }
+                Some(VarState::Live(origin @ ValueOrigin::ArenaAlloc { .. }))
+                | Some(VarState::Live(origin @ ValueOrigin::ScopedArenaAlloc { .. })) => {
+                    captured_non_send.push(fv.clone());
+                    captured_arena = Some(match captured_arena {
+                        Some(prev) => combine_origin(&prev, origin, outer_env),
+                        None => origin.clone(),
+                    });
+                    if effective_concurrent {
                         self.emit(
                             "MEM-002",
                             format!(
@@ -1168,7 +1314,7 @@ impl DomainVerifier {
                 }
                 Some(VarState::Live(ValueOrigin::OwnedHandle { kind, .. })) => {
                     captured_non_send.push(fv.clone());
-                    if is_concurrent {
+                    if effective_concurrent {
                         self.emit(
                             "MEM-002",
                             format!(
@@ -1178,15 +1324,22 @@ impl DomainVerifier {
                         );
                     }
                 }
-                Some(VarState::Live(ValueOrigin::ClosureCaptures { non_send_vars }))
-                    if !non_send_vars.is_empty() =>
-                {
+                Some(VarState::Live(ValueOrigin::ClosureCaptures {
+                    non_send_vars,
+                    captured_arena: inner_arena,
+                })) if !non_send_vars.is_empty() || inner_arena.is_some() => {
                     for inner in non_send_vars {
                         if !captured_non_send.contains(inner) {
                             captured_non_send.push(inner.clone());
                         }
                     }
-                    if is_concurrent {
+                    if let Some(ia) = inner_arena {
+                        captured_arena = Some(match captured_arena {
+                            Some(prev) => combine_origin(&prev, ia, outer_env),
+                            None => ia.as_ref().clone(),
+                        });
+                    }
+                    if effective_concurrent {
                         self.emit(
                             "MEM-002",
                             format!(
@@ -1197,7 +1350,7 @@ impl DomainVerifier {
                         );
                     }
                 }
-                Some(VarState::Invalidated(reason)) if is_concurrent => {
+                Some(VarState::Invalidated(reason)) if effective_concurrent => {
                     self.emit(
                         "MEM-014",
                         format!("Cannot capture invalidated reference '{fv}' ({reason})"),
@@ -1210,10 +1363,7 @@ impl DomainVerifier {
 
         if let Some(e) = body_expr {
             let origin = self.verify_expr(e, &mut lambda_env);
-            if matches!(
-                origin,
-                ValueOrigin::ArenaAlloc { .. } | ValueOrigin::ScopedArenaAlloc { .. }
-            ) {
+            if extract_arena_origin(&origin).is_some() {
                 self.emit(
                     "MEM-023",
                     "Arena-allocated reference cannot escape lambda return under strict memory domains",
@@ -1225,12 +1375,13 @@ impl DomainVerifier {
             self.verify_block(b, &mut lambda_env);
         }
 
-        if captured_non_send.is_empty() {
+        if captured_non_send.is_empty() && captured_arena.is_none() {
             ValueOrigin::General
         } else {
             captured_non_send.sort();
             ValueOrigin::ClosureCaptures {
                 non_send_vars: captured_non_send,
+                captured_arena: captured_arena.map(Box::new),
             }
         }
     }
@@ -1601,7 +1752,7 @@ mod tests {
         let stored_lambda_owned = r#"
             func main(): void {
                 TcpStream s = TcpStream.connect("127.0.0.1", 8080);
-                any cb = () => s.read();
+                () => string cb = () => s.read();
                 Task t = Task.spawn(cb);
                 t.join();
             }

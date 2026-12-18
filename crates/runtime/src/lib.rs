@@ -1035,4 +1035,59 @@ func main(): int {
             .expect("TcpStream.close must interrupt blocked readWsFrame within 1s");
         ws_thread.join().unwrap();
     }
+
+    #[test]
+    fn test_phase4_threadpool_clone_drop_and_jit_unbounded_for_loop() {
+        // 1. Multi-clone ThreadPoolHandle shuts down deterministically when last clone drops
+        let pool = crate::value::ThreadPoolHandle::new(2).expect("create 2-worker pool");
+        let clone_a = pool.clone();
+        let clone_b = pool.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        clone_a
+            .try_submit(Box::new(move || {
+                let _ = done_tx.send(77usize);
+            }))
+            .expect("submit work through cloned pool");
+        assert_eq!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .expect("worker completes job"),
+            77usize
+        );
+        drop(clone_a);
+        // Pool must still accept work while `pool` and `clone_b` live
+        assert!(clone_b.try_submit(Box::new(|| {})).is_ok());
+        drop(clone_b);
+        drop(pool);
+        // After final drop, global active pool worker counter must have been reclaimed cleanly
+        let probe = crate::value::ThreadPoolHandle::new(64)
+            .expect("workers must be reclaimed on final drop");
+        probe.shutdown();
+
+        // 2. Cranelift JIT compiles `for (int i = 0; ; i = i + 1)` with no condition cleanly
+        let jit_src = r#"
+        func spinLimit(int maxIt): int {
+            for (int i = 0; ; i = i + 1) {
+                if (i >= maxIt) {
+                    return i;
+                }
+            }
+        }
+        func main(): int {
+            return spinLimit(5);
+        }
+        "#;
+        let prog = syntra_syntax::parse(jit_src).expect("parse unbounded for loop");
+        let fn_decl = prog
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syntra_syntax::ast::Item::Function(f) if f.name == "spinLimit" => Some(f),
+                _ => None,
+            })
+            .expect("find spinLimit");
+        let compiled = crate::jit::try_compile_function(fn_decl)
+            .expect("Cranelift JIT must compile conditionless for-loop without verifier panic");
+        assert_eq!(compiled.execute(&[Value::Int(5)]), Some(Value::Int(5)));
+    }
 }

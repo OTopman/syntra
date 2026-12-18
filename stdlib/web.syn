@@ -360,10 +360,273 @@ class WebSocket {
     public Map<string, string> attributes;
 
     /// Caller-managed channel; incoming frames are not queued into it automatically.
-    public Channel channel;
+    public Channel<any> channel;
+
+    /// Any pipelined client bytes read alongside the HTTP/1.1 WebSocket upgrade headers.
+    public int[] pendingCarry;
+    public int pendingCarryPos;
+
+    new() {
+        this.isOpen = false;
+        this.id = "";
+        this.attributes = new Map<string, string>();
+        this.channel = new Channel<any>();
+        this.pendingCarry = [];
+        this.pendingCarryPos = 0;
+    }
 
     public static func computeAcceptKey(string clientKey): string {
         return TcpStream.computeWsAccept(clientKey);
+    }
+
+    private func ensureCarryBytes(int needed): bool {
+        while (this.pendingCarry.length() - this.pendingCarryPos < needed) {
+            int[] chunk = this.stream.readBytes(65536);
+            if (chunk.length() == 0) {
+                return false;
+            }
+            int i = 0;
+            while (i < chunk.length()) {
+                this.pendingCarry.push(chunk[i] & 255);
+                i = i + 1;
+            }
+        }
+        return true;
+    }
+
+    private func compactCarryIfConsumed(): void {
+        if (this.pendingCarryPos >= this.pendingCarry.length()) {
+            this.pendingCarry = [];
+            this.pendingCarryPos = 0;
+        }
+    }
+
+    private func readBufferedMessage(bool expectMasked, bool expectBinary): int[] {
+        int maxMsgSize = 16777216;
+        int controlFrames = 0;
+        int emptyContFrames = 0;
+        int totalFragFrames = 0;
+        bool hasFrag = false;
+        int[] fragBuf = [];
+
+        while (true) {
+            if (this.ensureCarryBytes(2) == false) {
+                this.compactCarryIfConsumed();
+                this.isOpen = false;
+                return [];
+            }
+            int b0 = this.pendingCarry[this.pendingCarryPos] & 255;
+            int b1 = this.pendingCarry[this.pendingCarryPos + 1] & 255;
+            this.pendingCarryPos = this.pendingCarryPos + 2;
+
+            bool fin = (b0 & 128) != 0;
+            if ((b0 & 112) != 0) {
+                this.closeWithCode(1002, "");
+                throw "WebSocket RSV bits require an unnegotiated extension";
+            }
+            int opcode = b0 & 15;
+            bool masked = (b1 & 128) != 0;
+            if (expectMasked && masked == false) {
+                this.closeWithCode(1002, "");
+                throw "incoming client WebSocket frames must be masked";
+            }
+            if (expectMasked == false && masked) {
+                this.closeWithCode(1002, "");
+                throw "incoming server WebSocket frames must not be masked";
+            }
+            int payloadLen = b1 & 127;
+            if (payloadLen == 126) {
+                if (this.ensureCarryBytes(2) == false) {
+                    this.compactCarryIfConsumed();
+                    this.isOpen = false;
+                    return [];
+                }
+                payloadLen = ((this.pendingCarry[this.pendingCarryPos] & 255) << 8)
+                    | (this.pendingCarry[this.pendingCarryPos + 1] & 255);
+                this.pendingCarryPos = this.pendingCarryPos + 2;
+                if (payloadLen < 126) {
+                    this.closeWithCode(1002, "");
+                    throw "non-canonical WebSocket payload length";
+                }
+            } else if (payloadLen == 127) {
+                if (this.ensureCarryBytes(8) == false) {
+                    this.compactCarryIfConsumed();
+                    this.isOpen = false;
+                    return [];
+                }
+                int e0 = this.pendingCarry[this.pendingCarryPos] & 255;
+                if ((e0 & 128) != 0) {
+                    this.closeWithCode(1002, "");
+                    throw "invalid or non-canonical 64-bit WebSocket payload length";
+                }
+                payloadLen = 0;
+                int ei = 0;
+                while (ei < 8) {
+                    int eb = this.pendingCarry[this.pendingCarryPos + ei] & 255;
+                    if (payloadLen > maxMsgSize) {
+                        this.closeWithCode(1009, "");
+                        throw "WebSocket frame exceeds the configured size limit";
+                    }
+                    payloadLen = payloadLen * 256 + eb;
+                    ei = ei + 1;
+                }
+                this.pendingCarryPos = this.pendingCarryPos + 8;
+                if (payloadLen < 65536) {
+                    this.closeWithCode(1002, "");
+                    throw "invalid or non-canonical 64-bit WebSocket payload length";
+                }
+            }
+
+            if (payloadLen > maxMsgSize) {
+                this.closeWithCode(1009, "");
+                throw "WebSocket frame exceeds the configured size limit";
+            }
+            bool isControl = (opcode & 8) != 0;
+            if (isControl && (fin == false || payloadLen > 125)) {
+                this.closeWithCode(1002, "");
+                throw "WebSocket control frames must be final and at most 125 bytes";
+            }
+            if (opcode != 0 && opcode != 1 && opcode != 2 && opcode != 8 && opcode != 9 && opcode != 10) {
+                this.closeWithCode(1002, "");
+                throw "unknown WebSocket opcode";
+            }
+            if (opcode == 8 && payloadLen == 1) {
+                this.closeWithCode(1002, "");
+                throw "WebSocket close payload cannot contain a single byte";
+            }
+
+            int[] mask = [0, 0, 0, 0];
+            if (masked) {
+                if (this.ensureCarryBytes(4) == false) {
+                    this.compactCarryIfConsumed();
+                    this.isOpen = false;
+                    return [];
+                }
+                mask[0] = this.pendingCarry[this.pendingCarryPos] & 255;
+                mask[1] = this.pendingCarry[this.pendingCarryPos + 1] & 255;
+                mask[2] = this.pendingCarry[this.pendingCarryPos + 2] & 255;
+                mask[3] = this.pendingCarry[this.pendingCarryPos + 3] & 255;
+                this.pendingCarryPos = this.pendingCarryPos + 4;
+            }
+
+            int[] payload = [];
+            int got = 0;
+            while (got < payloadLen) {
+                int want = payloadLen - got;
+                if (want > 65536) {
+                    want = 65536;
+                }
+                if (this.ensureCarryBytes(want) == false) {
+                    this.compactCarryIfConsumed();
+                    this.isOpen = false;
+                    return [];
+                }
+                int ci = 0;
+                while (ci < want) {
+                    int b = this.pendingCarry[this.pendingCarryPos + ci] & 255;
+                    if (masked) {
+                        b = b ^ mask[(got + ci) & 3];
+                    }
+                    payload.push(b);
+                    ci = ci + 1;
+                }
+                this.pendingCarryPos = this.pendingCarryPos + want;
+                got = got + want;
+            }
+
+            if (opcode == 9) {
+                controlFrames = controlFrames + 1;
+                if (controlFrames > 16) {
+                    this.closeWithCode(1002, "");
+                    throw "too many consecutive WebSocket control frames";
+                }
+                this.stream.writeWsPong(HttpCodec.decodeUtf8Bytes(payload, 0, payload.length()));
+                continue;
+            }
+            if (opcode == 10) {
+                controlFrames = controlFrames + 1;
+                if (controlFrames > 16) {
+                    this.closeWithCode(1002, "");
+                    throw "too many consecutive WebSocket control frames";
+                }
+                continue;
+            }
+            if (opcode == 8) {
+                int closeCode = 1000;
+                if (payload.length() >= 2) {
+                    closeCode = ((payload[0] & 255) << 8) | (payload[1] & 255);
+                    if (HttpCodec.isValidUtf8Bytes(payload, 2, payload.length()) == false) {
+                        this.closeWithCode(1002, "");
+                        throw "WebSocket close reason is not valid UTF-8";
+                    }
+                }
+                this.closeWithCode(closeCode, "");
+                this.pendingCarry = [];
+                this.pendingCarryPos = 0;
+                return [];
+            }
+
+            controlFrames = 0;
+            if (opcode == 1 || opcode == 2) {
+                if (hasFrag) {
+                    this.closeWithCode(1002, "");
+                    throw "new WebSocket data frame arrived before fragmented message completed";
+                }
+                if ((expectBinary && opcode != 2) || (expectBinary == false && opcode != 1)) {
+                    this.closeWithCode(1002, "");
+                    throw "WebSocket frame opcode mismatch";
+                }
+                if (fin) {
+                    if (expectBinary == false && HttpCodec.isValidUtf8Bytes(payload, 0, payload.length()) == false) {
+                        this.closeWithCode(1002, "");
+                        throw "WebSocket text message is not valid UTF-8";
+                    }
+                    this.compactCarryIfConsumed();
+                    return payload;
+                }
+                hasFrag = true;
+                fragBuf = payload;
+                emptyContFrames = 0;
+                totalFragFrames = 1;
+            } else {
+                if (hasFrag == false) {
+                    this.closeWithCode(1002, "");
+                    throw "WebSocket continuation frame has no initial data frame";
+                }
+                if (payload.length() == 0 && fin == false) {
+                    emptyContFrames = emptyContFrames + 1;
+                    if (emptyContFrames > 64) {
+                        this.closeWithCode(1002, "");
+                        throw "too many consecutive empty WebSocket continuation frames";
+                    }
+                } else {
+                    emptyContFrames = 0;
+                }
+                totalFragFrames = totalFragFrames + 1;
+                if (totalFragFrames > 1024) {
+                    this.closeWithCode(1002, "");
+                    throw "WebSocket message exceeds maximum fragment count";
+                }
+                if (fragBuf.length() + payload.length() > maxMsgSize) {
+                    this.closeWithCode(1009, "");
+                    throw "fragmented WebSocket message exceeds size limit";
+                }
+                int pi = 0;
+                while (pi < payload.length()) {
+                    fragBuf.push(payload[pi]);
+                    pi = pi + 1;
+                }
+                if (fin) {
+                    if (expectBinary == false && HttpCodec.isValidUtf8Bytes(fragBuf, 0, fragBuf.length()) == false) {
+                        this.closeWithCode(1002, "");
+                        throw "WebSocket text message is not valid UTF-8";
+                    }
+                    this.compactCarryIfConsumed();
+                    return fragBuf;
+                }
+            }
+        }
+        return [];
     }
 
     /// Transmits an unmasked text frame from server to client.
@@ -397,6 +660,31 @@ class WebSocket {
     /// Blocks until it reads and decodes the next incoming text message from a client (masked).
     public func read(): string {
         if (this.isOpen) {
+            if (this.pendingCarryPos < this.pendingCarry.length()) {
+                int[] payload = this.readBufferedMessage(true, false);
+                if (payload.length() == 0) {
+                    return "";
+                }
+                if (HttpCodec.isValidUtf8Bytes(payload, 0, payload.length()) == false) {
+                    throw "WebSocket text message is not valid UTF-8";
+                }
+                int[] zeroCheck = payload;
+                int zi = 0;
+                while (zi < zeroCheck.length()) {
+                    if (zeroCheck[zi] == 0) {
+                        // Match C/Rust string behavior for decoded UTF-8 text
+                        string[] parts = [];
+                        int k = 0;
+                        while (k < zeroCheck.length()) {
+                            parts.push(String.fromCharCode(zeroCheck[k]));
+                            k = k + 1;
+                        }
+                        return parts.join("");
+                    }
+                    zi = zi + 1;
+                }
+                return HttpCodec.decodeUtf8Bytes(payload, 0, payload.length());
+            }
             return this.stream.readWsFrame();
         }
         return "";
@@ -413,6 +701,9 @@ class WebSocket {
     /// Blocks until it reads and decodes the next incoming binary message from a client (masked).
     public func readBytes(): int[] {
         if (this.isOpen) {
+            if (this.pendingCarryPos < this.pendingCarry.length()) {
+                return this.readBufferedMessage(true, true);
+            }
             return this.stream.readWsBinaryFrame();
         }
         return [];
@@ -430,7 +721,7 @@ class WebSocket {
         return this.read();
     }
 
-    public func receive(): any {
+    public func receive(): string {
         return this.read();
     }
 
@@ -575,7 +866,7 @@ class Route {
     public int staticPrefixLen;
     public int firstDynamicSeg;
     public bool isWildcard;
-    public any handler;
+    public (Context) => void handler;
     public string routeTag;
     public string routeSummary;
     public string routeDescription;
@@ -585,9 +876,9 @@ class Route {
     public string responseSchemaName;
     public string responseSchemaJson;
     public string responseDescription;
-    public any[] middlewaresList;
+    public ((Context) => void)[] middlewaresList;
 
-    public func with(any m): Route {
+    public func with((Context) => void m): Route {
         this.middlewaresList.push(m);
         return this;
     }
@@ -925,7 +1216,7 @@ class Router {
     }
 
     /// Adds a new route entry to the router table (serialized via `writeLock`).
-    public func addRoute(string method, string path, any handler): Route {
+    public func addRoute(string method, string path, (Context) => void handler): Route {
         this.writeLock.lock();
         try {
             Route r = new Route();
@@ -1669,8 +1960,8 @@ class App {
     public string swaggerPath;
     public bool openApiEnabled;
     public bool swaggerEnabled;
-    public any[] globalMiddlewares;
-    public Map<string, any> wsRoutes;
+    public ((Context) => void)[] globalMiddlewares;
+    public Map<string, (WebSocket) => void> wsRoutes;
 
     /// Maximum simultaneous in-flight connections before shedding load (default: 4096).
     public int maxConnections;
@@ -1691,7 +1982,7 @@ class App {
         this.openApiEnabled = false;
         this.swaggerEnabled = false;
         this.globalMiddlewares = [];
-        this.wsRoutes = new Map<string, any>();
+        this.wsRoutes = new Map<string, (WebSocket) => void>();
         this.maxConnections = 4096;
         this.activeConnections = new AtomicInt(0);
         this.shutdownFlag = new AtomicInt(0);
@@ -1708,7 +1999,7 @@ class App {
         return this.shutdownFlag.load() != 0 || Signal.shouldShutdown();
     }
 
-    public func use(any middleware): App {
+    public func use((Context) => void middleware): App {
         this.globalMiddlewares.push(middleware);
         return this;
     }
@@ -1729,35 +2020,35 @@ class App {
         return this;
     }
 
-    public func get(string path, any handler): Route {
+    public func get(string path, (Context) => void handler): Route {
         return this.router.addRoute("GET", path, handler);
     }
 
-    public func post(string path, any handler): Route {
+    public func post(string path, (Context) => void handler): Route {
         return this.router.addRoute("POST", path, handler);
     }
 
-    public func put(string path, any handler): Route {
+    public func put(string path, (Context) => void handler): Route {
         return this.router.addRoute("PUT", path, handler);
     }
 
-    public func patch(string path, any handler): Route {
+    public func patch(string path, (Context) => void handler): Route {
         return this.router.addRoute("PATCH", path, handler);
     }
 
-    public func delete(string path, any handler): Route {
+    public func delete(string path, (Context) => void handler): Route {
         return this.router.addRoute("DELETE", path, handler);
     }
 
-    public func options(string path, any handler): Route {
+    public func options(string path, (Context) => void handler): Route {
         return this.router.addRoute("OPTIONS", path, handler);
     }
 
-    public func all(string path, any handler): Route {
+    public func all(string path, (Context) => void handler): Route {
         return this.router.addRoute("ALL", path, handler);
     }
 
-    public func ws(string path, any handler): App {
+    public func ws(string path, (WebSocket) => void handler): App {
         this.wsRoutes.set(path, handler);
         return this;
     }
@@ -1770,10 +2061,44 @@ class App {
         return rawPath;
     }
 
-    /// Negotiates an RFC 6455 WebSocket handshake upgrade from an incoming HTTP request.
-    /// Strips query strings before route lookup, clears short HTTP timeouts, uses CSPRNG IDs,
-    /// and guarantees clean closure in `finally`.
-    public func handleWebSocketUpgrade(HttpRequest req, TcpStream client): bool {
+    /// Parses URI query parameters into `queryMap`, returning `cleanPath` or `""` with `errRes` set on malformed escapes.
+    private func parseCleanPathAndQuery(string rawPath, Map<string, string> queryMap): string {
+        string cleanPath = rawPath;
+        int qIdx = rawPath.indexOf("?");
+        if (qIdx >= 0) {
+            cleanPath = rawPath.slice(0, qIdx);
+            string qStr = rawPath.slice(qIdx + 1, rawPath.length());
+            string[] pairs = qStr.split("&");
+            int p = 0;
+            while (p < pairs.length()) {
+                string pair = pairs[p];
+                int eqIdx = pair.indexOf("=");
+                if (eqIdx == 0) {
+                    return "";
+                }
+                if (eqIdx > 0) {
+                    UrlDecodeResult dk = UrlCodec.decodeComponent(pair.slice(0, eqIdx), true);
+                    UrlDecodeResult dv = UrlCodec.decodeComponent(pair.slice(eqIdx + 1, pair.length()), true);
+                    if (dk.ok == false || dv.ok == false) {
+                        return "";
+                    }
+                    queryMap.set(dk.value, dv.value);
+                } else if (pair.length() > 0) {
+                    UrlDecodeResult dkOnly = UrlCodec.decodeComponent(pair, true);
+                    if (dkOnly.ok == false) {
+                        return "";
+                    }
+                    queryMap.set(dkOnly.value, "true");
+                }
+                p = p + 1;
+            }
+        }
+        return cleanPath;
+    }
+
+    /// Internal WebSocket upgrade handler running `globalMiddlewares` and preserving pipelined carry bytes.
+    /// Returns: 0 = not a WS upgrade, 1 = upgraded & handled, 2 = rejected by global middleware / malformed query.
+    private func handleWebSocketUpgradeWithCarry(HttpServer server, HttpRequest req, TcpStream client, int[] carry): int {
         string upgrade = req.getHeader("Upgrade").toLower();
         string[] connectionTokens = req.getHeader("Connection").toLower().split(",");
         bool hasUpgradeToken = false;
@@ -1789,19 +2114,44 @@ class App {
             if (this.wsRoutes.has(path)) {
                 string clientKey = HttpCodec.trimOws(req.getHeader("Sec-WebSocket-Key"));
                 if (clientKey.length() != 24) {
-                    return false;
+                    return 0;
                 }
                 int[] decodedKey = [];
                 try {
                     decodedKey = Base64.decode(clientKey);
                 } catch (e) {
-                    return false;
+                    return 0;
                 }
                 if (decodedKey.length() != 16 || Base64.encode(decodedKey) != clientKey) {
-                    return false;
+                    return 0;
                 }
-                string acceptKey = WebSocket.computeAcceptKey(clientKey);
 
+                Map<string, string> queryMap = new Map<string, string>();
+                string parsedPath = this.parseCleanPathAndQuery(req.path, queryMap);
+                if (parsedPath.length() == 0) {
+                    server.sendResponse(client, HttpResponse.badRequest("Malformed percent-encoding in query string"));
+                    return 2;
+                }
+
+                Context ctx = new Context();
+                ctx.req = req;
+                ctx.res = HttpResponse.ok("", "text/plain");
+                ctx.params = new Map<string, string>();
+                ctx.queryParams = queryMap;
+                ctx.isHandled = false;
+
+                int g = 0;
+                while (g < this.globalMiddlewares.length()) {
+                    (Context) => void gm = this.globalMiddlewares[g];
+                    gm(ctx);
+                    if (ctx.isHandled) {
+                        server.sendResponse(client, ctx.res);
+                        return 2;
+                    }
+                    g = g + 1;
+                }
+
+                string acceptKey = WebSocket.computeAcceptKey(clientKey);
                 string handshake = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acceptKey + "\r\n\r\n";
                 client.write(handshake);
                 client.setReadTimeout(this.wsIdleTimeoutMs);
@@ -1811,18 +2161,29 @@ class App {
                 ws.isOpen = true;
                 ws.id = "ws_" + SecureRandom.hex(16);
                 ws.attributes = new Map<string, string>();
-                ws.channel = new Channel();
+                ws.channel = new Channel<any>();
+                ws.pendingCarry = carry;
+                ws.pendingCarryPos = 0;
 
-                any handler = this.wsRoutes.get(path);
+                (WebSocket) => void handler = this.wsRoutes.get(path);
                 try {
                     handler(ws);
                 } finally {
                     ws.close();
                 }
-                return true;
+                return 1;
             }
         }
-        return false;
+        return 0;
+    }
+
+    /// Negotiates an RFC 6455 WebSocket handshake upgrade from an incoming HTTP request.
+    /// Strips query strings before route lookup, runs global middlewares, clears short HTTP timeouts,
+    /// uses CSPRNG IDs, and guarantees clean closure in `finally`.
+    public func handleWebSocketUpgrade(HttpRequest req, TcpStream client): bool {
+        HttpServer dummyServer = new HttpServer();
+        int status = this.handleWebSocketUpgradeWithCarry(dummyServer, req, client, []);
+        return status != 0;
     }
 
     /// Dispatches an incoming HTTP request through routing and middlewares.
@@ -1899,7 +2260,7 @@ class App {
 
         int g = 0;
         while (g < this.globalMiddlewares.length()) {
-            any gm = this.globalMiddlewares[g];
+            (Context) => void gm = this.globalMiddlewares[g];
             gm(ctx);
             if (ctx.isHandled) {
                 return ctx.res;
@@ -1909,7 +2270,7 @@ class App {
 
         int m = 0;
         while (m < route.middlewaresList.length()) {
-            any rm = route.middlewaresList[m];
+            (Context) => void rm = route.middlewaresList[m];
             rm(ctx);
             if (ctx.isHandled) {
                 return ctx.res;
@@ -2068,7 +2429,8 @@ class App {
             req.isComplete = true;
         }
 
-        if (this.handleWebSocketUpgrade(req, client)) {
+        int wsStatus = this.handleWebSocketUpgradeWithCarry(server, req, client, nextCarry);
+        if (wsStatus != 0) {
             return new KeepAliveOutcome(false, []);
         }
 
@@ -2118,10 +2480,13 @@ class App {
         }
     }
 
-    private func acceptAndServeOnce(HttpServer server): bool {
+    private func acceptAndServeOnce(HttpServer server, bool doTls, string certPemPath, string keyPemPath): bool {
         try {
-            TcpStream client = server.accept();
+            TcpStream client = server.acceptRaw();
             try {
+                if (doTls) {
+                    client.acceptTls(certPemPath, keyPemPath);
+                }
                 this.serveClientKeepAlive(server, client, 100);
             } catch (err) {
                 client.close();
@@ -2136,6 +2501,10 @@ class App {
         int prev = this.activeConnections.fetchAdd(1);
         if (prev >= this.maxConnections) {
             this.activeConnections.fetchSub(1);
+            if (doWorkerTls) {
+                client.close();
+                return;
+            }
             try {
                 HttpResponse busy = new HttpResponse();
                 busy.statusCode = 503;
@@ -2181,15 +2550,11 @@ class App {
             println("OpenAPI Specification: http://localhost:" + server.port + this.openApiPath);
         }
 
-        int consecutiveErrors = 0;
         try {
             while (this.isStopped() == false) {
-                bool ok = this.acceptAndServeOnce(server);
-                if (ok) {
-                    consecutiveErrors = 0;
-                } else {
-                    consecutiveErrors = consecutiveErrors + 1;
-                    if (this.isStopped() || consecutiveErrors >= 16) {
+                bool ok = this.acceptAndServeOnce(server, false, "", "");
+                if (ok == false) {
+                    if (this.isStopped()) {
                         break;
                     }
                     Task.sleep(10);
@@ -2206,15 +2571,11 @@ class App {
         server.listenTls(port, certPemPath, keyPemPath);
         println("Syntra Web Framework listening on https://localhost:" + server.port);
 
-        int consecutiveErrors = 0;
         try {
             while (this.isStopped() == false) {
-                bool ok = this.acceptAndServeOnce(server);
-                if (ok) {
-                    consecutiveErrors = 0;
-                } else {
-                    consecutiveErrors = consecutiveErrors + 1;
-                    if (this.isStopped() || consecutiveErrors >= 16) {
+                bool ok = this.acceptAndServeOnce(server, true, certPemPath, keyPemPath);
+                if (ok == false) {
+                    if (this.isStopped()) {
                         break;
                     }
                     Task.sleep(10);
@@ -2237,16 +2598,13 @@ class App {
         ThreadPool pool = new ThreadPool(workerCount);
         println("Syntra Web Framework listening concurrently on http://localhost:" + server.port);
 
-        int consecutiveErrors = 0;
         try {
             while (this.isStopped() == false) {
                 try {
-                    TcpStream client = server.accept();
-                    consecutiveErrors = 0;
+                    TcpStream client = server.acceptRaw();
                     this.dispatchAcceptedClient(server, pool, client, false, "", "");
                 } catch (e) {
-                    consecutiveErrors = consecutiveErrors + 1;
-                    if (this.isStopped() || consecutiveErrors >= 16) {
+                    if (this.isStopped()) {
                         break;
                     }
                     Task.sleep(10);
@@ -2271,16 +2629,13 @@ class App {
         ThreadPool pool = new ThreadPool(workerCount);
         println("Syntra Web Framework listening concurrently on https://localhost:" + server.port);
 
-        int consecutiveErrors = 0;
         try {
             while (this.isStopped() == false) {
                 try {
                     TcpStream client = server.acceptRaw();
-                    consecutiveErrors = 0;
                     this.dispatchAcceptedClient(server, pool, client, true, certPemPath, keyPemPath);
                 } catch (e) {
-                    consecutiveErrors = consecutiveErrors + 1;
-                    if (this.isStopped() || consecutiveErrors >= 16) {
+                    if (this.isStopped()) {
                         break;
                     }
                     Task.sleep(10);

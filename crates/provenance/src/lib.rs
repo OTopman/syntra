@@ -2,10 +2,10 @@ pub mod ed25519;
 
 pub use ed25519::{parse_fixed_hex, to_hex_bytes, verify_ed25519_signature, Ed25519KeyPair};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use syntra_frontend::Type;
 use syntra_sir::ir::{
-    BasicBlock, Instruction, MemoryDomain, Op, SirFunction, SirModule, Terminator,
+    BasicBlock, FfiCType, Instruction, MemoryDomain, Op, SirFunction, SirModule, Terminator,
 };
 use syntra_syntax::ast::BinaryOp;
 
@@ -145,6 +145,7 @@ fn encode_type(enc: &mut Sha256Encoder, ty: &Type) {
             encode_type(enc, return_type);
         }
         Type::Unknown => enc.u8(12),
+        Type::Any => enc.u8(13),
     }
 }
 
@@ -411,9 +412,27 @@ pub fn compute_source_digest(sources: &[(String, String)]) -> (String, Vec<Strin
     (enc.finish_hex(), files)
 }
 
+fn ffi_c_type_tag(ty: FfiCType) -> u8 {
+    match ty {
+        FfiCType::Void => 1,
+        FfiCType::I32 => 2,
+        FfiCType::U32 => 3,
+        FfiCType::I64 => 4,
+        FfiCType::F32 => 5,
+        FfiCType::F64 => 6,
+        FfiCType::Bool => 7,
+        FfiCType::Ptr => 8,
+        FfiCType::CString => 9,
+    }
+}
+
+fn encode_ffi_c_type(enc: &mut Sha256Encoder, ty: FfiCType) {
+    enc.u8(ffi_c_type_tag(ty));
+}
+
 /// Computes a canonical cryptographic SHA-256 digest over the complete semantic SIR module:
 /// module name, sorted class sizes, function signatures, parameters, return types,
-/// basic block parameters, every instruction op/type/operand, and every terminator.
+/// basic block parameters, every instruction op/type/operand, every terminator, and all FFI imports.
 pub fn compute_sir_digest(module: &SirModule) -> String {
     let mut enc = Sha256Encoder::new("syntra.provenance.sir.v2");
     enc.str(&module.name);
@@ -431,24 +450,56 @@ pub fn compute_sir_digest(module: &SirModule) -> String {
         encode_function(&mut enc, func);
     }
 
-    if !module.extern_funcs.is_empty() {
-        let mut exts: Vec<&syntra_sir::ir::SirExternFunc> = module.extern_funcs.iter().collect();
-        exts.sort_by(|a, b| {
-            (&a.name, &a.abi, &a.library, &a.symbol).cmp(&(&b.name, &b.abi, &b.library, &b.symbol))
-        });
-        enc.str("ffi_imports");
-        enc.u64(exts.len() as u64);
-        for ext in exts {
-            enc.str(&ext.name);
-            enc.str(&ext.abi);
-            enc.opt_str(ext.library.as_deref());
-            enc.str(&ext.symbol);
-            enc.u64(ext.params.len() as u64);
-            for p in &ext.params {
-                encode_type(&mut enc, p);
-            }
-            encode_type(&mut enc, &ext.return_type);
+    let mut exts: Vec<&syntra_sir::ir::SirExternFunc> = module.extern_funcs.iter().collect();
+    exts.sort_by(|a, b| {
+        let a_c_params: Vec<u8> = a
+            .param_c_types
+            .iter()
+            .copied()
+            .map(ffi_c_type_tag)
+            .collect();
+        let b_c_params: Vec<u8> = b
+            .param_c_types
+            .iter()
+            .copied()
+            .map(ffi_c_type_tag)
+            .collect();
+        (
+            &a.name,
+            &a.abi,
+            &a.library,
+            &a.symbol,
+            a.params.len(),
+            &a_c_params,
+            ffi_c_type_tag(a.return_c_type),
+        )
+            .cmp(&(
+                &b.name,
+                &b.abi,
+                &b.library,
+                &b.symbol,
+                b.params.len(),
+                &b_c_params,
+                ffi_c_type_tag(b.return_c_type),
+            ))
+    });
+    enc.str("ffi_imports");
+    enc.u64(exts.len() as u64);
+    for ext in exts {
+        enc.str(&ext.name);
+        enc.str(&ext.abi);
+        enc.opt_str(ext.library.as_deref());
+        enc.str(&ext.symbol);
+        enc.u64(ext.params.len() as u64);
+        for p in &ext.params {
+            encode_type(&mut enc, p);
         }
+        encode_type(&mut enc, &ext.return_type);
+        enc.u64(ext.param_c_types.len() as u64);
+        for c_ty in &ext.param_c_types {
+            encode_ffi_c_type(&mut enc, *c_ty);
+        }
+        encode_ffi_c_type(&mut enc, ext.return_c_type);
     }
     enc.finish_hex()
 }
@@ -580,6 +631,29 @@ impl BuildIdentity {
         }
         if self.build_mode.trim().is_empty() {
             return Err("build_mode cannot be empty".to_string());
+        }
+        let mut seen_sources = HashSet::with_capacity(self.source_files.len());
+        for src in &self.source_files {
+            if src.trim().is_empty() {
+                return Err("source_files cannot contain empty paths".to_string());
+            }
+            if !seen_sources.insert(src.as_str()) {
+                return Err(format!("duplicate source file '{src}' in build manifest"));
+            }
+        }
+        for (field, maybe_digest) in [
+            ("dependency_lock_digest", &self.dependency_lock_digest),
+            ("approval_digest", &self.approval_digest),
+            ("profile_digest", &self.profile_digest),
+            ("policy_digest", &self.policy_digest),
+        ] {
+            if let Some(digest) = maybe_digest {
+                if !is_sha256_hex(digest) {
+                    return Err(format!(
+                        "invalid {field}: expected 64-character lowercase SHA-256 hex"
+                    ));
+                }
+            }
         }
         let expected = self.compute_composite_id();
         if self.composite_manifest_id != expected {
@@ -1125,6 +1199,7 @@ mod tests {
             }],
             class_sizes,
             extern_funcs: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1253,16 +1328,25 @@ mod tests {
             })
         };
 
+        let lock_hash_1 = sha256_hex(b"lock_hash_1");
+        let lock_hash_2 = sha256_hex(b"lock_hash_2");
+        let approval_hash_1 = sha256_hex(b"approval_hash_1");
+        let approval_hash_2 = sha256_hex(b"approval_hash_2");
+        let profile_hash_1 = sha256_hex(b"profile_hash_1");
+        let profile_hash_2 = sha256_hex(b"profile_hash_2");
+        let policy_hash_1 = sha256_hex(b"policy_hash_1");
+        let policy_hash_2 = sha256_hex(b"policy_hash_2");
+
         let base = make(
             &sources_a,
             "x86_64-unknown-linux-gnu",
             "0.1.0",
             "standard",
             &strats_a,
-            Some("lock_hash_1"),
-            Some("approval_hash_1"),
-            Some("profile_hash_1"),
-            Some("policy_hash_1"),
+            Some(&lock_hash_1),
+            Some(&approval_hash_1),
+            Some(&profile_hash_1),
+            Some(&policy_hash_1),
         );
         let reordered = make(
             &sources_reordered,
@@ -1270,10 +1354,10 @@ mod tests {
             "0.1.0",
             "standard",
             &strats_a,
-            Some("lock_hash_1"),
-            Some("approval_hash_1"),
-            Some("profile_hash_1"),
-            Some("policy_hash_1"),
+            Some(&lock_hash_1),
+            Some(&approval_hash_1),
+            Some(&profile_hash_1),
+            Some(&policy_hash_1),
         );
         assert_eq!(base, reordered);
 
@@ -1286,10 +1370,10 @@ mod tests {
                 "0.1.0",
                 "standard",
                 &strats_a,
-                Some("lock_hash_1"),
-                Some("approval_hash_1"),
-                Some("profile_hash_1"),
-                Some("policy_hash_1"),
+                Some(&lock_hash_1),
+                Some(&approval_hash_1),
+                Some(&profile_hash_1),
+                Some(&policy_hash_1),
             )
             .composite_manifest_id
         );
@@ -1301,10 +1385,10 @@ mod tests {
                 "0.1.0",
                 "standard",
                 &strats_a,
-                Some("lock_hash_1"),
-                Some("approval_hash_1"),
-                Some("profile_hash_1"),
-                Some("policy_hash_1"),
+                Some(&lock_hash_1),
+                Some(&approval_hash_1),
+                Some(&profile_hash_1),
+                Some(&policy_hash_1),
             )
             .composite_manifest_id
         );
@@ -1316,10 +1400,10 @@ mod tests {
                 "0.2.0",
                 "standard",
                 &strats_a,
-                Some("lock_hash_1"),
-                Some("approval_hash_1"),
-                Some("profile_hash_1"),
-                Some("policy_hash_1"),
+                Some(&lock_hash_1),
+                Some(&approval_hash_1),
+                Some(&profile_hash_1),
+                Some(&policy_hash_1),
             )
             .composite_manifest_id
         );
@@ -1331,10 +1415,10 @@ mod tests {
                 "0.1.0",
                 "pgo",
                 &strats_a,
-                Some("lock_hash_1"),
-                Some("approval_hash_1"),
-                Some("profile_hash_1"),
-                Some("policy_hash_1"),
+                Some(&lock_hash_1),
+                Some(&approval_hash_1),
+                Some(&profile_hash_1),
+                Some(&policy_hash_1),
             )
             .composite_manifest_id
         );
@@ -1346,10 +1430,10 @@ mod tests {
                 "0.1.0",
                 "standard",
                 &strats_b,
-                Some("lock_hash_1"),
-                Some("approval_hash_1"),
-                Some("profile_hash_1"),
-                Some("policy_hash_1"),
+                Some(&lock_hash_1),
+                Some(&approval_hash_1),
+                Some(&profile_hash_1),
+                Some(&policy_hash_1),
             )
             .composite_manifest_id
         );
@@ -1361,10 +1445,10 @@ mod tests {
                 "0.1.0",
                 "standard",
                 &strats_a,
-                Some("lock_hash_2"),
-                Some("approval_hash_1"),
-                Some("profile_hash_1"),
-                Some("policy_hash_1"),
+                Some(&lock_hash_2),
+                Some(&approval_hash_1),
+                Some(&profile_hash_1),
+                Some(&policy_hash_1),
             )
             .composite_manifest_id
         );
@@ -1376,10 +1460,10 @@ mod tests {
                 "0.1.0",
                 "standard",
                 &strats_a,
-                Some("lock_hash_1"),
-                Some("approval_hash_2"),
-                Some("profile_hash_1"),
-                Some("policy_hash_1"),
+                Some(&lock_hash_1),
+                Some(&approval_hash_2),
+                Some(&profile_hash_1),
+                Some(&policy_hash_1),
             )
             .composite_manifest_id
         );
@@ -1391,10 +1475,10 @@ mod tests {
                 "0.1.0",
                 "standard",
                 &strats_a,
-                Some("lock_hash_1"),
-                Some("approval_hash_1"),
-                Some("profile_hash_2"),
-                Some("policy_hash_1"),
+                Some(&lock_hash_1),
+                Some(&approval_hash_1),
+                Some(&profile_hash_2),
+                Some(&policy_hash_1),
             )
             .composite_manifest_id
         );
@@ -1406,10 +1490,10 @@ mod tests {
                 "0.1.0",
                 "standard",
                 &strats_a,
-                Some("lock_hash_1"),
-                Some("approval_hash_1"),
-                Some("profile_hash_1"),
-                Some("policy_hash_2"),
+                Some(&lock_hash_1),
+                Some(&approval_hash_1),
+                Some(&profile_hash_1),
+                Some(&policy_hash_2),
             )
             .composite_manifest_id
         );
@@ -1437,10 +1521,10 @@ mod tests {
         let text = base.to_manifest_text();
         assert!(text.contains("--- Syntra Build Manifest ---"));
         assert!(text.contains(&base.composite_manifest_id));
-        assert!(text.contains("lock_hash_1"));
-        assert!(text.contains("approval_hash_1"));
-        assert!(text.contains("profile_hash_1"));
-        assert!(text.contains("policy_hash_1"));
+        assert!(text.contains(&lock_hash_1));
+        assert!(text.contains(&approval_hash_1));
+        assert!(text.contains(&profile_hash_1));
+        assert!(text.contains(&policy_hash_1));
 
         // PROV-001: Ed25519 asymmetric manifest signing, verification, and tamper rejection
         let mut signed = base.clone();
@@ -1471,8 +1555,35 @@ mod tests {
         assert!(BuildIdentity::from_manifest_json(&tampered_sig_json).is_err());
 
         // Signed +/- hex escape in JSON `\u+041` must be rejected by strict parser
-        let bad_escape_json = json.replace("\"lock_hash_1\"", "\"\\u+041\"");
+        let bad_escape_json = json.replace(&format!("\"{lock_hash_1}\""), "\"\\u+041\"");
         assert_ne!(bad_escape_json, json);
         assert!(BuildIdentity::from_manifest_json(&bad_escape_json).is_err());
+
+        // Non-SHA256 optional digest and duplicate source_files must fail verify()
+        let bad_opt = make(
+            &sources_a,
+            "x86_64-unknown-linux-gnu",
+            "0.1.0",
+            "standard",
+            &strats_a,
+            Some("not-a-sha256"),
+            None,
+            None,
+            None,
+        );
+        assert!(bad_opt.verify().is_err());
+        let dup_sources = vec![sources_a[0].clone(), sources_a[0].clone()];
+        let dup_id = make(
+            &dup_sources,
+            "x86_64-unknown-linux-gnu",
+            "0.1.0",
+            "standard",
+            &strats_a,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(dup_id.verify().is_err());
     }
 }

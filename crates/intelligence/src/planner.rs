@@ -37,17 +37,19 @@ impl StrategyPlanner {
         // authorization separately rejects unresolved conditions.
         candidates.retain(|c| {
             c.status() != StrategyStatus::Revoked
+                && c.estimated_speedup_pct.is_finite()
+                && c.uncertainty_margin_pct.is_finite()
                 && !c
                     .preconditions
                     .iter()
                     .any(|p| p.result == PreconditionResult::Unsatisfied)
         });
 
-        // Sort candidates by speedup descending
+        // Sort candidates by speedup descending with total ordering (zero panic on NaN)
         candidates.sort_by(|a, b| {
             b.estimated_speedup_pct
-                .partial_cmp(&a.estimated_speedup_pct)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&a.estimated_speedup_pct)
+                .then_with(|| a.id.cmp(&b.id))
         });
 
         // 2. Prune mutually conflicting strategies (AIE-003)
@@ -155,6 +157,9 @@ impl StrategyPlanner {
     fn calculate_composite_speedup(strategies: &[StrategyContract]) -> f64 {
         let mut remainder = 1.0;
         for s in strategies {
+            if !s.estimated_speedup_pct.is_finite() {
+                continue;
+            }
             let fraction = (s.estimated_speedup_pct / 100.0).clamp(0.0, 0.90);
             remainder *= 1.0 - fraction;
         }

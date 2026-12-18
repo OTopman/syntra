@@ -397,10 +397,10 @@ impl PlatformCapabilities {
 
         let mut pids = CapabilityEvidenceRecord::new(
             "proc.pid_ceiling",
-            CapabilityVerificationStatus::PartiallyEnforced,
-            "POSIX RLIMIT_NPROC (per-UID, not per-tree)",
-            vec!["posix_rlimit".to_string()],
-            "Applies across host user UID rather than isolated container namespace.",
+            CapabilityVerificationStatus::Unsupported,
+            "No per-execution PID ceiling on Darwin/XNU",
+            vec!["darwin_proc_group".to_string()],
+            "macOS lacks per-execution aggregate process tree counters; Guarded mode relies on process-group teardown.",
             execution_id,
         );
         pids.failure_reason =
@@ -799,8 +799,15 @@ fn probe_linux_userns_authorized() -> bool {
             libc::_exit(if rc == 0 { 0 } else { 1 });
         } else if pid > 0 {
             let mut status: libc::c_int = 0;
-            if libc::waitpid(pid, &mut status, 0) > 0 {
-                return libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+            loop {
+                let rc = libc::waitpid(pid, &mut status, 0);
+                if rc > 0 {
+                    return libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+                }
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
             }
         }
     }
@@ -992,8 +999,16 @@ fn probe_clone_into_cgroup_syscall(cgroup_dir: &std::path::Path) -> bool {
         libc::close(cg_fd);
         if pid > 0 {
             let mut st: libc::c_int = 0;
-            let _ = libc::waitpid(pid as libc::pid_t, &mut st, 0);
-            return libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0;
+            loop {
+                let rc = libc::waitpid(pid as libc::pid_t, &mut st, 0);
+                if rc > 0 {
+                    return libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0;
+                }
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
         }
     }
     false

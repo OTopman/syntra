@@ -16,6 +16,12 @@ export class SyntraDebugAdapterDescriptorFactory implements vscode.DebugAdapterD
         _session: vscode.DebugSession,
         _executable: vscode.DebugAdapterExecutable | undefined
     ): vscode.ProviderResult<vscode.DebugAdapterDescriptor> {
+        if (!vscode.workspace.isTrusted) {
+            vscode.window.showWarningMessage(
+                'Syntra Debug: Debugging is disabled in untrusted workspaces. Trust the workspace to launch syn debug --dap.'
+            );
+            return undefined;
+        }
         const binary = this.client.resolveSynBinary();
         return new vscode.DebugAdapterExecutable(binary, ['debug', '--dap']);
     }

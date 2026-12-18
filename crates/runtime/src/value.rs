@@ -696,17 +696,51 @@ pub(crate) fn current_worker_try_run_one() -> bool {
     context.is_some_and(|context| context.try_run_one())
 }
 
-#[derive(Clone)]
-pub struct ThreadPoolHandle {
-    pub id: usize,
-    pub workers: usize,
-    pub sender: Arc<std::sync::mpsc::Sender<Job>>,
-    pub threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+struct ThreadPoolInner {
+    id: usize,
+    workers: usize,
+    sender: Arc<std::sync::mpsc::Sender<Job>>,
+    threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     receiver: Arc<Mutex<std::sync::mpsc::Receiver<Job>>>,
     queued_jobs: Arc<AtomicUsize>,
     queue_capacity: usize,
     shutdown: Arc<AtomicBool>,
     submission_lock: Arc<Mutex<()>>,
+}
+
+impl ThreadPoolInner {
+    fn shutdown(&self) {
+        {
+            let _guard = lock_unpoison(&self.submission_lock);
+            if self.shutdown.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            for _ in 0..self.workers {
+                if self.sender.send(None).is_err() {
+                    break;
+                }
+            }
+        }
+
+        let current = std::thread::current().id();
+        let mut threads = lock_unpoison(&self.threads);
+        for handle in threads.drain(..) {
+            if handle.thread().id() != current {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for ThreadPoolInner {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[derive(Clone)]
+pub struct ThreadPoolHandle {
+    inner: Arc<ThreadPoolInner>,
 }
 
 impl ThreadPoolHandle {
@@ -788,29 +822,31 @@ impl ThreadPoolHandle {
         }
 
         Ok(Self {
-            id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
-            workers,
-            sender: tx,
-            threads: Arc::new(Mutex::new(threads)),
-            receiver: rx,
-            queued_jobs,
-            queue_capacity,
-            shutdown: Arc::new(AtomicBool::new(false)),
-            submission_lock: Arc::new(Mutex::new(())),
+            inner: Arc::new(ThreadPoolInner {
+                id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
+                workers,
+                sender: tx,
+                threads: Arc::new(Mutex::new(threads)),
+                receiver: rx,
+                queued_jobs,
+                queue_capacity,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                submission_lock: Arc::new(Mutex::new(())),
+            }),
         })
     }
 
     pub fn try_submit(&self, job: Box<dyn FnOnce() + Send + 'static>) -> Result<(), String> {
-        let _guard = lock_unpoison(&self.submission_lock);
-        if self.shutdown.load(Ordering::SeqCst) {
+        let _guard = lock_unpoison(&self.inner.submission_lock);
+        if self.inner.shutdown.load(Ordering::SeqCst) {
             return Err("ThreadPool is shut down".to_string());
         }
-        let mut queued = self.queued_jobs.load(Ordering::SeqCst);
+        let mut queued = self.inner.queued_jobs.load(Ordering::SeqCst);
         loop {
-            if queued >= self.queue_capacity {
+            if queued >= self.inner.queue_capacity {
                 return Err("ThreadPool queue is full; task was not accepted".to_string());
             }
-            match self.queued_jobs.compare_exchange(
+            match self.inner.queued_jobs.compare_exchange(
                 queued,
                 queued + 1,
                 Ordering::SeqCst,
@@ -820,26 +856,26 @@ impl ThreadPoolHandle {
                 Err(observed) => queued = observed,
             }
         }
-        if self.sender.send(Some(job)).is_err() {
-            self.queued_jobs.fetch_sub(1, Ordering::SeqCst);
+        if self.inner.sender.send(Some(job)).is_err() {
+            self.inner.queued_jobs.fetch_sub(1, Ordering::SeqCst);
             return Err("ThreadPool is shut down".to_string());
         }
         Ok(())
     }
 
     pub(crate) fn try_run_one(&self) -> bool {
-        let Ok(receiver) = self.receiver.try_lock() else {
+        let Ok(receiver) = self.inner.receiver.try_lock() else {
             return false;
         };
         match receiver.try_recv() {
             Ok(Some(job)) => {
-                self.queued_jobs.fetch_sub(1, Ordering::SeqCst);
+                self.inner.queued_jobs.fetch_sub(1, Ordering::SeqCst);
                 drop(receiver);
                 run_job_in_pool(
                     WorkerPoolContext {
-                        receiver: Arc::clone(&self.receiver),
-                        queued_jobs: Arc::clone(&self.queued_jobs),
-                        sender: Arc::clone(&self.sender),
+                        receiver: Arc::clone(&self.inner.receiver),
+                        queued_jobs: Arc::clone(&self.inner.queued_jobs),
+                        sender: Arc::clone(&self.inner.sender),
                     },
                     job,
                 );
@@ -847,41 +883,23 @@ impl ThreadPoolHandle {
             }
             Ok(None) => {
                 drop(receiver);
-                let _ = self.sender.send(None);
+                let _ = self.inner.sender.send(None);
                 false
             }
             Err(_) => false,
         }
     }
 
-    pub fn shutdown(&self) {
-        {
-            let _guard = lock_unpoison(&self.submission_lock);
-            if self.shutdown.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            for _ in 0..self.workers {
-                if self.sender.send(None).is_err() {
-                    break;
-                }
-            }
-        }
-
-        let current = std::thread::current().id();
-        let mut threads = lock_unpoison(&self.threads);
-        for handle in threads.drain(..) {
-            if handle.thread().id() != current {
-                let _ = handle.join();
-            }
-        }
+    pub fn id(&self) -> usize {
+        self.inner.id
     }
-}
 
-impl Drop for ThreadPoolHandle {
-    fn drop(&mut self) {
-        if Arc::strong_count(&self.threads) == 1 {
-            self.shutdown();
-        }
+    pub fn workers(&self) -> usize {
+        self.inner.workers
+    }
+
+    pub fn shutdown(&self) {
+        self.inner.shutdown();
     }
 }
 
@@ -905,13 +923,13 @@ pub fn default_task_executor() -> Result<ThreadPoolHandle, String> {
 
 impl PartialEq for ThreadPoolHandle {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.inner.id == other.inner.id
     }
 }
 
 impl fmt::Debug for ThreadPoolHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ThreadPool({})", self.id)
+        write!(f, "ThreadPool({})", self.inner.id)
     }
 }
 
@@ -1529,7 +1547,7 @@ impl Value {
             }
             Value::Task(t) => write!(f, "<Task #{}>", t.id),
             Value::Channel(c) => write!(f, "<Channel #{}>", c.id),
-            Value::ThreadPool(p) => write!(f, "<ThreadPool #{} ({} workers)>", p.id, p.workers),
+            Value::ThreadPool(p) => write!(f, "<ThreadPool #{} ({} workers)>", p.id(), p.workers()),
             Value::TcpListener(l) => write!(f, "<TcpListener port={}>", l.port),
             Value::TcpStream(s) => write!(f, "<TcpStream #{}>", s.id),
             Value::Arena(a) => write!(

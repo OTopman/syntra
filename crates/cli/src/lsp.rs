@@ -752,7 +752,7 @@ impl LspServer {
                         doc.get("uri").and_then(|u| u.as_str()),
                         doc.get("text").and_then(|t| t.as_str()),
                     ) {
-                        self.documents.insert(uri.to_string(), text.to_string());
+                        self.store_document(uri.to_string(), text.to_string());
                         return self.publish_diagnostics(uri, text);
                     }
                 }
@@ -796,7 +796,7 @@ impl LspServer {
                                 text.push_str(replacement);
                             }
                         }
-                        self.documents.insert(uri.to_string(), text.clone());
+                        self.store_document(uri.to_string(), text.clone());
                         return self.publish_diagnostics(uri, &text);
                     }
                 }
@@ -806,8 +806,7 @@ impl LspServer {
                 if let Some(doc) = params.get("textDocument") {
                     if let Some(uri) = doc.get("uri").and_then(|u| u.as_str()) {
                         if let Some(saved_text) = params.get("text").and_then(|t| t.as_str()) {
-                            self.documents
-                                .insert(uri.to_string(), saved_text.to_string());
+                            self.store_document(uri.to_string(), saved_text.to_string());
                         }
                         if let Some(text) = self.documents.get(uri).cloned() {
                             return self.publish_diagnostics(uri, &text);
@@ -1179,10 +1178,29 @@ impl LspServer {
         loaded
     }
 
+    fn store_document(&mut self, uri: String, text: String) {
+        const MAX_OPEN_DOCS: usize = 256;
+        const MAX_TOTAL_DOC_BYTES: usize = 32 * 1024 * 1024;
+        if text.len() > MAX_TOTAL_DOC_BYTES {
+            return;
+        }
+        self.documents.insert(uri.clone(), text);
+        while self.documents.len() > MAX_OPEN_DOCS
+            || self.documents.values().map(String::len).sum::<usize>() > MAX_TOTAL_DOC_BYTES
+        {
+            if let Some(evict_key) = self.documents.keys().find(|k| *k != &uri).cloned() {
+                self.documents.remove(&evict_key);
+            } else {
+                break;
+            }
+        }
+    }
+
     fn publish_diagnostics(&self, uri: &str, text: &str) -> Option<JsonValue> {
         let mut diag_items = Vec::new();
+        // Strictly read-only manifest lookup: never triggers lockfile tree hashing or `git clone`.
         let strict_domains = uri_to_path(uri)
-            .and_then(|path| crate::package::load_verified_package_manifest(&path).ok())
+            .and_then(|path| crate::package::load_readonly_package_manifest(&path).ok())
             .flatten()
             .is_some_and(|(_, manifest)| manifest.strict_memory_domains());
 

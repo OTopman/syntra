@@ -215,11 +215,41 @@ async function main() {
         'TextMate grammar must include Phase 3 built-in types'
     );
 
-    // 7. Workspace trust security check in client.ts
+    // 7. Workspace trust, task allowlist, and test runner security checks (Remediation Phase 1)
+    const pkg = JSON.parse(
+        fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')
+    );
+    assert.equal(pkg.capabilities?.untrustedWorkspaces?.supported, 'limited');
+    assert.ok(
+        Array.isArray(pkg.capabilities?.untrustedWorkspaces?.restrictedConfigurations) &&
+            pkg.capabilities.untrustedWorkspaces.restrictedConfigurations.includes('syntra.lsp.path'),
+        'package.json must restrict syntra.lsp.path in untrusted workspaces'
+    );
+    assert.equal(
+        pkg.contributes?.configuration?.properties?.['syntra.lsp.path']?.scope,
+        'application',
+        'syntra.lsp.path must be application-scoped'
+    );
+
     const clientSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'client.ts'), 'utf8');
     assert.ok(
-        clientSrc.includes('vscode.workspace.isTrusted'),
-        'client.ts must gate workspace-local syn binary resolution behind vscode.workspace.isTrusted'
+        clientSrc.includes('vscode.workspace.isTrusted') && clientSrc.includes('globalValue'),
+        'client.ts must gate LSP startup and inspect globalValue in untrusted workspaces'
+    );
+    const debuggerSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'debugger.ts'), 'utf8');
+    assert.ok(
+        debuggerSrc.includes('vscode.workspace.isTrusted'),
+        'debugger.ts must block DAP launch in untrusted workspaces'
+    );
+    const tasksSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'tasks.ts'), 'utf8');
+    assert.ok(
+        tasksSrc.includes('AllowedCommands') && tasksSrc.includes('--allow-ffi'),
+        'tasks.ts must allowlist subcommands and block --allow-ffi from task definitions'
+    );
+    const testRunnerSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'testRunner.ts'), 'utf8');
+    assert.ok(
+        testRunnerSrc.includes('**/.syntra/**') && testRunnerSrc.includes('vscode.workspace.isTrusted'),
+        'testRunner.ts must exclude .syntra and block test runs in untrusted workspaces'
     );
 
     // 8. Override method recognized in offline DocumentSymbolProvider

@@ -567,6 +567,9 @@ fn validate_manifest_dependency(dependency: &PackageDependency) -> Result<(), Ve
             )]);
         }
     }
+    if let Some(dep_path) = &dependency.path {
+        validate_dependency_path(&dependency.name, dep_path).map_err(|e| vec![e])?;
+    }
     if let Some(git_url) = &dependency.git {
         validate_git_url(git_url).map_err(|e| vec![e])?;
     }
@@ -578,6 +581,38 @@ fn validate_manifest_dependency(dependency: &PackageDependency) -> Result<(), Ve
     }
     if let Some(rev) = &dependency.rev {
         validate_git_ref("rev", rev).map_err(|e| vec![e])?;
+    }
+    Ok(())
+}
+
+fn validate_dependency_path(dep_name: &str, raw_path: &str) -> Result<(), String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(format!(
+            "Dependency '{dep_name}' has an empty or invalid path"
+        ));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(format!(
+            "Dependency '{dep_name}' path '{raw_path}' must be relative to the manifest directory"
+        ));
+    }
+    for comp in p.components() {
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(format!(
+                    "Dependency '{dep_name}' path '{raw_path}' cannot traverse outside the manifest directory"
+                ));
+            }
+            std::path::Component::CurDir | std::path::Component::Normal(_) => {}
+        }
     }
     Ok(())
 }
@@ -1026,7 +1061,10 @@ impl Default for ModuleLoader {
 
 impl ModuleLoader {
     pub fn new() -> Self {
-        let mut search_paths = vec![PathBuf::from("."), PathBuf::from("stdlib")];
+        // Never seed unconditional CWD `"."` into search_paths / allowed_roots;
+        // allowed_roots is explicitly scoped to the entry file's directory, manifest_dir,
+        // validated dependency paths, explicit caller search_paths, and verified stdlib dirs.
+        let mut search_paths = vec![PathBuf::from("stdlib")];
         if let Ok(env_dir) = std::env::var("SYNTRA_STDLIB_DIR") {
             let p = PathBuf::from(env_dir);
             if p.is_dir() && !search_paths.iter().any(|s| s == &p) {
@@ -1153,9 +1191,27 @@ impl ModuleLoader {
         if let Some((manifest_path, manifest)) = loaded_manifest {
             let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
             manifest_dir_opt = Some(manifest_dir.to_path_buf());
+            let canon_manifest_dir = manifest_dir
+                .canonicalize()
+                .unwrap_or_else(|_| manifest_dir.to_path_buf());
             for dep in &manifest.dependencies {
                 if let Some(path) = &dep.path {
+                    validate_dependency_path(&dep.name, path).map_err(|error| {
+                        vec![Diagnostic::error("PKG-002", error, Span::default())]
+                    })?;
                     let direct = manifest_dir.join(path);
+                    if let Ok(canon_dep) = direct.canonicalize() {
+                        if !canon_dep.starts_with(&canon_manifest_dir) {
+                            return Err(vec![Diagnostic::error(
+                                "PKG-002",
+                                format!(
+                                    "Dependency '{}' path '{}' resolves outside manifest directory",
+                                    dep.name, path
+                                ),
+                                Span::default(),
+                            )]);
+                        }
+                    }
                     self.search_paths.push(direct.clone());
                     self.search_paths.push(direct.join("src"));
                 }

@@ -185,6 +185,17 @@ impl SandboxRunner {
         validate_sandbox_identifier(&self.run_id)?;
         validate_sandbox_binary_path(binary_path, &self.run_id)?;
 
+        // Reset per-execution telemetry at entry so failed runs never leak stale state.
+        if let Ok(mut guard) = self.last_overflow.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.last_signal.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.last_evidence.lock() {
+            *guard = None;
+        }
+
         let mut config = SandboxConfig::new(self.run_id.clone());
         config.sandbox_base = self.sandbox_base.clone();
         config.enforcement_mode = self.enforcement_mode;
@@ -323,6 +334,8 @@ impl SandboxRunner {
 
 impl Drop for SandboxRunner {
     fn drop(&mut self) {
-        self.cleanup();
+        if fs::symlink_metadata(&self.sandbox_base).is_ok() {
+            self.cleanup();
+        }
     }
 }

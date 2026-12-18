@@ -56,7 +56,7 @@ syn --version
 ### 3. Create, Build & Run Your First Project
 
 ```bash
-syn init my_project
+syn new my_project
 cd my_project
 
 # Interpret directly

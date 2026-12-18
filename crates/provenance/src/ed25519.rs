@@ -55,21 +55,33 @@ impl Fe {
 
     fn canonical(self) -> Self {
         let mut r = Self::reduce_limbs(self.0).0;
+        // Propagate any residual carry from the final *19 wrap so every limb is < 2^51.
+        let c0 = r[0] >> 51;
+        r[0] &= MASK51;
+        r[1] += c0;
+        let c1 = r[1] >> 51;
+        r[1] &= MASK51;
+        r[2] += c1;
+        let c2 = r[2] >> 51;
+        r[2] &= MASK51;
+        r[3] += c2;
+        let c3 = r[3] >> 51;
+        r[3] &= MASK51;
+        r[4] += c3;
+
+        // Branchless constant-time subtraction q = r - p (p = 2^255 - 19).
         let mut q = [0u64; 5];
-        let mut borrow = 0i64;
+        let mut borrow = 0u64;
         for i in 0..5 {
             let p_limb = if i == 0 { MASK51 - 18 } else { MASK51 };
-            let diff = (r[i] as i64) - (p_limb as i64) + borrow;
-            if diff < 0 {
-                q[i] = (diff + (1i64 << 51)) as u64;
-                borrow = -1;
-            } else {
-                q[i] = diff as u64;
-                borrow = 0;
-            }
+            let diff = r[i].wrapping_sub(p_limb).wrapping_sub(borrow);
+            borrow = diff >> 63;
+            q[i] = diff & MASK51;
         }
-        if borrow == 0 {
-            r = q;
+        let use_q = std::hint::black_box((borrow ^ 1).wrapping_neg());
+        let use_r = !use_q;
+        for i in 0..5 {
+            r[i] = (q[i] & use_q) | (r[i] & use_r);
         }
         Self(r)
     }
@@ -204,12 +216,21 @@ impl Fe {
     }
 
     fn cswap(a: &mut Self, b: &mut Self, swap: u8) {
-        let mask = (u64::from(swap & 1)).wrapping_neg();
+        let mask = std::hint::black_box((u64::from(swap & 1)).wrapping_neg());
         for i in 0..5 {
             let diff = mask & (a.0[i] ^ b.0[i]);
             a.0[i] ^= diff;
             b.0[i] ^= diff;
         }
+    }
+
+    fn zeroize(&mut self) {
+        for limb in &mut self.0 {
+            unsafe {
+                std::ptr::write_volatile(limb, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -272,20 +293,18 @@ impl Point {
         self.add(self)
     }
 
-    fn neg(self) -> Self {
-        Self {
-            x: self.x.neg(),
-            y: self.y,
-            z: self.z,
-            t: self.t.neg(),
-        }
-    }
-
     fn cswap(a: &mut Self, b: &mut Self, swap: u8) {
         Fe::cswap(&mut a.x, &mut b.x, swap);
         Fe::cswap(&mut a.y, &mut b.y, swap);
         Fe::cswap(&mut a.z, &mut b.z, swap);
         Fe::cswap(&mut a.t, &mut b.t, swap);
+    }
+
+    fn zeroize(&mut self) {
+        self.x.zeroize();
+        self.y.zeroize();
+        self.z.zeroize();
+        self.t.zeroize();
     }
 
     fn is_identity(self) -> bool {
@@ -309,6 +328,7 @@ impl Point {
                 Self::cswap(&mut r0, &mut r1, bit);
             }
         }
+        r1.zeroize();
         r0
     }
 
@@ -411,7 +431,7 @@ fn scalar_reduce_512(input: &[u8; 64]) -> [u8; 32] {
                 cand[i] = (sub & 0xFF) as u8;
                 borrow = (sub >> 15) & 1;
             }
-            let keep_cand = ((borrow as u8) ^ 1).wrapping_neg(); // 0xFF if rem >= L, else 0x00
+            let keep_cand = std::hint::black_box(((borrow as u8) ^ 1).wrapping_neg()); // 0xFF if rem >= L, else 0x00
             let keep_rem = !keep_cand;
             for i in 0..33 {
                 rem[i] = (cand[i] & keep_cand) | (rem[i] & keep_rem);
@@ -473,7 +493,12 @@ fn zeroize_bytes(buf: &mut [u8]) {
 }
 
 fn expand_seed(seed: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
-    let mut digest: [u8; 64] = Sha512::digest(seed).into();
+    let mut hasher = Sha512::new();
+    hasher.update(seed);
+    let mut digest: [u8; 64] = hasher.finalize_reset().into();
+    // Overwrite internal SHA-512 compression buffer after expanding the secret seed.
+    hasher.update([0u8; 128]);
+    let _ = hasher.finalize();
     let mut s = [0u8; 32];
     let mut prefix = [0u8; 32];
     s.copy_from_slice(&digest[0..32]);
@@ -501,13 +526,12 @@ impl Drop for Ed25519KeyPair {
 impl Ed25519KeyPair {
     pub fn from_seed(seed: [u8; 32]) -> Self {
         let (mut s, mut prefix) = expand_seed(&seed);
-        let pub_pt = Point::basepoint().scalar_mul(&s);
+        let mut pub_pt = Point::basepoint().scalar_mul(&s);
+        let public_key = pub_pt.encode();
+        pub_pt.zeroize();
         zeroize_bytes(&mut s);
         zeroize_bytes(&mut prefix);
-        Self {
-            seed,
-            public_key: pub_pt.encode(),
-        }
+        Self { seed, public_key }
     }
 
     pub fn from_seed_hex(hex_str: &str) -> Result<Self, String> {
@@ -535,8 +559,9 @@ impl Ed25519KeyPair {
         r_hasher.update([0u8; 128]);
         let _ = r_hasher.finalize();
         let mut r = scalar_reduce_512(&r_digest);
-        let r_point = Point::basepoint().scalar_mul(&r);
+        let mut r_point = Point::basepoint().scalar_mul(&r);
         let r_encoded = r_point.encode();
+        r_point.zeroize();
 
         let mut k_hasher = Sha512::new();
         k_hasher.update(r_encoded);
@@ -586,12 +611,10 @@ pub fn verify_ed25519_signature(
     let k_digest: [u8; 64] = k_hasher.finalize().into();
     let k = scalar_reduce_512(&k_digest);
 
-    // Check [8][S]B == [8]R + [8][k]A (co-factor multiplied verification per RFC 8032 §5.1.7)
+    // Strict cofactorless verification: [S]B == R + [k]A (rejects small-order torsion malleability).
     let lhs = Point::basepoint().scalar_mul(&s_bytes);
     let rhs = r_pt.add(a_pt.scalar_mul(&k));
-    let diff = lhs.add(rhs.neg());
-    let cofactored = diff.double().double().double();
-    if cofactored.equals(Point::IDENTITY) {
+    if lhs.equals(rhs) {
         Ok(())
     } else {
         Err("Ed25519 manifest signature verification failed".to_string())

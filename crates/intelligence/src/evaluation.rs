@@ -29,36 +29,63 @@ pub enum PromotionGateDecision {
 pub struct ModelEvaluator;
 
 impl ModelEvaluator {
-    /// Computes Spearman's rank correlation coefficient between two ranked series
+    fn fractional_ranks(values: &[f64]) -> Vec<f64> {
+        let mut indexed: Vec<(usize, f64)> = values.iter().copied().enumerate().collect();
+        indexed.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut ranks = vec![0.0; values.len()];
+        let mut i = 0;
+        while i < indexed.len() {
+            let mut j = i + 1;
+            while j < indexed.len() && indexed[j].1.total_cmp(&indexed[i].1).is_eq() {
+                j += 1;
+            }
+            // Average 1-based rank across ties [i..j)
+            let avg_rank = ((i + 1) as f64 + j as f64) / 2.0;
+            for &(orig_idx, _) in &indexed[i..j] {
+                ranks[orig_idx] = avg_rank;
+            }
+            i = j;
+        }
+        ranks
+    }
+
+    /// Computes tie-averaged Spearman's rank correlation coefficient between two series.
+    /// Returns `f64::NAN` if any input is non-finite or series lengths mismatch, and `0.0`
+    /// if fewer than 2 samples exist or either rank series is constant.
     pub fn compute_spearman_correlation(predicted: &[f64], empirical: &[f64]) -> f64 {
-        if predicted.len() < 2 || predicted.len() != empirical.len() {
-            return 1.0;
+        if predicted.len() != empirical.len()
+            || predicted.iter().any(|v| !v.is_finite())
+            || empirical.iter().any(|v| !v.is_finite())
+        {
+            return f64::NAN;
+        }
+        if predicted.len() < 2 {
+            return 0.0;
         }
 
+        let pred_ranks = Self::fractional_ranks(predicted);
+        let emp_ranks = Self::fractional_ranks(empirical);
         let n = predicted.len() as f64;
-        let mut pred_indexed: Vec<(usize, f64)> = predicted.iter().copied().enumerate().collect();
-        let mut emp_indexed: Vec<(usize, f64)> = empirical.iter().copied().enumerate().collect();
+        let mean_p = pred_ranks.iter().sum::<f64>() / n;
+        let mean_e = emp_ranks.iter().sum::<f64>() / n;
 
-        pred_indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        emp_indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        let mut pred_ranks = vec![0.0; predicted.len()];
-        let mut emp_ranks = vec![0.0; empirical.len()];
-
-        for (rank, (orig_idx, _)) in pred_indexed.into_iter().enumerate() {
-            pred_ranks[orig_idx] = (rank + 1) as f64;
-        }
-        for (rank, (orig_idx, _)) in emp_indexed.into_iter().enumerate() {
-            emp_ranks[orig_idx] = (rank + 1) as f64;
-        }
-
-        let mut d_sq_sum = 0.0;
+        let mut cov = 0.0;
+        let mut var_p = 0.0;
+        let mut var_e = 0.0;
         for i in 0..predicted.len() {
-            let diff = pred_ranks[i] - emp_ranks[i];
-            d_sq_sum += diff * diff;
+            let dp = pred_ranks[i] - mean_p;
+            let de = emp_ranks[i] - mean_e;
+            cov += dp * de;
+            var_p += dp * dp;
+            var_e += de * de;
         }
-
-        1.0 - (6.0 * d_sq_sum) / (n * (n * n - 1.0))
+        let denom = (var_p * var_e).sqrt();
+        if denom == 0.0 || !denom.is_finite() {
+            0.0
+        } else {
+            (cov / denom).clamp(-1.0, 1.0)
+        }
     }
 
     /// Evaluates a candidate model against held-out test data and compares with baseline
@@ -67,25 +94,29 @@ impl ModelEvaluator {
         baseline: &SupervisedEnsembleModel,
         test_dataset: &OptimizationDataset,
     ) -> ModelEvaluationReport {
+        const MIN_HELD_OUT_SAMPLES: usize = 2;
         let valid_records: Vec<_> = test_dataset
             .records
             .iter()
-            .filter(|r| r.correctness_passed)
+            .filter(|r| r.validate().is_ok() && r.correctness_passed)
             .collect();
 
-        if valid_records.is_empty() {
+        if valid_records.len() < MIN_HELD_OUT_SAMPLES {
             return ModelEvaluationReport {
                 model_id: candidate.model_id.clone(),
                 version: candidate.version.clone(),
-                test_samples_count: 0,
+                test_samples_count: valid_records.len(),
                 rmse_speedup_pct: 0.0,
                 mae_speedup_pct: 0.0,
                 expected_calibration_error: 0.0,
-                spearman_rank_correlation: 1.0,
+                spearman_rank_correlation: 0.0,
                 baseline_rmse_speedup_pct: 0.0,
                 relative_improvement_pct: 0.0,
                 passed_gate: false,
-                rejection_reason: Some("Held-out test dataset is empty".to_string()),
+                rejection_reason: Some(format!(
+                    "Held-out test dataset requires at least {MIN_HELD_OUT_SAMPLES} validated samples (found {})",
+                    valid_records.len()
+                )),
             };
         }
 
@@ -161,10 +192,10 @@ impl ModelEvaluator {
                 "Non-finite evaluation metric (NaN/Inf) detected: failing promotion gate closed"
                     .to_string(),
             );
-        } else if rmse > base_rmse * 1.05 {
+        } else if rmse > base_rmse {
             passed_gate = false;
             rejection_reason = Some(format!(
-                "Regression detected: Candidate RMSE ({rmse:.2}) exceeds baseline RMSE ({base_rmse:.2}) by >5%"
+                "Regression detected: Candidate RMSE ({rmse:.2}) exceeds baseline RMSE ({base_rmse:.2})"
             ));
         } else if spearman < 0.0 {
             passed_gate = false;

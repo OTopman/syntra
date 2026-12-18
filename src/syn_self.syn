@@ -23,7 +23,7 @@ import "../stdlib/loader.syn";
 /// @since v0.1.0
 func printUsage() {
     println("===============================================================");
-    println("      Syntra Self-Hosting Native Compiler (syn-self) v0.1.0    ");
+    println("      Syntra Self-Hosting Native Compiler (syn-self) v1.0.0    ");
     println("===============================================================");
     println("Usage: syn_self <input.syn> [options]");
     println("");
@@ -81,6 +81,49 @@ func resolveRuntimeCPath(string explicitPath): string {
     return "";
 }
 
+func appendCompanionRuntimeUnits(string rtPath, string[] clangArgs): void {
+    if (rtPath.endsWith("syntra_rt.c") == false) {
+        return;
+    }
+    string rtDir = rtPath.substring(0, rtPath.length() - 11);
+    string tlsPath = rtDir + "syntra_tls.c";
+    if (File.exists(tlsPath)) {
+        clangArgs.push(tlsPath);
+        clangArgs.push("-DSYNTRA_ENABLE_TLS");
+    }
+    string ffiPath = rtDir + "syntra_ffi.c";
+    if (File.exists(ffiPath)) {
+        clangArgs.push(ffiPath);
+        clangArgs.push("-DSYNTRA_ENABLE_FFI");
+    }
+    string dbPath = rtDir + "syntra_db.c";
+    if (File.exists(dbPath)) {
+        clangArgs.push(dbPath);
+        clangArgs.push("-DSYNTRA_ENABLE_DB");
+    }
+    string cryptoPath = rtDir + "syntra_crypto.c";
+    if (File.exists(cryptoPath)) {
+        clangArgs.push(cryptoPath);
+        clangArgs.push("-DSYNTRA_ENABLE_CRYPTO");
+    }
+}
+
+func randomHex16(): string {
+    int[] bytes = System.secureRandomBytes(8);
+    string hexChars = "0123456789abcdef";
+    string[] parts = [];
+    int i = 0;
+    while (i < bytes.length()) {
+        int b = bytes[i];
+        int hi = b / 16;
+        int lo = b - (hi * 16);
+        parts.push(hexChars.substring(hi, hi + 1));
+        parts.push(hexChars.substring(lo, lo + 1));
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
 func main(): int {
     string[] args = System.args();
     if (args.length() < 1) {
@@ -124,8 +167,16 @@ func main(): int {
             }
             i = i + 1;
             targetOs = args[i];
+            if (targetOs.startsWith("-")) {
+                println("❌ Error: invalid --os value: " + targetOs);
+                return 1;
+            }
         } else if (arg.startsWith("--os=")) {
             targetOs = arg.substring(5, arg.length());
+            if (targetOs.length() == 0 || targetOs.startsWith("-")) {
+                println("❌ Error: invalid --os value.");
+                return 1;
+            }
         } else if (arg == "--arch") {
             if (i + 1 >= args.length()) {
                 println("❌ Error: --arch requires a value (x86_64 or aarch64).");
@@ -133,8 +184,16 @@ func main(): int {
             }
             i = i + 1;
             targetArch = args[i];
+            if (targetArch.startsWith("-")) {
+                println("❌ Error: invalid --arch value: " + targetArch);
+                return 1;
+            }
         } else if (arg.startsWith("--arch=")) {
             targetArch = arg.substring(7, arg.length());
+            if (targetArch.length() == 0 || targetArch.startsWith("-")) {
+                println("❌ Error: invalid --arch value.");
+                return 1;
+            }
         } else if (arg == "--rt") {
             if (i + 1 >= args.length()) {
                 println("❌ Error: --rt requires a path to syntra_rt.c.");
@@ -142,16 +201,30 @@ func main(): int {
             }
             i = i + 1;
             runtimeCPath = args[i];
+            if (runtimeCPath.startsWith("-")) {
+                println("❌ Error: invalid --rt path: " + runtimeCPath);
+                return 1;
+            }
         } else if (arg.startsWith("--rt=")) {
             runtimeCPath = arg.substring(5, arg.length());
+            if (runtimeCPath.length() == 0 || runtimeCPath.startsWith("-")) {
+                println("❌ Error: invalid --rt path.");
+                return 1;
+            }
         } else if (arg == "--dump-ast") {
             dumpAst = true;
         } else if (arg == "--dump-sir") {
             dumpAir = true;
         } else if (arg == "-o") {
-            if (i + 1 < args.length()) {
-                i = i + 1;
-                outputFile = args[i];
+            if (i + 1 >= args.length()) {
+                println("❌ Error: -o requires an output path.");
+                return 1;
+            }
+            i = i + 1;
+            outputFile = args[i];
+            if (outputFile.length() == 0 || outputFile.startsWith("-")) {
+                println("❌ Error: invalid output file path (cannot start with '-'): " + outputFile);
+                return 1;
             }
         } else if (inputFile.length() == 0 && arg.startsWith("-") == false) {
             inputFile = arg;
@@ -246,6 +319,8 @@ func main(): int {
         string llPath = outputFile + ".ll";
         if (emitLlvmOnly && outputFile.endsWith(".ll")) {
             llPath = outputFile;
+        } else if (emitLlvmOnly == false && keepIr == false) {
+            llPath = outputFile + ".tmp_" + randomHex16() + ".ll";
         }
         if (llPath.startsWith("/") == false) {
             llPath = "./" + llPath;
@@ -264,13 +339,26 @@ func main(): int {
             if (llvmCg.usesRuntime) {
                 string rtPath = resolveRuntimeCPath(runtimeCPath);
                 if (rtPath.length() == 0) {
+                    if (keepIr == false) {
+                        File.delete(llPath);
+                    }
                     println("❌ Error: Cannot locate crates/runtime/native/syntra_rt.c (pass --rt <path>).");
                     compArena.reset();
                     return 1;
                 }
-                llStatus = System.execArgs("clang", ["-O3", "-flto=thin", "-Wno-override-module", "-o", outputFile, llPath, rtPath, "-lm", "-ldl", "-lpthread"]);
+                string[] ltoArgs = ["-O3", "-flto=thin", "-Wno-override-module", "-o", outputFile, llPath, rtPath];
+                appendCompanionRuntimeUnits(rtPath, ltoArgs);
+                ltoArgs.push("-lm");
+                ltoArgs.push("-ldl");
+                ltoArgs.push("-lpthread");
+                llStatus = System.execArgs("clang", ltoArgs);
                 if (llStatus != 0) {
-                    llStatus = System.execArgs("clang", ["-O3", "-Wno-override-module", "-o", outputFile, llPath, rtPath, "-lm", "-ldl", "-lpthread"]);
+                    string[] stdArgs = ["-O3", "-Wno-override-module", "-o", outputFile, llPath, rtPath];
+                    appendCompanionRuntimeUnits(rtPath, stdArgs);
+                    stdArgs.push("-lm");
+                    stdArgs.push("-ldl");
+                    stdArgs.push("-lpthread");
+                    llStatus = System.execArgs("clang", stdArgs);
                 }
             } else {
                 llStatus = System.execArgs("clang", ["-O3", "-Wno-override-module", "-o", outputFile, llPath]);
@@ -312,6 +400,8 @@ func main(): int {
     string asmPath = outputFile + ".s";
     if (assemblyOnly && outputFile.endsWith(".s")) {
         asmPath = outputFile;
+    } else if (assemblyOnly == false && keepAsm == false) {
+        asmPath = outputFile + ".tmp_" + randomHex16() + ".s";
     }
     if (asmPath.startsWith("/") == false) {
         asmPath = "./" + asmPath;
@@ -333,11 +423,19 @@ func main(): int {
         if (codegen.usesRuntime) {
             string rtPath = resolveRuntimeCPath(runtimeCPath);
             if (rtPath.length() == 0) {
+                if (keepAsm == false) {
+                    File.delete(asmPath);
+                }
                 println("❌ Error: Cannot locate crates/runtime/native/syntra_rt.c (pass --rt <path>).");
                 compArena.reset();
                 return 1;
             }
-            linkStatus = System.execArgs("clang", ["-o", outputFile, asmPath, rtPath, "-lm", "-ldl", "-lpthread"]);
+            string[] linkArgs = ["-o", outputFile, asmPath, rtPath];
+            appendCompanionRuntimeUnits(rtPath, linkArgs);
+            linkArgs.push("-lm");
+            linkArgs.push("-ldl");
+            linkArgs.push("-lpthread");
+            linkStatus = System.execArgs("clang", linkArgs);
         } else {
             linkStatus = System.execArgs("clang", ["-o", outputFile, asmPath]);
         }

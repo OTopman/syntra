@@ -99,7 +99,7 @@ static void* syntra_ffi_open_lib_cached(const char* name, int* out_from_cache) {
     }
     syntra_ffi_unlock();
 #if defined(_WIN32)
-    return (void*)LoadLibraryA(name);
+    return (void*)LoadLibraryExA(name, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 #else
     return dlopen(name, RTLD_LAZY | RTLD_LOCAL);
 #endif
@@ -170,7 +170,9 @@ void* syntra_ffi_resolve_symbol(
 #if defined(_WIN32)
         const char* defaults[] = { NULL, "ucrtbase.dll", "msvcrt.dll", "kernel32.dll" };
         for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]) && !fn_ptr; i++) {
-            HMODULE mod = defaults[i] ? LoadLibraryA(defaults[i]) : GetModuleHandleA(NULL);
+            HMODULE mod = defaults[i]
+                ? LoadLibraryExA(defaults[i], NULL, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                : GetModuleHandleA(NULL);
             if (mod) fn_ptr = (void*)GetProcAddress(mod, symbol);
         }
 #else
@@ -368,97 +370,159 @@ int syntra_ffi_invoke_raw(
     }
     int64_t a[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     double d[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    float fl[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int i = 0; i < argc; i++) {
         if (i_args) a[i] = i_args[i];
-        if (f_args) d[i] = f_args[i];
+        if (f_args) {
+            d[i] = f_args[i];
+            fl[i] = (float)f_args[i];
+        }
     }
 
-    uint32_t m = f64_mask & ((argc == 32) ? 0xFFFFFFFFu : ((1u << argc) - 1u));
+    // Parameter ABI encoding in f64_mask:
+    //   bit i       (0..7):  floating-point slot (f64 unless bit 8+i is also set)
+    //   bit 8 + i   (8..15): 32-bit IEEE-754 float (f32)
+    uint32_t argc_mask = (argc == 0) ? 0u : ((1u << argc) - 1u);
+    uint32_t m_f64 = f64_mask & argc_mask;
+    uint32_t m_f32 = (f64_mask >> 8) & argc_mask;
+    // Per-slot ternary tag: 0 = int64_t, 1 = double, 2 = float
+    uint32_t k[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int i = 0; i < argc; i++) {
+        if ((m_f32 & (1u << i)) != 0) k[i] = 2u;
+        else if ((m_f64 & (1u << i)) != 0) k[i] = 1u;
+        else k[i] = 0u;
+    }
+
+#define SYNTRA_FFI_T_0 int64_t
+#define SYNTRA_FFI_T_1 double
+#define SYNTRA_FFI_T_2 float
+#define SYNTRA_FFI_V_0(idx) a[idx]
+#define SYNTRA_FFI_V_1(idx) d[idx]
+#define SYNTRA_FFI_V_2(idx) fl[idx]
+
+#define SYNTRA_FFI_DISP_1(K0) \
+    case (K0): SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (SYNTRA_FFI_T_##K0), (SYNTRA_FFI_V_##K0(0)))
+
+#define SYNTRA_FFI_DISP_2(K0, K1) \
+    case ((K0) + 3u * (K1)): SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, \
+        (SYNTRA_FFI_T_##K0, SYNTRA_FFI_T_##K1), \
+        (SYNTRA_FFI_V_##K0(0), SYNTRA_FFI_V_##K1(1)))
+
+#define SYNTRA_FFI_DISP_2_ROW(K1) \
+    SYNTRA_FFI_DISP_2(0, K1); SYNTRA_FFI_DISP_2(1, K1); SYNTRA_FFI_DISP_2(2, K1)
+
+#define SYNTRA_FFI_DISP_3(K0, K1, K2) \
+    case ((K0) + 3u * (K1) + 9u * (K2)): SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, \
+        (SYNTRA_FFI_T_##K0, SYNTRA_FFI_T_##K1, SYNTRA_FFI_T_##K2), \
+        (SYNTRA_FFI_V_##K0(0), SYNTRA_FFI_V_##K1(1), SYNTRA_FFI_V_##K2(2)))
+
+#define SYNTRA_FFI_DISP_3_ROW(K1, K2) \
+    SYNTRA_FFI_DISP_3(0, K1, K2); SYNTRA_FFI_DISP_3(1, K1, K2); SYNTRA_FFI_DISP_3(2, K1, K2)
+
+#define SYNTRA_FFI_DISP_3_PLANE(K2) \
+    SYNTRA_FFI_DISP_3_ROW(0, K2); SYNTRA_FFI_DISP_3_ROW(1, K2); SYNTRA_FFI_DISP_3_ROW(2, K2)
+
+#define SYNTRA_FFI_DISP_4(K0, K1, K2, K3) \
+    case ((K0) + 3u * (K1) + 9u * (K2) + 27u * (K3)): SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, \
+        (SYNTRA_FFI_T_##K0, SYNTRA_FFI_T_##K1, SYNTRA_FFI_T_##K2, SYNTRA_FFI_T_##K3), \
+        (SYNTRA_FFI_V_##K0(0), SYNTRA_FFI_V_##K1(1), SYNTRA_FFI_V_##K2(2), SYNTRA_FFI_V_##K3(3)))
+
+#define SYNTRA_FFI_DISP_4_ROW(K1, K2, K3) \
+    SYNTRA_FFI_DISP_4(0, K1, K2, K3); SYNTRA_FFI_DISP_4(1, K1, K2, K3); SYNTRA_FFI_DISP_4(2, K1, K2, K3)
+
+#define SYNTRA_FFI_DISP_4_PLANE(K2, K3) \
+    SYNTRA_FFI_DISP_4_ROW(0, K2, K3); SYNTRA_FFI_DISP_4_ROW(1, K2, K3); SYNTRA_FFI_DISP_4_ROW(2, K2, K3)
+
+#define SYNTRA_FFI_DISP_4_CUBE(K3) \
+    SYNTRA_FFI_DISP_4_PLANE(0, K3); SYNTRA_FFI_DISP_4_PLANE(1, K3); SYNTRA_FFI_DISP_4_PLANE(2, K3)
 
     switch (argc) {
     case 0:
         SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (void), ());
     case 1:
-        switch (m) {
-        case 0: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t), (a[0]));
-        case 1: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double), (d[0]));
+        switch (k[0]) {
+        SYNTRA_FFI_DISP_1(0);
+        SYNTRA_FFI_DISP_1(1);
+        SYNTRA_FFI_DISP_1(2);
         default: break;
         }
         break;
     case 2:
-        switch (m) {
-        case 0: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t), (a[0], a[1]));
-        case 1: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, int64_t), (d[0], a[1]));
-        case 2: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, double), (a[0], d[1]));
-        case 3: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double), (d[0], d[1]));
+        switch (k[0] + 3u * k[1]) {
+        SYNTRA_FFI_DISP_2_ROW(0);
+        SYNTRA_FFI_DISP_2_ROW(1);
+        SYNTRA_FFI_DISP_2_ROW(2);
         default: break;
         }
         break;
     case 3:
-        switch (m) {
-        case 0: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, int64_t), (a[0], a[1], a[2]));
-        case 1: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, int64_t, int64_t), (d[0], a[1], a[2]));
-        case 2: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, double, int64_t), (a[0], d[1], a[2]));
-        case 3: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, int64_t), (d[0], d[1], a[2]));
-        case 4: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, double), (a[0], a[1], d[2]));
-        case 5: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, int64_t, double), (d[0], a[1], d[2]));
-        case 6: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, double, double), (a[0], d[1], d[2]));
-        case 7: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, double), (d[0], d[1], d[2]));
+        switch (k[0] + 3u * k[1] + 9u * k[2]) {
+        SYNTRA_FFI_DISP_3_PLANE(0);
+        SYNTRA_FFI_DISP_3_PLANE(1);
+        SYNTRA_FFI_DISP_3_PLANE(2);
         default: break;
         }
         break;
     case 4:
-        switch (m) {
-        case 0:  SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, int64_t, int64_t), (a[0], a[1], a[2], a[3]));
-        case 1:  SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, int64_t, int64_t, int64_t), (d[0], a[1], a[2], a[3]));
-        case 2:  SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, double, int64_t, int64_t), (a[0], d[1], a[2], a[3]));
-        case 3:  SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, int64_t, int64_t), (d[0], d[1], a[2], a[3]));
-        case 4:  SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, double, int64_t), (a[0], a[1], d[2], a[3]));
-        case 5:  SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, int64_t, double, int64_t), (d[0], a[1], d[2], a[3]));
-        case 6:  SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, double, double, int64_t), (a[0], d[1], d[2], a[3]));
-        case 7:  SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, double, int64_t), (d[0], d[1], d[2], a[3]));
-        case 8:  SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, int64_t, double), (a[0], a[1], a[2], d[3]));
-        case 9:  SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, int64_t, int64_t, double), (d[0], a[1], a[2], d[3]));
-        case 10: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, double, int64_t, double), (a[0], d[1], a[2], d[3]));
-        case 11: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, int64_t, double), (d[0], d[1], a[2], d[3]));
-        case 12: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, double, double), (a[0], a[1], d[2], d[3]));
-        case 13: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, int64_t, double, double), (d[0], a[1], d[2], d[3]));
-        case 14: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, double, double, double), (a[0], d[1], d[2], d[3]));
-        case 15: SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, double, double), (d[0], d[1], d[2], d[3]));
+        switch (k[0] + 3u * k[1] + 9u * k[2] + 27u * k[3]) {
+        SYNTRA_FFI_DISP_4_CUBE(0);
+        SYNTRA_FFI_DISP_4_CUBE(1);
+        SYNTRA_FFI_DISP_4_CUBE(2);
         default: break;
         }
         break;
     case 5:
-        if (m == 0) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, int64_t, int64_t, int64_t), (a[0], a[1], a[2], a[3], a[4]));
-        if (m == 0x1Fu) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, double, double, double), (d[0], d[1], d[2], d[3], d[4]));
+        if (m_f64 == 0 && m_f32 == 0) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, int64_t, int64_t, int64_t), (a[0], a[1], a[2], a[3], a[4]));
+        if (m_f64 == 0x1Fu && m_f32 == 0) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, double, double, double), (d[0], d[1], d[2], d[3], d[4]));
+        if (m_f32 == 0x1Fu) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (float, float, float, float, float), (fl[0], fl[1], fl[2], fl[3], fl[4]));
         break;
     case 6:
-        if (m == 0) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t), (a[0], a[1], a[2], a[3], a[4], a[5]));
-        if (m == 0x3Fu) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, double, double, double, double), (d[0], d[1], d[2], d[3], d[4], d[5]));
+        if (m_f64 == 0 && m_f32 == 0) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t), (a[0], a[1], a[2], a[3], a[4], a[5]));
+        if (m_f64 == 0x3Fu && m_f32 == 0) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, double, double, double, double), (d[0], d[1], d[2], d[3], d[4], d[5]));
+        if (m_f32 == 0x3Fu) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (float, float, float, float, float, float), (fl[0], fl[1], fl[2], fl[3], fl[4], fl[5]));
         break;
     case 7:
-        if (m == 0) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t), (a[0], a[1], a[2], a[3], a[4], a[5], a[6]));
-        if (m == 0x7Fu) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, double, double, double, double, double), (d[0], d[1], d[2], d[3], d[4], d[5], d[6]));
+        if (m_f64 == 0 && m_f32 == 0) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t), (a[0], a[1], a[2], a[3], a[4], a[5], a[6]));
+        if (m_f64 == 0x7Fu && m_f32 == 0) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, double, double, double, double, double), (d[0], d[1], d[2], d[3], d[4], d[5], d[6]));
+        if (m_f32 == 0x7Fu) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (float, float, float, float, float, float, float), (fl[0], fl[1], fl[2], fl[3], fl[4], fl[5], fl[6]));
         break;
     case 8:
-        if (m == 0) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t), (a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]));
-        if (m == 0xFFu) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, double, double, double, double, double, double), (d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]));
+        if (m_f64 == 0 && m_f32 == 0) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t), (a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]));
+        if (m_f64 == 0xFFu && m_f32 == 0) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (double, double, double, double, double, double, double, double), (d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]));
+        if (m_f32 == 0xFFu) SYNTRA_FFI_CALL_DISPATCH(int64_t, out_i64, (float, float, float, float, float, float, float, float), (fl[0], fl[1], fl[2], fl[3], fl[4], fl[5], fl[6], fl[7]));
         break;
     default:
         break;
     }
+
+#undef SYNTRA_FFI_DISP_4_CUBE
+#undef SYNTRA_FFI_DISP_4_PLANE
+#undef SYNTRA_FFI_DISP_4_ROW
+#undef SYNTRA_FFI_DISP_4
+#undef SYNTRA_FFI_DISP_3_PLANE
+#undef SYNTRA_FFI_DISP_3_ROW
+#undef SYNTRA_FFI_DISP_3
+#undef SYNTRA_FFI_DISP_2_ROW
+#undef SYNTRA_FFI_DISP_2
+#undef SYNTRA_FFI_DISP_1
+#undef SYNTRA_FFI_V_2
+#undef SYNTRA_FFI_V_1
+#undef SYNTRA_FFI_V_0
+#undef SYNTRA_FFI_T_2
+#undef SYNTRA_FFI_T_1
+#undef SYNTRA_FFI_T_0
 
 #if !defined(_WIN32)
     // On SysV x86-64 and ARM64 AAPCS64, integer and floating-point argument registers are
     // independent banks (up to 6 int / 8 double on x86-64, 8 int / 8 double on ARM64).
     // For argc in 5..=8, any interleaving of n_int int64_t and n_flt double arguments has
     // the exact same register and stack layout as (n_int ints..., n_flt doubles...).
-    if (argc >= 5 && argc <= 8) {
+    if (argc >= 5 && argc <= 8 && m_f32 == 0) {
         int64_t gi[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         double gd[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         int ni = 0, nf = 0;
         for (int i = 0; i < argc; i++) {
-            if ((m >> i) & 1u) {
+            if ((m_f64 >> i) & 1u) {
                 gd[nf++] = d[i];
             } else {
                 gi[ni++] = a[i];

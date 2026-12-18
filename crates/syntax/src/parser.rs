@@ -3,6 +3,9 @@ use crate::token::Token;
 use syntra_diagnostics::{Diagnostic, Span};
 
 const MAX_PARSE_DEPTH: usize = 128;
+const MAX_TYPE_DEPTH: usize = 64;
+const MAX_ARRAY_DIMS: usize = 32;
+const MAX_EXPR_CHAIN_DEPTH: usize = 256;
 
 pub struct Parser<'a> {
     tokens: &'a [(Token, Span)],
@@ -10,6 +13,7 @@ pub struct Parser<'a> {
     file_end_span: Span,
     split_greater: Option<Span>,
     depth: usize,
+    type_depth: usize,
     errors: Vec<Diagnostic>,
 }
 
@@ -21,6 +25,7 @@ impl<'a> Parser<'a> {
             file_end_span,
             split_greater: None,
             depth: 0,
+            type_depth: 0,
             errors: Vec::new(),
         }
     }
@@ -663,8 +668,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Result<TypeRef, Diagnostic> {
-        self.enter_depth(self.peek_span())?;
+        let span = self.peek_span();
+        if self.type_depth >= MAX_TYPE_DEPTH {
+            return Err(Diagnostic::error(
+                "LANG-010",
+                format!("Maximum type nesting depth ({MAX_TYPE_DEPTH}) exceeded"),
+                span,
+            ));
+        }
+        self.enter_depth(span)?;
+        self.type_depth += 1;
         let res = self.parse_type_inner();
+        self.type_depth = self.type_depth.saturating_sub(1);
         self.exit_depth();
         res
     }
@@ -672,7 +687,7 @@ impl<'a> Parser<'a> {
     fn parse_type_inner(&mut self) -> Result<TypeRef, Diagnostic> {
         let span = self.peek_span();
 
-        // Function type syntax: (T1, T2) => RetType
+        // Function type syntax: (T1, T2) => RetType, or grouped function-type array: ((T1) => RetType)[]
         if self.match_token(&Token::LParen) {
             let mut fn_params = Vec::new();
             if !self.check(&Token::RParen) {
@@ -687,13 +702,41 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(&Token::RParen, "Expected ')' in function type")?;
+            if fn_params.len() == 1
+                && fn_params[0].fn_params.is_some()
+                && !self.check(&Token::FatArrow)
+                && self.check(&Token::LBracket)
+            {
+                let mut grouped = fn_params.remove(0);
+                while self.match_token(&Token::LBracket) {
+                    let rb_span = self.expect(&Token::RBracket, "Expected ']' for array type")?;
+                    grouped.array_dims += 1;
+                    grouped.is_array = true;
+                    grouped.span = span.merge(rb_span);
+                    if grouped.array_dims > MAX_ARRAY_DIMS {
+                        return Err(Diagnostic::error(
+                            "LANG-010",
+                            format!("Maximum array nesting dimensions ({MAX_ARRAY_DIMS}) exceeded"),
+                            rb_span,
+                        ));
+                    }
+                }
+                return Ok(grouped);
+            }
             self.expect(&Token::FatArrow, "Expected '=>' in function type")?;
             let ret = self.parse_type()?;
             let end_span = ret.span;
             let mut array_dims = 0usize;
             while self.match_token(&Token::LBracket) {
-                self.expect(&Token::RBracket, "Expected ']' for array type")?;
+                let rb_span = self.expect(&Token::RBracket, "Expected ']' for array type")?;
                 array_dims += 1;
+                if array_dims > MAX_ARRAY_DIMS {
+                    return Err(Diagnostic::error(
+                        "LANG-010",
+                        format!("Maximum array nesting dimensions ({MAX_ARRAY_DIMS}) exceeded"),
+                        rb_span,
+                    ));
+                }
             }
             return Ok(TypeRef {
                 name: "__fn".to_string(),
@@ -759,8 +802,15 @@ impl<'a> Parser<'a> {
 
         let mut array_dims = 0usize;
         while self.match_token(&Token::LBracket) {
-            self.expect(&Token::RBracket, "Expected ']' for array type")?;
+            let rb_span = self.expect(&Token::RBracket, "Expected ']' for array type")?;
             array_dims += 1;
+            if array_dims > MAX_ARRAY_DIMS {
+                return Err(Diagnostic::error(
+                    "LANG-010",
+                    format!("Maximum array nesting dimensions ({MAX_ARRAY_DIMS}) exceeded"),
+                    rb_span,
+                ));
+            }
         }
 
         Ok(TypeRef {
@@ -1164,15 +1214,24 @@ impl<'a> Parser<'a> {
 
     /// Lookahead for a type syntax starting at `idx`, returning the index immediately after
     /// the type if it parses syntactically as a type.
-    fn scan_type_end(&self, mut idx: usize) -> Option<usize> {
+    fn scan_type_end(&self, idx: usize) -> Option<usize> {
+        self.scan_type_end_depth(idx, 0)
+    }
+
+    fn scan_type_end_depth(&self, mut idx: usize, type_depth: usize) -> Option<usize> {
+        if type_depth >= MAX_TYPE_DEPTH {
+            return None;
+        }
         let tok = self.tokens.get(idx).map(|(t, _)| t)?;
         match tok {
             Token::LParen => {
-                // Function type: (T1, T2) => RetType
+                // Function type: (T1, T2) => RetType, or grouped function-type array: ((T1) => RetType)[]
                 idx += 1;
+                let mut item_count = 0usize;
                 if self.tokens.get(idx).map(|(t, _)| t) != Some(&Token::RParen) {
                     loop {
-                        idx = self.scan_type_end(idx)?;
+                        idx = self.scan_type_end_depth(idx, type_depth + 1)?;
+                        item_count += 1;
                         if self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::Comma) {
                             idx += 1;
                             if self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::RParen) {
@@ -1187,11 +1246,16 @@ impl<'a> Parser<'a> {
                     return None;
                 }
                 idx += 1;
-                if self.tokens.get(idx).map(|(t, _)| t) != Some(&Token::FatArrow) {
+                if self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::FatArrow) {
+                    idx += 1;
+                    idx = self.scan_type_end_depth(idx, type_depth + 1)?;
+                } else if item_count == 1
+                    && self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::LBracket)
+                {
+                    // Grouped function-type array: ((Context) => void)[]
+                } else {
                     return None;
                 }
-                idx += 1;
-                idx = self.scan_type_end(idx)?;
             }
             Token::IntType
             | Token::FloatType
@@ -1214,6 +1278,9 @@ impl<'a> Parser<'a> {
                     let mut depth: i32 = 1;
                     idx += 1;
                     while idx < self.tokens.len() && depth > 0 {
+                        if depth > MAX_TYPE_DEPTH as i32 {
+                            return None;
+                        }
                         match &self.tokens[idx].0 {
                             Token::Less => depth += 1,
                             Token::Greater => depth -= 1,
@@ -1247,9 +1314,14 @@ impl<'a> Parser<'a> {
             }
             _ => return None,
         }
+        let mut dims = 0usize;
         while self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::LBracket)
             && self.tokens.get(idx + 1).map(|(t, _)| t) == Some(&Token::RBracket)
         {
+            dims += 1;
+            if dims > MAX_ARRAY_DIMS {
+                return None;
+            }
             idx += 2;
         }
         Some(idx)
@@ -1294,10 +1366,24 @@ impl<'a> Parser<'a> {
 
     fn parse_expression_inner(&mut self, min_bp: u8) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_primary()?;
+        let mut chain_steps: usize = 0;
 
         loop {
+            // Bound iterative left-leaning chains (e.g. `1+1+1+...` or `a.b.c...`) so
+            // downstream recursive AST passes & `Drop for Expr` can never stack-overflow.
+            if self.depth + chain_steps >= MAX_EXPR_CHAIN_DEPTH {
+                return Err(Diagnostic::error(
+                    "LANG-010",
+                    format!(
+                        "Maximum expression nesting/chain depth ({MAX_EXPR_CHAIN_DEPTH}) exceeded"
+                    ),
+                    self.peek_span(),
+                ));
+            }
+
             // Check for member access / method call: object.member or object.method(args)
             if self.match_token(&Token::Dot) {
+                chain_steps += 1;
                 let (member, m_span) =
                     self.expect_ident("Expected property or method name after '.'")?;
                 if self.match_token(&Token::LParen) {
@@ -1327,6 +1413,7 @@ impl<'a> Parser<'a> {
 
             // Check for direct function call: foo(a, b)
             if self.match_token(&Token::LParen) {
+                chain_steps += 1;
                 let args = self.parse_arg_list()?;
                 let rparen_span =
                     self.expect(&Token::RParen, "Expected ')' after function arguments")?;
@@ -1341,6 +1428,7 @@ impl<'a> Parser<'a> {
 
             // Check for index access: arr[i]
             if self.match_token(&Token::LBracket) {
+                chain_steps += 1;
                 let index = self.parse_expression(0)?;
                 let rbracket_span = self.expect(&Token::RBracket, "Expected ']' after index")?;
                 let span = left.span().merge(rbracket_span);
@@ -1381,6 +1469,7 @@ impl<'a> Parser<'a> {
             }
 
             self.advance(); // consume operator
+            chain_steps += 1;
             let right = self.parse_expression(r_bp)?;
             let span = left.span().merge(right.span());
             left = Expr::Binary {

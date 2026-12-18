@@ -71,16 +71,16 @@ func main(): int {
     // 3. Built-in JSON Subsystem
     println("[3] Testing JSON parse & stringify...");
     string jsonInput = "{\"host\": \"localhost\", \"port\": 8080}";
-    Map<string, string> config = Json.parse(jsonInput);
-    string host = config.get("host");
+    Map<string, any> config = Json.parse(jsonInput);
+    any host = config.get("host");
     println($"Parsed host: {host}");
 
     string serialized = Json.stringify(config);
     println($"Serialized JSON: {serialized}");
 
     // Standard library JsonHelper test
-    Map<string, string> helperParsed = JsonHelper.parseMap("{\"status\": \"ok\"}");
-    string status = helperParsed.get("status");
+    Map<string, any> helperParsed = JsonHelper.parseMap("{\"status\": \"ok\"}");
+    any status = helperParsed.get("status");
     println($"JsonHelper parsed status: {status}");
 
     // Standard library MapEntry test

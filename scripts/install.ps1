@@ -3,6 +3,7 @@
 #   irm https://raw.githubusercontent.com/OTopman/syntra/main/scripts/install.ps1 | iex
 
 $ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Arch = $env:PROCESSOR_ARCHITECTURE
 if ($Arch -and $Arch.ToUpperInvariant() -ne 'AMD64') {
@@ -10,8 +11,11 @@ if ($Arch -and $Arch.ToUpperInvariant() -ne 'AMD64') {
 }
 
 $Repo = if ($env:SYNTRA_REPO) { $env:SYNTRA_REPO } else { 'OTopman/syntra' }
+if (($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') -or ($Repo.Contains('..'))) {
+    throw "Invalid SYNTRA_REPO '$Repo' (expected owner/repo)"
+}
 $Version = if ($env:SYNTRA_VERSION) { $env:SYNTRA_VERSION } else { 'v1.0.0' }
-if ($Version -notmatch '^v\d+\.\d+\.\d+') {
+if (($Version -notmatch '^v\d+\.\d+\.\d+([-.][A-Za-z0-9.]+)?$') -or ($Version.Contains('..'))) {
     throw "Invalid SYNTRA_VERSION '$Version' (expected vMAJOR.MINOR.PATCH)"
 }
 $InstallDir = if ($env:SYNTRA_INSTALL_DIR) { $env:SYNTRA_INSTALL_DIR } else { Join-Path $HOME '.syntra' }
@@ -26,8 +30,8 @@ try {
     $SumsPath = Join-Path $TmpDir 'SHA256SUMS.txt'
 
     Write-Host "Downloading $Archive and SHA256SUMS.txt from $Repo ($Version)..."
-    Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
-    Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
+    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
+    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
 
     Write-Host "Verifying SHA-256 checksum..."
     $Expected = $null
@@ -72,7 +76,15 @@ try {
     $DocsDir = Join-Path $InstallDir 'docs'
     New-Item -ItemType Directory -Force -Path $BinDir, $StdlibDir, $DocsDir | Out-Null
 
-    Copy-Item (Join-Path $StageDir 'bin\syn.exe') (Join-Path $BinDir 'syn.exe') -Force
+    $SynDest = Join-Path $BinDir 'syn.exe'
+    $SynStage = Join-Path $BinDir ("syn.exe.new." + [System.Guid]::NewGuid().ToString('N'))
+    Copy-Item (Join-Path $StageDir 'bin\syn.exe') $SynStage -Force
+    try {
+        Move-Item -Path $SynStage -Destination $SynDest -Force
+    } catch {
+        Remove-Item -Force $SynStage -ErrorAction SilentlyContinue
+        throw
+    }
     Copy-Item (Join-Path $StageDir 'share\syntra\stdlib\*.syn') $StdlibDir -Force
     Copy-Item (Join-Path $StageDir 'docs\*') $DocsDir -Force -ErrorAction SilentlyContinue
     foreach ($lic in @('LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE')) {

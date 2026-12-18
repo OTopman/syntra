@@ -572,7 +572,9 @@ class MimeSerializer {
             if (ch == 10) {
                 lineLen = 0;
             } else if (ch == 13) {
-                // Allowed as part of CRLF
+                if (i + 1 >= len || body.charCodeAt(i + 1) != 10) {
+                    return false;
+                }
             } else if (ch == 0 || ch > 126 || (ch < 32 && ch != 9)) {
                 return false;
             } else {
@@ -851,21 +853,62 @@ class EmailParser {
         int i = 0;
         while (i < n) {
             int b0 = bytes[i];
-            if (b0 <= 127) {
+            if (b0 < 0 || b0 > 255) {
+                parts.push(String.fromCharCode(65533));
+                i = i + 1;
+            } else if (b0 <= 127) {
                 parts.push(String.fromCharCode(b0));
                 i = i + 1;
             } else if (b0 >= 194 && b0 <= 223 && i + 1 < n) {
-                int cp2 = (b0 - 192) * 64 + (bytes[i + 1] - 128);
-                parts.push(String.fromCharCode(cp2));
-                i = i + 2;
+                int b1 = bytes[i + 1];
+                if (b1 >= 128 && b1 <= 191) {
+                    int cp2 = ((b0 & 31) << 6) | (b1 & 63);
+                    if (cp2 >= 128) {
+                        parts.push(String.fromCharCode(cp2));
+                        i = i + 2;
+                    } else {
+                        parts.push(String.fromCharCode(65533));
+                        i = i + 1;
+                    }
+                } else {
+                    parts.push(String.fromCharCode(65533));
+                    i = i + 1;
+                }
             } else if (b0 >= 224 && b0 <= 239 && i + 2 < n) {
-                int cp3 = (b0 - 224) * 4096 + (bytes[i + 1] - 128) * 64 + (bytes[i + 2] - 128);
-                parts.push(String.fromCharCode(cp3));
-                i = i + 3;
+                int b1 = bytes[i + 1];
+                int b2 = bytes[i + 2];
+                if (b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191 &&
+                    ((b0 == 224 && b1 < 160) == false) && ((b0 == 237 && b1 >= 160) == false)) {
+                    int cp3 = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+                    if (cp3 >= 2048 && (cp3 < 55296 || cp3 > 57343)) {
+                        parts.push(String.fromCharCode(cp3));
+                        i = i + 3;
+                    } else {
+                        parts.push(String.fromCharCode(65533));
+                        i = i + 1;
+                    }
+                } else {
+                    parts.push(String.fromCharCode(65533));
+                    i = i + 1;
+                }
             } else if (b0 >= 240 && b0 <= 244 && i + 3 < n) {
-                int cp4 = (b0 - 240) * 262144 + (bytes[i + 1] - 128) * 4096 + (bytes[i + 2] - 128) * 64 + (bytes[i + 3] - 128);
-                parts.push(String.fromCharCode(cp4));
-                i = i + 4;
+                int b1 = bytes[i + 1];
+                int b2 = bytes[i + 2];
+                int b3 = bytes[i + 3];
+                if (b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 &&
+                    ((b0 == 240 && b1 < 144) == false) && ((b0 == 244 && b1 > 143) == false)) {
+                    int cp4 = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63);
+                    if (cp4 >= 65536 && cp4 <= 1114111) {
+                        parts.push(String.fromCharCode(cp4));
+                        i = i + 4;
+                    } else {
+                        parts.push(String.fromCharCode(65533));
+                        i = i + 1;
+                    }
+                } else {
+                    parts.push(String.fromCharCode(65533));
+                    i = i + 1;
+                }
             } else {
                 parts.push(String.fromCharCode(65533));
                 i = i + 1;
@@ -1094,6 +1137,13 @@ class EmailParser {
     }
 
     public static func parseMultipartBody(EmailMessage msg, string body, string boundary): void {
+        EmailParser.parseMultipartBodyDepth(msg, body, boundary, 0);
+    }
+
+    private static func parseMultipartBodyDepth(EmailMessage msg, string body, string boundary, int depth): void {
+        if (depth >= 16) {
+            throw "MIME multipart nesting depth exceeded maximum (16)";
+        }
         string marker = "--" + boundary;
         int start = body.indexOf(marker);
 
@@ -1105,7 +1155,7 @@ class EmailParser {
             } else {
                 string partRaw = afterStart.slice(0, nextRel).trim();
                 if (partRaw.length() > 0 && partRaw != "--") {
-                    EmailParser.parseMimePart(msg, partRaw);
+                    EmailParser.parseMimePartDepth(msg, partRaw, depth + 1);
                 }
                 start = start + marker.length() + nextRel;
             }
@@ -1113,6 +1163,13 @@ class EmailParser {
     }
 
     public static func parseMimePart(EmailMessage msg, string partRaw): void {
+        EmailParser.parseMimePartDepth(msg, partRaw, 0);
+    }
+
+    private static func parseMimePartDepth(EmailMessage msg, string partRaw, int depth): void {
+        if (depth > 16) {
+            throw "MIME multipart nesting depth exceeded maximum (16)";
+        }
         int blankIdx = partRaw.indexOf("\r\n\r\n");
         int offset = 4;
         if (blankIdx < 0) {
@@ -1177,7 +1234,7 @@ class EmailParser {
         } else if (ct.toLower().contains("multipart/")) {
             string subBoundary = EmailParser.extractBoundary(ct);
             if (subBoundary.length() > 0) {
-                EmailParser.parseMultipartBody(msg, partBody, subBoundary);
+                EmailParser.parseMultipartBodyDepth(msg, partBody, subBoundary, depth + 1);
             }
         } else if (ct.toLower().contains("text/html")) {
             msg.html = EmailParser.decodeTransferEncoding(partBody.trim(), cte);
@@ -1743,19 +1800,45 @@ class SmtpTransport {
         }
     }
 
-    /// Performs RFC 5321 §4.5.2 transparency dot-stuffing in O(N).
+    /// Performs RFC 5321 §4.5.2 transparency dot-stuffing in O(N), normalizing bare `\r`
+    /// as line delimiters so `\r.\r` can never terminate SMTP `DATA` prematurely.
     private static func dotStuffMime(string mime): string {
-        string[] lines = EmailParser.splitLines(mime);
-        string[] out = [];
+        string[] lines = [];
+        int len = mime.length();
+        int lineStart = 0;
         int i = 0;
-        while (i < lines.length()) {
-            string line = lines[i];
+        while (i < len) {
+            int ch = mime.charCodeAt(i);
+            if (ch == 13) {
+                lines.push(mime.slice(lineStart, i));
+                if (i + 1 < len && mime.charCodeAt(i + 1) == 10) {
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                }
+                lineStart = i;
+            } else if (ch == 10) {
+                lines.push(mime.slice(lineStart, i));
+                i = i + 1;
+                lineStart = i;
+            } else {
+                i = i + 1;
+            }
+        }
+        if (lineStart < len) {
+            lines.push(mime.slice(lineStart, len));
+        }
+
+        string[] out = [];
+        int li = 0;
+        while (li < lines.length()) {
+            string line = lines[li];
             if (line.startsWith(".")) {
                 out.push("." + line);
             } else {
                 out.push(line);
             }
-            i = i + 1;
+            li = li + 1;
         }
         return out.join("\r\n") + "\r\n";
     }

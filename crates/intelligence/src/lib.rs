@@ -67,12 +67,13 @@ impl IntelligenceCoordinator {
         )
     }
 
-    fn from_paths(
+    /// Constructs an `IntelligenceCoordinator` failing closed on tampered/corrupt registry manifests.
+    pub fn try_from_paths(
         mode: PolicyMode,
         dataset_path: &std::path::Path,
         registry_path: &std::path::Path,
-    ) -> Self {
-        let mut registry = VersionedModelRegistry::load_or_default(registry_path);
+    ) -> Result<Self, String> {
+        let mut registry = VersionedModelRegistry::load_or_init(registry_path)?;
         if dataset_path.is_file() {
             if let Ok(dataset) = OptimizationDataset::load_validated_from_file(dataset_path) {
                 let (train_set, test_set) = dataset.split_train_test(0.20);
@@ -103,11 +104,40 @@ impl IntelligenceCoordinator {
             Box::new(ResearchAgent),
         ];
 
-        Self {
+        Ok(Self {
             policy_manager: PolicyManager::new(mode),
             planner: StrategyPlanner::new(),
             registry,
             agents,
+        })
+    }
+
+    fn from_paths(
+        mode: PolicyMode,
+        dataset_path: &std::path::Path,
+        registry_path: &std::path::Path,
+    ) -> Self {
+        match Self::try_from_paths(mode, dataset_path, registry_path) {
+            Ok(coordinator) => coordinator,
+            Err(err) => {
+                eprintln!(
+                    "Warning: intelligence coordinator failing closed due to invalid registry '{}': {err}",
+                    registry_path.display()
+                );
+                Self {
+                    policy_manager: PolicyManager::new(mode),
+                    planner: StrategyPlanner::new(),
+                    registry: VersionedModelRegistry::new_fail_closed(),
+                    agents: vec![
+                        Box::new(ProgrammeAgent),
+                        Box::new(MemoryAgent),
+                        Box::new(ExecutionAgent),
+                        Box::new(HardwareAgent),
+                        Box::new(PerformanceAgent),
+                        Box::new(ResearchAgent),
+                    ],
+                }
+            }
         }
     }
 
@@ -424,6 +454,8 @@ mod tests {
         let mut new_model = ModelPredictor::new_default_baseline();
         new_model.metadata.version = "2.0.0".to_string();
         new_model.metadata.digest = "digest_v2".to_string();
+        new_model.ensemble.version = "2.0.0".to_string();
+        new_model.ensemble.digest = "digest_v2".to_string();
 
         registry
             .register_model(new_model, None)
@@ -566,6 +598,7 @@ mod tests {
             functions: Vec::new(),
             class_sizes: std::collections::HashMap::new(),
             extern_funcs: Vec::new(),
+            ..Default::default()
         };
         let mut coordinator = IntelligenceCoordinator::new(PolicyMode::Approve);
         coordinator.planner.max_candidate_plans = 0;

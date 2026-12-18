@@ -105,11 +105,20 @@ pub struct DecisionStump {
 impl DecisionStump {
     pub fn predict(&self, feat: &[f64]) -> f64 {
         let val = feat.get(self.feature_idx).copied().unwrap_or(0.0);
-        if val <= self.threshold {
-            self.left_val * self.weight
-        } else {
-            self.right_val * self.weight
+        if !val.is_finite()
+            || !self.threshold.is_finite()
+            || !self.left_val.is_finite()
+            || !self.right_val.is_finite()
+            || !self.weight.is_finite()
+        {
+            return f64::NAN;
         }
+        let chosen = if val <= self.threshold {
+            self.left_val
+        } else {
+            self.right_val
+        };
+        chosen * self.weight
     }
 }
 
@@ -253,6 +262,9 @@ impl SupervisedEnsembleModel {
 
         let feat_vec = Self::to_feature_vec(&req.features);
         let (raw_speedup, std_dev) = self.raw_predict(&feat_vec);
+        if !raw_speedup.is_finite() || !std_dev.is_finite() {
+            return self.deterministic_fallback(req, true, false);
+        }
 
         let memory_recommendation = MemoryDomainRecommendation::Unavailable {
             reason: "ownership and arena lifetime checks are not implemented".to_string(),
@@ -315,6 +327,9 @@ impl SupervisedEnsembleModel {
 
             let mean_pred = raw_speedup * strat_multiplier;
             let margin = (std_dev * 1.96).max(1.0);
+            if !mean_pred.is_finite() || !margin.is_finite() {
+                return self.deterministic_fallback(req, true, false);
+            }
             let confidence = (1.0 / (1.0 + (margin / mean_pred.max(1.0)))).clamp(0.60, 0.98);
 
             predictions.push(StrategyPrediction {

@@ -284,6 +284,7 @@ fn inflate_deflate(
         13, 13,
     ];
 
+    let member_start = out.len();
     let mut reader = BitReader::new(input);
     loop {
         let bfinal = reader.read_bits(1)?;
@@ -330,7 +331,7 @@ fn inflate_deflate(
                         }
                         let dist =
                             DIST_BASE[dist_sym] + reader.read_bits(DIST_EXTRA[dist_sym])? as usize;
-                        if dist == 0 || dist > out.len() {
+                        if dist == 0 || dist > out.len().saturating_sub(member_start) {
                             return Err(
                                 "DEFLATE back-reference distance exceeds output buffer".to_string()
                             );
@@ -484,7 +485,7 @@ fn parse_tar_number(field: &[u8]) -> Result<u64, String> {
         let mut val: u64 = u64::from(field[0] & 0x7F);
         for &b in &field[1..] {
             val = val
-                .checked_shl(8)
+                .checked_mul(256)
                 .ok_or_else(|| "Tar numeric field overflow".to_string())?
                 | u64::from(b);
         }
@@ -572,17 +573,45 @@ fn validate_and_normalize_entry_path(raw: &str, is_dir: bool) -> Result<Option<P
         || raw.starts_with('\\')
         || raw.contains('\\')
         || raw.contains('\0')
-        || raw.bytes().any(|b| b < 0x20)
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
     {
         return Err(format!(
             "Unsafe path entry '{raw}' rejected inside package archive"
         ));
     }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    if trimmed.contains(':') {
         return Err(format!(
-            "Windows drive-prefixed path entry '{raw}' rejected inside package archive"
+            "Colon/drive/ADS path entry '{raw}' rejected inside package archive"
         ));
+    }
+
+    fn is_windows_reserved_stem(seg: &str) -> bool {
+        let stem = seg.split('.').next().unwrap_or(seg);
+        matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        )
     }
 
     let mut normalized = PathBuf::new();
@@ -594,7 +623,10 @@ fn validate_and_normalize_entry_path(raw: &str, is_dir: bool) -> Result<Option<P
                     .to_str()
                     .ok_or_else(|| "Non-UTF8 path segment in package archive".to_string())?;
                 if seg_str.is_empty()
-                    || seg_str.starts_with('-') && normalized.as_os_str().is_empty()
+                    || (seg_str.starts_with('-') && normalized.as_os_str().is_empty())
+                    || seg_str.ends_with('.')
+                    || seg_str.ends_with(' ')
+                    || is_windows_reserved_stem(seg_str)
                 {
                     return Err(format!(
                         "Unsafe path segment '{seg_str}' rejected inside package archive"
@@ -632,11 +664,14 @@ enum VerifiedTarEntry<'a> {
 
 fn parse_and_validate_tar<'a>(tar_bytes: &'a [u8]) -> Result<Vec<VerifiedTarEntry<'a>>, String> {
     let mut entries = Vec::new();
-    let mut seen_files: HashSet<PathBuf> = HashSet::new();
-    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
     let mut global_pax: HashMap<String, String> = HashMap::new();
     let mut next_pax: HashMap<String, String> = HashMap::new();
     let mut next_gnu_longname: Option<String> = None;
+
+    let path_ci_key =
+        |p: &Path| -> String { p.to_string_lossy().replace('\\', "/").to_ascii_lowercase() };
 
     let mut offset = 0usize;
     let mut total_file_bytes = 0usize;
@@ -652,10 +687,13 @@ fn parse_and_validate_tar<'a>(tar_bytes: &'a [u8]) -> Result<Vec<VerifiedTarEntr
 
         let typeflag = header[156];
         let mut size = parse_tar_number(&header[124..136])?;
-        if let Some(pax_size) = next_pax.get("size").or_else(|| global_pax.get("size")) {
-            size = pax_size
-                .parse::<u64>()
-                .map_err(|_| format!("Invalid PAX size '{pax_size}'"))?;
+        let is_meta_header = matches!(typeflag, b'x' | b'g' | b'L' | b'K');
+        if !is_meta_header {
+            if let Some(pax_size) = next_pax.get("size").or_else(|| global_pax.get("size")) {
+                size = pax_size
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid PAX size '{pax_size}'"))?;
+            }
         }
         let size_usize = usize::try_from(size)
             .map_err(|_| "Tar entry size exceeds platform address space".to_string())?;
@@ -745,29 +783,35 @@ fn parse_and_validate_tar<'a>(tar_bytes: &'a [u8]) -> Result<Vec<VerifiedTarEntr
             ));
         }
 
-        // Check every ancestor prefix is not already a regular file.
+        // Check every ancestor prefix is not already a regular file, and record all implicit
+        // ancestor directories so a later regular file cannot collide with an implicit parent dir.
         for ancestor in rel_path.ancestors().skip(1) {
-            if !ancestor.as_os_str().is_empty() && seen_files.contains(ancestor) {
-                return Err(format!(
-                    "Conflicting path in package archive: '{}' collides with file '{}'",
-                    rel_path.display(),
-                    ancestor.display()
-                ));
+            if !ancestor.as_os_str().is_empty() {
+                let anc_key = path_ci_key(ancestor);
+                if seen_files.contains(&anc_key) {
+                    return Err(format!(
+                        "Conflicting path in package archive: '{}' collides with file '{}'",
+                        rel_path.display(),
+                        ancestor.display()
+                    ));
+                }
+                seen_dirs.insert(anc_key);
             }
         }
 
+        let rel_key = path_ci_key(&rel_path);
         if is_dir {
-            if seen_files.contains(&rel_path) {
+            if seen_files.contains(&rel_key) {
                 return Err(format!(
                     "Conflicting directory/file path in package archive: '{}'",
                     rel_path.display()
                 ));
             }
-            if seen_dirs.insert(rel_path.clone()) {
+            if seen_dirs.insert(rel_key) {
                 entries.push(VerifiedTarEntry::Dir(rel_path));
             }
         } else {
-            if seen_dirs.contains(&rel_path) || !seen_files.insert(rel_path.clone()) {
+            if seen_dirs.contains(&rel_key) || !seen_files.insert(rel_key) {
                 return Err(format!(
                     "Duplicate or conflicting file path in package archive: '{}'",
                     rel_path.display()
@@ -894,24 +938,23 @@ pub fn extract_verified_targz_bytes(
                         target_path.display()
                     )
                 })?;
-                drop(file);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let mode = if executable { 0o755 } else { 0o644 };
-                    fs::set_permissions(&target_path, fs::Permissions::from_mode(mode)).map_err(
-                        |e| {
+                    file.set_permissions(fs::Permissions::from_mode(mode))
+                        .map_err(|e| {
                             format!(
                                 "Failed to set permissions on extracted file '{}': {e}",
                                 target_path.display()
                             )
-                        },
-                    )?;
+                        })?;
                 }
                 #[cfg(not(unix))]
                 {
                     let _ = executable;
                 }
+                drop(file);
                 extracted_files += 1;
             }
         }

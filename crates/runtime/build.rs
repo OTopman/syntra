@@ -8,11 +8,19 @@ fn compile_c_archive(out_dir: &Path, src: &str, stem: &str, target: &str) {
     if is_msvc {
         let obj_path = out_dir.join(format!("{stem}.obj"));
         let lib_path = out_dir.join(format!("{stem}.lib"));
+        let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+        let crt_flag = if target_features.split(',').any(|f| f == "crt-static") {
+            "/MT"
+        } else {
+            "/MD"
+        };
 
         let status = Command::new("cl.exe")
             .arg("/nologo")
             .arg("/c")
             .arg("/O2")
+            .arg(crt_flag)
+            .arg("/D_CRT_SECURE_NO_WARNINGS")
             .arg("/W3")
             .arg(format!("/Fo:{}", obj_path.display()))
             .arg(src)
@@ -82,5 +90,6 @@ fn main() {
         println!("cargo:rustc-link-lib=dl");
     } else if target.contains("windows") {
         println!("cargo:rustc-link-lib=ws2_32");
+        println!("cargo:rustc-link-lib=crypt32");
     }
 }

@@ -291,7 +291,9 @@ pub fn lower_and_verify(program: &Program) -> Result<SirModule, Vec<Diagnostic>>
 pub fn verify_module(module: &SirModule) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for func in &module.functions {
-        let verifier = SirVerifier::new(func).with_module(module);
+        let verifier = SirVerifier::new(func)
+            .with_module(module)
+            .with_hierarchy(&module.class_parents, &module.interface_implementors);
         if let Err(errs) = verifier.verify() {
             diagnostics.extend(errs);
         }
@@ -1315,6 +1317,7 @@ mod tests {
             functions: vec![func],
             class_sizes: std::collections::HashMap::new(),
             extern_funcs: Vec::new(),
+            ..Default::default()
         };
 
         let printed = print_sir_module(&module);

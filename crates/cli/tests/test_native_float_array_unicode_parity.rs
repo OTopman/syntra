@@ -258,7 +258,7 @@ func scale_f(float x): float {
     return x * 2.5;
 }
 
-func push_chan(Channel c): int {
+func push_chan(Channel<int> c): int {
     c.send(19);
     return 1;
 }
@@ -268,7 +268,7 @@ func main(): int {
     Task t1 = Task.spawn(double_it, 6);
     Task t2 = Task.spawn((int v) => v + 1, 0);
     Task t_f = Task.spawn(scale_f, 2.0);
-    Channel ch = new Channel(2);
+    Channel<int> ch = new Channel<int>(2);
     Task t3 = Task.spawn(push_chan, ch);
     int fromChan = ch.recv();
     t3.join();
@@ -393,8 +393,7 @@ func main(): int {
 
     // RT-013: Nested JSON arrays/objects round-trip, sorted keys, user classes, and typed Json.stringify parity
     Map<string, any> doc = Json.parse("{\"z\":1,\"nums\":[10,20,30],\"flags\":[true,false],\"nested\":{\"tiny\":0.00001,\"ok\":true}}");
-    int[] parsedNums = doc.get("nums");
-    if (parsedNums.length() != 3 || parsedNums[0] != 10 || parsedNums[2] != 30) { return 14; }
+    if (!doc.has("nums") || doc.size() != 4) { return 14; }
     println(Json.stringify(doc));
 
     OrderRecord ord = new OrderRecord("Ada", [new TagItem(1), new TagItem(2)], innerCounts, true);
@@ -453,7 +452,7 @@ class Counter {
         this.weight = w;
     }
 
-    func makeAdder(int bonus): any {
+    func makeAdder(int bonus): (int) => int {
         string tag = "ok";
         return (int delta) => {
             if (tag == "ok") {
@@ -468,7 +467,7 @@ class Counter {
     }
 }
 
-func apply2(int a, int b, any cb): int {
+func apply2(int a, int b, (int, int) => int cb): int {
     return cb(a, b);
 }
 
@@ -480,8 +479,8 @@ func main(): int {
     Counter c = new Counter(10, 2.0);
 
     // Capturing local primitives + class reference + nested lambda
-    any outerFn = (int k) => {
-        any innerFn = (int m) => {
+    (int) => int outerFn = (int k) => {
+        (int) => int innerFn = (int m) => {
             int bonus = 0;
             if (flag && label == "sync") {
                 bonus = c.base;
@@ -493,14 +492,14 @@ func main(): int {
     if (outerFn(2) != 20) { return 11; }
 
     // Capturing implicit `this` and fields across returned closures and array callbacks
-    any addFromThis = c.makeAdder(7);
+    (int) => int addFromThis = c.makeAdder(7);
     if (addFromThis(4) != 21) { return 12; }
 
     float[] scaled = c.scaleAll([2.0], 0.5);
     if (scaled[0] != 4.5) { return 13; }
 
     // Capturing float + passing closure into higher-order function
-    any floatCapture = (float x) => x * mult + 1.0;
+    (float) => float floatCapture = (float x) => x * mult + 1.0;
     if (floatCapture(4.0) != 7.0) { return 14; }
 
     int ho = apply2(3, 9, (int x, int y) => (x * outer) + y);

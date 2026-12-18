@@ -21,7 +21,7 @@ class JsonHelper {
     ///
     /// ```syntra
     /// string raw = "{\"host\":\"localhost\",\"port\":\"8080\"}";
-    /// Map<string, string> map = JsonHelper.parseMap(raw);
+    /// Map<string, any> map = JsonHelper.parseMap(raw);
     /// System.println("Host: " + map.get("host"));
     /// ```
     ///
@@ -29,7 +29,7 @@ class JsonHelper {
     /// @return Key-value map representation of JSON object.
     /// @throws RuntimeException If JSON string contains invalid syntax.
     /// @since v0.1.0
-    static func parseMap(string jsonStr): Map<string, string> {
+    static func parseMap(string jsonStr): Map<string, any> {
         return Json.parse(jsonStr);
     }
 

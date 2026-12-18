@@ -115,12 +115,84 @@ impl PgoOptimizationPass {
         }
 
         // Forward single-store local stack slots (the standard lowered parameter/local pattern)
-        // directly to their stored values, avoiding unnecessary stack allocs when inlining!
+        // directly to their stored values ONLY when:
+        //   1. The slot has exactly 1 Store in the entry block (never 0 stores),
+        //   2. Every use of the slot is solely as `Store.ptr` or `Load.ptr` (never escapes as a value),
+        //   3. The single Store strictly precedes every Load of the slot in block order.
         let bb = &leaf.blocks[0];
-        let mut slot_store_counts: HashMap<ValueId, usize> = HashMap::new();
+        let mut stack_alloc_slots: HashSet<ValueId> = HashSet::new();
         for inst in &bb.instructions {
-            if let Op::Store { ptr, .. } = &inst.op {
-                *slot_store_counts.entry(*ptr).or_insert(0) += 1;
+            if matches!(
+                &inst.op,
+                Op::Alloc {
+                    domain: MemoryDomain::Stack,
+                    ..
+                }
+            ) {
+                stack_alloc_slots.insert(inst.result);
+            }
+        }
+        let mut slot_store_pos: HashMap<ValueId, (usize, usize)> = HashMap::new(); // (count, first_idx)
+        let mut slot_first_load: HashMap<ValueId, usize> = HashMap::new();
+        let mut slot_disqualified: HashSet<ValueId> = HashSet::new();
+        for (idx, inst) in bb.instructions.iter().enumerate() {
+            match &inst.op {
+                Op::Store { ptr, val } => {
+                    if stack_alloc_slots.contains(ptr) {
+                        let entry = slot_store_pos.entry(*ptr).or_insert((0, idx));
+                        entry.0 += 1;
+                    }
+                    if stack_alloc_slots.contains(val) {
+                        slot_disqualified.insert(*val);
+                    }
+                }
+                Op::Load { ptr } => {
+                    if stack_alloc_slots.contains(ptr) {
+                        slot_first_load.entry(*ptr).or_insert(idx);
+                    }
+                }
+                other => {
+                    let ops: Vec<ValueId> = match other {
+                        Op::Binary { left, right, .. } => vec![*left, *right],
+                        Op::GetField { object, .. } => vec![*object],
+                        Op::SetField { object, val, .. } => vec![*object, *val],
+                        Op::AllocArray { len, .. } => vec![*len],
+                        Op::GetIndex { array, index } => vec![*array, *index],
+                        Op::SetIndex { array, index, val } => vec![*array, *index, *val],
+                        Op::ArrayLength { array } => vec![*array],
+                        Op::IntToFloat(v) => vec![*v],
+                        Op::Call { args, .. } | Op::NewObject { args, .. } => args.clone(),
+                        Op::Guard {
+                            cond, deopt_args, ..
+                        } => std::iter::once(*cond)
+                            .chain(deopt_args.iter().copied())
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    for op_id in ops {
+                        if stack_alloc_slots.contains(&op_id) {
+                            slot_disqualified.insert(op_id);
+                        }
+                    }
+                }
+            }
+        }
+        if stack_alloc_slots.contains(&ret_val) {
+            slot_disqualified.insert(ret_val);
+        }
+        let mut forwardable_slots: HashSet<ValueId> = HashSet::new();
+        for &slot in &stack_alloc_slots {
+            if slot_disqualified.contains(&slot) {
+                continue;
+            }
+            if let Some(&(count, store_idx)) = slot_store_pos.get(&slot) {
+                let load_order_ok = slot_first_load
+                    .get(&slot)
+                    .map(|&first_load| store_idx < first_load)
+                    .unwrap_or(true);
+                if count == 1 && load_order_ok {
+                    forwardable_slots.insert(slot);
+                }
             }
         }
         let mut slot_current_val: HashMap<ValueId, ValueId> = HashMap::new();
@@ -132,19 +204,21 @@ impl PgoOptimizationPass {
                 Op::Alloc {
                     domain: MemoryDomain::Stack,
                     ..
-                } if slot_store_counts.get(&inst.result).copied().unwrap_or(0) <= 1 => {
+                } if forwardable_slots.contains(&inst.result) => {
                     // Forwarded slot — elide Alloc
                     continue;
                 }
-                Op::Store { ptr, val } if slot_store_counts.get(ptr).copied().unwrap_or(0) <= 1 => {
+                Op::Store { ptr, val } if forwardable_slots.contains(ptr) => {
                     let mapped_v = final_val_map.get(val).copied().unwrap_or(*val);
                     slot_current_val.insert(*ptr, mapped_v);
                     continue;
                 }
                 Op::Load { ptr } => {
-                    if let Some(&forwarded) = slot_current_val.get(ptr) {
-                        final_val_map.insert(inst.result, forwarded);
-                        continue;
+                    if forwardable_slots.contains(ptr) {
+                        if let Some(&forwarded) = slot_current_val.get(ptr) {
+                            final_val_map.insert(inst.result, forwarded);
+                            continue;
+                        }
                     }
                     let mapped_ptr = final_val_map.get(ptr).copied().unwrap_or(*ptr);
                     let fresh = if inst.result == ret_val {
@@ -425,6 +499,7 @@ mod tests {
             functions: vec![callee, caller],
             class_sizes: HashMap::new(),
             extern_funcs: Vec::new(),
+            ..Default::default()
         };
 
         let pass = PgoOptimizationPass::new(
@@ -442,6 +517,7 @@ mod tests {
         ));
         for function in &module.functions {
             syntra_sir::SirVerifier::new(function)
+                .with_module(&module)
                 .verify()
                 .expect("inlined SIR must preserve verifier invariants");
         }
@@ -507,6 +583,7 @@ mod tests {
             functions: vec![callee, caller],
             class_sizes: HashMap::new(),
             extern_funcs: Vec::new(),
+            ..Default::default()
         };
         let pass = PgoOptimizationPass::new(
             ["hot_caller".to_string()].into_iter().collect(),

@@ -370,14 +370,20 @@ impl<'a> AstJitLowerer<'a> {
                 }
                 let head_bb = self.builder.create_block();
                 let body_bb = self.builder.create_block();
-                let exit_bb = self.builder.create_block();
+                let exit_bb = condition.as_ref().map(|_| self.builder.create_block());
 
                 self.builder.ins().jump(head_bb, &[]);
                 self.builder.switch_to_block(head_bb);
                 if let Some(c) = condition {
                     let (cond_val, cond_ty) = self.lower_expr(c)?;
                     let cond_i8 = self.coerce(cond_val, cond_ty, JitScalarType::Bool)?;
-                    self.builder.ins().brif(cond_i8, body_bb, &[], exit_bb, &[]);
+                    self.builder.ins().brif(
+                        cond_i8,
+                        body_bb,
+                        &[],
+                        exit_bb.expect("exit_bb present with condition"),
+                        &[],
+                    );
                 } else {
                     self.builder.ins().jump(body_bb, &[]);
                 }
@@ -396,9 +402,13 @@ impl<'a> AstJitLowerer<'a> {
                 self.builder.seal_block(body_bb);
                 self.builder.seal_block(head_bb);
 
-                self.builder.switch_to_block(exit_bb);
-                self.builder.seal_block(exit_bb);
-                self.terminated = condition.is_none();
+                if let Some(ebb) = exit_bb {
+                    self.builder.switch_to_block(ebb);
+                    self.builder.seal_block(ebb);
+                    self.terminated = false;
+                } else {
+                    self.terminated = true;
+                }
                 self.scopes.pop();
                 Ok(())
             }

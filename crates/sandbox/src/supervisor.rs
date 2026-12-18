@@ -386,12 +386,12 @@ impl ProcessSupervisor {
         }
 
         // Verify cleanup (which kills Job / process tree, closing child pipe ends so readers finish).
+        // Always drop receivers and join reader threads even if `verify_and_cleanup()` returns Err.
         let duration = t0.elapsed();
         let telemetry_error = child.post_run_telemetry();
         let evidence = child.capability_evidence();
-        let cleanup = child.verify_and_cleanup()?;
+        let cleanup_res = child.verify_and_cleanup();
 
-        // Drop receivers before joining so any blocked reader sends observe disconnection immediately.
         drop(rx_out);
         drop(rx_err);
         if let Some(h) = h_out {
@@ -400,6 +400,7 @@ impl ProcessSupervisor {
         if let Some(h) = h_err {
             let _ = h.join();
         }
+        let cleanup = cleanup_res?;
 
         Ok(SupervisedExecution {
             stdout: String::from_utf8_lossy(&stdout_buf).into_owned(),

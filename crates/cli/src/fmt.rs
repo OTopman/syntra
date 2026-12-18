@@ -36,8 +36,17 @@ pub fn format_source(source: &str) -> String {
     let mut indent_level: usize = 0;
     let mut consecutive_blank_lines = 0usize;
     let mut block_comment_depth: usize = 0;
+    let mut str_mode = ScanStringMode::None;
 
     for raw_line in source.lines() {
+        if str_mode != ScanStringMode::None {
+            let scan = format_and_scan_line(raw_line, &mut block_comment_depth, &mut str_mode);
+            out.push_str(&scan.formatted);
+            out.push('\n');
+            consecutive_blank_lines = 0;
+            continue;
+        }
+
         let trimmed_end = raw_line.trim_end();
         let trimmed = trimmed_end.trim_start();
 
@@ -88,7 +97,7 @@ pub fn format_source(source: &str) -> String {
             continue;
         }
 
-        let scan = format_and_scan_line(trimmed, &mut block_comment_depth);
+        let scan = format_and_scan_line(trimmed, &mut block_comment_depth, &mut str_mode);
 
         // Dedent for all leading closing braces/brackets before emitting this line
         // (handles `}`, `}}`, `} else {`, `} catch (e) {`, `} finally {`, `]`, `]);`).
@@ -125,18 +134,23 @@ struct LineScanResult {
 enum ScanStringMode {
     None,
     Regular,
+    CharLit,
     Interpolated { brace_depth: usize },
 }
 
-/// Formats a single trimmed line while strictly respecting strings, interpolated strings,
+/// Formats a single line while strictly respecting strings, char literals, interpolated strings,
 /// line comments, and nested block comments.
-fn format_and_scan_line(line: &str, block_comment_depth: &mut usize) -> LineScanResult {
+fn format_and_scan_line(
+    line: &str,
+    block_comment_depth: &mut usize,
+    str_mode: &mut ScanStringMode,
+) -> LineScanResult {
     let mut res = String::with_capacity(line.len() + 8);
     let chars: Vec<char> = line.chars().collect();
     let len = chars.len();
     let mut i = 0usize;
-    let mut str_mode = ScanStringMode::None;
     let mut in_interp_expr_string = false;
+    let started_in_string = *str_mode != ScanStringMode::None;
 
     let mut at_line_start = true;
     let mut leading_closers = 0usize;
@@ -165,7 +179,7 @@ fn format_and_scan_line(line: &str, block_comment_depth: &mut usize) -> LineScan
             continue;
         }
 
-        match str_mode {
+        match *str_mode {
             ScanStringMode::Regular => {
                 if ch == '\\' && i + 1 < len {
                     res.push(ch);
@@ -174,7 +188,21 @@ fn format_and_scan_line(line: &str, block_comment_depth: &mut usize) -> LineScan
                     continue;
                 }
                 if ch == '"' {
-                    str_mode = ScanStringMode::None;
+                    *str_mode = ScanStringMode::None;
+                }
+                res.push(ch);
+                i += 1;
+                continue;
+            }
+            ScanStringMode::CharLit => {
+                if ch == '\\' && i + 1 < len {
+                    res.push(ch);
+                    res.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if ch == '\'' {
+                    *str_mode = ScanStringMode::None;
                 }
                 res.push(ch);
                 i += 1;
@@ -201,13 +229,13 @@ fn format_and_scan_line(line: &str, block_comment_depth: &mut usize) -> LineScan
                         continue;
                     }
                     if ch == '{' {
-                        str_mode = ScanStringMode::Interpolated { brace_depth: 1 };
+                        *str_mode = ScanStringMode::Interpolated { brace_depth: 1 };
                         res.push(ch);
                         i += 1;
                         continue;
                     }
                     if ch == '"' {
-                        str_mode = ScanStringMode::None;
+                        *str_mode = ScanStringMode::None;
                     }
                     res.push(ch);
                     i += 1;
@@ -234,11 +262,11 @@ fn format_and_scan_line(line: &str, block_comment_depth: &mut usize) -> LineScan
                         continue;
                     }
                     if ch == '{' {
-                        str_mode = ScanStringMode::Interpolated {
+                        *str_mode = ScanStringMode::Interpolated {
                             brace_depth: brace_depth + 1,
                         };
                     } else if ch == '}' {
-                        str_mode = ScanStringMode::Interpolated {
+                        *str_mode = ScanStringMode::Interpolated {
                             brace_depth: brace_depth - 1,
                         };
                     }
@@ -271,7 +299,7 @@ fn format_and_scan_line(line: &str, block_comment_depth: &mut usize) -> LineScan
         // Start of interpolated string `$"..."`.
         if i + 1 < len && ch == '$' && chars[i + 1] == '"' {
             at_line_start = false;
-            str_mode = ScanStringMode::Interpolated { brace_depth: 0 };
+            *str_mode = ScanStringMode::Interpolated { brace_depth: 0 };
             res.push('$');
             res.push('"');
             i += 2;
@@ -281,8 +309,17 @@ fn format_and_scan_line(line: &str, block_comment_depth: &mut usize) -> LineScan
         // Start of regular string `"..."`.
         if ch == '"' {
             at_line_start = false;
-            str_mode = ScanStringMode::Regular;
+            *str_mode = ScanStringMode::Regular;
             res.push('"');
+            i += 1;
+            continue;
+        }
+
+        // Start of single-quoted character literal `'...'`.
+        if ch == '\'' {
+            at_line_start = false;
+            *str_mode = ScanStringMode::CharLit;
+            res.push('\'');
             i += 1;
             continue;
         }
@@ -341,8 +378,16 @@ fn format_and_scan_line(line: &str, block_comment_depth: &mut usize) -> LineScan
         i += 1;
     }
 
+    if *str_mode == ScanStringMode::CharLit {
+        *str_mode = ScanStringMode::None;
+    }
+
     LineScanResult {
-        formatted: res.trim_end().to_string(),
+        formatted: if started_in_string {
+            res
+        } else {
+            res.trim_end().to_string()
+        },
         leading_closers,
         total_opens,
         total_closes,

@@ -513,7 +513,7 @@ mod tests {
             string[] k = m.keys();
 
             string jsonStr = "{\"id\": 1, \"name\": \"Syntra\"}";
-            Map<string, string> parsed = Json.parse(jsonStr);
+            Map<string, any> parsed = Json.parse(jsonStr);
             string encoded = Json.stringify(m);
 
             int[] nums = [1, 2, 3, 4, 5];
@@ -550,7 +550,7 @@ mod tests {
         fn main(): void {
             int c = await get_count();
             string n = await get_name();
-            Task t = get_count();
+            Task<int> t = get_count();
             int c2 = await t;
             int sum = await get_count() + 10;
         }

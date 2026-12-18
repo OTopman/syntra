@@ -590,6 +590,7 @@ fn test_phase2_optimizer_soundness_escape_constfold_and_pgo_inline() {
             class_sizes: std::collections::HashMap::new(),
             extern_funcs: vec![],
             functions: vec![func],
+            ..Default::default()
         };
         let report = EscapeAnalyzer::analyze_module(&module);
         let fact = report
@@ -680,6 +681,7 @@ func main(): int {
                     terminator: Terminator::Return(Some(ValueId(2)), sp),
                 }],
             }],
+            ..Default::default()
         };
         let changed = ConstantFoldingPass.run_on_function(&mut module.functions[0]);
         assert!(changed, "ConstantFoldingPass should fold (-8) >> 1");

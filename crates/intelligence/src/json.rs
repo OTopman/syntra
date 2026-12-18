@@ -409,13 +409,23 @@ pub fn sha256_hex(data: &[u8]) -> String {
     to_hex(&sha256_bytes(data))
 }
 
-/// Computes standard RFC 2104 HMAC-SHA256 over the supplied data.
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Computes standard RFC 2104 HMAC-SHA256 over the supplied data and zeroizes key material.
 pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     const BLOCK_SIZE: usize = 64;
     let mut key_block = [0u8; BLOCK_SIZE];
     if key.len() > BLOCK_SIZE {
-        let hashed = sha256_bytes(key);
+        let mut hashed = sha256_bytes(key);
         key_block[..32].copy_from_slice(&hashed);
+        zeroize_bytes(&mut hashed);
     } else {
         key_block[..key.len()].copy_from_slice(key);
     }
@@ -430,12 +440,144 @@ pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut inner = Sha256::new();
     inner.update(ipad);
     inner.update(data);
-    let inner_digest: [u8; 32] = inner.finalize().into();
+    let mut inner_digest: [u8; 32] = inner.finalize_reset().into();
+    inner.update([0u8; BLOCK_SIZE]);
+    let _ = inner.finalize();
 
     let mut outer = Sha256::new();
     outer.update(opad);
     outer.update(inner_digest);
-    outer.finalize().into()
+    let out: [u8; 32] = outer.finalize_reset().into();
+    outer.update([0u8; BLOCK_SIZE]);
+    let _ = outer.finalize();
+
+    zeroize_bytes(&mut key_block);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
+    zeroize_bytes(&mut inner_digest);
+    out
+}
+
+/// Opens a regular non-symlink file read-only, optionally enforcing Unix `0o600` ownership.
+pub(crate) fn open_regular_non_symlink_readonly(
+    path: &Path,
+    require_private_mode: bool,
+    label: &str,
+) -> Result<fs::File, String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("Failed to open {label} '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat {label} '{}': {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} '{}' must be a regular file",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    if require_private_mode {
+        use std::os::unix::fs::MetadataExt;
+        let mode = meta.mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(format!(
+                "{label} '{}' has insecure permissions ({mode:03o}); expected owner-only (0600)",
+                path.display()
+            ));
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(format!(
+                "{label} '{}' is owned by uid {}, expected current euid {euid}",
+                path.display(),
+                meta.uid()
+            ));
+        }
+    }
+    let _ = require_private_mode;
+    Ok(file)
+}
+
+/// Advisory exclusive file lock guard using `flock` (Unix) or `LockFile` (Windows).
+pub(crate) struct FileLockGuard {
+    file: fs::File,
+}
+
+impl FileLockGuard {
+    pub(crate) fn acquire_exclusive(lock_path: &Path) -> Result<Self, String> {
+        ensure_parent_dir(lock_path, false)?;
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            options.mode(0o600);
+        }
+        let file = options
+            .open(lock_path)
+            .map_err(|e| format!("Failed to open lock file '{}': {e}", lock_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(format!(
+                    "Failed to acquire exclusive lock on '{}': {err}",
+                    lock_path.display()
+                ));
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::LockFile;
+            let rc = unsafe { LockFile(file.as_raw_handle() as _, 0, 0, 1, 0) };
+            if rc == 0 {
+                return Err(format!(
+                    "Failed to acquire exclusive lock on '{}': {}",
+                    lock_path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::UnlockFile;
+            unsafe {
+                let _ = UnlockFile(self.file.as_raw_handle() as _, 0, 0, 1, 0);
+            }
+        }
+    }
 }
 
 pub(crate) fn ensure_parent_dir(path: &Path, private_mode: bool) -> Result<(), String> {

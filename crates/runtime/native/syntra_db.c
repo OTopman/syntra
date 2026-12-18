@@ -265,25 +265,37 @@ static void sq_unpin_conn(size_t idx) {
     sq_unlock();
 }
 
+// Acquires exclusive ownership of statement slot `stmt_h` (serializing concurrent
+// step/reset/bind/column_* operations on the same sqlite3_stmt* to prevent UAF).
 static int sq_pin_stmt(int64_t stmt_h, size_t* out_idx, void** out_stmt, void** out_db) {
     if (stmt_h <= 0) return 0;
     sq_lock();
-    for (size_t i = 0; i < g_stmts_cap; i++) {
-        if (g_stmts[i].handle == stmt_h) {
-            if (g_stmts[i].closing || !g_stmts[i].stmt) {
+    for (;;) {
+        int found = 0;
+        for (size_t i = 0; i < g_stmts_cap; i++) {
+            if (g_stmts[i].handle == stmt_h) {
+                found = 1;
+                if (g_stmts[i].closing || !g_stmts[i].stmt) {
+                    sq_unlock();
+                    return 0;
+                }
+                if (g_stmts[i].in_use > 0) {
+                    sq_wait_cond();
+                    break;
+                }
+                g_stmts[i].in_use = 1;
+                if (out_idx) *out_idx = i;
+                if (out_stmt) *out_stmt = g_stmts[i].stmt;
+                if (out_db) *out_db = g_stmts[i].db;
                 sq_unlock();
-                return 0;
+                return 1;
             }
-            g_stmts[i].in_use++;
-            if (out_idx) *out_idx = i;
-            if (out_stmt) *out_stmt = g_stmts[i].stmt;
-            if (out_db) *out_db = g_stmts[i].db;
+        }
+        if (!found) {
             sq_unlock();
-            return 1;
+            return 0;
         }
     }
-    sq_unlock();
-    return 0;
 }
 
 static void sq_unpin_stmt(size_t idx) {
@@ -713,6 +725,10 @@ int syntra_db_sqlite_bind_blob_raw(
         sq_set_err(err_buf, err_cap, "SQLite bindBlob index or length out of range");
         return 0;
     }
+    if (len > 0 && !data) {
+        sq_set_err(err_buf, err_cap, "SQLite bindBlob requires non-null buffer for non-zero length");
+        return 0;
+    }
     size_t sidx = 0;
     void* stmt = NULL;
     void* db = NULL;
@@ -721,7 +737,7 @@ int syntra_db_sqlite_bind_blob_raw(
         return 0;
     }
     static const uint8_t empty_byte = 0;
-    const void* ptr = (len > 0 && data) ? (const void*)data : (const void*)&empty_byte;
+    const void* ptr = (len > 0) ? (const void*)data : (const void*)&empty_byte;
     int rc = g_sq.bind_blob(stmt, (int)idx, ptr, (int)len, SYNTRA_SQLITE_TRANSIENT);
     if (rc != SYNTRA_SQLITE_OK) {
         sq_set_err(err_buf, err_cap, db ? g_sq.errmsg(db) : "sqlite3_bind_blob failed");

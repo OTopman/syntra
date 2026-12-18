@@ -840,18 +840,48 @@ fn generate_directory_docs(dir: &Path, format: &str, output: Option<PathBuf>) {
     );
 
     let mut modules = Vec::new();
+    let mut seen_module_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for file_path in &syn_files {
-        let stem = file_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+        let rel = file_path.strip_prefix(dir).unwrap_or(file_path);
+        let raw_stem = if rel.components().count() > 1 {
+            let mut parts: Vec<String> = Vec::new();
+            for c in rel.components() {
+                if let std::path::Component::Normal(seg) = c {
+                    parts.push(seg.to_string_lossy().to_string());
+                }
+            }
+            if let Some(last) = parts.last_mut() {
+                if let Some(stripped) = last.strip_suffix(".syn") {
+                    *last = stripped.to_string();
+                }
+            }
+            parts.join("__")
+        } else {
+            file_path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        };
+        // Never allow a module page named `index` to overwrite the generated `index.html` portal.
+        let mut stem = if raw_stem.eq_ignore_ascii_case("index") {
+            "module_index".to_string()
+        } else {
+            raw_stem
+        };
         if !is_safe_doc_module_name(&stem) {
             eprintln!(
                 "❌ Refusing unsafe documentation module name derived from '{}'.",
                 file_path.display()
             );
             exit(1);
+        }
+        if !seen_module_names.insert(stem.to_ascii_lowercase()) {
+            let mut suffix = 2usize;
+            while !seen_module_names.insert(format!("{stem}_{suffix}").to_ascii_lowercase()) {
+                suffix += 1;
+            }
+            stem = format!("{stem}_{suffix}");
         }
         let filename = file_path
             .file_name()
@@ -1454,7 +1484,10 @@ pub fn render_index_html(modules: &[ModuleDoc]) -> String {
 
     // Hero Section
     out.push_str("<section class=\"hero-section\">\n");
-    out.push_str("<div class=\"hero-badge\">✨ Syntra v0.1.0 • 2026 Edition</div>\n");
+    out.push_str(&format!(
+        "<div class=\"hero-badge\">✨ Syntra v{} • 2026 Edition</div>\n",
+        env!("CARGO_PKG_VERSION")
+    ));
     out.push_str("<h1 class=\"hero-title\">Syntra Standard Library</h1>\n");
     out.push_str("<p class=\"hero-subtitle\">Zero-overhead, type-safe, cross-platform standard library with pure native performance, high-throughput asynchronous I/O, and cryptographic integrity.</p>\n");
 
@@ -2857,8 +2890,15 @@ document.addEventListener('DOMContentLoaded', () => {{
 }});
 
 function initTheme() {{
-    const savedTheme = localStorage.getItem('syntra-doc-theme') || 
-        (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    let savedTheme = null;
+    try {{
+        savedTheme = localStorage.getItem('syntra-doc-theme');
+    }} catch (_e) {{
+        savedTheme = null;
+    }}
+    if (!savedTheme) {{
+        savedTheme = (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+    }}
     setTheme(savedTheme);
 
     const toggle = document.getElementById('themeToggle');
@@ -2873,7 +2913,11 @@ function initTheme() {{
 
 function setTheme(theme) {{
     document.documentElement.setAttribute('data-theme', theme);
-    localStorage.setItem('syntra-doc-theme', theme);
+    try {{
+        localStorage.setItem('syntra-doc-theme', theme);
+    }} catch (_e) {{
+        // Ignore storage errors in sandboxed/file:// contexts
+    }}
     const toggle = document.getElementById('themeToggle');
     if (toggle) {{
         toggle.textContent = theme === 'dark' ? '☀️' : '🌙';

@@ -58,6 +58,9 @@ impl SandboxProvider for LinuxProvider {
                 expected_base.display()
             )));
         }
+        validate_sandbox_binary_path(binary_path, &config.run_id)
+            .map_err(SandboxError::PlatformSetupFailure)?;
+
         if config.enforcement_mode == EnforcementMode::Strict {
             self.capabilities.verify_strict_admissibility()?;
         } else {
@@ -69,9 +72,6 @@ impl SandboxProvider for LinuxProvider {
                 return spawn_linux_guarded_child(binary_path, args, config, &self.capabilities);
             }
         }
-
-        validate_sandbox_binary_path(binary_path, &config.run_id)
-            .map_err(SandboxError::PlatformSetupFailure)?;
 
         let supervisor_bin = locate_tier1_supervisor()?;
         static TIER1_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -173,7 +173,12 @@ impl SandboxProvider for LinuxProvider {
             .take()
             .map(|s| unsafe { OwnedFd::from_raw_fd(s.into_raw_fd()) });
 
-        let cgroup_dir = resolve_cgroup_run_dir(&config.run_id);
+        let cgroup_leaf = format!(
+            "{}_{}_{run_nonce}_{run_seq}",
+            config.run_id,
+            std::process::id()
+        );
+        let cgroup_dir = resolve_cgroup_run_dir(&cgroup_leaf);
 
         Ok(Box::new(LinuxTier1Handle {
             tier1_child: child,
@@ -233,6 +238,17 @@ struct LinuxTier1Handle {
     exit_status: Option<ChildExitStatus>,
 }
 
+impl Drop for LinuxTier1Handle {
+    fn drop(&mut self) {
+        self._ctrl_stdin.take();
+        if !self.reaped {
+            let _ = self.kill_tree();
+        }
+        let _ = fs::remove_file(&self.spec_path);
+        let _ = fs::remove_file(&self.evidence_out_path);
+    }
+}
+
 impl IsolatedChild for LinuxTier1Handle {
     fn root_pid(&self) -> u32 {
         self.tier1_child.id()
@@ -245,10 +261,30 @@ impl IsolatedChild for LinuxTier1Handle {
         match self.tier1_child.try_wait() {
             Ok(Some(status)) => {
                 self.reaped = true;
-                let parsed = ChildExitStatus {
+                let mut parsed = ChildExitStatus {
                     code: status.code(),
                     signal: status.signal(),
                 };
+                if let Ok(ev) = fs::read_to_string(&self.evidence_out_path) {
+                    for line in ev.lines() {
+                        if let Some(sig_str) = line.strip_prefix("candidate_exit_signal=") {
+                            if let Ok(sig) = sig_str.trim().parse::<i32>() {
+                                parsed = ChildExitStatus {
+                                    code: None,
+                                    signal: Some(sig),
+                                };
+                                break;
+                            }
+                        } else if let Some(code_str) = line.strip_prefix("candidate_exit_code=") {
+                            if let Ok(code) = code_str.trim().parse::<i32>() {
+                                parsed = ChildExitStatus {
+                                    code: Some(code),
+                                    signal: None,
+                                };
+                            }
+                        }
+                    }
+                }
                 self.exit_status = Some(parsed);
                 Ok(Some(parsed))
             }
@@ -283,6 +319,11 @@ impl IsolatedChild for LinuxTier1Handle {
                     Err(_) => break,
                 }
             }
+        }
+        if !self.reaped {
+            return Err(SandboxError::TeardownFailure(
+                "Tier 1 supervisor process remained unreaped after SIGKILL".to_string(),
+            ));
         }
         if let Some(err) = kill_err {
             return Err(err);
@@ -474,8 +515,17 @@ impl IsolatedChild for LinuxTier1Handle {
                         break;
                     }
                     Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
-                    Err(_) => break,
+                    Err(e) => {
+                        return Err(SandboxError::TeardownFailure(format!(
+                            "Failed reaping Tier 1 supervisor: {e}"
+                        )));
+                    }
                 }
+            }
+            if !self.reaped {
+                return Err(SandboxError::TeardownFailure(
+                    "Tier 1 supervisor process remained unreaped during teardown".to_string(),
+                ));
             }
         }
         let _ = fs::remove_file(&self.spec_path);
@@ -511,33 +561,17 @@ fn spawn_linux_guarded_child(
     };
 
     let mut cmd = Command::new(binary_path);
+    cmd.current_dir(parent_dir);
     cmd.args(args);
     cmd.env_clear();
 
-    let system_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
-    cmd.env("PATH", system_path);
+    cmd.env("PATH", "/usr/bin:/bin");
     cmd.env("TMPDIR", parent_dir);
     cmd.env("HOME", parent_dir);
     cmd.env("USER", "syntra_sandbox");
     cmd.env("LC_ALL", "C");
     for (k, v) in &config.env_vars {
-        let upper = k.to_ascii_uppercase();
-        if matches!(
-            upper.as_str(),
-            "PATH"
-                | "HOME"
-                | "TMPDIR"
-                | "TMP"
-                | "TEMP"
-                | "USER"
-                | "LOGNAME"
-                | "LC_ALL"
-                | "IFS"
-                | "ENV"
-                | "BASH_ENV"
-        ) || upper.starts_with("LD_")
-            || upper.starts_with("DYLD_")
-        {
+        if crate::security_checks::is_blocked_sandbox_env_key(k) {
             continue;
         }
         cmd.env(k, v);
@@ -653,6 +687,19 @@ struct LinuxGuardedChild {
     evidence: Vec<CapabilityEvidenceRecord>,
     reaped: bool,
     exit_status: Option<ChildExitStatus>,
+}
+
+impl Drop for LinuxGuardedChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            unsafe {
+                let _ = libc::kill(-(self.pgid as libc::pid_t), libc::SIGKILL);
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
 }
 
 impl IsolatedChild for LinuxGuardedChild {
@@ -1018,6 +1065,9 @@ fn write_supervisor_spec(
             return Err(SandboxError::PlatformSetupFailure(
                 "Supervisor environment contains an invalid key or NUL byte".to_string(),
             ));
+        }
+        if crate::security_checks::is_blocked_sandbox_env_key(key) {
+            continue;
         }
         if !unique_env_keys.insert(key.as_str()) {
             return Err(SandboxError::PlatformSetupFailure(format!(

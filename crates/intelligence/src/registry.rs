@@ -45,7 +45,10 @@ pub struct ModelPredictor {
 impl ModelPredictor {
     pub fn new_default_baseline() -> Self {
         let arch = std::env::consts::ARCH;
-        let ensemble = SupervisedEnsembleModel::new_default_baseline(arch);
+        let mut ensemble = SupervisedEnsembleModel::new_default_baseline(arch);
+        ensemble.model_id = "sls-ensemble-opt".to_string();
+        ensemble.version = "1.0.0".to_string();
+        ensemble.digest = "7a8b3e21f0d9c4b2a8e1".to_string();
 
         Self {
             metadata: ModelMetadata {
@@ -309,6 +312,101 @@ impl VersionedModelRegistry {
         }
     }
 
+    /// Creates a fail-closed empty registry with no active model (used when a persisted
+    /// registry manifest fails integrity verification and cannot be trusted).
+    pub(crate) fn new_fail_closed() -> Self {
+        Self {
+            models: HashMap::new(),
+            active_version: String::new(),
+            audit_log: GovernanceAuditLog::new(),
+        }
+    }
+
+    pub fn validate_predictor(predictor: &ModelPredictor) -> Result<(), String> {
+        const NUM_FEATURES: usize = 6;
+        const MAX_STUMPS: usize = 256;
+
+        let meta = &predictor.metadata;
+        let ens = &predictor.ensemble;
+        if meta.model_id.trim().is_empty()
+            || meta.version.trim().is_empty()
+            || meta.digest.trim().is_empty()
+            || meta.target_architecture.trim().is_empty()
+            || meta.training_dataset_digest.trim().is_empty()
+        {
+            return Err("Model metadata contains empty required identifier field".to_string());
+        }
+        if meta.model_id != ens.model_id
+            || meta.version != ens.version
+            || meta.digest != ens.digest
+            || meta.target_architecture != ens.target_arch
+        {
+            return Err(format!(
+                "Model '{}' metadata does not match embedded ensemble identity",
+                meta.version
+            ));
+        }
+        if meta.is_approved && meta.is_revoked {
+            return Err(format!(
+                "Model '{}' cannot be simultaneously approved and revoked",
+                meta.version
+            ));
+        }
+        if !meta.evaluation_accuracy.is_finite() || !(0.0..=1.0).contains(&meta.evaluation_accuracy)
+        {
+            return Err(format!(
+                "Model '{}' has invalid evaluation_accuracy {}",
+                meta.version, meta.evaluation_accuracy
+            ));
+        }
+        if !meta.calibration_error.is_finite() || meta.calibration_error < 0.0 {
+            return Err(format!(
+                "Model '{}' has invalid calibration_error {}",
+                meta.version, meta.calibration_error
+            ));
+        }
+        if !meta.rmse.is_finite() || meta.rmse < 0.0 {
+            return Err(format!(
+                "Model '{}' has invalid rmse {}",
+                meta.version, meta.rmse
+            ));
+        }
+        if !ens.base_speedup.is_finite() || ens.base_speedup.abs() > 1_000.0 {
+            return Err(format!(
+                "Model '{}' has out-of-range base_speedup {}",
+                meta.version, ens.base_speedup
+            ));
+        }
+        if ens.stumps.len() > MAX_STUMPS {
+            return Err(format!(
+                "Model '{}' exceeds maximum stump count ({MAX_STUMPS})",
+                meta.version
+            ));
+        }
+        for (idx, stump) in ens.stumps.iter().enumerate() {
+            if stump.feature_idx >= NUM_FEATURES {
+                return Err(format!(
+                    "Model '{}' stump {idx} has out-of-range feature_idx {} (expected < {NUM_FEATURES})",
+                    meta.version, stump.feature_idx
+                ));
+            }
+            if !stump.threshold.is_finite()
+                || !stump.left_val.is_finite()
+                || !stump.right_val.is_finite()
+                || !stump.weight.is_finite()
+                || stump.weight.abs() > 100.0
+                || stump.left_val.abs() > 1_000.0
+                || stump.right_val.abs() > 1_000.0
+            {
+                return Err(format!(
+                    "Model '{}' stump {idx} contains non-finite or unbounded parameters",
+                    meta.version
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn active_model(&self) -> Option<&ModelPredictor> {
         self.models.get(&self.active_version)
     }
@@ -328,8 +426,24 @@ impl VersionedModelRegistry {
         predictor: ModelPredictor,
         audit_path: Option<&Path>,
     ) -> Result<(), String> {
+        Self::validate_predictor(&predictor)?;
         let version = predictor.metadata.version.clone();
         let is_approved = predictor.metadata.is_approved && !predictor.metadata.is_revoked;
+
+        if self
+            .models
+            .get(&version)
+            .is_some_and(|existing| existing.metadata.is_revoked)
+        {
+            return Err(format!(
+                "Cannot overwrite or un-revoke revoked model version '{version}'"
+            ));
+        }
+        if version == self.active_version && !is_approved {
+            return Err(format!(
+                "Cannot overwrite active model version '{version}' with an unapproved or revoked model"
+            ));
+        }
 
         self.audit_log.record(
             GovernanceAuditEntry::new(
@@ -356,16 +470,19 @@ impl VersionedModelRegistry {
         test_dataset: &OptimizationDataset,
         audit_path: Option<&Path>,
     ) -> Result<PromotionGateDecision, String> {
-        if candidate.metadata.is_revoked {
-            return Err(format!(
-                "Cannot promote revoked model version '{}'",
-                candidate.metadata.version
-            ));
+        Self::validate_predictor(&candidate)?;
+        let version = candidate.metadata.version.clone();
+        if candidate.metadata.is_revoked
+            || self
+                .models
+                .get(&version)
+                .is_some_and(|existing| existing.metadata.is_revoked)
+        {
+            return Err(format!("Cannot promote revoked model version '{version}'"));
         }
 
         let decision =
             ModelEvaluator::evaluate_for_promotion(&candidate.ensemble, baseline, test_dataset);
-        let version = candidate.metadata.version.clone();
 
         match &decision {
             PromotionGateDecision::Approved(report) => {
@@ -407,7 +524,10 @@ impl VersionedModelRegistry {
                     ),
                     audit_path,
                 )?;
-                self.models.insert(version, candidate);
+                // Never overwrite an already-active approved model with a rejected candidate.
+                if version != self.active_version {
+                    self.models.insert(version, candidate);
+                }
             }
         }
 
@@ -906,7 +1026,9 @@ impl VersionedModelRegistry {
                 stumps,
                 base_speedup,
             };
-            models.insert(version, ModelPredictor { metadata, ensemble });
+            let predictor = ModelPredictor { metadata, ensemble };
+            Self::validate_predictor(&predictor)?;
+            models.insert(version, predictor);
         }
 
         let mut sorted_models: Vec<&ModelPredictor> = models.values().collect();
@@ -935,16 +1057,27 @@ impl VersionedModelRegistry {
 
     /// Loads an existing registry manifest strictly, or initializes a default baseline if the file does not exist.
     pub fn load_or_init(path: &Path) -> Result<Self, String> {
-        if path.exists() {
+        if path.symlink_metadata().is_ok() {
             Self::load_registry_manifest(path)
         } else {
             Ok(Self::new())
         }
     }
 
+    /// Loads an existing registry manifest; fails closed to an empty registry (no active model)
+    /// if a persisted manifest exists but is tampered or corrupt.
     pub fn load_or_default(path: &Path) -> Self {
-        if path.is_file() {
-            Self::load_registry_manifest(path).unwrap_or_else(|_| Self::new())
+        if path.symlink_metadata().is_ok() {
+            match Self::load_registry_manifest(path) {
+                Ok(reg) => reg,
+                Err(err) => {
+                    eprintln!(
+                        "Warning: refusing to load tampered or corrupt model registry '{}': {err}",
+                        path.display()
+                    );
+                    Self::new_fail_closed()
+                }
+            }
         } else {
             Self::new()
         }

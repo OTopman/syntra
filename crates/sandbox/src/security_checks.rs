@@ -80,36 +80,62 @@ pub fn validate_sandbox_binary_path(binary_path: &Path, run_id: &str) -> Result<
 
 #[cfg(unix)]
 fn ensure_owned_private_dir(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
 
-    let ensure_metadata = |path: &Path| -> Result<std::fs::Metadata, String> {
-        let metadata = fs::symlink_metadata(path)
-            .map_err(|e| format!("Cannot inspect sandbox directory '{}': {e}", path.display()))?;
-        if !metadata.file_type().is_dir() {
+    let open_and_verify = |path: &Path| -> Result<(), String> {
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| format!("NUL byte in sandbox directory '{}'", path.display()))?;
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
             return Err(format!(
-                "Sandbox path '{}' is not a real directory",
-                path.display()
+                "Cannot securely open sandbox directory '{}' without following symlinks: {}",
+                path.display(),
+                std::io::Error::last_os_error()
             ));
         }
-        if metadata.uid() != unsafe { libc::geteuid() } {
-            return Err(format!(
-                "Sandbox directory '{}' is not owned by the current user",
-                path.display()
-            ));
+        let res = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) != 0 {
+                Err(format!(
+                    "Cannot fstat sandbox directory '{}': {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ))
+            } else if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                Err(format!(
+                    "Sandbox path '{}' is not a real directory",
+                    path.display()
+                ))
+            } else if st.st_uid != libc::geteuid() {
+                Err(format!(
+                    "Sandbox directory '{}' is not owned by the current user",
+                    path.display()
+                ))
+            } else if libc::fchmod(fd, 0o700) != 0 {
+                Err(format!(
+                    "Cannot restrict sandbox directory '{}': {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        unsafe {
+            libc::close(fd);
         }
-        Ok(metadata)
+        res
     };
 
     match fs::symlink_metadata(path) {
-        Ok(_) => {
-            ensure_metadata(path)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| {
-                format!(
-                    "Cannot restrict sandbox directory '{}': {e}",
-                    path.display()
-                )
-            })?;
-        }
+        Ok(_) => open_and_verify(path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
@@ -123,24 +149,67 @@ fn ensure_owned_private_dir(path: &Path) -> Result<(), String> {
                     ));
                 }
             }
-            ensure_metadata(path)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| {
-                format!(
-                    "Cannot restrict sandbox directory '{}': {e}",
-                    path.display()
-                )
-            })?;
+            open_and_verify(path)
         }
-        Err(e) => {
-            return Err(format!(
-                "Cannot inspect sandbox directory '{}': {e}",
-                path.display()
-            ));
-        }
+        Err(e) => Err(format!(
+            "Cannot inspect sandbox directory '{}': {e}",
+            path.display()
+        )),
     }
+}
 
-    ensure_metadata(path)?;
-    Ok(())
+/// Returns `true` if `key` is a protected host/linker/runtime environment variable that
+/// candidate processes must never override inside a sandbox.
+pub fn is_blocked_sandbox_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "HOME"
+            | "TMPDIR"
+            | "TMP"
+            | "TEMP"
+            | "USER"
+            | "LOGNAME"
+            | "LC_ALL"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "GLIBC_TUNABLES"
+            | "GCONV_PATH"
+            | "HOSTALIASES"
+            | "NODE_OPTIONS"
+            | "SHELLOPTS"
+            | "PS4"
+    ) || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("PYTHON")
+}
+
+/// Validates a per-run Tier 1 spec or evidence filename of the form
+/// `<prefix>_<pid>_<nonce>_<seq>.txt` (or exact `<prefix>.txt`).
+pub fn is_valid_tier1_run_filename(file_name: &str, prefix: &str) -> bool {
+    if file_name == format!("{prefix}.txt") {
+        return true;
+    }
+    let Some(rest) = file_name.strip_prefix(&format!("{prefix}_")) else {
+        return false;
+    };
+    let Some(body) = rest.strip_suffix(".txt") else {
+        return false;
+    };
+    let mut parts = body.split('_');
+    let (Some(p1), Some(p2), Some(p3), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    !p1.is_empty()
+        && !p2.is_empty()
+        && !p3.is_empty()
+        && p1.bytes().all(|b| b.is_ascii_digit())
+        && p2.bytes().all(|b| b.is_ascii_digit())
+        && p3.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(not(unix))]
@@ -922,15 +991,17 @@ impl TargetArch {
     pub fn denied_syscalls(self) -> &'static [u32] {
         match self {
             // io_uring_setup/enter/register, ptrace, process_vm_readv/writev,
-            // bpf, unshare, setns, mount, umount2, pivot_root, kexec_load, userfaultfd,
-            // open_tree, move_mount, fsopen, fsconfig, fsmount, fspick, clone3, mount_setattr
+            // bpf, unshare, setns, mount, umount2, pivot_root, kexec_load, kexec_file_load,
+            // userfaultfd, open_tree, move_mount, fsopen, fsconfig, fsmount, fspick, clone3,
+            // mount_setattr, memfd_create, execveat, chroot, add_key, request_key, keyctl,
+            // perf_event_open, open_by_handle_at, personality
             Self::X86_64 => &[
-                425, 426, 427, 101, 310, 311, 321, 272, 308, 165, 166, 155, 246, 323, 428, 429,
-                430, 431, 432, 433, 435, 442,
+                425, 426, 427, 101, 310, 311, 321, 272, 308, 165, 166, 155, 246, 320, 323, 428,
+                429, 430, 431, 432, 433, 435, 442, 319, 322, 161, 248, 249, 250, 298, 304, 135,
             ],
             Self::Aarch64 => &[
-                425, 426, 427, 117, 270, 271, 280, 97, 268, 40, 39, 41, 104, 282, 428, 429, 430,
-                431, 432, 433, 435, 442,
+                425, 426, 427, 117, 270, 271, 280, 97, 268, 40, 39, 41, 104, 294, 282, 428, 429,
+                430, 431, 432, 433, 435, 442, 279, 281, 51, 217, 218, 219, 241, 265, 92,
             ],
         }
     }
@@ -941,6 +1012,13 @@ impl TargetArch {
             Self::Aarch64 => 198,
         }
     }
+
+    pub fn sys_clone(self) -> u32 {
+        match self {
+            Self::X86_64 => 56,
+            Self::Aarch64 => 220,
+        }
+    }
 }
 
 pub const BPF_LD: u16 = 0x00;
@@ -948,30 +1026,42 @@ pub const BPF_W: u16 = 0x00;
 pub const BPF_ABS: u16 = 0x20;
 pub const BPF_JMP: u16 = 0x05;
 pub const BPF_JEQ: u16 = 0x10;
+pub const BPF_JSET: u16 = 0x40;
 pub const BPF_K: u16 = 0x00;
 pub const BPF_RET: u16 = 0x06;
 pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
 pub const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM(1)
+/// Linux x86_64 x32 ABI syscall bit (`__X32_SYSCALL_BIT`).
+pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+/// Bitmask of all Linux `CLONE_NEW*` namespace-creation flags (`NEWNS|NEWCGROUP|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET|NEWTIME`).
+pub const CLONE_NEW_NAMESPACE_MASK: u32 = 0x7E02_0080;
 
 enum SymbolicInsn {
     LdAbs(u32),
     Jeq { k: u32, jt: usize, jf: usize },
+    Jset { k: u32, jt: usize, jf: usize },
     Ret(u32),
 }
 
-/// Builds a Seccomp-BPF filter verifying `AUDIT_ARCH`, denying dangerous syscalls
-/// with `EPERM`, and restricting `socket()` strictly to `AF_UNIX` (domain 1).
+/// Builds a Seccomp-BPF filter verifying `AUDIT_ARCH`, rejecting x32 ABI syscalls on x86_64,
+/// denying dangerous syscalls with `EPERM`, blocking `clone(CLONE_NEW*)` namespace escapes,
+/// and restricting `socket()` strictly to `AF_UNIX` (domain 1).
 pub fn build_seccomp_bpf_filter(arch: TargetArch, eperm_errno: u32) -> Vec<SockFilter> {
     let deny_ret = 0x0005_0000 | (eperm_errno & 0xFFFF);
     let deny_list = arch.denied_syscalls();
     const AF_UNIX_DOMAIN: u32 = 1;
+    let check_x32 = matches!(arch, TargetArch::X86_64);
 
     // Compute exact label indices.
     let arch_load_idx = 0usize;
     let arch_check_idx = 1usize;
     let nr_load_idx = 2usize;
-    let deny_start_idx = 3usize;
-    let socket_cmp_idx = deny_start_idx + deny_list.len();
+    let x32_check_idx = 3usize;
+    let deny_start_idx = if check_x32 { 4usize } else { 3usize };
+    let clone_cmp_idx = deny_start_idx + deny_list.len();
+    let clone_arg0_load_idx = clone_cmp_idx + 1;
+    let clone_ns_check_idx = clone_arg0_load_idx + 1;
+    let socket_cmp_idx = clone_ns_check_idx + 1;
     let arg0_load_idx = socket_cmp_idx + 1;
     let domain_allow_check_idx = arg0_load_idx + 1;
     let allow_idx = domain_allow_check_idx + 1;
@@ -989,6 +1079,15 @@ pub fn build_seccomp_bpf_filter(arch: TargetArch, eperm_errno: u32) -> Vec<SockF
     debug_assert_eq!(sym.len(), nr_load_idx);
     sym.push(SymbolicInsn::LdAbs(0)); // seccomp_data.nr
 
+    if check_x32 {
+        debug_assert_eq!(sym.len(), x32_check_idx);
+        sym.push(SymbolicInsn::Jset {
+            k: X32_SYSCALL_BIT,
+            jt: deny_idx,
+            jf: deny_start_idx,
+        });
+    }
+
     for (i, &nr) in deny_list.iter().enumerate() {
         let next = deny_start_idx + i + 1;
         sym.push(SymbolicInsn::Jeq {
@@ -997,6 +1096,21 @@ pub fn build_seccomp_bpf_filter(arch: TargetArch, eperm_errno: u32) -> Vec<SockF
             jf: next,
         });
     }
+
+    debug_assert_eq!(sym.len(), clone_cmp_idx);
+    sym.push(SymbolicInsn::Jeq {
+        k: arch.sys_clone(),
+        jt: clone_arg0_load_idx,
+        jf: socket_cmp_idx,
+    });
+    debug_assert_eq!(sym.len(), clone_arg0_load_idx);
+    sym.push(SymbolicInsn::LdAbs(16)); // seccomp_data.args[0] (clone flags)
+    debug_assert_eq!(sym.len(), clone_ns_check_idx);
+    sym.push(SymbolicInsn::Jset {
+        k: CLONE_NEW_NAMESPACE_MASK,
+        jt: deny_idx,
+        jf: allow_idx,
+    });
 
     debug_assert_eq!(sym.len(), socket_cmp_idx);
     sym.push(SymbolicInsn::Jeq {
@@ -1029,6 +1143,12 @@ pub fn build_seccomp_bpf_filter(arch: TargetArch, eperm_errno: u32) -> Vec<SockF
             },
             SymbolicInsn::Jeq { k, jt, jf } => SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: (jt - (cur + 1)) as u8,
+                jf: (jf - (cur + 1)) as u8,
+                k,
+            },
+            SymbolicInsn::Jset { k, jt, jf } => SockFilter {
+                code: BPF_JMP | BPF_JSET | BPF_K,
                 jt: (jt - (cur + 1)) as u8,
                 jf: (jf - (cur + 1)) as u8,
                 k,
@@ -1093,6 +1213,14 @@ pub fn eval_seccomp_bpf(prog: &[SockFilter], arch: u32, nr: u32, arg0: u32) -> R
             }
             c if c == (BPF_JMP | BPF_JEQ | BPF_K) => {
                 let jump = if reg_a == insn.k { insn.jt } else { insn.jf } as usize;
+                pc = pc + 1 + jump;
+            }
+            c if c == (BPF_JMP | BPF_JSET | BPF_K) => {
+                let jump = if (reg_a & insn.k) != 0 {
+                    insn.jt
+                } else {
+                    insn.jf
+                } as usize;
                 pc = pc + 1 + jump;
             }
             c if c == (BPF_RET | BPF_K) => return Ok(insn.k),
@@ -1225,6 +1353,7 @@ mod tests {
                 functions: Vec::new(),
                 class_sizes: std::collections::HashMap::new(),
                 extern_funcs: Vec::new(),
+                ..Default::default()
             },
         };
         let runner = crate::runner::SandboxRunner::new(run_id);

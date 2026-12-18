@@ -41,17 +41,31 @@ class PgWire {
 
     public static func pushCStr(int[] buf, string s): void {
         int[] utf = Sha256.utf8Bytes(s);
-        PgWire.pushBytes(buf, utf);
+        int i = 0;
+        while (i < utf.length()) {
+            int b = utf[i] & 255;
+            if (b == 0) {
+                throw "PostgreSQL string contains forbidden NUL byte";
+            }
+            buf.push(b);
+            i = i + 1;
+        }
         buf.push(0);
     }
 
     public static func readI16(int[] buf, int off): int {
+        if (off < 0 || off + 2 > buf.length()) {
+            throw "PostgreSQL frame truncated while reading int16";
+        }
         int hi = buf[off] & 255;
         int lo = buf[off + 1] & 255;
         return (hi << 8) | lo;
     }
 
     public static func readI32(int[] buf, int off): int {
+        if (off < 0 || off + 4 > buf.length()) {
+            throw "PostgreSQL frame truncated while reading int32";
+        }
         int b0 = buf[off] & 255;
         int b1 = buf[off + 1] & 255;
         int b2 = buf[off + 2] & 255;
@@ -358,6 +372,9 @@ class PgClient {
     public int txStatus;
     public int createdAtMs;
     public int lastUsedMs;
+    public bool isTls;
+    public bool allowCleartextAuth;
+    public bool pooledCheckedOut;
 
     public constructor(TcpStream stream) {
         this.stream = stream;
@@ -368,6 +385,9 @@ class PgClient {
         int now = System.timeMs();
         this.createdAtMs = now;
         this.lastUsedMs = now;
+        this.isTls = false;
+        this.allowCleartextAuth = false;
+        this.pooledCheckedOut = false;
     }
 
     /// Connects to a PostgreSQL server over plain TCP and completes v3.0 authentication.
@@ -405,6 +425,7 @@ class PgClient {
                 sock.startTls(host);
             }
             PgClient client = new PgClient(sock);
+            client.isTls = true;
             client.handshake(user, password, database);
             return client;
         } catch (e) {
@@ -493,6 +514,7 @@ class PgClient {
         this.stream.writeBytes(startup);
 
         bool ready = false;
+        bool authOk = false;
         while (ready == false) {
             PgFrame f = this.readFrame();
             if (f.tag == 82) {
@@ -500,14 +522,20 @@ class PgClient {
                 int authType = PgWire.readI32(f.payload, 0);
                 if (authType == 0) {
                     // AuthenticationOk
+                    authOk = true;
                 } else if (authType == 3) {
-                    // AuthenticationCleartextPassword
+                    // AuthenticationCleartextPassword: refuse downgrade over unencrypted TCP
+                    if (this.isTls == false && this.allowCleartextAuth == false) {
+                        this.closed = true;
+                        throw "PostgreSQL refused cleartext password authentication over unencrypted connection";
+                    }
                     int[] pwPayload = [];
                     PgWire.pushCStr(pwPayload, password);
                     this.stream.writeBytes(PgWire.buildTypedMessage(112, pwPayload));
                 } else if (authType == 10) {
                     // AuthenticationSASL (SCRAM-SHA-256)
                     this.completeScramSha256(user, password, f.payload);
+                    authOk = true;
                 } else {
                     throw "PostgreSQL unsupported authentication method: " + authType;
                 }
@@ -516,6 +544,10 @@ class PgClient {
                 throw PgWire.parseErrorResponse(f.payload);
             } else if (f.tag == 90) {
                 // 'Z' ReadyForQuery
+                if (authOk == false) {
+                    this.closed = true;
+                    throw "PostgreSQL server sent ReadyForQuery without completing authentication";
+                }
                 if (f.payload.length() > 0) {
                     this.txStatus = f.payload[0] & 255;
                 }
@@ -733,10 +765,22 @@ class PgClient {
                 // 'T' RowDescription
                 columns = [];
                 int colCount = PgWire.readI16(f.payload, 0);
+                if (colCount < 0) {
+                    this.closed = true;
+                    throw "PostgreSQL invalid RowDescription column count";
+                }
                 int pos = 2;
                 int c = 0;
                 while (c < colCount) {
+                    if (pos >= f.payload.length()) {
+                        this.closed = true;
+                        throw "PostgreSQL truncated RowDescription column metadata";
+                    }
                     int z = PgWire.findZero(f.payload, pos);
+                    if (z >= f.payload.length() || z + 1 + 18 > f.payload.length()) {
+                        this.closed = true;
+                        throw "PostgreSQL truncated RowDescription column descriptor";
+                    }
                     columns.push(PgWire.decodeUtf8Slice(f.payload, pos, z - pos));
                     pos = z + 1 + 18;
                     c = c + 1;
@@ -744,6 +788,10 @@ class PgClient {
             } else if (f.tag == 68) {
                 // 'D' DataRow
                 int colCount = PgWire.readI16(f.payload, 0);
+                if (colCount < 0) {
+                    this.closed = true;
+                    throw "PostgreSQL invalid DataRow column count";
+                }
                 Map<string, string> row = new Map<string, string>();
                 Map<string, bool> nflags = new Map<string, bool>();
                 int pos = 2;
@@ -759,6 +807,10 @@ class PgClient {
                         row.set(colName, "");
                         nflags.set(colName, true);
                     } else {
+                        if (pos + flen > f.payload.length()) {
+                            this.closed = true;
+                            throw "PostgreSQL truncated DataRow field payload";
+                        }
                         row.set(colName, PgWire.decodeUtf8Slice(f.payload, pos, flen));
                         nflags.set(colName, false);
                         pos = pos + flen;
@@ -941,6 +993,7 @@ class PgPool {
                         popped.close();
                     } else {
                         found.push(popped);
+                        popped.pooledCheckedOut = true;
                         this.activeCount = this.activeCount + 1;
                         break;
                     }
@@ -960,7 +1013,10 @@ class PgPool {
                 }
                 candidate.close();
                 this.lock.lock();
-                this.activeCount = this.activeCount - 1;
+                candidate.pooledCheckedOut = false;
+                if (this.activeCount > 0) {
+                    this.activeCount = this.activeCount - 1;
+                }
                 this.lock.unlock();
                 continue;
             }
@@ -968,12 +1024,22 @@ class PgPool {
             if (shouldConnect) {
                 try {
                     if (this.useTls) {
-                        return PgClient.connectTls(this.host, this.port, this.user, this.password, this.database, this.caPemPath);
+                        PgClient tlsClient = PgClient.connectTls(this.host, this.port, this.user, this.password, this.database, this.caPemPath);
+                        this.lock.lock();
+                        tlsClient.pooledCheckedOut = true;
+                        this.lock.unlock();
+                        return tlsClient;
                     }
-                    return PgClient.connect(this.host, this.port, this.user, this.password, this.database);
+                    PgClient tcpClient = PgClient.connect(this.host, this.port, this.user, this.password, this.database);
+                    this.lock.lock();
+                    tcpClient.pooledCheckedOut = true;
+                    this.lock.unlock();
+                    return tcpClient;
                 } catch (e) {
                     this.lock.lock();
-                    this.activeCount = this.activeCount - 1;
+                    if (this.activeCount > 0) {
+                        this.activeCount = this.activeCount - 1;
+                    }
                     this.lock.unlock();
                     throw e;
                 }
@@ -988,37 +1054,49 @@ class PgPool {
     }
 
     public func release(PgClient client): void {
-        bool healthy = !client.closed;
-        // Clean up any open ('T' = 84) or aborted ('E' = 69) transaction before recycling
-        if (healthy && client.txStatus != 73) {
-            try {
-                client.rollback();
-                if (client.txStatus != 73) {
-                    healthy = false;
-                }
-            } catch (e) {
-                healthy = false;
-            }
-        }
-
-        int now = System.timeMs();
-        bool keep = false;
         this.lock.lock();
         try {
-            if (this.activeCount > 0) {
-                this.activeCount = this.activeCount - 1;
+            if (client.pooledCheckedOut == false) {
+                throw "PgPool.release called on connection that is already released or not checked out";
             }
-            if (healthy && this.poolClosed == false && this.isExpired(client, now) == false && this.idle.length() < this.maxSize) {
-                client.lastUsedMs = now;
-                this.idle.push(client);
-                keep = true;
-            }
+            client.pooledCheckedOut = false;
         } finally {
             this.lock.unlock();
         }
 
-        if (keep == false) {
-            client.close();
+        bool healthy = !client.closed;
+        try {
+            // Clean up any open ('T' = 84) or aborted ('E' = 69) transaction before recycling
+            if (healthy && client.txStatus != 73) {
+                try {
+                    client.rollback();
+                    if (client.txStatus != 73) {
+                        healthy = false;
+                    }
+                } catch (e) {
+                    healthy = false;
+                }
+            }
+        } finally {
+            int now = System.timeMs();
+            bool keep = false;
+            this.lock.lock();
+            try {
+                if (this.activeCount > 0) {
+                    this.activeCount = this.activeCount - 1;
+                }
+                if (healthy && this.poolClosed == false && this.isExpired(client, now) == false && this.idle.length() < this.maxSize) {
+                    client.lastUsedMs = now;
+                    this.idle.push(client);
+                    keep = true;
+                }
+            } finally {
+                this.lock.unlock();
+            }
+
+            if (keep == false) {
+                client.close();
+            }
         }
     }
 

@@ -285,18 +285,45 @@ class Base64 {
             if (b0 < 128) {
                 parts.push(String.fromCharCode(b0));
                 i = i + 1;
-            } else if ((b0 & 224) == 192 && i + 1 < n && (bytes[i + 1] & 192) == 128) {
+            } else if (b0 >= 194 && b0 <= 223 && i + 1 < n && (bytes[i + 1] & 192) == 128) {
                 int cp2 = ((b0 & 31) << 6) | (bytes[i + 1] & 63);
-                parts.push(String.fromCharCode(cp2));
-                i = i + 2;
-            } else if ((b0 & 240) == 224 && i + 2 < n && (bytes[i + 1] & 192) == 128 && (bytes[i + 2] & 192) == 128) {
-                int cp3 = ((b0 & 15) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63);
-                parts.push(String.fromCharCode(cp3));
-                i = i + 3;
-            } else if ((b0 & 248) == 240 && i + 3 < n && (bytes[i + 1] & 192) == 128 && (bytes[i + 2] & 192) == 128 && (bytes[i + 3] & 192) == 128) {
-                int cp4 = ((b0 & 7) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63);
-                parts.push(String.fromCharCode(cp4));
-                i = i + 4;
+                if (cp2 >= 128) {
+                    parts.push(String.fromCharCode(cp2));
+                    i = i + 2;
+                } else {
+                    parts.push(String.fromCharCode(65533));
+                    i = i + 1;
+                }
+            } else if (b0 >= 224 && b0 <= 239 && i + 2 < n && (bytes[i + 1] & 192) == 128 && (bytes[i + 2] & 192) == 128) {
+                int b1 = bytes[i + 1];
+                if ((b0 == 224 && b1 < 160) == false && (b0 == 237 && b1 >= 160) == false) {
+                    int cp3 = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (bytes[i + 2] & 63);
+                    if (cp3 >= 2048 && (cp3 < 55296 || cp3 > 57343)) {
+                        parts.push(String.fromCharCode(cp3));
+                        i = i + 3;
+                    } else {
+                        parts.push(String.fromCharCode(65533));
+                        i = i + 1;
+                    }
+                } else {
+                    parts.push(String.fromCharCode(65533));
+                    i = i + 1;
+                }
+            } else if (b0 >= 240 && b0 <= 244 && i + 3 < n && (bytes[i + 1] & 192) == 128 && (bytes[i + 2] & 192) == 128 && (bytes[i + 3] & 192) == 128) {
+                int b1 = bytes[i + 1];
+                if ((b0 == 240 && b1 < 144) == false && (b0 == 244 && b1 > 143) == false) {
+                    int cp4 = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63);
+                    if (cp4 >= 65536 && cp4 <= 1114111) {
+                        parts.push(String.fromCharCode(cp4));
+                        i = i + 4;
+                    } else {
+                        parts.push(String.fromCharCode(65533));
+                        i = i + 1;
+                    }
+                } else {
+                    parts.push(String.fromCharCode(65533));
+                    i = i + 1;
+                }
             } else {
                 parts.push(String.fromCharCode(65533));
                 i = i + 1;

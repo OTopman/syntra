@@ -812,7 +812,12 @@ int syntra_crypto_chacha20poly1305_seal_raw(
     uint8_t* ct_out,
     uint8_t tag16_out[16]
 ) {
-    if (!key32 || !nonce12 || !tag16_out || (pt_len > 0 && (!pt || !ct_out))) {
+    // RFC 8439 Section 2.4: 32-bit block counter starts at 1, so max plaintext is (2^32 - 1) * 64 bytes.
+    const uint64_t k_max_chacha_pt = UINT64_C(0xFFFFFFFE) * UINT64_C(64);
+    if (!key32 || !nonce12 || !tag16_out
+        || (aad_len > 0 && !aad)
+        || (pt_len > 0 && (!pt || !ct_out))
+        || (uint64_t)pt_len > k_max_chacha_pt) {
         return -1;
     }
     uint8_t block0[64];
@@ -835,7 +840,11 @@ int syntra_crypto_chacha20poly1305_open_raw(
     const uint8_t tag16[16],
     uint8_t* pt_out
 ) {
-    if (!key32 || !nonce12 || !tag16 || (ct_len > 0 && (!ct || !pt_out))) {
+    const uint64_t k_max_chacha_pt = UINT64_C(0xFFFFFFFE) * UINT64_C(64);
+    if (!key32 || !nonce12 || !tag16
+        || (aad_len > 0 && !aad)
+        || (ct_len > 0 && (!ct || !pt_out))
+        || (uint64_t)ct_len > k_max_chacha_pt) {
         return -1;
     }
     uint8_t block0[64];
@@ -1206,7 +1215,14 @@ int syntra_crypto_aes256gcm_seal_raw(
     uint8_t* ct_out,
     uint8_t tag16_out[16]
 ) {
-    if (!key32 || !nonce12 || !tag16_out || (pt_len > 0 && (!pt || !ct_out))) {
+    // NIST SP 800-38D Section 5.2.1.1: P <= 2^39 - 256 bits (2^36 - 32 bytes), A <= 2^64 - 1 bits (2^61 - 1 bytes).
+    const uint64_t k_max_gcm_pt = (UINT64_C(1) << 36) - UINT64_C(32);
+    const uint64_t k_max_gcm_aad = (UINT64_C(1) << 61) - UINT64_C(1);
+    if (!key32 || !nonce12 || !tag16_out
+        || (aad_len > 0 && !aad)
+        || (pt_len > 0 && (!pt || !ct_out))
+        || (uint64_t)pt_len > k_max_gcm_pt
+        || (uint64_t)aad_len > k_max_gcm_aad) {
         return -1;
     }
     sc_aes256_ctx_t aes;
@@ -1245,7 +1261,13 @@ int syntra_crypto_aes256gcm_open_raw(
     const uint8_t tag16[16],
     uint8_t* pt_out
 ) {
-    if (!key32 || !nonce12 || !tag16 || (ct_len > 0 && (!ct || !pt_out))) {
+    const uint64_t k_max_gcm_pt = (UINT64_C(1) << 36) - UINT64_C(32);
+    const uint64_t k_max_gcm_aad = (UINT64_C(1) << 61) - UINT64_C(1);
+    if (!key32 || !nonce12 || !tag16
+        || (aad_len > 0 && !aad)
+        || (ct_len > 0 && (!ct || !pt_out))
+        || (uint64_t)ct_len > k_max_gcm_pt
+        || (uint64_t)aad_len > k_max_gcm_aad) {
         return -1;
     }
     sc_aes256_ctx_t aes;

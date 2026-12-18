@@ -389,6 +389,32 @@ class Lexer {
             }
         }
 
+        if (this.isEof() == false && (this.peek() == 101 || this.peek() == 69)) { // 'e' or 'E'
+            int expNext = this.src.charCodeAt(this.pos + 1);
+            bool hasExpDigits = (expNext >= 48 && expNext <= 57);
+            if ((expNext == 43 || expNext == 45) &&
+                this.src.charCodeAt(this.pos + 2) >= 48 &&
+                this.src.charCodeAt(this.pos + 2) <= 57) {
+                hasExpDigits = true;
+            }
+            if (hasExpDigits) {
+                kind = "FloatLit";
+                this.advance(); // consume 'e'/'E'
+                if (this.isEof() == false && (this.peek() == 43 || this.peek() == 45)) {
+                    this.advance(); // consume '+'/'-'
+                }
+                bool inExp = true;
+                while (inExp && this.isEof() == false) {
+                    int ec = this.peek();
+                    if (ec >= 48 && ec <= 57) {
+                        this.advance();
+                    } else {
+                        inExp = false;
+                    }
+                }
+            }
+        }
+
         string numText = this.src.substring(startPos, this.pos);
         Span span = new Span(startPos, this.pos, startLine, startCol);
         return new Token(kind, numText, span);

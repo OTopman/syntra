@@ -267,6 +267,8 @@ impl ControlFlow {
     }
 }
 
+const MAX_INTERPRETER_CALL_DEPTH: usize = 64;
+
 #[derive(Clone)]
 pub struct Interpreter {
     classes: HashMap<String, ClassDecl>,
@@ -285,6 +287,9 @@ pub struct Interpreter {
     pub current_file: String,
     pub current_fn: String,
     pub sar: Option<crate::sar::SharedSarEngine>,
+    allow_ffi: bool,
+    disable_stdin: bool,
+    call_depth: usize,
 }
 
 impl Default for Interpreter {
@@ -312,7 +317,20 @@ impl Interpreter {
             current_file: String::new(),
             current_fn: String::new(),
             sar: None,
+            allow_ffi: false,
+            disable_stdin: false,
+            call_depth: 0,
         }
+    }
+
+    /// Configures whether interactive `eval_line` permits `extern "C"` FFI declarations.
+    pub fn set_allow_ffi(&mut self, allow: bool) {
+        self.allow_ffi = allow;
+    }
+
+    /// Disables blocking reads from process stdin (e.g. under DAP stdio transport).
+    pub fn set_disable_stdin(&mut self, disable: bool) {
+        self.disable_stdin = disable;
     }
 
     fn emit_stdout(&self, text: &str) {
@@ -336,6 +354,7 @@ impl Interpreter {
 
     fn spawn_worker_interpreter(&mut self, task_name: String) -> (Self, DebugTaskDropGuard) {
         let mut sub_interp = self.clone();
+        sub_interp.call_depth = 0;
         if let Some(ref dbg) = self.debug_state {
             let task_id = NEXT_DEBUG_TASK_ID.fetch_add(1, Ordering::Relaxed);
             sub_interp.debug_task_id = task_id;
@@ -1141,6 +1160,15 @@ impl Interpreter {
         }
 
         let _profile_call = self.profiler.scoped_call(&func.name);
+        if self.call_depth >= MAX_INTERPRETER_CALL_DEPTH {
+            return Err(ControlFlow::Error(RuntimeError::General {
+                message: format!(
+                    "Maximum interpreter call depth ({MAX_INTERPRETER_CALL_DEPTH}) exceeded in '{}'",
+                    func.name
+                ),
+                span: func.span,
+            }));
+        }
         if self.debug_state.is_none() {
             let jit_val = self.sar.as_ref().and_then(|sar_arc| {
                 crate::sar::SarEngine::execute_or_specialise_shared(sar_arc, func, &args)
@@ -1149,6 +1177,7 @@ impl Interpreter {
                 return Ok(val);
             }
         }
+        self.call_depth += 1;
         self.record_fn_enter(&func.name);
 
         self.enter_scope();
@@ -1160,6 +1189,7 @@ impl Interpreter {
         let res = self.execute_block(&func.body);
         self.exit_scope();
         self.record_fn_exit(&func.name);
+        self.call_depth -= 1;
 
         match res {
             Ok(()) => Ok(Value::Void),
@@ -1181,6 +1211,14 @@ impl Interpreter {
             captured_scopes,
         } = lambda
         {
+            if self.call_depth >= MAX_INTERPRETER_CALL_DEPTH {
+                return Err(RuntimeError::General {
+                    message: format!(
+                        "Maximum interpreter call depth ({MAX_INTERPRETER_CALL_DEPTH}) exceeded in closure"
+                    ),
+                    span,
+                });
+            }
             let mut run_scopes = captured_scopes.clone();
             let mut call_scope = HashMap::new();
             for (param, arg) in params.iter().zip(args) {
@@ -1198,6 +1236,7 @@ impl Interpreter {
             let prev_instance = captured_this.map(|inst| self.current_instance.replace(inst));
             let prev_scopes = std::mem::replace(&mut self.scopes, run_scopes);
 
+            self.call_depth += 1;
             let res = if let Some(expr) = body_expr {
                 self.eval_expr(expr)
             } else if let Some(block) = body_block {
@@ -1209,6 +1248,7 @@ impl Interpreter {
             } else {
                 Ok(Value::Void)
             };
+            self.call_depth -= 1;
 
             self.scopes = prev_scopes;
             if let Some(prev_inst) = prev_instance {
@@ -2014,6 +2054,9 @@ impl Interpreter {
                             }
                             return Ok(Value::Void);
                         } else if fn_name == "readln" {
+                            if self.disable_stdin {
+                                return Ok(Value::String(String::new()));
+                            }
                             let mut input = String::new();
                             let _ = std::io::stdin().read_line(&mut input);
                             return Ok(Value::String(
@@ -2728,16 +2771,12 @@ impl Interpreter {
 
                             // Check for static Crypto native constant-time cryptography calls
                             if obj_name == "Crypto" {
-                                let mut eval_args = Vec::with_capacity(args.len());
-                                for arg in args {
-                                    eval_args.push(self.eval_expr(arg)?);
-                                }
                                 let map_err = |msg: String| RuntimeError::General {
                                     message: msg,
                                     span: *span,
                                 };
                                 let extract_bytes = |idx: usize| -> Result<Vec<u8>, RuntimeError> {
-                                    match eval_args.get(idx) {
+                                    match evaluated_args.get(idx) {
                                         Some(Value::Array(arr)) => {
                                             let guard = lock_unpoison(arr);
                                             let mut out = Vec::with_capacity(guard.len());
@@ -2776,14 +2815,14 @@ impl Interpreter {
                                     )))
                                 };
                                 let as_i64 = |idx: usize| -> i64 {
-                                    match eval_args.get(idx) {
+                                    match evaluated_args.get(idx) {
                                         Some(Value::Int(n)) => *n,
                                         Some(Value::Bool(b)) => i64::from(*b),
                                         _ => 0,
                                     }
                                 };
                                 let as_str = |idx: usize| -> String {
-                                    match eval_args.get(idx) {
+                                    match evaluated_args.get(idx) {
                                         Some(Value::String(s)) => s.clone(),
                                         Some(v) => v.to_string(),
                                         None => String::new(),
@@ -2813,7 +2852,7 @@ impl Interpreter {
                                         as_i64(2),
                                     ))),
                                     "zeroize" => {
-                                        if let Some(Value::Array(arr)) = eval_args.first() {
+                                        if let Some(Value::Array(arr)) = evaluated_args.first() {
                                             let mut guard = lock_unpoison(arr);
                                             for slot in guard.iter_mut() {
                                                 *slot = Value::Int(0);
@@ -3597,12 +3636,23 @@ impl Interpreter {
                             if obj_name == "TcpStream" {
                                 match member.as_str() {
                                     "connect" => {
+                                        use std::net::ToSocketAddrs;
+                                        use std::time::Duration;
+
                                         let host = evaluated_args
                                             .first()
                                             .map(|v| v.to_string())
                                             .unwrap_or_else(|| "127.0.0.1".to_string());
                                         let port = match evaluated_args.get(1) {
-                                            Some(Value::Int(p)) => *p as u16,
+                                            Some(Value::Int(p)) if *p >= 1 && *p <= 65535 => {
+                                                *p as u16
+                                            }
+                                            Some(Value::Int(_)) => {
+                                                return Err(RuntimeError::General {
+                                                    message: "TCP destination port must be between 1 and 65535".to_string(),
+                                                    span: *span,
+                                                });
+                                            }
                                             _ => 80,
                                         };
                                         let addr = if host.contains(':') && !host.starts_with('[') {
@@ -3610,13 +3660,51 @@ impl Interpreter {
                                         } else {
                                             format!("{host}:{port}")
                                         };
-                                        let std_stream = std::net::TcpStream::connect(&addr)
+                                        let addrs: Vec<_> = addr
+                                            .to_socket_addrs()
                                             .map_err(|e| RuntimeError::General {
                                                 message: format!(
-                                                    "TcpStream failed to connect to {addr}: {e}"
+                                                    "TcpStream failed to resolve {addr}: {e}"
+                                                ),
+                                                span: *span,
+                                            })?
+                                            .collect();
+                                        if addrs.is_empty() {
+                                            return Err(RuntimeError::General {
+                                                message: format!(
+                                                    "TcpStream resolved no addresses for {addr}"
+                                                ),
+                                                span: *span,
+                                            });
+                                        }
+                                        let mut connected = None;
+                                        let mut last_err = None;
+                                        for sock_addr in addrs {
+                                            match std::net::TcpStream::connect_timeout(
+                                                &sock_addr,
+                                                Duration::from_secs(10),
+                                            ) {
+                                                Ok(s) => {
+                                                    connected = Some(s);
+                                                    break;
+                                                }
+                                                Err(e) => last_err = Some(e),
+                                            }
+                                        }
+                                        let std_stream =
+                                            connected.ok_or_else(|| RuntimeError::General {
+                                                message: format!(
+                                                    "TcpStream failed to connect to {addr}: {}",
+                                                    last_err.map(|e| e.to_string()).unwrap_or_else(
+                                                        || "unknown error".to_string()
+                                                    )
                                                 ),
                                                 span: *span,
                                             })?;
+                                        let _ = std_stream
+                                            .set_read_timeout(Some(Duration::from_secs(15)));
+                                        let _ = std_stream
+                                            .set_write_timeout(Some(Duration::from_secs(15)));
                                         let _ = std_stream.set_nodelay(true);
                                         return Ok(Value::TcpStream(
                                             crate::value::TcpStreamHandle::new(std_stream),
@@ -3915,7 +4003,10 @@ impl Interpreter {
                                         .first()
                                         .map(|a| a.to_string())
                                         .unwrap_or_default();
-                                    let idx = s.find(&sub).map(|i| i as i64).unwrap_or(-1);
+                                    let idx = s
+                                        .find(&sub)
+                                        .map(|byte_pos| s[..byte_pos].chars().count() as i64)
+                                        .unwrap_or(-1);
                                     return Ok(Value::Int(idx));
                                 }
                                 "startsWith" => {
@@ -4441,7 +4532,7 @@ impl Interpreter {
                                     return Ok(Value::Void);
                                 }
                                 "workers" => {
-                                    return Ok(Value::Int(pool.workers as i64));
+                                    return Ok(Value::Int(pool.workers() as i64));
                                 }
                                 _ => {
                                     return Err(RuntimeError::General {
@@ -5673,9 +5764,18 @@ impl Interpreter {
                                 if let Some(parent_cls) = self.classes.get(&parent_name).cloned() {
                                     for m in &parent_cls.members {
                                         if let ClassMember::Constructor(pctor) = m {
+                                            if self.call_depth >= MAX_INTERPRETER_CALL_DEPTH {
+                                                return Err(RuntimeError::General {
+                                                    message: format!(
+                                                        "Maximum interpreter call depth ({MAX_INTERPRETER_CALL_DEPTH}) exceeded in super constructor"
+                                                    ),
+                                                    span: *span,
+                                                });
+                                            }
                                             let prev_cls = self
                                                 .current_method_class
                                                 .replace(parent_name.clone());
+                                            self.call_depth += 1;
                                             self.enter_scope();
                                             for (p, a) in
                                                 pctor.params.iter().zip(evaluated_args.clone())
@@ -5684,6 +5784,7 @@ impl Interpreter {
                                             }
                                             let res = self.execute_block(&pctor.body);
                                             self.exit_scope();
+                                            self.call_depth -= 1;
                                             self.current_method_class = prev_cls;
                                             if let Err(ControlFlow::Error(err)) = res {
                                                 return Err(err);
@@ -5903,82 +6004,95 @@ impl Interpreter {
                 }
 
                 if let Some(cls) = self.classes.get(class_name).cloned() {
-                    let instance = Arc::new(Mutex::new(Instance {
-                        class_name: class_name.clone(),
-                        fields: HashMap::new(),
-                    }));
-
-                    // Collect inheritance chain root -> ... -> cls
-                    let mut chain = Vec::new();
-                    let mut cur_parent = cls.extends.clone();
-                    let mut depth = 0;
-                    while let Some(pname) = cur_parent {
-                        if let Some(pdecl) = self.classes.get(&pname).cloned() {
-                            cur_parent = pdecl.extends.clone();
-                            chain.push(pdecl);
-                        } else {
-                            break;
-                        }
-                        depth += 1;
-                        if depth > 64 {
-                            break;
-                        }
+                    if self.call_depth >= MAX_INTERPRETER_CALL_DEPTH {
+                        return Err(RuntimeError::General {
+                            message: format!(
+                                "Maximum interpreter call depth ({MAX_INTERPRETER_CALL_DEPTH}) exceeded constructing '{class_name}'"
+                            ),
+                            span: *span,
+                        });
                     }
-                    chain.reverse();
-                    chain.push(cls.clone());
+                    self.call_depth += 1;
+                    let constructed = (|| {
+                        let instance = Arc::new(Mutex::new(Instance {
+                            class_name: class_name.clone(),
+                            fields: HashMap::new(),
+                        }));
 
-                    // Initialize non-static fields along inheritance chain with defaults or initializers
-                    for cdecl in &chain {
-                        for m in &cdecl.members {
-                            if let ClassMember::Field(f) = m {
-                                if f.is_static {
-                                    continue;
-                                }
-                                let init_val = if let Some(init) = &f.init {
-                                    self.eval_expr(init)?
-                                } else {
-                                    match f.ty.name.as_str() {
-                                        "int" => Value::Int(0),
-                                        "float" => Value::Float(0.0),
-                                        "bool" => Value::Bool(false),
-                                        "string" => Value::String(String::new()),
-                                        _ => Value::Void,
+                        // Collect inheritance chain root -> ... -> cls
+                        let mut chain = Vec::new();
+                        let mut cur_parent = cls.extends.clone();
+                        let mut depth = 0;
+                        while let Some(pname) = cur_parent {
+                            if let Some(pdecl) = self.classes.get(&pname).cloned() {
+                                cur_parent = pdecl.extends.clone();
+                                chain.push(pdecl);
+                            } else {
+                                break;
+                            }
+                            depth += 1;
+                            if depth > 64 {
+                                break;
+                            }
+                        }
+                        chain.reverse();
+                        chain.push(cls.clone());
+
+                        // Initialize non-static fields along inheritance chain with defaults or initializers
+                        for cdecl in &chain {
+                            for m in &cdecl.members {
+                                if let ClassMember::Field(f) = m {
+                                    if f.is_static {
+                                        continue;
                                     }
-                                };
-                                instance
-                                    .lock()
-                                    .unwrap()
-                                    .fields
-                                    .insert(f.name.clone(), init_val);
+                                    let init_val = if let Some(init) = &f.init {
+                                        self.eval_expr(init)?
+                                    } else {
+                                        match f.ty.name.as_str() {
+                                            "int" => Value::Int(0),
+                                            "float" => Value::Float(0.0),
+                                            "bool" => Value::Bool(false),
+                                            "string" => Value::String(String::new()),
+                                            _ => Value::Void,
+                                        }
+                                    };
+                                    instance
+                                        .lock()
+                                        .unwrap()
+                                        .fields
+                                        .insert(f.name.clone(), init_val);
+                                }
                             }
                         }
-                    }
 
-                    // Run constructor if present
-                    for m in &cls.members {
-                        if let ClassMember::Constructor(ctor) = m {
-                            let prev_inst = self.current_instance.take();
-                            let prev_cls = self.current_method_class.replace(cls.name.clone());
-                            self.current_instance = Some(instance.clone());
+                        // Run constructor if present
+                        for m in &cls.members {
+                            if let ClassMember::Constructor(ctor) = m {
+                                let prev_inst = self.current_instance.take();
+                                let prev_cls = self.current_method_class.replace(cls.name.clone());
+                                self.current_instance = Some(instance.clone());
 
-                            self.enter_scope();
-                            for (p, a) in ctor.params.iter().zip(evaluated_args.clone()) {
-                                self.define_variable(&p.name, a);
+                                self.enter_scope();
+                                for (p, a) in ctor.params.iter().zip(evaluated_args.clone()) {
+                                    self.define_variable(&p.name, a);
+                                }
+
+                                let res = self.execute_block(&ctor.body);
+                                self.exit_scope();
+                                self.current_instance = prev_inst;
+                                self.current_method_class = prev_cls;
+
+                                if let Err(ControlFlow::Error(err)) = res {
+                                    return Err(err);
+                                }
+                                break;
                             }
-
-                            let res = self.execute_block(&ctor.body);
-                            self.exit_scope();
-                            self.current_instance = prev_inst;
-                            self.current_method_class = prev_cls;
-
-                            if let Err(ControlFlow::Error(err)) = res {
-                                return Err(err);
-                            }
-                            break;
                         }
-                    }
 
-                    Ok(Value::Object(instance))
+                        Ok(Value::Object(instance))
+                    })();
+                    self.call_depth -= 1;
+                    constructed
                 } else {
                     Err(RuntimeError::General {
                         message: format!("Cannot instantiate undefined class '{class_name}'"),
@@ -6123,6 +6237,19 @@ impl Interpreter {
         // 1. Try parsing as top-level program items (classes, interfaces, functions, namespaces)
         if let Ok(program) = syntra_syntax::parse(trimmed) {
             if !program.items.is_empty() {
+                fn items_have_extern(items: &[Item]) -> bool {
+                    items.iter().any(|item| match item {
+                        Item::ExternFunc(_) => true,
+                        Item::Namespace(ns) => items_have_extern(&ns.items),
+                        _ => false,
+                    })
+                }
+                if !self.allow_ffi && items_have_extern(&program.items) {
+                    return Err(RuntimeError::General {
+                        message: "[FFI-003] Security Gate: extern \"C\" FFI declarations are disabled in the interactive REPL without explicit --allow-ffi permission.".to_string(),
+                        span: syntra_diagnostics::Span::new(0, trimmed.len()),
+                    });
+                }
                 for item in &program.items {
                     self.register_item(item);
                 }

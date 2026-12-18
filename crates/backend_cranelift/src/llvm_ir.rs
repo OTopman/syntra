@@ -426,11 +426,7 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
 }
 
 fn llvm_symbol(name: &str) -> String {
-    if name == "main" {
-        "@main".to_string()
-    } else {
-        format!("@syn_fn_{}", sanitize_ident(name))
-    }
+    format!("@syn_fn_{}", sanitize_ident(name))
 }
 
 fn sanitize_ident(name: &str) -> String {
@@ -541,6 +537,39 @@ struct FnEmitter<'a> {
     const_str_lens: HashMap<ValueId, i64>,
     stack_slots: HashMap<ValueId, StackSlotPlan>,
     concat_slots: HashMap<(BlockId, usize), (String, String, usize)>,
+    has_fused_ops: bool,
+    cur_block_err_clean: bool,
+}
+
+pub(crate) fn func_has_fused_error_ops(func: &SirFunction) -> bool {
+    for block in &func.blocks {
+        if block.instructions.len() < 3 {
+            continue;
+        }
+        for idx in 0..(block.instructions.len() - 2) {
+            if matches!(
+                &block.instructions[idx].op,
+                Op::Call { func_name, args } if func_name == "syntra_clear_error" && args.is_empty()
+            ) && matches!(
+                &block.instructions[idx + 2].op,
+                Op::Call { func_name, args } if func_name == "syntra_has_error" && args.is_empty()
+            ) {
+                match &block.instructions[idx + 1].op {
+                    Op::GetField { .. }
+                    | Op::SetField { .. }
+                    | Op::GetIndex { .. }
+                    | Op::SetIndex { .. } => return true,
+                    Op::Call { func_name, args }
+                        if func_name == "syntra_array_push" && args.len() == 2 =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
 }
 
 fn compute_rpo_blocks(func: &SirFunction) -> Vec<&syntra_sir::ir::BasicBlock> {
@@ -669,6 +698,82 @@ impl<'a> FnEmitter<'a> {
             (_, LlvmValTy::Void) => "0".to_string(),
             (LlvmValTy::Void, dst_ty) => dst_ty.zero_literal().to_string(),
             _ => reg,
+        }
+    }
+
+    /// Numeric conversion to `double` for mixed `int`/`bool` + `float` arithmetic.
+    /// Unlike `coerce_val` (which bitcasts boxed `i64` floats), numeric `I64` operands
+    /// in floating-point `Op::Binary` must be converted with `sitofp`.
+    fn coerce_numeric_to_f64(&mut self, reg: String, from: LlvmValTy) -> String {
+        match from {
+            LlvmValTy::F64 => reg,
+            LlvmValTy::I64 => {
+                let dst = self.fresh("sitofp");
+                let _ = writeln!(self.body, "  {dst} = sitofp i64 {reg} to double");
+                dst
+            }
+            LlvmValTy::I8 => {
+                let ext = self.fresh("zext");
+                let dst = self.fresh("sitofp");
+                let _ = writeln!(self.body, "  {ext} = zext i8 {reg} to i64");
+                let _ = writeln!(self.body, "  {dst} = sitofp i64 {ext} to double");
+                dst
+            }
+            LlvmValTy::Void => "0.0".to_string(),
+        }
+    }
+
+    fn emit_ensure_err_clean(&mut self) -> Result<(), BackendError> {
+        if !self.has_fused_ops || self.cur_block_err_clean {
+            return Ok(());
+        }
+        let clr = self.ensure_extern(runtime_fn_signature("syntra_clear_error")?);
+        let ed = self.fresh("errdirty");
+        let do_lbl = self.fresh_label("errclr_do");
+        let skip_lbl = self.fresh_label("errclr_skip");
+        let _ = writeln!(self.body, "  {ed} = load i1, ptr %err_dirty, align 1");
+        let _ = writeln!(
+            self.body,
+            "  br i1 {ed}, label %{do_lbl}, label %{skip_lbl}, !prof !0"
+        );
+        let _ = writeln!(self.body, "{do_lbl}:");
+        let _ = writeln!(self.body, "  call void {clr}()");
+        let _ = writeln!(self.body, "  store i1 false, ptr %err_dirty, align 1");
+        let _ = writeln!(self.body, "  br label %{skip_lbl}");
+        let _ = writeln!(self.body, "{skip_lbl}:");
+        self.cur_block_err_clean = true;
+        Ok(())
+    }
+
+    fn op_may_set_runtime_error(&self, op: &Op) -> bool {
+        match op {
+            Op::ConstInt(_)
+            | Op::ConstFloat(_)
+            | Op::ConstBool(_)
+            | Op::ConstString(_)
+            | Op::ConstNull
+            | Op::IntToFloat(_)
+            | Op::FuncAddr { .. }
+            | Op::Load { .. }
+            | Op::Store { .. }
+            | Op::ArrayLength { .. }
+            | Op::Guard { .. } => false,
+            Op::Alloc { domain, .. } => *domain != MemoryDomain::Stack,
+            Op::Binary { op, .. } => matches!(op, BinaryOp::Div | BinaryOp::Mod),
+            Op::GetField { object, .. } | Op::SetField { object, .. } => {
+                !self.non_null_vals.contains(object)
+            }
+            Op::Call { func_name, args }
+                if (func_name == "syntra_clear_error" || func_name == "syntra_has_error")
+                    && args.is_empty() =>
+            {
+                false
+            }
+            Op::NewObject { .. }
+            | Op::AllocArray { .. }
+            | Op::GetIndex { .. }
+            | Op::SetIndex { .. }
+            | Op::Call { .. } => true,
         }
     }
 
@@ -918,16 +1023,13 @@ impl<'a> FnEmitter<'a> {
 
     fn emit_function(mut self, func: &SirFunction) -> Result<String, BackendError> {
         let is_main = func.name == "main";
-        let fn_ret_ty = if is_main {
-            LlvmValTy::I64
-        } else {
-            LlvmValTy::from_sir(&func.return_type)
-        };
-        let linkage = if is_main { "" } else { "internal " };
+        let fn_ret_ty = LlvmValTy::from_sir(&func.return_type);
         let sym = llvm_symbol(&func.name);
-        let ret_ir = if is_main { "i32" } else { fn_ret_ty.as_ir() };
+        let ret_ir = fn_ret_ty.as_ir();
+        self.has_fused_ops = func_has_fused_error_ops(func);
 
         let mut params_ir = Vec::with_capacity(func.params.len());
+        let mut param_tys = Vec::with_capacity(func.params.len());
         for p in &func.params {
             let pty = match LlvmValTy::from_sir(&p.ty) {
                 LlvmValTy::Void => LlvmValTy::I64,
@@ -936,6 +1038,7 @@ impl<'a> FnEmitter<'a> {
             let reg = format!("%p_{}", p.id.0);
             self.val_regs.insert(p.id, (reg.clone(), pty));
             params_ir.push(format!("{} {reg}", pty.as_ir()));
+            param_tys.push(pty);
         }
 
         let entry_allocas = self.plan_entry_allocas(func);
@@ -943,11 +1046,15 @@ impl<'a> FnEmitter<'a> {
         let mut header = String::new();
         let _ = writeln!(
             header,
-            "define {linkage}{ret_ir} {sym}({}) #0 {{",
+            "define internal {ret_ir} {sym}({}) #0 {{",
             params_ir.join(", ")
         );
         let _ = writeln!(header, "llvm_entry:");
         header.push_str(&entry_allocas);
+        if self.has_fused_ops {
+            let _ = writeln!(header, "  %err_dirty = alloca i1, align 1");
+            let _ = writeln!(header, "  store i1 true, ptr %err_dirty, align 1");
+        }
         let _ = writeln!(header, "  br label %bb{}", func.entry_block.0);
 
         // Emit blocks in Reverse Post-Order so every dominating SSA definition precedes its uses.
@@ -955,6 +1062,7 @@ impl<'a> FnEmitter<'a> {
 
         for block in ordered_blocks {
             let _ = writeln!(self.body, "bb{}:", block.id.0);
+            self.cur_block_err_clean = false;
             let mut inst_idx = 0usize;
             while inst_idx < block.instructions.len() {
                 let inst = &block.instructions[inst_idx];
@@ -980,6 +1088,7 @@ impl<'a> FnEmitter<'a> {
 
                     match &mid_inst.op {
                         Op::GetField { object, offset, .. } => {
+                            self.emit_ensure_err_clean()?;
                             let obj_ptr = self.as_ptr(*object)?;
                             let field_ty = match LlvmValTy::from_sir(&mid_inst.ty) {
                                 LlvmValTy::Void => LlvmValTy::I64,
@@ -1059,9 +1168,11 @@ impl<'a> FnEmitter<'a> {
                                 "  call void {set_err}(ptr {})",
                                 self.null_deref_sym
                             );
+                            let _ = writeln!(self.body, "  store i1 true, ptr %err_dirty, align 1");
                             let _ = writeln!(self.body, "  br label %{merge_lbl}");
 
                             let _ = writeln!(self.body, "{merge_lbl}:");
+                            self.cur_block_err_clean = false;
                             let val_phi = self.fresh("gfp");
                             let err_phi = self.fresh("errphi");
                             let _ = writeln!(
@@ -1088,6 +1199,7 @@ impl<'a> FnEmitter<'a> {
                             val,
                             ..
                         } => {
+                            self.emit_ensure_err_clean()?;
                             let obj_ptr = self.as_ptr(*object)?;
                             let (vr, vt) = self.get_val(*val)?;
                             let (store_ty, coerced) = match vt {
@@ -1159,9 +1271,11 @@ impl<'a> FnEmitter<'a> {
                                 "  call void {set_err}(ptr {})",
                                 self.null_deref_sym
                             );
+                            let _ = writeln!(self.body, "  store i1 true, ptr %err_dirty, align 1");
                             let _ = writeln!(self.body, "  br label %{merge_lbl}");
 
                             let _ = writeln!(self.body, "{merge_lbl}:");
+                            self.cur_block_err_clean = false;
                             let err_phi = self.fresh("errphi");
                             let _ = writeln!(
                                 self.body,
@@ -1177,6 +1291,7 @@ impl<'a> FnEmitter<'a> {
                             continue;
                         }
                         Op::GetIndex { array, index } => {
+                            self.emit_ensure_err_clean()?;
                             let arr_ptr = self.as_ptr(*array)?;
                             let (idx_r, idx_t) = self.get_val(*index)?;
                             let idx_i64 = self.coerce_to_i64_bits(idx_r, idx_t);
@@ -1186,6 +1301,7 @@ impl<'a> FnEmitter<'a> {
                             };
 
                             let len_lbl = self.fresh_label("getidx_len");
+                            let elems_lbl = self.fresh_label("getidx_elems");
                             let load_lbl = self.fresh_label("getidx_load");
                             let slow_lbl = self.fresh_label("getidx_slow");
                             let merge_lbl = self.fresh_label("getidx_merge");
@@ -1209,13 +1325,13 @@ impl<'a> FnEmitter<'a> {
                                 writeln!(self.body, "  {in_b} = icmp ult i64 {idx_i64}, {len_val}");
                             let _ = writeln!(
                                 self.body,
-                                "  br i1 {in_b}, label %{load_lbl}, label %{slow_lbl}, !prof !1"
+                                "  br i1 {in_b}, label %{elems_lbl}, label %{slow_lbl}, !prof !1"
                             );
 
-                            let _ = writeln!(self.body, "{load_lbl}:");
+                            let _ = writeln!(self.body, "{elems_lbl}:");
                             let elems_slot = self.fresh("elemsp");
                             let elems_ptr = self.fresh("eptr");
-                            let cell = self.fresh("cell");
+                            let elems_null = self.fresh("enull");
                             let _ = writeln!(
                                 self.body,
                                 "  {elems_slot} = getelementptr i8, ptr {arr_ptr}, i64 16"
@@ -1224,6 +1340,17 @@ impl<'a> FnEmitter<'a> {
                                 self.body,
                                 "  {elems_ptr} = load ptr, ptr {elems_slot}, align 8"
                             );
+                            let _ = writeln!(
+                                self.body,
+                                "  {elems_null} = icmp eq ptr {elems_ptr}, null"
+                            );
+                            let _ = writeln!(
+                                self.body,
+                                "  br i1 {elems_null}, label %{slow_lbl}, label %{load_lbl}, !prof !0"
+                            );
+
+                            let _ = writeln!(self.body, "{load_lbl}:");
+                            let cell = self.fresh("cell");
                             let _ = writeln!(
                                 self.body,
                                 "  {cell} = getelementptr i64, ptr {elems_ptr}, i64 {idx_i64}"
@@ -1259,13 +1386,10 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(self.body, "  br label %{merge_lbl}");
 
                             let _ = writeln!(self.body, "{slow_lbl}:");
-                            // Entered strictly on null array or OOB index (idx >=u len):
+                            // Entered strictly on null array, null elements buffer, or OOB index:
                             // syntra_array_get_checked ALWAYS sets the runtime error, so
                             // slow_err is guaranteed 1 -> LLVM JumpThreading proves slow_lbl
                             // exits directly to the error block, preserving LICM + vectorization.
-                            let clr =
-                                self.ensure_extern(runtime_fn_signature("syntra_clear_error")?);
-                            let _ = writeln!(self.body, "  call void {clr}()");
                             let slow_val = if res_ty == LlvmValTy::F64 {
                                 let getf = self.ensure_extern(runtime_fn_signature(
                                     "syntra_array_get_checked_float",
@@ -1287,9 +1411,11 @@ impl<'a> FnEmitter<'a> {
                                 );
                                 self.coerce_val(raw, LlvmValTy::I64, res_ty)
                             };
+                            let _ = writeln!(self.body, "  store i1 true, ptr %err_dirty, align 1");
                             let _ = writeln!(self.body, "  br label %{merge_lbl}");
 
                             let _ = writeln!(self.body, "{merge_lbl}:");
+                            self.cur_block_err_clean = false;
                             let val_phi = self.fresh("gidx");
                             let err_phi = self.fresh("errphi");
                             let _ = writeln!(
@@ -1310,6 +1436,7 @@ impl<'a> FnEmitter<'a> {
                             continue;
                         }
                         Op::SetIndex { array, index, val } => {
+                            self.emit_ensure_err_clean()?;
                             let arr_ptr = self.as_ptr(*array)?;
                             let (idx_r, idx_t) = self.get_val(*index)?;
                             let idx_i64 = self.coerce_to_i64_bits(idx_r, idx_t);
@@ -1317,6 +1444,7 @@ impl<'a> FnEmitter<'a> {
                             let val_i64 = self.coerce_to_i64_bits(val_r, val_t);
 
                             let len_lbl = self.fresh_label("setidx_len");
+                            let elems_lbl = self.fresh_label("setidx_elems");
                             let store_lbl = self.fresh_label("setidx_store");
                             let slow_lbl = self.fresh_label("setidx_slow");
                             let merge_lbl = self.fresh_label("setidx_merge");
@@ -1340,13 +1468,13 @@ impl<'a> FnEmitter<'a> {
                                 writeln!(self.body, "  {in_b} = icmp ult i64 {idx_i64}, {len_val}");
                             let _ = writeln!(
                                 self.body,
-                                "  br i1 {in_b}, label %{store_lbl}, label %{slow_lbl}, !prof !1"
+                                "  br i1 {in_b}, label %{elems_lbl}, label %{slow_lbl}, !prof !1"
                             );
 
-                            let _ = writeln!(self.body, "{store_lbl}:");
+                            let _ = writeln!(self.body, "{elems_lbl}:");
                             let elems_slot = self.fresh("elemsp");
                             let elems_ptr = self.fresh("eptr");
-                            let target_ptr = self.fresh("tptr");
+                            let elems_null = self.fresh("enull");
                             let _ = writeln!(
                                 self.body,
                                 "  {elems_slot} = getelementptr i8, ptr {arr_ptr}, i64 16"
@@ -1355,6 +1483,17 @@ impl<'a> FnEmitter<'a> {
                                 self.body,
                                 "  {elems_ptr} = load ptr, ptr {elems_slot}, align 8"
                             );
+                            let _ = writeln!(
+                                self.body,
+                                "  {elems_null} = icmp eq ptr {elems_ptr}, null"
+                            );
+                            let _ = writeln!(
+                                self.body,
+                                "  br i1 {elems_null}, label %{slow_lbl}, label %{store_lbl}, !prof !0"
+                            );
+
+                            let _ = writeln!(self.body, "{store_lbl}:");
+                            let target_ptr = self.fresh("tptr");
                             let _ = writeln!(
                                 self.body,
                                 "  {target_ptr} = getelementptr i64, ptr {elems_ptr}, i64 {idx_i64}"
@@ -1366,17 +1505,16 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(self.body, "  br label %{merge_lbl}");
 
                             let _ = writeln!(self.body, "{slow_lbl}:");
-                            let clr =
-                                self.ensure_extern(runtime_fn_signature("syntra_clear_error")?);
                             let set = self.ensure_extern(runtime_fn_signature("syntra_array_set")?);
-                            let _ = writeln!(self.body, "  call void {clr}()");
                             let _ = writeln!(
                                 self.body,
                                 "  call void {set}(ptr {arr_ptr}, i64 {idx_i64}, i64 {val_i64})"
                             );
+                            let _ = writeln!(self.body, "  store i1 true, ptr %err_dirty, align 1");
                             let _ = writeln!(self.body, "  br label %{merge_lbl}");
 
                             let _ = writeln!(self.body, "{merge_lbl}:");
+                            self.cur_block_err_clean = false;
                             let err_phi = self.fresh("errphi");
                             let _ = writeln!(
                                 self.body,
@@ -1394,6 +1532,7 @@ impl<'a> FnEmitter<'a> {
                         Op::Call { func_name, args }
                             if func_name == "syntra_array_push" && args.len() == 2 =>
                         {
+                            self.emit_ensure_err_clean()?;
                             let arr_ptr = self.as_ptr(args[0])?;
                             let (val_r, val_t) = self.get_val(args[1])?;
                             let val_i64 = self.coerce_to_i64_bits(val_r, val_t);
@@ -1478,13 +1617,10 @@ impl<'a> FnEmitter<'a> {
                             let _ = writeln!(self.body, "  br label %{merge_lbl}");
 
                             let _ = writeln!(self.body, "{slow_lbl}:");
-                            let clr =
-                                self.ensure_extern(runtime_fn_signature("syntra_clear_error")?);
                             let push =
                                 self.ensure_extern(runtime_fn_signature("syntra_array_push")?);
                             let herr =
                                 self.ensure_extern(runtime_fn_signature("syntra_has_error")?);
-                            let _ = writeln!(self.body, "  call void {clr}()");
                             let slow_len = self.fresh("slen");
                             let _ = writeln!(
                                 self.body,
@@ -1493,9 +1629,11 @@ impl<'a> FnEmitter<'a> {
                             let raw_err = self.fresh("serr");
                             let _ = writeln!(self.body, "  {raw_err} = call i64 {herr}()");
                             let slow_err = self.coerce_val(raw_err, LlvmValTy::I64, err_ret_ty);
+                            let _ = writeln!(self.body, "  store i1 true, ptr %err_dirty, align 1");
                             let _ = writeln!(self.body, "  br label %{merge_lbl}");
 
                             let _ = writeln!(self.body, "{merge_lbl}:");
+                            self.cur_block_err_clean = false;
                             let len_phi = self.fresh("lenphi");
                             let err_phi = self.fresh("errphi");
                             let _ = writeln!(
@@ -1521,23 +1659,26 @@ impl<'a> FnEmitter<'a> {
 
                 let (res_reg, res_ty) = self.emit_instruction(block.id, inst_idx, inst)?;
                 self.val_regs.insert(inst.result, (res_reg, res_ty));
+                if self.has_fused_ops {
+                    if matches!(
+                        &inst.op,
+                        Op::Call { func_name, args }
+                            if func_name == "syntra_clear_error" && args.is_empty()
+                    ) {
+                        let _ = writeln!(self.body, "  store i1 false, ptr %err_dirty, align 1");
+                        self.cur_block_err_clean = true;
+                    } else if self.op_may_set_runtime_error(&inst.op) {
+                        let _ = writeln!(self.body, "  store i1 true, ptr %err_dirty, align 1");
+                        self.cur_block_err_clean = false;
+                    }
+                }
                 inst_idx += 1;
             }
 
             // Terminator
             match &block.terminator {
                 Terminator::Return(val_opt, _) => {
-                    if is_main {
-                        if let Some(v) = val_opt {
-                            let (r, t) = self.get_val(*v)?;
-                            let i64_r = self.coerce_to_i64_bits(r, t);
-                            let ret32 = self.fresh("mret");
-                            let _ = writeln!(self.body, "  {ret32} = trunc i64 {i64_r} to i32");
-                            let _ = writeln!(self.body, "  ret i32 {ret32}");
-                        } else {
-                            let _ = writeln!(self.body, "  ret i32 0");
-                        }
-                    } else if fn_ret_ty == LlvmValTy::Void {
+                    if fn_ret_ty == LlvmValTy::Void {
                         let _ = writeln!(self.body, "  ret void");
                     } else if let Some(v) = val_opt {
                         let (r, t) = self.get_val(*v)?;
@@ -1574,6 +1715,52 @@ impl<'a> FnEmitter<'a> {
 
         header.push_str(&self.body);
         header.push_str("}\n\n");
+
+        if is_main {
+            // Emit the C entry point wrapper `i32 @main()` calling internal `@syn_fn_main(...)`
+            // so recursive/internal calls to `main` preserve Syntra's full SIR signature.
+            let default_args: Vec<String> = param_tys
+                .iter()
+                .map(|pty| format!("{} {}", pty.as_ir(), pty.zero_literal()))
+                .collect();
+            let _ = writeln!(header, "define i32 @main() #0 {{");
+            let _ = writeln!(header, "entry:");
+            match fn_ret_ty {
+                LlvmValTy::Void => {
+                    let _ = writeln!(header, "  call void {sym}({})", default_args.join(", "));
+                    let _ = writeln!(header, "  ret i32 0");
+                }
+                LlvmValTy::I64 => {
+                    let _ = writeln!(
+                        header,
+                        "  %mret64 = call i64 {sym}({})",
+                        default_args.join(", ")
+                    );
+                    let _ = writeln!(header, "  %mret32 = trunc i64 %mret64 to i32");
+                    let _ = writeln!(header, "  ret i32 %mret32");
+                }
+                LlvmValTy::I8 => {
+                    let _ = writeln!(
+                        header,
+                        "  %mret8 = call i8 {sym}({})",
+                        default_args.join(", ")
+                    );
+                    let _ = writeln!(header, "  %mret32 = zext i8 %mret8 to i32");
+                    let _ = writeln!(header, "  ret i32 %mret32");
+                }
+                LlvmValTy::F64 => {
+                    let _ = writeln!(
+                        header,
+                        "  %mretf = call double {sym}({})",
+                        default_args.join(", ")
+                    );
+                    let _ = writeln!(header, "  %mret32 = fptosi double %mretf to i32");
+                    let _ = writeln!(header, "  ret i32 %mret32");
+                }
+            }
+            header.push_str("}\n\n");
+        }
+
         Ok(header)
     }
 
@@ -1613,8 +1800,8 @@ impl<'a> FnEmitter<'a> {
                 let (rr, rt) = self.get_val(*right)?;
                 let is_float = lt == LlvmValTy::F64 || rt == LlvmValTy::F64;
                 if is_float {
-                    let lf = self.coerce_val(lr, lt, LlvmValTy::F64);
-                    let rf = self.coerce_val(rr, rt, LlvmValTy::F64);
+                    let lf = self.coerce_numeric_to_f64(lr, lt);
+                    let rf = self.coerce_numeric_to_f64(rr, rt);
                     match op {
                         BinaryOp::Add => {
                             let d = self.fresh("fadd");
@@ -1763,9 +1950,9 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             Op::Alloc { domain, ty } => {
-                self.non_null_vals.insert(inst.result);
                 if *domain == MemoryDomain::Stack {
                     if let Some(plan) = self.stack_slots.get(&inst.result).cloned() {
+                        self.non_null_vals.insert(inst.result);
                         if let Some(sty) = plan.scalar_ty {
                             let _ = writeln!(
                                 self.body,
@@ -1822,7 +2009,6 @@ impl<'a> FnEmitter<'a> {
                 (d, LlvmValTy::I64)
             }
             Op::NewObject { class_name, .. } => {
-                self.non_null_vals.insert(inst.result);
                 let alloc_size = self
                     .sir_module
                     .class_sizes
@@ -2035,7 +2221,6 @@ impl<'a> FnEmitter<'a> {
                 ("0".to_string(), LlvmValTy::I64)
             }
             Op::AllocArray { len, .. } => {
-                self.non_null_vals.insert(inst.result);
                 let (lr, lt) = self.get_val(*len)?;
                 let len_i64 = self.coerce_to_i64_bits(lr, lt);
                 let f = self.ensure_extern(runtime_fn_signature("syntra_alloc_array")?);
@@ -2497,8 +2682,15 @@ impl<'a> FnEmitter<'a> {
                                 let expected_c =
                                     ext.param_c_types.get(i).copied().unwrap_or(FfiCType::I64);
                                 match expected_c {
-                                    FfiCType::F64 | FfiCType::F32 => {
+                                    FfiCType::F64 => {
                                         f64_mask |= 1i64 << i;
+                                        let fval = self.coerce_val(ar, at, LlvmValTy::F64);
+                                        let bits = self.coerce_to_i64_bits(fval, LlvmValTy::F64);
+                                        packed.push(bits);
+                                    }
+                                    FfiCType::F32 => {
+                                        // Bit i marks float slot; bit 8+i marks 32-bit C float (f32).
+                                        f64_mask |= (1i64 << i) | (1i64 << (8 + i));
                                         let fval = self.coerce_val(ar, at, LlvmValTy::F64);
                                         let bits = self.coerce_to_i64_bits(fval, LlvmValTy::F64);
                                         packed.push(bits);
@@ -3124,6 +3316,8 @@ pub fn emit_module_llvm_ir_with_options(
             const_str_lens: HashMap::new(),
             stack_slots: HashMap::new(),
             concat_slots: HashMap::new(),
+            has_fused_ops: false,
+            cur_block_err_clean: false,
         };
         functions_ir.push_str(&emitter.emit_function(func)?);
     }

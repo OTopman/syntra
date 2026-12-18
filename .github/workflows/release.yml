@@ -31,20 +31,20 @@ jobs:
       - name: Verify Cargo.toml, VS Code extension, and release tag match
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          case "$TAG" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
-            *)
-              echo "Invalid release tag format '$TAG' (expected vMAJOR.MINOR.PATCH)" >&2
-              exit 1
-              ;;
-          esac
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "Invalid release tag format '$TAG' (expected vMAJOR.MINOR.PATCH)" >&2
+            exit 1
+          fi
           EXPECTED_VER="${TAG#v}"
           CARGO_VER="$(awk -F'"' '/^\[workspace\.package\]/{in_sec=1;next}/^\[/{in_sec=0}in_sec && /^version *=/{print $2;exit}' Cargo.toml)"
           VSCODE_VER="$(node -p "require('./editors/vscode/syntra-lang/package.json').version")"
@@ -98,6 +98,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install native C toolchain & SQLite headers (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libsqlite3-dev
+
       - name: Setup MSVC Developer Command Prompt (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -119,16 +127,21 @@ jobs:
       - name: Assemble archive and run installed-layout smoke test (Unix)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.verify-version.outputs.tag }}
+          MATRIX_ARTIFACT: ${{ matrix.artifact }}
+          MATRIX_TARGET: ${{ matrix.target }}
+          INCLUDE_SUPERVISOR: ${{ matrix.include_supervisor }}
         run: |
           set -euo pipefail
-          TAG="${{ needs.verify-version.outputs.tag }}"
-          STAGE="syntra-${TAG}-${{ matrix.artifact }}"
+          TAG="$RELEASE_TAG"
+          STAGE="syntra-${TAG}-${MATRIX_ARTIFACT}"
           rm -rf "$STAGE"
           mkdir -p "$STAGE/bin" "$STAGE/share/syntra/stdlib" "$STAGE/docs"
-          cp "target/${{ matrix.target }}/release/syn" "$STAGE/bin/syn"
+          cp "target/${MATRIX_TARGET}/release/syn" "$STAGE/bin/syn"
           chmod +x "$STAGE/bin/syn"
-          if [ "${{ matrix.include_supervisor }}" = "true" ]; then
-            cp "target/${{ matrix.target }}/release/syntra-sandbox-supervisor" "$STAGE/bin/syntra-sandbox-supervisor"
+          if [ "$INCLUDE_SUPERVISOR" = "true" ]; then
+            cp "target/${MATRIX_TARGET}/release/syntra-sandbox-supervisor" "$STAGE/bin/syntra-sandbox-supervisor"
             chmod +x "$STAGE/bin/syntra-sandbox-supervisor"
           fi
           cp stdlib/*.syn "$STAGE/share/syntra/stdlib/"
@@ -175,12 +188,16 @@ jobs:
       - name: Assemble archive and run installed-layout smoke test (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.verify-version.outputs.tag }}
+          MATRIX_ARTIFACT: ${{ matrix.artifact }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = "${{ needs.verify-version.outputs.tag }}"
-          $stage = "syntra-$tag-${{ matrix.artifact }}"
+          $tag = $env:RELEASE_TAG
+          $stage = "syntra-$tag-$($env:MATRIX_ARTIFACT)"
           New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\share\syntra\stdlib", "$stage\docs" | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\syn.exe" "$stage\bin\syn.exe"
+          Copy-Item "target\$($env:MATRIX_TARGET)\release\syn.exe" "$stage\bin\syn.exe"
           Copy-Item "stdlib\*.syn" "$stage\share\syntra\stdlib\"
           Copy-Item "README.md", "SECURITY.md", "CHANGELOG.md", "docs\STABILITY.md", "docs\PRODUCTION_GUIDE.md" "$stage\docs\"
           Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "NOTICE" "$stage\"

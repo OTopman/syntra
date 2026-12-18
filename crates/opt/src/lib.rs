@@ -9,6 +9,7 @@ pub use escape_promoter::EscapePromotionPass;
 pub use pgo::PgoOptimizationPass;
 use syntra_diagnostics::Diagnostic;
 use syntra_sir::ir::SirModule;
+#[cfg(test)]
 use syntra_sir::SirVerifier;
 
 pub trait OptimizationPass {
@@ -155,11 +156,10 @@ impl OptimizationPipeline {
             };
             if changed {
                 // Specification 03: Deterministic verifier invariant check after every pass
-                for func in &module.functions {
-                    if let Err(err) = SirVerifier::new(func).verify() {
-                        *module = backup;
-                        return Err(err);
-                    }
+                let err = syntra_sir::verify_module(module);
+                if !err.is_empty() {
+                    *module = backup;
+                    return Err(err);
                 }
                 mutated_passes.push(pass_name);
             }
@@ -230,6 +230,7 @@ mod tests {
             }],
             class_sizes: std::collections::HashMap::new(),
             extern_funcs: Vec::new(),
+            ..Default::default()
         };
 
         let pipeline = OptimizationPipeline::default_pipeline();
@@ -318,6 +319,7 @@ mod tests {
             }],
             class_sizes: std::collections::HashMap::new(),
             extern_funcs: Vec::new(),
+            ..Default::default()
         };
 
         let pipeline = OptimizationPipeline::constant_folding_dce();
@@ -374,6 +376,7 @@ mod tests {
             }],
             class_sizes: std::collections::HashMap::new(),
             extern_funcs: Vec::new(),
+            ..Default::default()
         };
         let original = module.clone();
         let pipeline = OptimizationPipeline {
@@ -445,8 +448,9 @@ mod tests {
                 ],
                 entry_block: BlockId(0),
             }],
-            class_sizes: std::collections::HashMap::new(),
+            class_sizes: std::collections::HashMap::from([("Node".to_string(), 16usize)]),
             extern_funcs: Vec::new(),
+            ..Default::default()
         };
 
         let mut mod_clone = loop_alloc_module;
@@ -519,6 +523,7 @@ func main(): int {
         );
         for func in &module.functions {
             SirVerifier::new(func)
+                .with_module(&module)
                 .verify()
                 .expect("promoted SIR must pass verifier");
         }

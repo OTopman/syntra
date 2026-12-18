@@ -47,6 +47,12 @@ impl<'a> SirVerifier<'a> {
 
     pub fn with_module(mut self, module: &'a SirModule) -> Self {
         self.module = Some(module);
+        if self.class_parents.is_none() {
+            self.class_parents = Some(&module.class_parents);
+        }
+        if self.interface_implementors.is_none() {
+            self.interface_implementors = Some(&module.interface_implementors);
+        }
         self
     }
 
@@ -66,9 +72,6 @@ impl<'a> SirVerifier<'a> {
         }
         match (from, to) {
             (Type::Class(sub), Type::Class(base)) => {
-                if self.class_parents.is_none() && self.interface_implementors.is_none() {
-                    return true;
-                }
                 if let Some(parents) = self.class_parents {
                     let mut cur = parents.get(sub);
                     let mut depth = 0;
@@ -124,13 +127,10 @@ impl<'a> SirVerifier<'a> {
                             cur = parents.get(p);
                         }
                     }
-                    false
-                } else {
-                    // When standalone `verify_module` runs without hierarchy map, allow class->interface.
-                    true
                 }
+                false
             }
-            (Type::Array(a), Type::Array(b)) => self.types_assignable(a, b),
+            // Mutable arrays are strictly invariant (handled by `from.is_assignable_to(to)`).
             _ => false,
         }
     }
@@ -207,9 +207,9 @@ impl<'a> SirVerifier<'a> {
                     self.check_value_available(
                         &definitions,
                         &dominators,
+                        &block_map,
                         operand,
-                        block.id,
-                        instruction_index,
+                        (block.id, instruction_index),
                         instruction.span,
                     );
                 }
@@ -244,9 +244,9 @@ impl<'a> SirVerifier<'a> {
                         self.check_value_available(
                             &definitions,
                             &dominators,
+                            &block_map,
                             *value,
-                            block.id,
-                            terminator_index,
+                            (block.id, terminator_index),
                             *span,
                         );
                         if let Some(value_ty) = definitions.get(value).map(|d| &d.ty) {
@@ -287,9 +287,9 @@ impl<'a> SirVerifier<'a> {
                         self.check_value_available(
                             &definitions,
                             &dominators,
+                            &block_map,
                             *arg,
-                            block.id,
-                            terminator_index,
+                            (block.id, terminator_index),
                             *span,
                         );
                     }
@@ -305,9 +305,9 @@ impl<'a> SirVerifier<'a> {
                     self.check_value_available(
                         &definitions,
                         &dominators,
+                        &block_map,
                         *cond,
-                        block.id,
-                        terminator_index,
+                        (block.id, terminator_index),
                         *span,
                     );
                     self.check_condition_type(*cond, &definitions, "Branch", *span);
@@ -335,9 +335,9 @@ impl<'a> SirVerifier<'a> {
                         self.check_value_available(
                             &definitions,
                             &dominators,
+                            &block_map,
                             *arg,
-                            block.id,
-                            terminator_index,
+                            (block.id, terminator_index),
                             *span,
                         );
                     }
@@ -377,11 +377,12 @@ impl<'a> SirVerifier<'a> {
         &mut self,
         definitions: &HashMap<ValueId, ValueDefinition>,
         dominators: &DominatorSets,
+        block_map: &HashMap<BlockId, &BasicBlock>,
         value: ValueId,
-        use_block: BlockId,
-        use_index: usize,
+        use_site: (BlockId, usize),
         span: Span,
     ) {
+        let (use_block, use_index) = use_site;
         let Some(definition) = definitions.get(&value) else {
             self.diagnostics.push(Diagnostic::error(
                 "SIR-001",
@@ -415,6 +416,61 @@ impl<'a> SirVerifier<'a> {
                 format!("SSA violation: definition of {value} does not dominate its use"),
                 span,
             ));
+            return;
+        }
+
+        // Post-Op::Guard dominance check: if `def_block` has an Op::Guard at or before
+        // `definition_index` whose `deopt_target` can reach `use_block` without traversing
+        // `def_block` again, the value is NOT defined along that deopt execution path!
+        if let Some(def_idx) = definition.instruction_index {
+            if let Some(def_bb) = block_map.get(&def_block) {
+                let mut deopt_seeds = VecDeque::new();
+                for (g_idx, inst) in def_bb.instructions.iter().enumerate() {
+                    if g_idx >= def_idx {
+                        break;
+                    }
+                    if let Op::Guard { deopt_target, .. } = &inst.op {
+                        deopt_seeds.push_back(*deopt_target);
+                    }
+                }
+                if !deopt_seeds.is_empty() {
+                    let mut visited = HashSet::new();
+                    while let Some(cur) = deopt_seeds.pop_front() {
+                        if cur == use_block {
+                            self.diagnostics.push(Diagnostic::error(
+                                "SIR-001",
+                                format!(
+                                    "SSA violation: definition of {value} occurs after an Op::Guard and does not dominate deopt path to {use_block}"
+                                ),
+                                span,
+                            ));
+                            return;
+                        }
+                        if cur == def_block || !visited.insert(cur) {
+                            continue;
+                        }
+                        if let Some(cur_bb) = block_map.get(&cur) {
+                            match &cur_bb.terminator {
+                                Terminator::Branch(t, _, _) => deopt_seeds.push_back(*t),
+                                Terminator::CondBranch {
+                                    then_block,
+                                    else_block,
+                                    ..
+                                } => {
+                                    deopt_seeds.push_back(*then_block);
+                                    deopt_seeds.push_back(*else_block);
+                                }
+                                Terminator::Return(_, _) => {}
+                            }
+                            for inst in &cur_bb.instructions {
+                                if let Op::Guard { deopt_target, .. } = &inst.op {
+                                    deopt_seeds.push_back(*deopt_target);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1068,6 +1124,20 @@ impl<'a> SirVerifier<'a> {
                                     }
                                 }
                             }
+                            if target_fn.return_type != Type::Unknown
+                                && instruction.ty != Type::Unknown
+                                && !self.types_assignable(&target_fn.return_type, &instruction.ty)
+                                && !(target_fn.return_type == Type::Void
+                                    && instruction.ty == Type::Int)
+                            {
+                                self.push_type_error(
+                                    format!(
+                                        "Call to '{}' return type '{}' is not assignable to result type '{}'",
+                                        func_name, target_fn.return_type, instruction.ty
+                                    ),
+                                    instruction.span,
+                                );
+                            }
                         } else if let Some(ext) =
                             module.extern_funcs.iter().find(|e| e.name == *func_name)
                         {
@@ -1078,6 +1148,40 @@ impl<'a> SirVerifier<'a> {
                                         func_name,
                                         ext.params.len(),
                                         args.len()
+                                    ),
+                                    instruction.span,
+                                );
+                            } else {
+                                for (idx, (arg, param_ty)) in
+                                    args.iter().zip(&ext.params).enumerate()
+                                {
+                                    if let Some(arg_ty) = op_ty(*arg) {
+                                        if *arg_ty != Type::Unknown
+                                            && *param_ty != Type::Unknown
+                                            && !self.types_assignable(arg_ty, param_ty)
+                                        {
+                                            self.push_type_error(
+                                                format!(
+                                                    "Extern call to '{}' argument {} type '{}' is not assignable to '{}'",
+                                                    func_name,
+                                                    idx + 1,
+                                                    arg_ty,
+                                                    param_ty
+                                                ),
+                                                instruction.span,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if ext.return_type != Type::Unknown
+                                && instruction.ty != Type::Unknown
+                                && !self.types_assignable(&ext.return_type, &instruction.ty)
+                            {
+                                self.push_type_error(
+                                    format!(
+                                        "Extern call to '{}' return type '{}' is not assignable to result type '{}'",
+                                        func_name, ext.return_type, instruction.ty
                                     ),
                                     instruction.span,
                                 );

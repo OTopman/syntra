@@ -13,6 +13,15 @@
   "engines": {
     "vscode": "^1.75.0"
   },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Syntax highlighting and offline editing work in untrusted workspaces. Spawning local 'syn' binaries (LSP, DAP debugger, tasks, and tests) requires a trusted workspace.",
+      "restrictedConfigurations": [
+        "syntra.lsp.path"
+      ]
+    }
+  },
   "categories": [
     "Programming Languages",
     "Linters",
@@ -251,8 +260,9 @@
       "properties": {
         "syntra.lsp.path": {
           "type": "string",
+          "scope": "application",
           "default": "syn",
-          "description": "Path to the 'syn' executable (supports '~' expansion). Defaults to workspace target/debug/syn, /opt/homebrew/bin/syn, ~/.cargo/bin/syn, or PATH."
+          "description": "Path to the 'syn' executable (supports '~' expansion). Defaults to workspace target/debug/syn (trusted workspaces only), ~/.syntra/bin/syn, /opt/homebrew/bin/syn, ~/.cargo/bin/syn, or PATH."
         },
         "syntra.lsp.enabled": {
           "type": "boolean",

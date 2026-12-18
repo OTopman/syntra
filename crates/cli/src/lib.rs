@@ -636,7 +636,23 @@ fn resolve_fast_run_cache_dir() -> Result<PathBuf, String> {
             return Ok(verified);
         }
     }
-    if let Some(home) = std::env::var("HOME").ok().filter(|h| !h.trim().is_empty()) {
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+    {
+        let p = PathBuf::from(local_app_data)
+            .join("syntra")
+            .join("run_cache");
+        if let Ok(verified) = ensure_private_cache_dir(&p) {
+            return Ok(verified);
+        }
+    }
+    if let Some(home) = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok())
+        .filter(|h| !h.trim().is_empty())
+    {
         let p = PathBuf::from(home).join(".cache/syntra/run");
         if let Ok(verified) = ensure_private_cache_dir(&p) {
             return Ok(verified);
@@ -696,14 +712,20 @@ fn validate_and_merge_link_libs(
 ) -> Vec<String> {
     let mut merged = Vec::new();
     let mut push_checked = |lib: &str| {
+        let first_ok = lib
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric);
         if lib.is_empty()
             || lib.len() > 128
+            || !first_ok
+            || lib.contains("..")
             || !lib
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         {
             eprintln!(
-                "❌ [FFI-004] Invalid --link-lib name '{lib}': only [A-Za-z0-9_.-] characters are permitted."
+                "❌ [FFI-004] Invalid --link-lib name '{lib}': must start with [A-Za-z0-9], contain only [A-Za-z0-9_.-], and not contain '..'."
             );
             exit(1);
         }
@@ -738,7 +760,7 @@ fn execute_file_fast(file: &Path, args: Vec<String>, allow_ffi: bool) {
         }
     };
     let key = fast_run_cache_key(&format!("{program:?}"), &source, &resolved_link_libs);
-    let cached_bin = cache_dir.join(format!("syn_run_{key}"));
+    let cached_bin = cache_dir.join(format!("syn_run_{key}{}", std::env::consts::EXE_SUFFIX));
     let mut exec_path = cached_bin.clone();
     let mut cleanup_exec_path = false;
 
@@ -1675,18 +1697,26 @@ struct TempTestBuildDir(PathBuf);
 
 impl TempTestBuildDir {
     fn create() -> Result<Self, String> {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| format!("system clock error: {e}"))?
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "syntra_cli_test_runner_{}_{}",
-            std::process::id(),
-            unique
-        ));
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("failed to create temp test directory: {e}"))?;
-        Ok(Self(dir))
+        static TEST_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+        for _ in 0..32 {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| format!("system clock error: {e}"))?
+                .as_nanos();
+            let seq = TEST_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = base.join(format!("syntra_cli_test_runner_{pid}_{unique}_{seq}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => {
+                    let verified = ensure_private_cache_dir(&dir)?;
+                    return Ok(Self(verified));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("failed to create temp test directory: {e}")),
+            }
+        }
+        Err("failed to allocate unique private temp test directory after 32 attempts".to_string())
     }
 }
 
@@ -1907,10 +1937,21 @@ fn execute_single_test_file(
     let obj_path = build_dir.join(format!("test_{index}.o"));
     let bin_path = build_dir.join(format!("test_{index}{}", std::env::consts::EXE_SUFFIX));
 
+    let resolved_link_libs = validate_and_merge_link_libs(&[], loaded.manifest.as_ref());
     syntra_backend_cranelift::compile_module_to_object_target(&sir_module, &obj_path, Some(target))
         .map_err(|e| format!("native compile failed: {e}"))?;
-    syntra_backend_cranelift::link_executable_target(&obj_path, &bin_path, Some(target))
+    if resolved_link_libs.is_empty() {
+        syntra_backend_cranelift::link_executable_target(&obj_path, &bin_path, Some(target))
+            .map_err(|e| format!("native link failed: {e}"))?;
+    } else {
+        syntra_backend_cranelift::link_executable_with_libs(
+            &obj_path,
+            &bin_path,
+            Some(target),
+            &resolved_link_libs,
+        )
         .map_err(|e| format!("native link failed: {e}"))?;
+    }
     let _ = fs::remove_file(&obj_path);
 
     let output = std::process::Command::new(&bin_path)
@@ -2071,11 +2112,12 @@ fn generate_docs(file: &Path, format: &str, output: Option<PathBuf>) {
 }
 
 fn start_repl() {
-    println!("🔮 Syntra v0.1.0 Interactive REPL");
+    println!("🔮 Syntra v{} Interactive REPL", env!("CARGO_PKG_VERSION"));
     println!("Type Syntra expressions or statements. Type 'exit' or Ctrl+D to exit.\n");
 
     let stdin = std::io::stdin();
     let mut interp = syntra_runtime::Interpreter::new();
+    interp.set_allow_ffi(false);
 
     loop {
         use std::io::Write;
@@ -2096,6 +2138,12 @@ fn start_repl() {
                 }
                 if trimmed.is_empty() {
                     continue;
+                }
+                if let Ok(parsed) = syntra_syntax::parse(trimmed) {
+                    if let Err(ffi_err) = check_ffi_capability(&parsed, None, false) {
+                        eprintln!("❌ {ffi_err}");
+                        continue;
+                    }
                 }
                 match interp.eval_line(trimmed) {
                     Ok(Some(val)) => {
@@ -2602,7 +2650,7 @@ fn add_dependency(
                     .unwrap_or_else(|_| "HEAD".to_string());
                 println!("📦 Cloned into '{}'", cloned_path.display());
                 println!("🔒 Locked '{package}' to commit {commit}");
-                install_dependencies(None, None, false);
+                package::lock_dependencies(false);
             }
             Err(e) => {
                 eprintln!("❌ Failed to resolve git dependency '{package}': {e}");
@@ -2890,6 +2938,7 @@ fn install_dependencies(
         if let Err(mismatches) =
             package::verify_locked_dependencies(manifest_dir, &manifest, &existing)
         {
+            let _ = package::protect_package_store_readonly(&packages_dir);
             for m in &mismatches {
                 eprintln!("❌ Security Error: {m}");
             }
@@ -3227,7 +3276,7 @@ fn tune_file(
             debug_info: false,
             release: false,
             native_cpu: false,
-            allow_ffi: false,
+            allow_ffi,
             link_libs: Vec::new(),
         },
     );
@@ -3243,6 +3292,21 @@ fn tune_file(
 }
 
 pub fn run() {
+    match std::thread::Builder::new()
+        .name("syn-driver".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(run_inner)
+    {
+        Ok(handle) => {
+            if let Err(err) = handle.join() {
+                std::panic::resume_unwind(err);
+            }
+        }
+        Err(_) => run_inner(),
+    }
+}
+
+fn run_inner() {
     let cli = Cli::parse();
 
     match cli.command {

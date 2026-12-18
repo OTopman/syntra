@@ -67,6 +67,61 @@ pub fn handle_mail_command(cmd: MailCommand) {
     }
 }
 
+fn sanitize_terminal_text(input: &str, allow_newlines: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    let _ = chars.next();
+                }
+            }
+            continue;
+        }
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            if allow_newlines {
+                out.push('\n');
+            } else {
+                out.push(' ');
+            }
+            continue;
+        }
+        if ch == '\t' {
+            out.push(' ');
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn parse_eml_file(path: &PathBuf) {
     let content = match fs::read_to_string(path) {
         Ok(c) => c,
@@ -112,12 +167,18 @@ fn parse_eml_file(path: &PathBuf) {
         }
     }
 
-    println!("  From:         {from}");
-    println!("  To:           {to}");
-    println!("  Subject:      {subject}");
-    println!("  Date:         {date}");
-    println!("  Message-ID:   {message_id}");
-    println!("  Content-Type: {content_type}");
+    println!("  From:         {}", sanitize_terminal_text(from, false));
+    println!("  To:           {}", sanitize_terminal_text(to, false));
+    println!("  Subject:      {}", sanitize_terminal_text(subject, false));
+    println!("  Date:         {}", sanitize_terminal_text(date, false));
+    println!(
+        "  Message-ID:   {}",
+        sanitize_terminal_text(message_id, false)
+    );
+    println!(
+        "  Content-Type: {}",
+        sanitize_terminal_text(content_type, false)
+    );
     println!("  Payload Size: {} bytes", body.len());
 
     let has_attachments = content_type.to_lowercase().contains("multipart/mixed");
@@ -126,7 +187,10 @@ fn parse_eml_file(path: &PathBuf) {
     }
 
     println!("\n--- Message Body Preview (first 250 chars) ---");
-    let preview: String = body.chars().take(250).collect();
+    let preview: String = sanitize_terminal_text(body, true)
+        .chars()
+        .take(250)
+        .collect();
     println!("{}", preview.trim());
     if body.len() > 250 {
         println!("... [truncated]");
@@ -138,6 +202,7 @@ const MAX_SMTP_LINE_BYTES: u64 = 65_536;
 
 fn read_smtp_reply<R: Read>(reader: &mut BufReader<R>) -> Result<(u16, String), String> {
     let mut full = String::new();
+    let mut expected_code: Option<u16> = None;
     for _ in 0..128 {
         let mut line = String::new();
         let n = reader
@@ -156,18 +221,70 @@ fn read_smtp_reply<R: Read>(reader: &mut BufReader<R>) -> Result<(u16, String), 
         if !line.ends_with('\n') {
             return Err("SMTP server closed connection mid-line".to_string());
         }
-        if line.len() < 3 || !line.as_bytes()[..3].iter().all(u8::is_ascii_digit) {
+        let line_no_eol = line.trim_end_matches(['\r', '\n']);
+        if line_no_eol.len() < 3 || !line_no_eol.as_bytes()[..3].iter().all(u8::is_ascii_digit) {
             return Err(format!("malformed SMTP response line: {}", line.trim()));
         }
-        let code: u16 = line[..3]
+        let sep = line_no_eol.as_bytes().get(3).copied();
+        if !matches!(sep, None | Some(b' ') | Some(b'-')) {
+            return Err(format!(
+                "malformed SMTP reply separator in line: {}",
+                line.trim()
+            ));
+        }
+        let code: u16 = line_no_eol[..3]
             .parse()
             .map_err(|_| "invalid SMTP status code".to_string())?;
+        if let Some(prev) = expected_code {
+            if prev != code {
+                return Err(format!(
+                    "inconsistent SMTP multiline status codes: {prev} vs {code}"
+                ));
+            }
+        } else {
+            expected_code = Some(code);
+        }
         full.push_str(&line);
-        if line.as_bytes().get(3) != Some(&b'-') {
+        if sep != Some(b'-') {
             return Ok((code, full));
         }
     }
     Err("SMTP multiline response exceeded line limit".to_string())
+}
+
+fn ehlo_advertises_auth_plain(ehlo_caps: &str) -> bool {
+    ehlo_caps.lines().any(|raw| {
+        let line = raw.trim_end_matches('\r');
+        let bytes = line.as_bytes();
+        if bytes.len() < 4 || &bytes[0..3] != b"250" || !matches!(bytes[3], b'-' | b' ') {
+            return false;
+        }
+        let rest = line[4..].trim();
+        let mut parts = rest.split_whitespace();
+        let Some(first) = parts.next() else {
+            return false;
+        };
+        if first.eq_ignore_ascii_case("AUTH") {
+            return parts.any(|mech| mech.eq_ignore_ascii_case("PLAIN"));
+        }
+        if let Some(after_eq) = first
+            .strip_prefix("AUTH=")
+            .or_else(|| first.strip_prefix("auth="))
+        {
+            return after_eq.eq_ignore_ascii_case("PLAIN")
+                || parts.any(|mech| mech.eq_ignore_ascii_case("PLAIN"));
+        }
+        false
+    })
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 fn ehlo_advertises_starttls(ehlo_caps: &str) -> bool {
@@ -285,7 +402,7 @@ where
         return Err("both --user and --pass must be supplied together for SMTP AUTH".to_string());
     }
 
-    let mut tls_stream = if port == 465 {
+    let tls_stream = if port == 465 {
         upgrade_tls(transport)?
     } else {
         let mut reader = BufReader::new(transport);
@@ -341,9 +458,10 @@ where
         upgrade_tls(upgraded_sock)?
     };
 
-    // Perform post-TLS greeting/EHLO and optional AUTH PLAIN over the verified TLS channel.
+    // Perform post-TLS greeting/EHLO and optional AUTH PLAIN using one persistent BufReader
+    // so buffered TLS bytes are never discarded between replies.
+    let mut tls_reader = BufReader::new(tls_stream);
     if port == 465 {
-        let mut tls_reader = BufReader::new(&mut tls_stream);
         let (greet_code, greet_msg) = read_smtp_reply(&mut tls_reader)?;
         if greet_code != 220 {
             return Err(format!(
@@ -352,38 +470,44 @@ where
             ));
         }
     }
-    tls_stream
+    tls_reader
+        .get_mut()
         .write_all(b"EHLO syntra.local\r\n")
         .map_err(|e| format!("failed to send post-TLS EHLO: {e}"))?;
-    tls_stream
+    tls_reader
+        .get_mut()
         .flush()
         .map_err(|e| format!("failed to flush post-TLS EHLO: {e}"))?;
-    {
-        let mut tls_reader = BufReader::new(&mut tls_stream);
-        let (ehlo_code, ehlo_msg) = read_smtp_reply(&mut tls_reader)?;
-        if ehlo_code != 250 {
-            return Err(format!(
-                "post-TLS EHLO rejected with {ehlo_code}: {}",
-                ehlo_msg.trim()
-            ));
-        }
+    let (ehlo_code, ehlo_msg) = read_smtp_reply(&mut tls_reader)?;
+    if ehlo_code != 250 {
+        return Err(format!(
+            "post-TLS EHLO rejected with {ehlo_code}: {}",
+            ehlo_msg.trim()
+        ));
     }
 
     if let (Some(u), Some(p)) = (user, pass) {
+        if !ehlo_advertises_auth_plain(&ehlo_msg) {
+            return Err(
+                "SMTP server did not advertise AUTH PLAIN after TLS negotiation; refusing to transmit credentials"
+                    .to_string(),
+            );
+        }
         let mut raw_auth = Vec::with_capacity(u.len() + p.len() + 2);
         raw_auth.push(0);
         raw_auth.extend_from_slice(u.as_bytes());
         raw_auth.push(0);
         raw_auth.extend_from_slice(p.as_bytes());
-        let encoded = base64_encode(&raw_auth);
-        let auth_cmd = format!("AUTH PLAIN {encoded}\r\n");
-        tls_stream
+        let mut encoded = base64_encode(&raw_auth);
+        zeroize_bytes(&mut raw_auth);
+        let mut auth_cmd = format!("AUTH PLAIN {encoded}\r\n");
+        zeroize_bytes(unsafe { encoded.as_bytes_mut() });
+        let write_res = tls_reader
+            .get_mut()
             .write_all(auth_cmd.as_bytes())
-            .map_err(|e| format!("failed to send SMTP AUTH PLAIN: {e}"))?;
-        tls_stream
-            .flush()
-            .map_err(|e| format!("failed to flush SMTP AUTH PLAIN: {e}"))?;
-        let mut tls_reader = BufReader::new(&mut tls_stream);
+            .and_then(|_| tls_reader.get_mut().flush());
+        zeroize_bytes(unsafe { auth_cmd.as_bytes_mut() });
+        write_res.map_err(|e| format!("failed to send SMTP AUTH PLAIN: {e}"))?;
         let (auth_code, auth_msg) = read_smtp_reply(&mut tls_reader)?;
         if auth_code != 235 {
             return Err(format!(
@@ -393,8 +517,8 @@ where
         }
     }
 
-    let _ = tls_stream.write_all(b"QUIT\r\n");
-    let _ = tls_stream.flush();
+    let _ = tls_reader.get_mut().write_all(b"QUIT\r\n");
+    let _ = tls_reader.get_mut().flush();
     println!("✅ Verified TLS SMTP connection to {host}:{port}");
     Ok(())
 }

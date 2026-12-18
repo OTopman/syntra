@@ -534,6 +534,7 @@ func main(): int {
             functions: vec![callee, main_fn],
             class_sizes: HashMap::new(),
             extern_funcs: Vec::new(),
+            ..Default::default()
         };
         let mut pgo_module = unopt_module.clone();
 
@@ -549,6 +550,7 @@ func main(): int {
         );
         for func in &pgo_module.functions {
             SirVerifier::new(func)
+                .with_module(&pgo_module)
                 .verify()
                 .expect("PGO-inlined SIR must pass verifier");
         }

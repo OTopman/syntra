@@ -82,7 +82,7 @@ pub fn invoke_extern_func(ext: &ExternFuncDecl, args: &[Value]) -> Result<Value,
 
     for (idx, (param, val)) in ext.params.iter().zip(args.iter()).enumerate() {
         match param.ty.name.as_str() {
-            "float" | "f64" | "f32" => {
+            "float" | "f64" => {
                 f64_mask |= 1u32 << idx;
                 f_args[idx] = match val {
                     Value::Float(f) => *f,
@@ -90,6 +90,20 @@ pub fn invoke_extern_func(ext: &ExternFuncDecl, args: &[Value]) -> Result<Value,
                     _ => {
                         return Err(format!(
                             "FFI parameter '{}' of '{}' expects float",
+                            param.name, ext.name
+                        ));
+                    }
+                };
+            }
+            "f32" => {
+                // Bit `idx` marks floating-point slot; bit `8 + idx` marks 32-bit C `float` (f32).
+                f64_mask |= (1u32 << idx) | (1u32 << (8 + idx));
+                f_args[idx] = match val {
+                    Value::Float(f) => *f,
+                    Value::Int(i) => *i as f64,
+                    _ => {
+                        return Err(format!(
+                            "FFI parameter '{}' of '{}' expects f32",
                             param.name, ext.name
                         ));
                     }

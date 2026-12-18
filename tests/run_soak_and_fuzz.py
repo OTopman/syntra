@@ -28,6 +28,7 @@ CRYPTO_C = RT_DIR / "syntra_crypto.c"
 TLS_C = RT_DIR / "syntra_tls.c"
 DB_C = RT_DIR / "syntra_db.c"
 FFI_C = RT_DIR / "syntra_ffi.c"
+JIT_C = RT_DIR / "syntra_jit.c"
 FUZZ_DIR = ROOT / "tests" / "fuzz"
 
 
@@ -587,6 +588,64 @@ def run_phase1_hardening_torture(tmp: Path, skip_tsan: bool):
         print(f"  PASS Phase 1 C Torture under TSan ({dt:.2f}s)\n")
 
 
+def run_phase2_remediation_torture(tmp: Path, skip_tsan: bool):
+    print("=== [5/5] Remediation Phase 2 C Adversarial Torture Suite (ASan+UBSan & TSan) ===")
+    src = FUZZ_DIR / "test_remediation_phase2.c"
+    c_sources = [str(src), str(RT_C), str(TLS_C), str(DB_C), str(CRYPTO_C), str(FFI_C), str(JIT_C)]
+
+    asan_bin = tmp / "test_remediation_phase2_asan"
+    run_checked(
+        [
+            "clang",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-fno-omit-frame-pointer",
+            *c_sources,
+            "-o",
+            str(asan_bin),
+        ]
+        + link_flags(),
+        label="compile phase2 torture (ASan+UBSan)",
+    )
+    env_asan = os.environ.copy()
+    env_asan["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=1"
+    env_asan["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+    out, _, dt = run_checked([str(asan_bin)], env=env_asan, label="run phase2 torture (ASan+UBSan)")
+    print(f"  PASS Phase 2 C Torture under ASan+UBSan ({dt:.2f}s)")
+    for line in out.strip().splitlines():
+        if "[PASS]" in line:
+            print(f"  {line}")
+
+    if not skip_tsan:
+        tsan_bin = tmp / "test_remediation_phase2_tsan"
+        run_checked(
+            [
+                "clang",
+                "-O1",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=thread",
+                "-fno-omit-frame-pointer",
+                *c_sources,
+                "-o",
+                str(tsan_bin),
+            ]
+            + link_flags(),
+            label="compile phase2 torture (TSan)",
+        )
+        env_tsan = os.environ.copy()
+        env_tsan["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+        out, _, dt = run_checked([str(tsan_bin)], env=env_tsan, label="run phase2 torture (TSan)")
+        print(f"  PASS Phase 2 C Torture under TSan ({dt:.2f}s)\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Syntra Fuzzing, Sanitizer & Soak Suite")
     parser.add_argument("--fuzz-iters", type=int, default=50000, help="Mutated inputs per C fuzzer")
@@ -604,6 +663,7 @@ def main():
             run_tsan_stress(tmp)
         run_zero_leak_soak(tmp)
         run_phase1_hardening_torture(tmp, args.skip_tsan)
+        run_phase2_remediation_torture(tmp, args.skip_tsan)
 
     print("ALL FUZZING, SANITIZER, HARDENING, AND SOAK GATES PASSED.")
 

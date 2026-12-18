@@ -356,6 +356,7 @@ class NativeCodegen {
         parts.push(this.localLabel("fmt_str") + ":\n    .asciz \"%s\"\n");
         parts.push(this.localLabel("str_true") + ":\n    .asciz \"true\"\n");
         parts.push(this.localLabel("str_false") + ":\n    .asciz \"false\"\n");
+        parts.push(this.localLabel("str_empty") + ":\n    .asciz \"\"\n");
         parts.push(this.localLabel("err_div_zero") + ":\n    .asciz \"Division by zero\"\n");
         parts.push(this.localLabel("err_rem_zero") + ":\n    .asciz \"Modulo by zero\"\n");
         parts.push(this.localLabel("err_null") + ":\n    .asciz \"Null pointer dereference\"\n");
@@ -382,6 +383,12 @@ class NativeCodegen {
         return parts.join("");
     }
 
+    func isFloatRetRuntimeFn(string callee): bool {
+        return callee == "syntra_map_get_float" ||
+            callee == "syntra_array_get_float" ||
+            callee == "syntra_array_get_checked_float";
+    }
+
     func generateFunction(SirFunction sirFn): AsmFunction {
         int maxValueId = sirFn.paramNames.length();
         int bi = 0;
@@ -389,10 +396,36 @@ class NativeCodegen {
             SirBlock ab = sirFn.blocks[bi];
             int ii = 0;
             while (ii < ab.instructions.length()) {
-                if (ab.instructions[ii].result.id > maxValueId) {
-                    maxValueId = ab.instructions[ii].result.id;
+                SirInstruction curInst = ab.instructions[ii];
+                if (curInst.result.id > maxValueId) {
+                    maxValueId = curInst.result.id;
+                }
+                if (curInst.op == "call" || curInst.op == "call.f1" || curInst.op == "call.iif" || curInst.op == "call.retf") {
+                    int[] opArgs = this.parseArgList(curInst.operand1);
+                    int ai = 0;
+                    while (ai < opArgs.length()) {
+                        if (opArgs[ai] > maxValueId) {
+                            maxValueId = opArgs[ai];
+                        }
+                        ai = ai + 1;
+                    }
+                } else if (curInst.op != "const.int" && curInst.op != "const.bool" && curInst.op != "const.str" && curInst.op != "const.float" && curInst.op != "alloc.obj") {
+                    int op1Id = this.parseValueId(curInst.operand1);
+                    if (op1Id > maxValueId) {
+                        maxValueId = op1Id;
+                    }
+                    int op2Id = this.parseValueId(curInst.operand2);
+                    if (op2Id > maxValueId) {
+                        maxValueId = op2Id;
+                    }
                 }
                 ii = ii + 1;
+            }
+            if (ab.terminator.value.length() > 0) {
+                int termValId = this.parseValueId(ab.terminator.value);
+                if (termValId > maxValueId) {
+                    maxValueId = termValId;
+                }
             }
             bi = bi + 1;
         }
@@ -487,15 +520,15 @@ class NativeCodegen {
     }
 
     func parseValueId(string vStr): int {
-        if (vStr.startsWith("v")) {
-            string numStr = vStr.substring(1, vStr.length());
+        if (vStr.startsWith("v") && vStr.length() > 1) {
             int val = 0;
-            int idx = 0;
-            while (idx < numStr.length()) {
-                int code = numStr.charCodeAt(idx);
-                if (code >= 48 && code <= 57) {
-                    val = val * 10 + (code - 48);
+            int idx = 1;
+            while (idx < vStr.length()) {
+                int code = vStr.charCodeAt(idx);
+                if (code < 48 || code > 57) {
+                    return 0;
                 }
+                val = val * 10 + (code - 48);
                 idx = idx + 1;
             }
             return val;
@@ -607,6 +640,9 @@ class NativeCodegen {
                 block.emit("movsd", "xmm0", this.getSlot(argIds[0]));
             }
             block.emit("call", this.resolveSymName(callee), "");
+            if (this.isFloatRetRuntimeFn(callee)) {
+                block.emit("movq", "rax", "xmm0");
+            }
             block.emit("mov", resSlot, "rax");
         } else if (inst.op == "call.iif") {
             string callee = inst.extra;
@@ -802,15 +838,27 @@ class NativeCodegen {
 
             if (callee == "__builtin_println_str" || callee == "println") {
                 if (argIds.length() > 0) {
+                    int lbl = this.allocLabelId();
+                    string nzLbl = ".L_puts_nz_" + lbl;
                     block.emit("mov", "rdi", this.getSlot(argIds[0]));
+                    block.emit("test", "rdi", "rdi");
+                    block.emit("jne", nzLbl, "");
+                    block.emit("lea", "rdi", "[rip + .L_str_empty]");
+                    block.emitLabel(nzLbl);
                     block.emit("call", this.symPrefix + "puts", "");
                 }
                 block.emit("xor", "eax", "eax");
                 block.emit("mov", resSlot, "rax");
             } else if (callee == "__builtin_print_str" || callee == "print") {
                 if (argIds.length() > 0) {
+                    int lbl = this.allocLabelId();
+                    string nzLbl = ".L_print_nz_" + lbl;
                     block.emit("lea", "rdi", "[rip + .L_fmt_str]");
                     block.emit("mov", "rsi", this.getSlot(argIds[0]));
+                    block.emit("test", "rsi", "rsi");
+                    block.emit("jne", nzLbl, "");
+                    block.emit("lea", "rsi", "[rip + .L_str_empty]");
+                    block.emitLabel(nzLbl);
                     block.emit("xor", "eax", "eax");
                     block.emit("call", this.symPrefix + "printf", "");
                 }
@@ -889,6 +937,9 @@ class NativeCodegen {
                 block.emit("call", this.resolveSymName(callee), "");
                 if (stackCleanup > 0) {
                     block.emit("add", "rsp", "" + stackCleanup);
+                }
+                if (this.isFloatRetRuntimeFn(callee)) {
+                    block.emit("movq", "rax", "xmm0");
                 }
                 block.emit("mov", resSlot, "rax");
             }
@@ -1081,6 +1132,9 @@ class NativeCodegen {
                 block.emit("fmov", "d0", "x9");
             }
             block.emit("bl", this.resolveSymName(callee), "");
+            if (this.isFloatRetRuntimeFn(callee)) {
+                block.emit("fmov", "x0", "d0");
+            }
             this.emitStoreSlotArm64(block, "x0", resId);
         } else if (inst.op == "call.iif") {
             string callee = inst.extra;
@@ -1257,14 +1311,24 @@ class NativeCodegen {
 
             if (callee == "__builtin_println_str" || callee == "println") {
                 if (argIds.length() > 0) {
+                    int lbl = this.allocLabelId();
+                    string nzLbl = this.localLabel("puts_nz_" + lbl);
                     this.emitLoadSlotArm64(block, "x0", argIds[0]);
+                    block.emit("cbnz", "x0", nzLbl);
+                    this.emitLoadLabelAddrArm64(block, "x0", this.localLabel("str_empty"));
+                    block.emitLabel(nzLbl);
                     block.emit("bl", this.symPrefix + "puts", "");
                 }
                 block.emit("mov", "x9", "#0");
                 this.emitStoreSlotArm64(block, "x9", resId);
             } else if (callee == "__builtin_print_str" || callee == "print") {
                 if (argIds.length() > 0) {
+                    int lbl = this.allocLabelId();
+                    string nzLbl = this.localLabel("print_nz_" + lbl);
                     this.emitLoadSlotArm64(block, "x9", argIds[0]);
+                    block.emit("cbnz", "x9", nzLbl);
+                    this.emitLoadLabelAddrArm64(block, "x9", this.localLabel("str_empty"));
+                    block.emitLabel(nzLbl);
                     this.emitPrintf1Arm64(block, this.localLabel("fmt_str"), "x9");
                 }
                 block.emit("mov", "x9", "#0");
@@ -1348,6 +1412,9 @@ class NativeCodegen {
                         this.emitLoadImmArm64(block, "x17", stackCleanup);
                         block.emit("add", "sp", "sp, x17");
                     }
+                }
+                if (this.isFloatRetRuntimeFn(callee)) {
+                    block.emit("fmov", "x0", "d0");
                 }
                 this.emitStoreSlotArm64(block, "x0", resId);
             }

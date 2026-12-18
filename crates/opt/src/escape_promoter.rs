@@ -35,14 +35,22 @@ impl EscapePromotionPass {
             .iter()
             .filter(|f| f.name.ends_with("_new"))
             .filter(|f| {
-                // Any constructor with >1 block or any SetField/Call (besides syntra_obj_set_type)
-                // has side effects or field initializers that must NOT be silently dropped.
+                // Any constructor with >1 block or any side-effecting or trapping op
+                // (besides syntra_obj_set_type) must NOT be silently dropped.
                 f.blocks.len() > 1
                     || f.blocks[0].instructions.iter().any(|inst| match &inst.op {
                         Op::SetField { .. }
+                        | Op::GetField { .. }
                         | Op::Store { .. }
                         | Op::SetIndex { .. }
+                        | Op::GetIndex { .. }
+                        | Op::AllocArray { .. }
+                        | Op::Guard { .. }
                         | Op::NewObject { .. } => true,
+                        Op::Binary { op, .. } => matches!(
+                            op,
+                            syntra_syntax::ast::BinaryOp::Div | syntra_syntax::ast::BinaryOp::Mod
+                        ),
                         Op::Call { func_name, .. } => func_name != "syntra_obj_set_type",
                         _ => false,
                     })
@@ -128,7 +136,8 @@ impl EscapePromotionPass {
                     Op::Alloc { domain, ty } if *domain != MemoryDomain::Stack => {
                         let size_ok = match ty {
                             Type::Class(c) | Type::GenericInstance(c, _) => {
-                                class_sizes.get(c).copied().unwrap_or(8) <= max_bytes
+                                // Fail closed when class byte size is unknown!
+                                class_sizes.get(c).copied().unwrap_or(usize::MAX) <= max_bytes
                             }
                             _ => true,
                         };
@@ -144,7 +153,7 @@ impl EscapePromotionPass {
                     } if *domain != MemoryDomain::Stack && args.is_empty() => {
                         let ctor_name = format!("{class_name}_new");
                         let size_ok =
-                            class_sizes.get(class_name).copied().unwrap_or(8) <= max_bytes;
+                            class_sizes.get(class_name).copied().unwrap_or(usize::MAX) <= max_bytes;
                         if size_ok && !non_trivial_ctors.contains(&ctor_name) {
                             let ty = Type::Class(class_name.clone());
                             inst.op = Op::Alloc {

@@ -362,6 +362,7 @@ fn phase4b_sandbox_signal_pollhup_provenance_and_intelligence_soundness() {
             functions: Vec::new(),
             class_sizes: Default::default(),
             extern_funcs: Vec::new(),
+            ..Default::default()
         };
         let cand = Candidate {
             id: "c1".to_string(),
@@ -429,6 +430,7 @@ fn phase4b_sandbox_signal_pollhup_provenance_and_intelligence_soundness() {
         functions: Vec::new(),
         class_sizes: Default::default(),
         extern_funcs: Vec::new(),
+        ..Default::default()
     };
     let mut id = BuildIdentity::compute_from_inputs(&BuildIdentityInputs {
         sources: &[(
@@ -556,6 +558,7 @@ fn phase4b_sandbox_signal_pollhup_provenance_and_intelligence_soundness() {
         functions: vec![make_call_fn("fn_a", "fn_b"), make_call_fn("fn_b", "fn_a")],
         class_sizes: Default::default(),
         extern_funcs: Vec::new(),
+        ..Default::default()
     };
     let mut prof = RuntimeProfileData::new();
     prof.functions.insert(

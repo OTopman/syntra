@@ -21,7 +21,8 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -220,6 +221,12 @@ unsafe fn spawn_windows_suspended_job(
     }
     let out_read_guard = OwnedWinHandle(out_read);
     let out_write_guard = OwnedWinHandle(out_write);
+    if SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0) == 0 {
+        return Err(SandboxError::PlatformSetupFailure(format!(
+            "SetHandleInformation(out_read) failed (Win32 error {})",
+            GetLastError()
+        )));
+    }
 
     let (mut err_read, mut err_write) = (ptr::null_mut(), ptr::null_mut());
     if CreatePipe(&mut err_read, &mut err_write, &sa, 0) == 0 {
@@ -230,6 +237,12 @@ unsafe fn spawn_windows_suspended_job(
     }
     let err_read_guard = OwnedWinHandle(err_read);
     let err_write_guard = OwnedWinHandle(err_write);
+    if SetHandleInformation(err_read, HANDLE_FLAG_INHERIT, 0) == 0 {
+        return Err(SandboxError::PlatformSetupFailure(format!(
+            "SetHandleInformation(err_read) failed (Win32 error {})",
+            GetLastError()
+        )));
+    }
 
     let mut attr_size: usize = 0;
     let _ = InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size);
@@ -377,17 +390,18 @@ impl WindowsChild {
     }
 
     unsafe fn query_process_id_list(&self) -> Option<Vec<u32>> {
-        // Space for header + up to 64 PIDs.
+        // Space for header + up to 64 PIDs, properly aligned to `usize` (avoids unaligned UB).
         const MAX_PIDS: usize = 64;
         let header_size = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
-        let buf_len = header_size + MAX_PIDS * std::mem::size_of::<usize>();
-        let mut buf = vec![0u8; buf_len];
+        let buf_bytes = header_size + MAX_PIDS * std::mem::size_of::<usize>();
+        let word_count = buf_bytes.div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; word_count];
         let mut ret_len: u32 = 0;
         let ok = QueryInformationJobObject(
             self.h_job.raw(),
             JobObjectBasicProcessIdList,
             buf.as_mut_ptr() as *mut _,
-            buf_len as u32,
+            (word_count * std::mem::size_of::<usize>()) as u32,
             &mut ret_len,
         );
         if ok == 0 {
@@ -398,7 +412,7 @@ impl WindowsChild {
         let list_ptr = std::ptr::addr_of!(header.ProcessIdList) as *const usize;
         let mut pids = Vec::with_capacity(count);
         for i in 0..count {
-            pids.push(*list_ptr.add(i) as u32);
+            pids.push(std::ptr::read_unaligned(list_ptr.add(i)) as u32);
         }
         Some(pids)
     }
@@ -497,7 +511,13 @@ impl IsolatedChild for WindowsChild {
         if wait_sig {
             self.reaped = true;
         }
-        let active = unsafe { self.query_active_processes() };
+        // Poll briefly for asynchronous descendant Job teardown before final verification.
+        let poll_deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut active = unsafe { self.query_active_processes() };
+        while active.is_some_and(|n| n > 0) && std::time::Instant::now() < poll_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            active = unsafe { self.query_active_processes() };
+        }
         let pid_list = unsafe { self.query_process_id_list() };
 
         evaluate_windows_job_teardown(

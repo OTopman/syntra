@@ -52,7 +52,10 @@ pub fn run_cli_debugger_with_policy(
     allow_ffi: bool,
 ) -> Result<(), String> {
     println!("===============================================================");
-    println!("          Syntra Interactive Debugger (syn-dbg) v0.1.0        ");
+    println!(
+        "          Syntra Interactive Debugger (syn-dbg) v{}        ",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("===============================================================");
     println!("Target Source: {file_path}");
     println!("Type 'help' or 'h' for a list of debugger commands.");
@@ -88,14 +91,14 @@ pub fn run_cli_debugger_with_policy(
     let strict_domains = loaded_manifest
         .as_ref()
         .is_some_and(|(_, m)| m.strict_memory_domains());
+    syntra_frontend::check_with_domains(&program, strict_domains).map_err(|diags| {
+        let msgs: Vec<String> = diags
+            .into_iter()
+            .map(|d| format!("[{}] {}", d.code, d.message))
+            .collect();
+        format!("Semantic/type check failed:\n{}", msgs.join("\n"))
+    })?;
     if strict_domains {
-        syntra_frontend::check_with_domains(&program, true).map_err(|diags| {
-            let msgs: Vec<String> = diags
-                .into_iter()
-                .map(|d| format!("[{}] {}", d.code, d.message))
-                .collect();
-            format!("Strict memory-domain check failed:\n{}", msgs.join("\n"))
-        })?;
         let sir_module = syntra_sir::lower_and_verify(&program).map_err(|diags| {
             let msgs: Vec<String> = diags
                 .into_iter()
@@ -454,7 +457,7 @@ fn print_source_context(
         } else {
             1
         };
-        let end = (current_line + radius).min(lines.len());
+        let end = current_line.saturating_add(radius).min(lines.len());
 
         for l in start..=end {
             let marker = if l == current_line { "->" } else { "  " };
@@ -881,15 +884,12 @@ pub fn run_dap_server_with_policy(cli_allow_ffi: bool) {
                 };
                 match loader.load_program(path) {
                     Ok(prog) => {
-                        let launch_allow_ffi = cli_allow_ffi
-                            || args
-                                .get("allowFfi")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
+                        // Never allow untrusted DAP launch JSON ("allowFfi": true) to escalate
+                        // past the CLI adapter's explicit `--allow-ffi` policy.
                         if let Err(ffi_err) = crate::check_ffi_capability(
                             &prog,
                             loaded_manifest.as_ref().map(|(_, m)| m),
-                            launch_allow_ffi,
+                            cli_allow_ffi,
                         ) {
                             lock_unpoison(&transport).send_response(
                                 req_seq,
@@ -903,10 +903,27 @@ pub fn run_dap_server_with_policy(cli_allow_ffi: bool) {
                         let strict_domains = loaded_manifest
                             .as_ref()
                             .is_some_and(|(_, m)| m.strict_memory_domains());
+                        if let Err(diags) =
+                            syntra_frontend::check_with_domains(&prog, strict_domains)
+                        {
+                            let summary = diags
+                                .into_iter()
+                                .take(5)
+                                .map(|d| format!("[{}] {}", d.code, d.message))
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            lock_unpoison(&transport).send_response(
+                                req_seq,
+                                command,
+                                false,
+                                Some(&format!("Semantic/type check failed: {summary}")),
+                                None,
+                            );
+                            continue;
+                        }
                         if strict_domains {
-                            let domain_ok = syntra_frontend::check_with_domains(&prog, true)
-                                .is_ok()
-                                && syntra_sir::lower_and_verify(&prog).is_ok_and(|sir_module| {
+                            let domain_ok =
+                                syntra_sir::lower_and_verify(&prog).is_ok_and(|sir_module| {
                                     syntra_analysis::EscapeAnalyzer::verify_strict_domains(
                                         &sir_module,
                                     )
@@ -986,6 +1003,7 @@ pub fn run_dap_server_with_policy(cli_allow_ffi: bool) {
                             .stack_size(16 * 1024 * 1024)
                             .spawn(move || {
                                 let mut interp = Interpreter::new();
+                                interp.set_disable_stdin(true);
                                 interp.set_args(cmd_args);
                                 interp.attach_debugger(state_for_worker);
                                 for (f, s) in sources_w {
@@ -1012,19 +1030,29 @@ pub fn run_dap_server_with_policy(cli_allow_ffi: bool) {
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
 
-                        // Wait for worker to reach initial entry pause, preserving any early output/termination.
+                        // Bounded wait for initial entry pause so a spinning debuggee never freezes DAP.
                         let mut entry_paused = false;
                         let mut terminated_immediately = false;
                         let mut early_outputs = Vec::new();
+                        let entry_deadline = std::time::Instant::now() + DAP_REPLY_TIMEOUT;
                         loop {
-                            match handle.recv_event() {
+                            let remaining =
+                                entry_deadline.saturating_duration_since(std::time::Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            match handle.event_rx.recv_timeout(remaining) {
                                 Ok(DebugEvent::Output(text)) => early_outputs.push(text),
                                 Ok(DebugEvent::Paused { .. }) => {
                                     entry_paused = true;
                                     break;
                                 }
-                                Ok(DebugEvent::Terminated { .. }) | Err(_) => {
+                                Ok(DebugEvent::Terminated { .. })
+                                | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                                     terminated_immediately = true;
+                                    break;
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                                     break;
                                 }
                             }
@@ -1215,18 +1243,17 @@ pub fn run_dap_server_with_policy(cli_allow_ffi: bool) {
                     }
                 }
                 // Update shared live_breakpoints immediately without blocking on debuggee pause.
+                // Key by canonical path (when resolvable) so `a/utils.syn` and `b/utils.syn` never collide.
+                let canonical_bp_key = std::fs::canonicalize(source_path)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| source_path.to_string());
                 if let Some(ref live_bps) = live_bps_shared {
                     if let Ok(mut map) = live_bps.write() {
-                        let target_base = Path::new(source_path)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(source_path);
                         map.retain(|k, _| {
-                            let kb = Path::new(k)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(k);
-                            k != source_path && kb != target_base
+                            let k_canon = std::fs::canonicalize(k)
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|_| k.clone());
+                            k != source_path && k_canon != canonical_bp_key
                         });
                         if !active_lines.is_empty() {
                             map.insert(source_path.to_string(), active_lines.clone());

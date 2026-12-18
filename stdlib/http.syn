@@ -432,6 +432,62 @@ class HttpCodec {
         return parts.join("");
     }
 
+    /// Returns true if `data[start..end)` is strictly valid RFC 3629 UTF-8.
+    public static func isValidUtf8Bytes(int[] data, int start, int end): bool {
+        if (end <= start) {
+            return true;
+        }
+        int i = start;
+        while (i < end) {
+            int b0 = data[i];
+            if (b0 < 0 || b0 > 255) {
+                return false;
+            }
+            if (b0 <= 127) {
+                i = i + 1;
+            } else if (b0 >= 194 && b0 <= 223) {
+                if (i + 1 >= end) {
+                    return false;
+                }
+                int b1 = data[i + 1];
+                if (b1 < 128 || b1 > 191) {
+                    return false;
+                }
+                i = i + 2;
+            } else if (b0 >= 224 && b0 <= 239) {
+                if (i + 2 >= end) {
+                    return false;
+                }
+                int b1 = data[i + 1];
+                int b2 = data[i + 2];
+                if (b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191) {
+                    return false;
+                }
+                if ((b0 == 224 && b1 < 160) || (b0 == 237 && b1 >= 160)) {
+                    return false;
+                }
+                i = i + 3;
+            } else if (b0 >= 240 && b0 <= 244) {
+                if (i + 3 >= end) {
+                    return false;
+                }
+                int b1 = data[i + 1];
+                int b2 = data[i + 2];
+                int b3 = data[i + 3];
+                if (b1 < 128 || b1 > 191 || b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191) {
+                    return false;
+                }
+                if ((b0 == 240 && b1 < 144) || (b0 == 244 && b1 > 143)) {
+                    return false;
+                }
+                i = i + 4;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// Decodes a UTF-8 byte range `[start, end)` into a string in O(N).
     /// Returns `""` if the payload contains embedded NUL bytes (`0x00`) or invalid UTF-8
     /// (callers handling binary payloads should read `bodyBytes` directly).
@@ -2066,6 +2122,9 @@ class HttpClient {
                     }
                     HttpClient.validateHeaderSegment(hv, "header value");
                     string hkLower = hk.toLower();
+                    if (hkLower == "transfer-encoding") {
+                        throw "HttpClient rejected forbidden Transfer-Encoding header";
+                    }
                     if (hkLower != "host" && hkLower != "content-length" && hkLower != "connection") {
                         reqParts.push(hk);
                         reqParts.push(": ");
@@ -2128,6 +2187,9 @@ class HttpClient {
                     }
                     HttpClient.validateHeaderSegment(hv, "header value");
                     string hkLower = hk.toLower();
+                    if (hkLower == "transfer-encoding") {
+                        throw "HttpClient rejected forbidden Transfer-Encoding header";
+                    }
                     if (hkLower != "host" && hkLower != "content-length" && hkLower != "connection") {
                         reqParts.push(hk);
                         reqParts.push(": ");

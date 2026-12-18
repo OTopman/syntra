@@ -210,7 +210,7 @@ fn to_cl_type(ty: &Type, ptr_type: types::Type) -> types::Type {
         | Type::GenericInstance(_, _)
         | Type::GenericParam(_)
         | Type::Function { .. } => ptr_type,
-        Type::Void | Type::Unknown => types::I64,
+        Type::Void | Type::Unknown | Type::Any => types::I64,
     }
 }
 
@@ -340,50 +340,58 @@ pub fn compile_module_to_object_target(
     compile_module_to_object_with_debug(sir_module, output_obj, target, None)
 }
 
-pub fn compile_module_to_object_with_debug(
-    sir_module: &SirModule,
-    output_obj: &Path,
-    target: Option<&str>,
-    debug_info: Option<&DebugSourceInfo>,
-) -> Result<(), BackendError> {
-    reject_unsupported_block_arguments(sir_module)?;
+pub(crate) fn cabi_to_cl_type(
+    cabi: crate::llvm_ir::CAbiTy,
+    ptr_type: types::Type,
+) -> Option<types::Type> {
+    use crate::llvm_ir::CAbiTy;
+    match cabi {
+        CAbiTy::Void => None,
+        CAbiTy::I8 => Some(types::I8),
+        CAbiTy::I32 => Some(types::I32),
+        CAbiTy::I64 => Some(types::I64),
+        CAbiTy::F32 => Some(types::F32),
+        CAbiTy::F64 => Some(types::F64),
+        CAbiTy::Ptr => Some(ptr_type),
+    }
+}
 
-    let mut flag_builder = settings::builder();
-    flag_builder.set("opt_level", "speed").unwrap();
-    flag_builder.set("is_pic", "true").unwrap();
+fn op_may_set_runtime_error_cl(op: &Op, non_null_vals: &HashSet<ValueId>) -> bool {
+    match op {
+        Op::ConstInt(_)
+        | Op::ConstFloat(_)
+        | Op::ConstBool(_)
+        | Op::ConstString(_)
+        | Op::ConstNull
+        | Op::IntToFloat(_)
+        | Op::FuncAddr { .. }
+        | Op::Load { .. }
+        | Op::Store { .. }
+        | Op::ArrayLength { .. }
+        | Op::Guard { .. } => false,
+        Op::Alloc { domain, .. } => *domain != MemoryDomain::Stack,
+        Op::Binary { op, .. } => matches!(op, BinaryOp::Div | BinaryOp::Mod),
+        Op::GetField { object, .. } | Op::SetField { object, .. } => {
+            !non_null_vals.contains(object)
+        }
+        Op::Call { func_name, args }
+            if (func_name == "syntra_clear_error" || func_name == "syntra_has_error")
+                && args.is_empty() =>
+        {
+            false
+        }
+        Op::NewObject { .. }
+        | Op::AllocArray { .. }
+        | Op::GetIndex { .. }
+        | Op::SetIndex { .. }
+        | Op::Call { .. } => true,
+    }
+}
 
-    let isa = if let Some(t_str) = target {
-        let triple: target_lexicon::Triple =
-            t_str.parse().map_err(|e: target_lexicon::ParseError| {
-                BackendError::Target(format!("Invalid target triple '{t_str}': {e}"))
-            })?;
-        let isa_builder = cranelift_codegen::isa::lookup(triple).map_err(|e| {
-            BackendError::Target(format!("Unsupported target ISA for '{t_str}': {e}"))
-        })?;
-        let flags = settings::Flags::new(flag_builder);
-        isa_builder
-            .finish(flags)
-            .map_err(|e| BackendError::Target(format!("Failed to build ISA: {e}")))?
-    } else {
-        let isa_builder = cranelift_native::builder()
-            .map_err(|e| BackendError::Target(format!("Failed to get host ISA: {e}")))?;
-        let flags = settings::Flags::new(flag_builder);
-        isa_builder
-            .finish(flags)
-            .map_err(|e| BackendError::Target(format!("Failed to build ISA: {e}")))?
-    };
-
-    let ptr_type = isa.pointer_type();
-    let ptr_bytes = ptr_type.bytes() as u8;
-    let is_little_endian = matches!(isa.endianness(), cranelift_codegen::ir::Endianness::Little);
-    let obj_builder = ObjectBuilder::new(
-        isa,
-        "syntra_native",
-        cranelift_module::default_libcall_names(),
-    )
-    .map_err(|e| BackendError::Module(e.to_string()))?;
-    let mut cl_module = ObjectModule::new(obj_builder);
-
+pub(crate) fn declare_runtime_imports(
+    cl_module: &mut ObjectModule,
+    ptr_type: types::Type,
+) -> Result<HashMap<String, FuncId>, BackendError> {
     // 1. Declare C Runtime extern functions
     let mut func_ids: HashMap<String, FuncId> = HashMap::new();
 
@@ -2440,6 +2448,77 @@ pub fn compile_module_to_object_with_debug(
             &[ptr_type, ptr_type],
             Some(types::I64),
         ),
+        // Remediation Phase 3 (R3D): complete 1:1 C ABI parity with llvm_ir::runtime_fn_signature
+        ("syntra_gc_collect", &[], None),
+        ("syntra_gc_pop_root", &[], None),
+        ("syntra_gc_enter_safe_region", &[], None),
+        ("syntra_gc_exit_safe_region", &[], None),
+        ("syntra_gc_push_root", &[ptr_type], None),
+        ("syntra_gc_set_threshold", &[types::I64], None),
+        ("syntra_memory_allocated_bytes", &[], Some(types::I64)),
+        ("syntra_gc_live_strings", &[], Some(types::I64)),
+        ("syntra_gc_live_maps", &[], Some(types::I64)),
+        ("syntra_gc_total_live_bytes", &[], Some(types::I64)),
+        ("syntra_gc_total_collections", &[], Some(types::I64)),
+        (
+            "syntra_map_get_string",
+            &[ptr_type, ptr_type],
+            Some(ptr_type),
+        ),
+        (
+            "syntra_map_set_typed",
+            &[ptr_type, ptr_type, types::I64, types::I32],
+            None,
+        ),
+        (
+            "syntra_invoke_fn1",
+            &[ptr_type, types::I64],
+            Some(types::I64),
+        ),
+        (
+            "syntra_invoke_fn2",
+            &[ptr_type, types::I64, types::I64],
+            Some(types::I64),
+        ),
+        (
+            "syntra_invoke_fn3",
+            &[ptr_type, types::I64, types::I64, types::I64],
+            Some(types::I64),
+        ),
+        (
+            "syntra_invoke_fn4",
+            &[ptr_type, types::I64, types::I64, types::I64, types::I64],
+            Some(types::I64),
+        ),
+        (
+            "syntra_invoke_fn5",
+            &[
+                ptr_type,
+                types::I64,
+                types::I64,
+                types::I64,
+                types::I64,
+                types::I64,
+            ],
+            Some(types::I64),
+        ),
+        (
+            "syntra_invoke_fn6",
+            &[
+                ptr_type,
+                types::I64,
+                types::I64,
+                types::I64,
+                types::I64,
+                types::I64,
+                types::I64,
+            ],
+            Some(types::I64),
+        ),
+        ("syntra_tcp_test_wrap_fd", &[types::I32], Some(ptr_type)),
+        ("syntra_try_free_pooled_map", &[ptr_type], Some(types::I32)),
+        ("syntra_test_force_array_realloc_fail", &[types::I32], None),
+        ("syntra_ws_test_random_enable", &[types::I32], None),
     ];
     for &(name, params, ret_ty) in sq_decls {
         let mut sig = cl_module.make_signature();
@@ -2455,6 +2534,56 @@ pub fn compile_module_to_object_with_debug(
             .map_err(|e| BackendError::Module(e.to_string()))?;
         func_ids.insert(name.to_string(), fid);
     }
+
+    Ok(func_ids)
+}
+
+pub fn compile_module_to_object_with_debug(
+    sir_module: &SirModule,
+    output_obj: &Path,
+    target: Option<&str>,
+    debug_info: Option<&DebugSourceInfo>,
+) -> Result<(), BackendError> {
+    reject_unsupported_block_arguments(sir_module)?;
+
+    let mut flag_builder = settings::builder();
+    flag_builder.set("opt_level", "speed").unwrap();
+    flag_builder.set("is_pic", "true").unwrap();
+
+    let isa = if let Some(t_str) = target {
+        let triple: target_lexicon::Triple =
+            t_str.parse().map_err(|e: target_lexicon::ParseError| {
+                BackendError::Target(format!("Invalid target triple '{t_str}': {e}"))
+            })?;
+        let isa_builder = cranelift_codegen::isa::lookup(triple).map_err(|e| {
+            BackendError::Target(format!("Unsupported target ISA for '{t_str}': {e}"))
+        })?;
+        let flags = settings::Flags::new(flag_builder);
+        isa_builder
+            .finish(flags)
+            .map_err(|e| BackendError::Target(format!("Failed to build ISA: {e}")))?
+    } else {
+        let isa_builder = cranelift_native::builder()
+            .map_err(|e| BackendError::Target(format!("Failed to get host ISA: {e}")))?;
+        let flags = settings::Flags::new(flag_builder);
+        isa_builder
+            .finish(flags)
+            .map_err(|e| BackendError::Target(format!("Failed to build ISA: {e}")))?
+    };
+
+    let ptr_type = isa.pointer_type();
+    let ptr_bytes = ptr_type.bytes() as u8;
+    let is_little_endian = matches!(isa.endianness(), cranelift_codegen::ir::Endianness::Little);
+    let obj_builder = ObjectBuilder::new(
+        isa,
+        "syntra_native",
+        cranelift_module::default_libcall_names(),
+    )
+    .map_err(|e| BackendError::Module(e.to_string()))?;
+    let mut cl_module = ObjectModule::new(obj_builder);
+
+    // 1. Declare C Runtime extern functions
+    let mut func_ids = declare_runtime_imports(&mut cl_module, ptr_type)?;
 
     // 2. Define static string literals in rodata
     let mut string_data_ids: HashMap<String, DataId> = HashMap::new();
@@ -2519,7 +2648,9 @@ pub fn compile_module_to_object_with_debug(
         did
     };
 
-    // 3. Forward declare all user-defined functions
+    // 3. Forward declare all user-defined functions using their exact SIR signatures.
+    // `main` is emitted internally as `syn_fn_main` so recursive/internal calls to `main`
+    // preserve full Syntra return/param types, with a thin C entry wrapper `main() -> i32`.
     for func in &sir_module.functions {
         let mut sig = cl_module.make_signature();
         sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -2529,19 +2660,12 @@ pub fn compile_module_to_object_with_debug(
                 .push(AbiParam::new(to_cl_type(&param.ty, ptr_type)));
         }
 
-        if func.name == "main" {
-            // C ABI `int main(...)` always returns 32-bit `i32` on all targets.
-            sig.returns.push(AbiParam::new(types::I32));
-        } else if func.return_type != Type::Void {
+        if func.return_type != Type::Void {
             sig.returns
                 .push(AbiParam::new(to_cl_type(&func.return_type, ptr_type)));
         }
 
-        let cl_func_name = if func.name == "main" {
-            "main".to_string()
-        } else {
-            format!("syn_fn_{}", func.name)
-        };
+        let cl_func_name = format!("syn_fn_{}", func.name);
 
         let fid = cl_module
             .declare_function(&cl_func_name, Linkage::Export, &sig)
@@ -2585,15 +2709,29 @@ pub fn compile_module_to_object_with_debug(
                     {
                         let mut sig = cl_module.make_signature();
                         sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
-                        for _ in args {
-                            sig.params.push(AbiParam::new(ptr_type));
-                        }
-                        if inst.ty != Type::Void {
-                            sig.returns
-                                .push(AbiParam::new(to_cl_type(&inst.ty, ptr_type)));
+                        let decl_name: String;
+                        if let Ok(rt_sig) = crate::llvm_ir::runtime_fn_signature(func_name) {
+                            decl_name = rt_sig.c_name;
+                            for p in rt_sig.params {
+                                if let Some(cl_ty) = cabi_to_cl_type(p, ptr_type) {
+                                    sig.params.push(AbiParam::new(cl_ty));
+                                }
+                            }
+                            if let Some(cl_ret) = cabi_to_cl_type(rt_sig.ret, ptr_type) {
+                                sig.returns.push(AbiParam::new(cl_ret));
+                            }
+                        } else {
+                            decl_name = func_name.clone();
+                            for _ in args {
+                                sig.params.push(AbiParam::new(ptr_type));
+                            }
+                            if inst.ty != Type::Void {
+                                sig.returns
+                                    .push(AbiParam::new(to_cl_type(&inst.ty, ptr_type)));
+                            }
                         }
                         if let Ok(fid) =
-                            cl_module.declare_function(func_name, Linkage::Import, &sig)
+                            cl_module.declare_function(&decl_name, Linkage::Import, &sig)
                         {
                             func_ids.insert(func_name.clone(), fid);
                         }
@@ -2632,9 +2770,7 @@ pub fn compile_module_to_object_with_debug(
             sig.params
                 .push(AbiParam::new(to_cl_type(&param.ty, ptr_type)));
         }
-        if func.name == "main" {
-            sig.returns.push(AbiParam::new(types::I32));
-        } else if func.return_type != Type::Void {
+        if func.return_type != Type::Void {
             sig.returns
                 .push(AbiParam::new(to_cl_type(&func.return_type, ptr_type)));
         }
@@ -2672,6 +2808,13 @@ pub fn compile_module_to_object_with_debug(
             promoted_vars.insert(slot_id, (var, var_ty));
         }
 
+        // Zero-overhead stale TLS error tracking for peephole-fused error triples.
+        let err_dirty_var: Option<Variable> = if crate::llvm_ir::func_has_fused_error_ops(func) {
+            Some(builder.declare_var(types::I8))
+        } else {
+            None
+        };
+
         let func_dbg_file: Option<(&str, usize, &[usize])> = debug_info.and_then(|dbg| {
             if let Some((fname, slen, starts)) = per_func_line_starts.get(&func.name) {
                 Some((fname.as_str(), *slen, starts.as_slice()))
@@ -2688,6 +2831,13 @@ pub fn compile_module_to_object_with_debug(
         for block in compute_rpo_blocks(func) {
             let cl_block = block_map[&block.id];
             builder.switch_to_block(cl_block);
+            if block.id == func.entry_block {
+                if let Some(dirty_var) = err_dirty_var {
+                    let one = builder.ins().iconst(types::I8, 1);
+                    builder.def_var(dirty_var, one);
+                }
+            }
+            let mut cur_block_err_clean = false;
 
             // Instructions
             let mut inst_idx = 0usize;
@@ -2702,8 +2852,9 @@ pub fn compile_module_to_object_with_debug(
 
                 // Peephole fusion:
                 //   syntra_clear_error() ; (GetField | SetField | GetIndex | SetIndex | syntra_array_push) ; syntra_has_error()
-                // On the non-null / in-bounds / in-capacity fast path, zero C FFI calls are emitted and
-                // `has_error` resolves directly to 0. On the slow path, exact runtime error semantics run.
+                // On the non-null / in-bounds / in-capacity fast path, zero steady-state C FFI calls are
+                // emitted (stale TLS errors are cleared once lazily via `err_dirty_var`) and `has_error`
+                // resolves directly to 0. On the slow path, exact runtime error semantics run.
                 if inst_idx + 2 < block.instructions.len()
                     && matches!(
                         &inst.op,
@@ -2717,6 +2868,43 @@ pub fn compile_module_to_object_with_debug(
                     let mid_inst = &block.instructions[inst_idx + 1];
                     let err_inst = &block.instructions[inst_idx + 2];
                     let err_ret_ty = to_cl_type(&err_inst.ty, ptr_type);
+
+                    let will_fuse = matches!(
+                        &mid_inst.op,
+                        Op::GetField { .. }
+                            | Op::SetField { .. }
+                            | Op::GetIndex { .. }
+                            | Op::SetIndex { .. }
+                    ) || matches!(
+                        &mid_inst.op,
+                        Op::Call { func_name, args }
+                            if func_name == "syntra_array_push" && args.len() == 2
+                    );
+                    if will_fuse {
+                        if let Some(dirty_var) = err_dirty_var {
+                            if !cur_block_err_clean {
+                                let is_dirty = builder.use_var(dirty_var);
+                                let do_clr_bb = builder.create_block();
+                                let skip_clr_bb = builder.create_block();
+                                builder
+                                    .ins()
+                                    .brif(is_dirty, do_clr_bb, &[], skip_clr_bb, &[]);
+                                builder.switch_to_block(do_clr_bb);
+                                builder.seal_block(do_clr_bb);
+                                let clear_ref = cl_module.declare_func_in_func(
+                                    func_ids["syntra_clear_error"],
+                                    builder.func,
+                                );
+                                builder.ins().call(clear_ref, &[]);
+                                let zero8 = builder.ins().iconst(types::I8, 0);
+                                builder.def_var(dirty_var, zero8);
+                                builder.ins().jump(skip_clr_bb, &[]);
+                                builder.switch_to_block(skip_clr_bb);
+                                builder.seal_block(skip_clr_bb);
+                                cur_block_err_clean = true;
+                            }
+                        }
+                    }
 
                     match &mid_inst.op {
                         Op::GetField { object, offset, .. } => {
@@ -2771,6 +2959,10 @@ pub fn compile_module_to_object_with_debug(
                             let set_err_ref = cl_module
                                 .declare_func_in_func(func_ids["syntra_set_error"], builder.func);
                             builder.ins().call(set_err_ref, &[msg_ptr]);
+                            if let Some(dirty_var) = err_dirty_var {
+                                let one8 = builder.ins().iconst(types::I8, 1);
+                                builder.def_var(dirty_var, one8);
+                            }
                             let zero_val = if cl_ty == types::F64 {
                                 builder.ins().f64const(0.0)
                             } else {
@@ -2787,6 +2979,7 @@ pub fn compile_module_to_object_with_debug(
 
                             builder.switch_to_block(merge_bb);
                             builder.seal_block(merge_bb);
+                            cur_block_err_clean = false;
                             let zero_i64 = builder.ins().iconst(types::I64, 0);
                             value_map.insert(inst.result, zero_i64);
                             value_map.insert(mid_inst.result, builder.block_params(merge_bb)[0]);
@@ -2851,6 +3044,10 @@ pub fn compile_module_to_object_with_debug(
                             let set_err_ref = cl_module
                                 .declare_func_in_func(func_ids["syntra_set_error"], builder.func);
                             builder.ins().call(set_err_ref, &[msg_ptr]);
+                            if let Some(dirty_var) = err_dirty_var {
+                                let one8 = builder.ins().iconst(types::I8, 1);
+                                builder.def_var(dirty_var, one8);
+                            }
                             let slow_err = builder.ins().iconst(err_ret_ty, 1);
                             builder.ins().jump(
                                 merge_bb,
@@ -2859,6 +3056,7 @@ pub fn compile_module_to_object_with_debug(
 
                             builder.switch_to_block(merge_bb);
                             builder.seal_block(merge_bb);
+                            cur_block_err_clean = false;
                             let zero_i64 = builder.ins().iconst(types::I64, 0);
                             value_map.insert(inst.result, zero_i64);
                             value_map.insert(mid_inst.result, zero_i64);
@@ -2878,6 +3076,7 @@ pub fn compile_module_to_object_with_debug(
                             };
 
                             let len_bb = builder.create_block();
+                            let elems_bb = builder.create_block();
                             let load_bb = builder.create_block();
                             let slow_bb = builder.create_block();
                             let merge_bb = builder.create_block();
@@ -2895,14 +3094,19 @@ pub fn compile_module_to_object_with_debug(
                                     .load(types::I64, MemFlags::trusted(), arr_val, 0);
                             let in_bounds =
                                 builder.ins().icmp(IntCC::UnsignedLessThan, idx_val, len);
-                            builder.ins().brif(in_bounds, load_bb, &[], slow_bb, &[]);
+                            builder.ins().brif(in_bounds, elems_bb, &[], slow_bb, &[]);
 
-                            builder.switch_to_block(load_bb);
-                            builder.seal_block(load_bb);
+                            builder.switch_to_block(elems_bb);
+                            builder.seal_block(elems_bb);
                             let elems =
                                 builder
                                     .ins()
                                     .load(ptr_type, MemFlags::trusted(), arr_val, 16);
+                            let elems_null = builder.ins().icmp_imm(IntCC::Equal, elems, 0);
+                            builder.ins().brif(elems_null, slow_bb, &[], load_bb, &[]);
+
+                            builder.switch_to_block(load_bb);
+                            builder.seal_block(load_bb);
                             let byte_off = builder.ins().ishl_imm(idx_val, 3);
                             let elem_ptr = builder.ins().iadd(elems, byte_off);
                             let loaded = if mid_inst.ty == Type::Float {
@@ -2933,9 +3137,6 @@ pub fn compile_module_to_object_with_debug(
 
                             builder.switch_to_block(slow_bb);
                             builder.seal_block(slow_bb);
-                            let clear_ref = cl_module
-                                .declare_func_in_func(func_ids["syntra_clear_error"], builder.func);
-                            builder.ins().call(clear_ref, &[]);
                             let slow_val = if mid_inst.ty == Type::Float {
                                 let get_ref = cl_module.declare_func_in_func(
                                     func_ids["syntra_array_get_checked_float"],
@@ -2956,6 +3157,10 @@ pub fn compile_module_to_object_with_debug(
                                     raw
                                 }
                             };
+                            if let Some(dirty_var) = err_dirty_var {
+                                let one8 = builder.ins().iconst(types::I8, 1);
+                                builder.def_var(dirty_var, one8);
+                            }
                             let slow_err = builder.ins().iconst(err_ret_ty, 1);
                             builder.ins().jump(
                                 merge_bb,
@@ -2967,6 +3172,7 @@ pub fn compile_module_to_object_with_debug(
 
                             builder.switch_to_block(merge_bb);
                             builder.seal_block(merge_bb);
+                            cur_block_err_clean = false;
                             let zero_i64 = builder.ins().iconst(types::I64, 0);
                             value_map.insert(inst.result, zero_i64);
                             value_map.insert(mid_inst.result, builder.block_params(merge_bb)[0]);
@@ -2988,6 +3194,7 @@ pub fn compile_module_to_object_with_debug(
                             };
 
                             let len_bb = builder.create_block();
+                            let elems_bb = builder.create_block();
                             let store_bb = builder.create_block();
                             let slow_bb = builder.create_block();
                             let merge_bb = builder.create_block();
@@ -3004,14 +3211,19 @@ pub fn compile_module_to_object_with_debug(
                                     .load(types::I64, MemFlags::trusted(), arr_val, 0);
                             let in_bounds =
                                 builder.ins().icmp(IntCC::UnsignedLessThan, idx_val, len);
-                            builder.ins().brif(in_bounds, store_bb, &[], slow_bb, &[]);
+                            builder.ins().brif(in_bounds, elems_bb, &[], slow_bb, &[]);
 
-                            builder.switch_to_block(store_bb);
-                            builder.seal_block(store_bb);
+                            builder.switch_to_block(elems_bb);
+                            builder.seal_block(elems_bb);
                             let elems =
                                 builder
                                     .ins()
                                     .load(ptr_type, MemFlags::trusted(), arr_val, 16);
+                            let elems_null = builder.ins().icmp_imm(IntCC::Equal, elems, 0);
+                            builder.ins().brif(elems_null, slow_bb, &[], store_bb, &[]);
+
+                            builder.switch_to_block(store_bb);
+                            builder.seal_block(store_bb);
                             let byte_off = builder.ins().ishl_imm(idx_val, 3);
                             let elem_ptr = builder.ins().iadd(elems, byte_off);
                             builder.ins().store(MemFlags::trusted(), v_val, elem_ptr, 0);
@@ -3022,22 +3234,14 @@ pub fn compile_module_to_object_with_debug(
 
                             builder.switch_to_block(slow_bb);
                             builder.seal_block(slow_bb);
-                            let clear_ref = cl_module
-                                .declare_func_in_func(func_ids["syntra_clear_error"], builder.func);
-                            builder.ins().call(clear_ref, &[]);
                             let set_ref = cl_module
                                 .declare_func_in_func(func_ids["syntra_array_set"], builder.func);
                             builder.ins().call(set_ref, &[arr_val, idx_val, v_val]);
-                            let has_err_ref = cl_module
-                                .declare_func_in_func(func_ids["syntra_has_error"], builder.func);
-                            let has_err_call = builder.ins().call(has_err_ref, &[]);
-                            let mut slow_err = builder.inst_results(has_err_call)[0];
-                            let slow_err_ty = builder.func.dfg.value_type(slow_err);
-                            if slow_err_ty == types::I64 && err_ret_ty == types::I8 {
-                                slow_err = builder.ins().ireduce(types::I8, slow_err);
-                            } else if slow_err_ty == types::I8 && err_ret_ty == types::I64 {
-                                slow_err = builder.ins().uextend(types::I64, slow_err);
+                            if let Some(dirty_var) = err_dirty_var {
+                                let one8 = builder.ins().iconst(types::I8, 1);
+                                builder.def_var(dirty_var, one8);
                             }
+                            let slow_err = builder.ins().iconst(err_ret_ty, 1);
                             builder.ins().jump(
                                 merge_bb,
                                 &[cranelift_codegen::ir::BlockArg::Value(slow_err)],
@@ -3045,6 +3249,7 @@ pub fn compile_module_to_object_with_debug(
 
                             builder.switch_to_block(merge_bb);
                             builder.seal_block(merge_bb);
+                            cur_block_err_clean = false;
                             let zero_i64 = builder.ins().iconst(types::I64, 0);
                             value_map.insert(inst.result, zero_i64);
                             value_map.insert(mid_inst.result, zero_i64);
@@ -3119,9 +3324,6 @@ pub fn compile_module_to_object_with_debug(
 
                             builder.switch_to_block(slow_bb);
                             builder.seal_block(slow_bb);
-                            let clear_ref = cl_module
-                                .declare_func_in_func(func_ids["syntra_clear_error"], builder.func);
-                            builder.ins().call(clear_ref, &[]);
                             let push_ref = cl_module
                                 .declare_func_in_func(func_ids["syntra_array_push"], builder.func);
                             let push_call = builder.ins().call(push_ref, &[arr_val, v_val]);
@@ -3136,6 +3338,10 @@ pub fn compile_module_to_object_with_debug(
                             } else if slow_err_ty == types::I8 && err_ret_ty == types::I64 {
                                 slow_err = builder.ins().uextend(types::I64, slow_err);
                             }
+                            if let Some(dirty_var) = err_dirty_var {
+                                let one8 = builder.ins().iconst(types::I8, 1);
+                                builder.def_var(dirty_var, one8);
+                            }
                             builder.ins().jump(
                                 merge_bb,
                                 &[
@@ -3146,6 +3352,7 @@ pub fn compile_module_to_object_with_debug(
 
                             builder.switch_to_block(merge_bb);
                             builder.seal_block(merge_bb);
+                            cur_block_err_clean = false;
                             let zero_i64 = builder.ins().iconst(types::I64, 0);
                             value_map.insert(inst.result, zero_i64);
                             value_map.insert(mid_inst.result, builder.block_params(merge_bb)[0]);
@@ -3297,8 +3504,18 @@ pub fn compile_module_to_object_with_debug(
                                             .copied()
                                             .unwrap_or(FfiCType::I64);
                                         match expected_c {
-                                            FfiCType::F64 | FfiCType::F32 => {
+                                            FfiCType::F64 => {
                                                 f64_mask |= 1i64 << i;
+                                                let fv = coerce_cl_val(&mut builder, v, types::F64);
+                                                packed.push(builder.ins().bitcast(
+                                                    types::I64,
+                                                    MemFlags::new(),
+                                                    fv,
+                                                ));
+                                            }
+                                            FfiCType::F32 => {
+                                                // Bit i marks float slot; bit 8+i marks 32-bit C float (f32).
+                                                f64_mask |= (1i64 << i) | (1i64 << (8 + i));
                                                 let fv = coerce_cl_val(&mut builder, v, types::F64);
                                                 packed.push(builder.ins().bitcast(
                                                     types::I64,
@@ -3525,7 +3742,6 @@ pub fn compile_module_to_object_with_debug(
                         }
                     }
                     Op::NewObject { class_name, .. } => {
-                        non_null_vals.insert(inst.result);
                         let alloc_fid = func_ids["syntra_alloc"];
                         let callee_ref = cl_module.declare_func_in_func(alloc_fid, builder.func);
                         let alloc_size = sir_module
@@ -3552,7 +3768,6 @@ pub fn compile_module_to_object_with_debug(
                         }
                     }
                     Op::Alloc { domain, ty } => {
-                        non_null_vals.insert(inst.result);
                         if let Some(&(var, var_ty)) = promoted_vars.get(&inst.result) {
                             let zero = if var_ty == types::F64 {
                                 builder.ins().f64const(0.0)
@@ -3570,6 +3785,7 @@ pub fn compile_module_to_object_with_debug(
 
                             match domain {
                                 MemoryDomain::Stack => {
+                                    non_null_vals.insert(inst.result);
                                     let padded_size = ((alloc_size.max(8) + 7) & !7) as u32;
                                     let slot = builder.create_sized_stack_slot(
                                         cranelift_codegen::ir::StackSlotData::new(
@@ -3746,7 +3962,6 @@ pub fn compile_module_to_object_with_debug(
                         }
                     }
                     Op::AllocArray { len, .. } => {
-                        non_null_vals.insert(inst.result);
                         let alloc_fid = func_ids["syntra_alloc_array"];
                         let callee_ref = cl_module.declare_func_in_func(alloc_fid, builder.func);
                         let len_val = get_cl_val(&value_map, *len)?;
@@ -3765,6 +3980,7 @@ pub fn compile_module_to_object_with_debug(
                         };
 
                         let len_bb = builder.create_block();
+                        let elems_bb = builder.create_block();
                         let load_bb = builder.create_block();
                         let oob_bb = builder.create_block();
                         let merge_bb = builder.create_block();
@@ -3779,13 +3995,18 @@ pub fn compile_module_to_object_with_debug(
                             .ins()
                             .load(types::I64, MemFlags::trusted(), arr_val, 0);
                         let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, idx_val, len);
-                        builder.ins().brif(in_bounds, load_bb, &[], oob_bb, &[]);
+                        builder.ins().brif(in_bounds, elems_bb, &[], oob_bb, &[]);
 
-                        builder.switch_to_block(load_bb);
-                        builder.seal_block(load_bb);
+                        builder.switch_to_block(elems_bb);
+                        builder.seal_block(elems_bb);
                         let elems = builder
                             .ins()
                             .load(ptr_type, MemFlags::trusted(), arr_val, 16);
+                        let elems_null = builder.ins().icmp_imm(IntCC::Equal, elems, 0);
+                        builder.ins().brif(elems_null, oob_bb, &[], load_bb, &[]);
+
+                        builder.switch_to_block(load_bb);
+                        builder.seal_block(load_bb);
                         let byte_off = builder.ins().ishl_imm(idx_val, 3);
                         let elem_ptr = builder.ins().iadd(elems, byte_off);
                         let loaded = if inst.ty == Type::Float {
@@ -3940,22 +4161,28 @@ pub fn compile_module_to_object_with_debug(
                 };
 
                 value_map.insert(inst.result, cl_val);
+                if let Some(dirty_var) = err_dirty_var {
+                    if matches!(
+                        &inst.op,
+                        Op::Call { func_name, args }
+                            if func_name == "syntra_clear_error" && args.is_empty()
+                    ) {
+                        let zero8 = builder.ins().iconst(types::I8, 0);
+                        builder.def_var(dirty_var, zero8);
+                        cur_block_err_clean = true;
+                    } else if op_may_set_runtime_error_cl(&inst.op, &non_null_vals) {
+                        let one8 = builder.ins().iconst(types::I8, 1);
+                        builder.def_var(dirty_var, one8);
+                        cur_block_err_clean = false;
+                    }
+                }
                 inst_idx += 1;
             }
 
             // Terminator
             match &block.terminator {
                 Terminator::Return(val, _) => {
-                    if func.name == "main" {
-                        let ret32 = if let Some(v) = val {
-                            let raw = get_cl_val(&value_map, *v)?;
-                            let as64 = coerce_cl_val(&mut builder, raw, types::I64);
-                            builder.ins().ireduce(types::I32, as64)
-                        } else {
-                            builder.ins().iconst(types::I32, 0)
-                        };
-                        builder.ins().return_(&[ret32]);
-                    } else if let Some(v) = val {
+                    if let Some(v) = val {
                         if func.return_type == Type::Void {
                             builder.ins().return_(&[]);
                         } else {
@@ -4029,6 +4256,60 @@ pub fn compile_module_to_object_with_debug(
             }
         }
         cl_module.clear_context(&mut ctx);
+
+        if func.name == "main" {
+            // Emit the thin exported C ABI entry point `int main()` calling `syn_fn_main(...)`.
+            let mut c_main_sig = cl_module.make_signature();
+            c_main_sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+            c_main_sig.returns.push(AbiParam::new(types::I32));
+            let c_main_fid = cl_module
+                .declare_function("main", Linkage::Export, &c_main_sig)
+                .map_err(|e| BackendError::Module(e.to_string()))?;
+
+            ctx.func.signature = c_main_sig;
+            let mut main_builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
+            let entry = main_builder.create_block();
+            main_builder.switch_to_block(entry);
+            main_builder.seal_block(entry);
+
+            let syn_main_ref = cl_module.declare_func_in_func(fid, main_builder.func);
+            let mut default_args = Vec::with_capacity(func.params.len());
+            for param in &func.params {
+                let pty = to_cl_type(&param.ty, ptr_type);
+                let z = if pty == types::F64 {
+                    main_builder.ins().f64const(0.0)
+                } else {
+                    main_builder.ins().iconst(pty, 0)
+                };
+                default_args.push(z);
+            }
+            let call_inst = main_builder.ins().call(syn_main_ref, &default_args);
+            let results = main_builder.inst_results(call_inst);
+            let ret32 = if results.is_empty() {
+                main_builder.ins().iconst(types::I32, 0)
+            } else {
+                let raw = results[0];
+                let raw_ty = main_builder.func.dfg.value_type(raw);
+                if raw_ty == types::I32 {
+                    raw
+                } else if raw_ty == types::I8 {
+                    main_builder.ins().uextend(types::I32, raw)
+                } else if raw_ty == types::F64 {
+                    main_builder.ins().fcvt_to_sint_sat(types::I32, raw)
+                } else {
+                    main_builder.ins().ireduce(types::I32, raw)
+                }
+            };
+            main_builder.ins().return_(&[ret32]);
+            main_builder.finalize();
+
+            cl_module
+                .define_function(c_main_fid, &mut ctx)
+                .map_err(|e| {
+                    BackendError::Module(format!("C entry wrapper 'main' compilation error: {e}"))
+                })?;
+            cl_module.clear_context(&mut ctx);
+        }
     }
 
     let mut product = cl_module.finish();

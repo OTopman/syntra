@@ -154,6 +154,23 @@ class LlvmCodegen {
         return parts.join("");
     }
 
+    func pow10Fast(int exp): float {
+        float result = 1.0;
+        float base = 10.0;
+        int e = exp;
+        while (e > 0) {
+            int half = e / 2;
+            if ((e - (half * 2)) != 0) {
+                result = result * base;
+            }
+            e = half;
+            if (e > 0) {
+                base = base * base;
+            }
+        }
+        return result;
+    }
+
     func formatFloatToLlvmHex(string flit): string {
         int i = 0;
         int n = flit.length();
@@ -205,30 +222,42 @@ class LlvmCodegen {
             int parsedExp = 0;
             while (i < n) {
                 int ech = flit.charCodeAt(i);
-                if (ech >= 48 && ech <= 57) {
+                if (ech >= 48 && ech <= 57 && parsedExp < 1000000) {
                     parsedExp = (parsedExp * 10) + (ech - 48);
                 }
                 i = i + 1;
             }
             exp10 = exp10 + (expSign * parsedExp);
         }
-        if (exp10 > 0) {
-            int k = 0;
-            float scale = 1.0;
-            while (k < exp10) {
-                scale = scale * 10.0;
-                k = k + 1;
+        if (val == 0.0) {
+            if (sign == 1) {
+                return "0x8000000000000000";
             }
-            val = val * scale;
+            return "0x0000000000000000";
+        }
+        if (exp10 > 310) {
+            if (sign == 1) {
+                return "0xfff0000000000000";
+            }
+            return "0x7ff0000000000000";
+        }
+        if (exp10 < -340) {
+            if (sign == 1) {
+                return "0x8000000000000000";
+            }
+            return "0x0000000000000000";
+        }
+        if (exp10 > 0) {
+            val = val * this.pow10Fast(exp10);
         } else if (exp10 < 0) {
             int neg = 0 - exp10;
-            int k = 0;
-            float scale = 1.0;
-            while (k < neg) {
-                scale = scale * 10.0;
-                k = k + 1;
+            if (neg > 300) {
+                val = val / this.pow10Fast(300);
+                neg = neg - 300;
             }
-            val = val / scale;
+            if (neg > 0) {
+                val = val / this.pow10Fast(neg);
+            }
         }
         if (val == 0.0) {
             if (sign == 1) {
@@ -241,13 +270,20 @@ class LlvmCodegen {
             val = val / 2.0;
             exp2 = exp2 + 1;
         }
-        while (val < 1.0 && exp2 > 0) {
+        if (exp2 >= 2047) {
+            if (sign == 1) {
+                return "0xfff0000000000000";
+            }
+            return "0x7ff0000000000000";
+        }
+        while (val < 1.0 && exp2 > 1) {
             val = val * 2.0;
             exp2 = exp2 - 1;
         }
-        float frac = val;
-        if (exp2 > 0) {
-            frac = val - 1.0;
+        float frac = val - 1.0;
+        if (val < 1.0) {
+            exp2 = 0;
+            frac = val;
         }
         int hi12 = (sign * 2048) + exp2;
         int h0 = hi12 / 256;
@@ -330,6 +366,25 @@ class LlvmCodegen {
         return "i64";
     }
 
+    func isKnownPtrRuntimeFn(string name): bool {
+        if (name == "syntra_println_str" || name == "syntra_print_str" || name == "syntra_free") { return true; }
+        if (name == "syntra_set_error" || name == "syntra_get_error" || name == "syntra_has_error" || name == "syntra_clear_error") { return true; }
+        if (name == "syntra_arena_reset" || name == "syntra_arena_destroy" || name == "syntra_arena_bytes_allocated") { return true; }
+        if (name == "syntra_array_len" || name == "syntra_array_join") { return true; }
+        if (name == "syntra_concat_str" || name == "syntra_concat_str_new" || name == "syntra_str_len" || name == "syntra_str_is_empty" || name == "syntra_str_eq") { return true; }
+        if (name == "syntra_str_starts_with" || name == "syntra_str_ends_with" || name == "syntra_str_contains" || name == "syntra_str_index_of") { return true; }
+        if (name == "syntra_str_trim" || name == "syntra_str_to_int" || name == "syntra_str_to_upper" || name == "syntra_str_to_lower" || name == "syntra_str_replace" || name == "syntra_str_split") { return true; }
+        if (name == "syntra_file_exists" || name == "syntra_file_read_text" || name == "syntra_file_write_text" || name == "syntra_file_append_text" || name == "syntra_file_delete") { return true; }
+        if (name == "syntra_file_size" || name == "syntra_file_canonical_path" || name == "syntra_file_read_lines") { return true; }
+        if (name == "syntra_system_args" || name == "syntra_system_arch" || name == "syntra_system_exec" || name == "syntra_system_exec_args") { return true; }
+        if (name == "syntra_system_getenv" || name == "syntra_system_time_ms" || name == "syntra_system_monotonic_ms") { return true; }
+        if (name == "syntra_signal_trap_shutdown" || name == "syntra_signal_should_shutdown" || name == "syntra_signal_reset") { return true; }
+        if (name == "syntra_map_new" || name == "syntra_map_len" || name == "syntra_map_clear" || name == "syntra_map_get") { return true; }
+        if (name == "syntra_map_get_string" || name == "syntra_map_get_float" || name == "syntra_map_has" || name == "syntra_map_remove") { return true; }
+        if (name == "syntra_map_keys" || name == "syntra_map_values" || name == "syntra_map_set_string" || name == "syntra_map_set_reference" || name == "syntra_map_set_map") { return true; }
+        return false;
+    }
+
     func runtimeParamType(string name, int idx): string {
         if (name == "syntra_println_int" || name == "syntra_system_exit" || name == "syntra_alloc" || name == "syntra_alloc_array" || name == "syntra_arena_create" || name == "syntra_int_to_str" || name == "syntra_bool_to_str" || name == "syntra_string_from_char_code" || name == "syntra_math_abs" || name == "syntra_math_min" || name == "syntra_math_max" || name == "syntra_int_div" || name == "syntra_int_rem" || name == "syntra_crypto_secure_random") {
             return "i64";
@@ -343,7 +398,7 @@ class LlvmCodegen {
             }
             return "ptr";
         }
-        if (name == "syntra_array_get" || name == "syntra_array_get_checked" || name == "syntra_array_push" || name == "syntra_arena_alloc" || name == "syntra_str_char_at" || name == "syntra_str_index" || name == "syntra_str_char_code_at") {
+        if (name == "syntra_array_get" || name == "syntra_array_get_checked" || name == "syntra_array_get_float" || name == "syntra_array_get_checked_float" || name == "syntra_array_push" || name == "syntra_arena_alloc" || name == "syntra_str_char_at" || name == "syntra_str_index" || name == "syntra_str_char_code_at") {
             if (idx == 0) {
                 return "ptr";
             }
@@ -362,6 +417,9 @@ class LlvmCodegen {
             return "i64";
         }
         if (name.startsWith("syntra_")) {
+            if (this.isKnownPtrRuntimeFn(name) == false) {
+                this.addError("Unknown runtime C ABI signature in self-hosted LLVM backend: " + name);
+            }
             return "ptr";
         }
         return "i64";
@@ -412,13 +470,8 @@ class LlvmCodegen {
         string fnSym = "@syn_fn_" + sirFn.name;
         string retIr = "i64";
         string linkage = "internal ";
-        if (isMain) {
-            fnSym = "@main";
-            retIr = "i32";
-            linkage = "";
-        }
 
-        // Find highest SIR value ID used across parameters and instructions.
+        // Find highest SIR value ID used across parameters, instructions, and terminators.
         int maxValId = sirFn.paramNames.length() - 1;
         int bi = 0;
         while (bi < sirFn.blocks.length()) {
@@ -429,14 +482,6 @@ class LlvmCodegen {
                 if (inst.result.id > maxValId) {
                     maxValId = inst.result.id;
                 }
-                int op1Id = this.parseValueId(inst.operand1);
-                if (op1Id > maxValId) {
-                    maxValId = op1Id;
-                }
-                int op2Id = this.parseValueId(inst.operand2);
-                if (op2Id > maxValId) {
-                    maxValId = op2Id;
-                }
                 if (inst.op == "call" || inst.op == "call.f1" || inst.op == "call.iif" || inst.op == "call.retf") {
                     int[] aIds = this.parseArgList(inst.operand1);
                     int ai = 0;
@@ -446,8 +491,23 @@ class LlvmCodegen {
                         }
                         ai = ai + 1;
                     }
+                } else if (inst.op != "const.int" && inst.op != "const.bool" && inst.op != "const.str" && inst.op != "const.float" && inst.op != "alloc.obj") {
+                    int op1Id = this.parseValueId(inst.operand1);
+                    if (op1Id > maxValId) {
+                        maxValId = op1Id;
+                    }
+                    int op2Id = this.parseValueId(inst.operand2);
+                    if (op2Id > maxValId) {
+                        maxValId = op2Id;
+                    }
                 }
                 ii = ii + 1;
+            }
+            if (blk.terminator.value.length() > 0) {
+                int termValId = this.parseValueId(blk.terminator.value);
+                if (termValId > maxValId) {
+                    maxValId = termValId;
+                }
             }
             bi = bi + 1;
         }
@@ -475,12 +535,21 @@ class LlvmCodegen {
         }
 
         if (sirFn.blocks.length() == 0) {
-            if (isMain) {
-                out.push("  ret i32 0\n");
-            } else {
-                out.push("  ret i64 0\n");
-            }
+            out.push("  ret i64 0\n");
             out.push("}\n\n");
+            if (isMain) {
+                string[] zeroArgs = [];
+                int zi = 0;
+                while (zi < sirFn.paramNames.length()) {
+                    zeroArgs.push("i64 0");
+                    zi = zi + 1;
+                }
+                out.push("define i32 @main() {\n");
+                out.push("  %rc = call i64 @syn_fn_main(" + zeroArgs.join(", ") + ")\n");
+                out.push("  %r32 = trunc i64 %rc to i32\n");
+                out.push("  ret i32 %r32\n");
+                out.push("}\n\n");
+            }
             return out.join("");
         }
 
@@ -704,8 +773,7 @@ class LlvmCodegen {
                     this.emitStoreSlot(out, resId, r);
                 } else if (inst.op == "getfield") {
                     this.usesRuntime = true;
-                    this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(ptr)");
-                    this.ensureExtern("syntra_system_exit", "declare void @syntra_system_exit(i64)");
+                    this.ensureExtern("syntra_set_error", "declare void @syntra_set_error(ptr)");
                     string objV = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
                     int off = inst.operand2.toInt();
                     string isNull = this.fresh("gfn");
@@ -714,12 +782,13 @@ class LlvmCodegen {
                     this.tmpCounter = this.tmpCounter + 1;
                     string failLbl = "gf_null_" + lid;
                     string okLbl = "gf_ok_" + lid;
+                    string doneLbl = "gf_done_" + lid;
                     out.push("  " + isNull + " = icmp eq i64 " + objV + ", 0\n");
                     out.push("  br i1 " + isNull + ", label %" + failLbl + ", label %" + okLbl + "\n");
                     out.push(failLbl + ":\n");
-                    out.push("  call void @syntra_println_str(ptr @.str." + nullStrIdx + ")\n");
-                    out.push("  call void @syntra_system_exit(i64 1)\n");
-                    out.push("  unreachable\n");
+                    out.push("  call void @syntra_set_error(ptr @.str." + nullStrIdx + ")\n");
+                    this.emitStoreSlot(out, resId, "0");
+                    out.push("  br label %" + doneLbl + "\n");
                     out.push(okLbl + ":\n");
                     string p = this.fresh("gfp");
                     string gp = this.fresh("gfg");
@@ -728,10 +797,11 @@ class LlvmCodegen {
                     out.push("  " + gp + " = getelementptr i8, ptr " + p + ", i64 " + off + "\n");
                     out.push("  " + v + " = load i64, ptr " + gp + ", align 8\n");
                     this.emitStoreSlot(out, resId, v);
+                    out.push("  br label %" + doneLbl + "\n");
+                    out.push(doneLbl + ":\n");
                 } else if (inst.op == "setfield") {
                     this.usesRuntime = true;
-                    this.ensureExtern("syntra_println_str", "declare void @syntra_println_str(ptr)");
-                    this.ensureExtern("syntra_system_exit", "declare void @syntra_system_exit(i64)");
+                    this.ensureExtern("syntra_set_error", "declare void @syntra_set_error(ptr)");
                     string objV = this.emitLoadSlot(out, this.parseValueId(inst.operand1));
                     string valV = this.emitLoadSlot(out, this.parseValueId(inst.operand2));
                     int off = inst.extra.toInt();
@@ -741,12 +811,13 @@ class LlvmCodegen {
                     this.tmpCounter = this.tmpCounter + 1;
                     string failLbl = "sf_null_" + lid;
                     string okLbl = "sf_ok_" + lid;
+                    string doneLbl = "sf_done_" + lid;
                     out.push("  " + isNull + " = icmp eq i64 " + objV + ", 0\n");
                     out.push("  br i1 " + isNull + ", label %" + failLbl + ", label %" + okLbl + "\n");
                     out.push(failLbl + ":\n");
-                    out.push("  call void @syntra_println_str(ptr @.str." + nullStrIdx + ")\n");
-                    out.push("  call void @syntra_system_exit(i64 1)\n");
-                    out.push("  unreachable\n");
+                    out.push("  call void @syntra_set_error(ptr @.str." + nullStrIdx + ")\n");
+                    this.emitStoreSlot(out, resId, "0");
+                    out.push("  br label %" + doneLbl + "\n");
                     out.push(okLbl + ":\n");
                     string p = this.fresh("sfp");
                     string gp = this.fresh("sfg");
@@ -754,6 +825,8 @@ class LlvmCodegen {
                     out.push("  " + gp + " = getelementptr i8, ptr " + p + ", i64 " + off + "\n");
                     out.push("  store i64 " + valV + ", ptr " + gp + ", align 8\n");
                     this.emitStoreSlot(out, resId, valV);
+                    out.push("  br label %" + doneLbl + "\n");
+                    out.push(doneLbl + ":\n");
                 } else if (inst.op == "call") {
                     string callee = inst.extra;
                     int[] argIds = this.parseArgList(inst.operand1);
@@ -821,17 +894,9 @@ class LlvmCodegen {
                             ai = ai + 1;
                         }
                         string targetSym = "@syn_fn_" + callee;
-                        if (callee == "main") {
-                            string mr = this.fresh("mc");
-                            string mx = this.fresh("mx");
-                            out.push("  " + mr + " = call i32 @main(" + callArgs.join(", ") + ")\n");
-                            out.push("  " + mx + " = sext i32 " + mr + " to i64\n");
-                            this.emitStoreSlot(out, resId, mx);
-                        } else {
-                            string cr = this.fresh("cr");
-                            out.push("  " + cr + " = call i64 " + targetSym + "(" + callArgs.join(", ") + ")\n");
-                            this.emitStoreSlot(out, resId, cr);
-                        }
+                        string cr = this.fresh("cr");
+                        out.push("  " + cr + " = call i64 " + targetSym + "(" + callArgs.join(", ") + ")\n");
+                        this.emitStoreSlot(out, resId, cr);
                     } else {
                         if (callee.startsWith("syntra_")) {
                             this.usesRuntime = true;
@@ -888,22 +953,11 @@ class LlvmCodegen {
 
             SirTerminator term = blk.terminator;
             if (term.kind == "ret") {
-                if (isMain) {
-                    if (term.value.length() > 0) {
-                        string rv = this.emitLoadSlot(out, this.parseValueId(term.value));
-                        string r32 = this.fresh("mret");
-                        out.push("  " + r32 + " = trunc i64 " + rv + " to i32\n");
-                        out.push("  ret i32 " + r32 + "\n");
-                    } else {
-                        out.push("  ret i32 0\n");
-                    }
+                if (term.value.length() > 0) {
+                    string rv = this.emitLoadSlot(out, this.parseValueId(term.value));
+                    out.push("  ret i64 " + rv + "\n");
                 } else {
-                    if (term.value.length() > 0) {
-                        string rv = this.emitLoadSlot(out, this.parseValueId(term.value));
-                        out.push("  ret i64 " + rv + "\n");
-                    } else {
-                        out.push("  ret i64 0\n");
-                    }
+                    out.push("  ret i64 0\n");
                 }
             } else if (term.kind == "br") {
                 out.push("  br label %bb" + term.targetBlock1 + "\n");
@@ -913,16 +967,25 @@ class LlvmCodegen {
                 out.push("  " + c1 + " = icmp ne i64 " + cv + ", 0\n");
                 out.push("  br i1 " + c1 + ", label %bb" + term.targetBlock1 + ", label %bb" + term.targetBlock2 + "\n");
             } else {
-                if (isMain) {
-                    out.push("  ret i32 0\n");
-                } else {
-                    out.push("  ret i64 0\n");
-                }
+                out.push("  ret i64 0\n");
             }
             bi = bi + 1;
         }
 
         out.push("}\n\n");
+        if (isMain) {
+            string[] zeroArgs = [];
+            int zi = 0;
+            while (zi < sirFn.paramNames.length()) {
+                zeroArgs.push("i64 0");
+                zi = zi + 1;
+            }
+            out.push("define i32 @main() {\n");
+            out.push("  %rc = call i64 @syn_fn_main(" + zeroArgs.join(", ") + ")\n");
+            out.push("  %r32 = trunc i64 %rc to i32\n");
+            out.push("  ret i32 %r32\n");
+            out.push("}\n\n");
+        }
         return out.join("");
     }
 

@@ -49,7 +49,10 @@ export function registerTestController(
     };
 
     const discoverWorkspaceTests = async (): Promise<void> => {
-        const files = await vscode.workspace.findFiles('{**/*_test.syn,**/test_*.syn,tests/**/*.syn}', '**/target/**');
+        const files = await vscode.workspace.findFiles(
+            '{**/*_test.syn,**/test_*.syn,tests/**/*.syn}',
+            '{**/target/**,**/.syntra/**,**/node_modules/**}'
+        );
         for (const uri of files) {
             await parseFileIntoItems(uri);
         }
@@ -71,6 +74,13 @@ export function registerTestController(
         token: vscode.CancellationToken
     ): Promise<void> => {
         const run = controller.createTestRun(request);
+        if (!vscode.workspace.isTrusted) {
+            vscode.window.showWarningMessage(
+                'Syntra Tests: Running tests is disabled in untrusted workspaces.'
+            );
+            run.end();
+            return;
+        }
         const queue: vscode.TestItem[] = [];
 
         if (request.include) {
@@ -142,9 +152,27 @@ function executeTestProcess(
             resolve({ code: 1, output: `Failed to spawn '${binary}': ${err.message}` });
             return;
         }
+        const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
         const chunks: Buffer[] = [];
-        child.stdout?.on('data', (c: Buffer) => chunks.push(c));
-        child.stderr?.on('data', (c: Buffer) => chunks.push(c));
+        let totalBytes = 0;
+        let truncated = false;
+        const pushChunk = (c: Buffer) => {
+            if (totalBytes >= MAX_OUTPUT_BYTES) {
+                truncated = true;
+                return;
+            }
+            const remaining = MAX_OUTPUT_BYTES - totalBytes;
+            if (c.length > remaining) {
+                chunks.push(c.subarray(0, remaining));
+                totalBytes = MAX_OUTPUT_BYTES;
+                truncated = true;
+            } else {
+                chunks.push(c);
+                totalBytes += c.length;
+            }
+        };
+        child.stdout?.on('data', pushChunk);
+        child.stderr?.on('data', pushChunk);
         const cancelSub = token.onCancellationRequested(() => {
             try { child.kill(); } catch (_) {}
         });
@@ -154,7 +182,11 @@ function executeTestProcess(
         });
         child.on('close', (code) => {
             cancelSub.dispose();
-            resolve({ code: code ?? 1, output: Buffer.concat(chunks).toString('utf8') });
+            let text = Buffer.concat(chunks).toString('utf8');
+            if (truncated) {
+                text += '\n[output truncated at 2 MiB limit]\n';
+            }
+            resolve({ code: code ?? 1, output: text });
         });
     });
 }

@@ -11,13 +11,21 @@ REPO="${SYNTRA_REPO:-OTopman/syntra}"
 VERSION="${SYNTRA_VERSION:-v1.0.0}"
 INSTALL_DIR="${SYNTRA_INSTALL_DIR:-$HOME/.syntra}"
 
-case "$VERSION" in
-  v[0-9]*.[0-9]*.[0-9]*) ;;
-  *)
-    echo "Invalid SYNTRA_VERSION '$VERSION' (expected vMAJOR.MINOR.PATCH)" >&2
-    exit 1
-    ;;
-esac
+if ! printf '%s\n' "$REPO" | awk '
+  /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/ && index($0, "..") == 0 { ok = 1 }
+  END { exit(ok ? 0 : 1) }
+'; then
+  echo "Invalid SYNTRA_REPO '$REPO' (expected owner/repo)" >&2
+  exit 1
+fi
+
+if ! printf '%s\n' "$VERSION" | awk '
+  /^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$/ && index($0, "..") == 0 { ok = 1 }
+  END { exit(ok ? 0 : 1) }
+'; then
+  echo "Invalid SYNTRA_VERSION '$VERSION' (expected vMAJOR.MINOR.PATCH)" >&2
+  exit 1
+fi
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -44,9 +52,14 @@ ARCHIVE="syntra-${VERSION}-${OS_TAG}-${ARCH_TAG}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 TMP_DIR="$(mktemp -d)"
 cleanup() {
+  rc=$?
+  trap - EXIT INT TERM
   rm -rf "$TMP_DIR"
+  exit "$rc"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'rm -rf "$TMP_DIR"; exit 130' INT
+trap 'rm -rf "$TMP_DIR"; exit 143' TERM
 
 echo "Downloading ${ARCHIVE} and SHA256SUMS.txt from ${REPO} (${VERSION})..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
@@ -85,7 +98,14 @@ if [ "$ACTUAL" != "$EXPECTED" ]; then
   exit 1
 fi
 
-# Reject tar archives with absolute paths or '..' path traversal entries before extracting.
+# Reject tar archives with symlinks, hardlinks, device nodes, absolute paths, or '..' traversal before extracting.
+if tar -tvzf "${TMP_DIR}/${ARCHIVE}" | awk '
+  /^[lhbcps]/ { found = 1 }
+  END { exit(found ? 0 : 1) }
+'; then
+  echo "Archive ${ARCHIVE} contains symlink, hardlink, or special file entries; refusing to extract." >&2
+  exit 1
+fi
 if tar -tzf "${TMP_DIR}/${ARCHIVE}" | awk '
   /^\// || /(^|\/)\.\.(\/|$)/ { found = 1 }
   END { exit(found ? 0 : 1) }

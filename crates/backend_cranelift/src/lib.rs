@@ -229,6 +229,7 @@ func main(): int {
                 functions: vec![function],
                 class_sizes: std::collections::HashMap::new(),
                 extern_funcs: Vec::new(),
+                ..Default::default()
             };
             let object_path = dir.join(format!("{}_{}.o", std::process::id(), index));
             let error = compile_module_to_object(&module, &object_path)
@@ -581,9 +582,9 @@ func main(): int {
     fn test_native_json_roundtrip_and_malformed_input_error() {
         let valid_code = r#"
 func main(): int {
-    Map<string, string> parsed = Json.parse("{\"name\":\"Syntra\"}");
+    Map<string, any> parsed = Json.parse("{\"name\":\"Syntra\"}");
     string serialized = Json.stringify(parsed);
-    string parsed_indexed = parsed["name"];
+    any parsed_indexed = parsed["name"];
     Map<string, string> strings = new Map<string, string>();
     strings.set("name", "Syntra");
     Map<string, float> ratios = new Map<string, float>();
@@ -627,7 +628,7 @@ func main(): int {
 
         let invalid_code = r#"
 func main(): int {
-    Map<string, string> parsed = Json.parse("{\"name\":1,}");
+    Map<string, any> parsed = Json.parse("{\"name\":1,}");
     return 42;
 }
 "#;
@@ -649,7 +650,7 @@ func main(): int {
         let nested_items_ok_code = r#"
 func main(): int {
     int[] items = [7];
-    Map<string, any> values = new Map<string, any>();
+    Map<string, int[]> values = new Map<string, int[]>();
     values.set("items", items);
     int[] fetched = values.get("items");
     if (fetched[0] != 7) {
@@ -2786,6 +2787,7 @@ func main(): int {
         syntra_opt::EscapePromotionPass::new().run_on_module(&mut module);
         for func in &module.functions {
             syntra_sir::SirVerifier::new(func)
+                .with_module(&module)
                 .verify()
                 .expect("promoted SIR invalid");
         }
@@ -2973,5 +2975,291 @@ func main(): int {
             "Cache dir must not be readable/writable/executable by group or others: {:o}",
             meta.permissions().mode()
         );
+    }
+
+    #[test]
+    fn test_phase3_cranelift_and_llvm_runtime_import_signature_parity() {
+        use crate::compiler::{cabi_to_cl_type, declare_runtime_imports};
+        use crate::llvm_ir::runtime_fn_signature;
+        use cranelift_codegen::settings::{self, Configurable};
+        use cranelift_module::Module;
+        use cranelift_object::{ObjectBuilder, ObjectModule};
+        use std::collections::BTreeSet;
+
+        let llvm_src =
+            fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/llvm_ir.rs"))
+                .expect("Failed to read llvm_ir.rs");
+        let start = llvm_src
+            .find("let (params, ret): (Vec<CAbiTy>, CAbiTy) = match canonical {")
+            .expect("Missing runtime_fn_signature match");
+        let end = llvm_src[start..]
+            .find("unknown =>")
+            .expect("Missing runtime_fn_signature end")
+            + start;
+        let match_body = &llvm_src[start..end];
+
+        let mut runtime_names: BTreeSet<String> = BTreeSet::new();
+        let mut cursor = match_body;
+        while let Some(q1) = cursor.find("\"syntra_") {
+            let after = &cursor[q1 + 1..];
+            if let Some(q2) = after.find('"') {
+                runtime_names.insert(after[..q2].to_string());
+                cursor = &after[q2 + 1..];
+            } else {
+                break;
+            }
+        }
+        for alias in ["println", "print", "abs", "min", "max"] {
+            runtime_names.insert(alias.to_string());
+        }
+        assert!(
+            runtime_names.len() >= 280,
+            "Expected >= 280 runtime symbols, extracted {}",
+            runtime_names.len()
+        );
+
+        let mut flag_builder = settings::builder();
+        flag_builder.set("opt_level", "speed").unwrap();
+        flag_builder.set("is_pic", "true").unwrap();
+        let isa = cranelift_native::builder()
+            .unwrap()
+            .finish(settings::Flags::new(flag_builder))
+            .unwrap();
+        let ptr_type = isa.pointer_type();
+        let obj_builder = ObjectBuilder::new(
+            isa,
+            "syntra_parity_check",
+            cranelift_module::default_libcall_names(),
+        )
+        .unwrap();
+        let mut cl_module = ObjectModule::new(obj_builder);
+        let func_ids = declare_runtime_imports(&mut cl_module, ptr_type)
+            .expect("declare_runtime_imports failed");
+
+        let mut mismatches = Vec::new();
+        for name in &runtime_names {
+            let llvm_sig = runtime_fn_signature(name)
+                .unwrap_or_else(|e| panic!("LLVM missing signature for '{name}': {e}"));
+            let Some(&fid) = func_ids.get(name) else {
+                mismatches.push(format!("MISSING in Cranelift: {name}"));
+                continue;
+            };
+            let cl_sig = &cl_module.declarations().get_function_decl(fid).signature;
+            let expected_params: Vec<_> = llvm_sig
+                .params
+                .iter()
+                .filter_map(|&ty| cabi_to_cl_type(ty, ptr_type))
+                .collect();
+            let actual_params: Vec<_> = cl_sig.params.iter().map(|p| p.value_type).collect();
+            let expected_ret: Vec<_> = cabi_to_cl_type(llvm_sig.ret, ptr_type)
+                .into_iter()
+                .collect();
+            let actual_ret: Vec<_> = cl_sig.returns.iter().map(|r| r.value_type).collect();
+
+            if actual_params != expected_params || actual_ret != expected_ret {
+                mismatches.push(format!(
+                    "MISMATCH '{name}': Cranelift({actual_params:?} -> {actual_ret:?}) != LLVM({expected_params:?} -> {expected_ret:?})"
+                ));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "Cranelift vs LLVM runtime import signature drift detected ({} issues):\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    }
+
+    #[test]
+    fn test_phase3_llvm_mixed_int_float_binary_uses_sitofp() {
+        use syntra_frontend::Type;
+        use syntra_sir::ir::{
+            BasicBlock, BlockId, Instruction, Op, SirFunction, SirModule, Terminator, ValueId,
+        };
+        use syntra_syntax::ast::BinaryOp;
+
+        // Synthetic SIR where Op::Binary adds an I64 int(5) and F64 float(2.5) without an explicit
+        // Op::IntToFloat. LLVM must use `sitofp` (producing 7.5), never `bitcast` (2.47e-323).
+        let module = SirModule {
+            name: "mixed_int_float_sitofp".to_string(),
+            functions: vec![SirFunction {
+                name: "main".to_string(),
+                params: Vec::new(),
+                return_type: Type::Int,
+                entry_block: BlockId(0),
+                blocks: vec![BasicBlock {
+                    id: BlockId(0),
+                    params: Vec::new(),
+                    instructions: vec![
+                        Instruction {
+                            result: ValueId(0),
+                            ty: Type::Int,
+                            op: Op::ConstInt(5),
+                            span: Default::default(),
+                        },
+                        Instruction {
+                            result: ValueId(1),
+                            ty: Type::Float,
+                            op: Op::ConstFloat(2.5),
+                            span: Default::default(),
+                        },
+                        Instruction {
+                            result: ValueId(2),
+                            ty: Type::Float,
+                            op: Op::Binary {
+                                op: BinaryOp::Add,
+                                left: ValueId(0),
+                                right: ValueId(1),
+                            },
+                            span: Default::default(),
+                        },
+                        Instruction {
+                            result: ValueId(3),
+                            ty: Type::Float,
+                            op: Op::ConstFloat(7.5),
+                            span: Default::default(),
+                        },
+                        Instruction {
+                            result: ValueId(4),
+                            ty: Type::Bool,
+                            op: Op::Binary {
+                                op: BinaryOp::EqualEqual,
+                                left: ValueId(2),
+                                right: ValueId(3),
+                            },
+                            span: Default::default(),
+                        },
+                    ],
+                    terminator: Terminator::Return(Some(ValueId(4)), Default::default()),
+                }],
+            }],
+            ..Default::default()
+        };
+
+        let ir = emit_module_llvm_ir(&module).expect("LLVM IR emission failed");
+        assert!(
+            ir.contains("sitofp i64 5 to double"),
+            "Expected sitofp for mixed int+float Op::Binary, got:\n{ir}"
+        );
+
+        let dir = temp_test_dir("mixed_int_float_sitofp");
+        let bin_path = dir.join("mixed_int_float_sitofp_bin");
+        compile_and_link_llvm_release(&module, &bin_path, None)
+            .expect("LLVM release compile+link failed");
+        let output = Command::new(&bin_path).output().expect("Failed to run bin");
+        assert_eq!(output.status.code(), Some(1), "5 + 2.5 must equal 7.5");
+        let _ = fs::remove_file(&bin_path);
+    }
+
+    #[test]
+    fn test_phase3_failed_alloc_array_does_not_segfault_cranelift_or_llvm() {
+        use syntra_frontend::Type;
+        use syntra_sir::ir::{
+            BasicBlock, BlockId, Instruction, Op, SirFunction, SirModule, Terminator, ValueId,
+        };
+
+        // Synthetic SIR exercising `Op::AllocArray` with length = -5 and 20_000_000 (which
+        // return NULL in C runtime). Neither Cranelift nor LLVM may mark AllocArray `non_null`
+        // or dereference the NULL array pointer in GetIndex/SetIndex/ArrayLength.
+        for (label, bad_len) in [("neg", -5i64), ("huge", 20_000_000i64)] {
+            let module = SirModule {
+                name: format!("bad_alloc_array_{label}"),
+                functions: vec![SirFunction {
+                    name: "main".to_string(),
+                    params: Vec::new(),
+                    return_type: Type::Int,
+                    entry_block: BlockId(0),
+                    blocks: vec![BasicBlock {
+                        id: BlockId(0),
+                        params: Vec::new(),
+                        instructions: vec![
+                            Instruction {
+                                result: ValueId(0),
+                                ty: Type::Int,
+                                op: Op::ConstInt(bad_len),
+                                span: Default::default(),
+                            },
+                            Instruction {
+                                result: ValueId(1),
+                                ty: Type::Array(Box::new(Type::Int)),
+                                op: Op::AllocArray {
+                                    elem_ty: Type::Int,
+                                    len: ValueId(0),
+                                },
+                                span: Default::default(),
+                            },
+                            Instruction {
+                                result: ValueId(2),
+                                ty: Type::Int,
+                                op: Op::ConstInt(0),
+                                span: Default::default(),
+                            },
+                            Instruction {
+                                result: ValueId(3),
+                                ty: Type::Void,
+                                op: Op::SetIndex {
+                                    array: ValueId(1),
+                                    index: ValueId(2),
+                                    val: ValueId(0),
+                                },
+                                span: Default::default(),
+                            },
+                            Instruction {
+                                result: ValueId(4),
+                                ty: Type::Int,
+                                op: Op::GetIndex {
+                                    array: ValueId(1),
+                                    index: ValueId(2),
+                                },
+                                span: Default::default(),
+                            },
+                            Instruction {
+                                result: ValueId(5),
+                                ty: Type::Int,
+                                op: Op::ArrayLength { array: ValueId(1) },
+                                span: Default::default(),
+                            },
+                            Instruction {
+                                result: ValueId(6),
+                                ty: Type::Bool,
+                                op: Op::Call {
+                                    func_name: "syntra_has_error".to_string(),
+                                    args: Vec::new(),
+                                },
+                                span: Default::default(),
+                            },
+                        ],
+                        terminator: Terminator::Return(Some(ValueId(6)), Default::default()),
+                    }],
+                }],
+                ..Default::default()
+            };
+
+            let dir = temp_test_dir(&format!("phase3_alloc_array_{label}"));
+            let obj_path = dir.join("test.o");
+            let cl_bin = dir.join("test_cl");
+            let llvm_bin = dir.join("test_llvm");
+
+            compile_module_to_object(&module, &obj_path).expect("Cranelift compile failed");
+            link_executable(&obj_path, &cl_bin).expect("Cranelift link failed");
+            let cl_out = Command::new(&cl_bin).output().expect("Run cl bin");
+            assert_eq!(
+                cl_out.status.code(),
+                Some(1),
+                "Cranelift must handle NULL AllocArray({bad_len}) cleanly without SIGSEGV"
+            );
+
+            compile_and_link_llvm_release(&module, &llvm_bin, None).expect("LLVM compile failed");
+            let llvm_out = Command::new(&llvm_bin).output().expect("Run llvm bin");
+            assert_eq!(
+                llvm_out.status.code(),
+                Some(1),
+                "LLVM must handle NULL AllocArray({bad_len}) cleanly without SIGSEGV"
+            );
+
+            let _ = fs::remove_file(&obj_path);
+            let _ = fs::remove_file(&cl_bin);
+            let _ = fs::remove_file(&llvm_bin);
+        }
     }
 }

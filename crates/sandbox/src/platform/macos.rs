@@ -92,34 +92,17 @@ impl SandboxProvider for MacOsProvider {
         };
 
         let mut cmd = Command::new(binary_path);
+        cmd.current_dir(parent_dir);
         cmd.args(args);
         cmd.env_clear();
 
-        let system_path =
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/local/bin".to_string());
-        cmd.env("PATH", system_path);
+        cmd.env("PATH", "/usr/bin:/bin:/usr/local/bin");
         cmd.env("TMPDIR", parent_dir);
         cmd.env("HOME", parent_dir);
         cmd.env("USER", "syntra_sandbox");
         cmd.env("LC_ALL", "C");
         for (k, v) in &config.env_vars {
-            let upper = k.to_ascii_uppercase();
-            if matches!(
-                upper.as_str(),
-                "PATH"
-                    | "HOME"
-                    | "TMPDIR"
-                    | "TMP"
-                    | "TEMP"
-                    | "USER"
-                    | "LOGNAME"
-                    | "LC_ALL"
-                    | "IFS"
-                    | "ENV"
-                    | "BASH_ENV"
-            ) || upper.starts_with("LD_")
-                || upper.starts_with("DYLD_")
-            {
+            if crate::security_checks::is_blocked_sandbox_env_key(k) {
                 continue;
             }
             cmd.env(k, v);
@@ -155,24 +138,21 @@ impl SandboxProvider for MacOsProvider {
                 // breaking Rust stdlib's internal exec-error pipe prior to execve.
                 set_cloexec_above_stdio(sweep_upper_bound);
 
-                // Cooperative resource limits.
-                let fsize = libc::rlimit {
-                    rlim_cur: max_file_size,
-                    rlim_max: max_file_size,
+                // Cooperative resource limits (clamped to current hard limits so setrlimit never fails silently).
+                let clamp_and_set = |resource: libc::c_int, desired: u64| {
+                    let mut cur: libc::rlimit = std::mem::zeroed();
+                    if libc::getrlimit(resource, &mut cur) == 0 {
+                        let capped = desired.min(cur.rlim_max);
+                        let rl = libc::rlimit {
+                            rlim_cur: capped,
+                            rlim_max: capped,
+                        };
+                        let _ = libc::setrlimit(resource, &rl);
+                    }
                 };
-                let _ = libc::setrlimit(libc::RLIMIT_FSIZE, &fsize);
-
-                let cpu = libc::rlimit {
-                    rlim_cur: cpu_secs + 1,
-                    rlim_max: cpu_secs + 1,
-                };
-                let _ = libc::setrlimit(libc::RLIMIT_CPU, &cpu);
-
-                let nofile = libc::rlimit {
-                    rlim_cur: max_open_fds,
-                    rlim_max: max_open_fds,
-                };
-                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &nofile);
+                clamp_and_set(libc::RLIMIT_FSIZE, max_file_size);
+                clamp_and_set(libc::RLIMIT_CPU, cpu_secs + 1);
+                clamp_and_set(libc::RLIMIT_NOFILE, max_open_fds);
 
                 Ok(())
             });
@@ -240,6 +220,14 @@ struct MacOsChild {
     evidence: Vec<CapabilityEvidenceRecord>,
     reaped: bool,
     exit_status: Option<ChildExitStatus>,
+}
+
+impl Drop for MacOsChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.kill_tree();
+        }
+    }
 }
 
 impl IsolatedChild for MacOsChild {

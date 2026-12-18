@@ -42,6 +42,13 @@ export function activate(context: vscode.ExtensionContext): void {
     client = new SyntraLspClient(context, diagnosticCollection);
     context.subscriptions.push(client);
     client.start();
+    if (typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function') {
+        context.subscriptions.push(
+            vscode.workspace.onDidGrantWorkspaceTrust(() => {
+                client?.start();
+            })
+        );
+    }
 
     const formattingProvider = new SyntraFormattingProvider(client);
 

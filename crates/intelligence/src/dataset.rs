@@ -1,10 +1,11 @@
 use crate::governance::{GovernanceAuditEntry, GovernanceAuditLog, QuarantineReason};
 use crate::json::{
     atomic_write_file, create_private_file_if_absent, ensure_parent_dir, hmac_sha256,
-    parse_json_object, push_json_f64_field, push_json_raw_field, push_json_string_field,
-    sha256_hex, take_bool, take_finite_f64, take_number, take_string, to_hex, JsonValue,
+    open_regular_non_symlink_readonly, parse_json_object, push_json_f64_field, push_json_raw_field,
+    push_json_string_field, sha256_hex, take_bool, take_finite_f64, take_number, take_string,
+    to_hex, zeroize_bytes, JsonValue,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -159,9 +160,9 @@ fn generate_privacy_key() -> Result<[u8; PRIVACY_KEY_BYTES], String> {
 
 fn parse_privacy_key_hex(text: &str) -> Result<[u8; PRIVACY_KEY_BYTES], String> {
     let trimmed = text.trim();
-    if trimmed.len() != PRIVACY_KEY_BYTES * 2 {
+    if trimmed.len() != PRIVACY_KEY_BYTES * 2 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
-            "privacy key must be {} hex characters, got {}",
+            "privacy key must be {} ASCII hexadecimal characters, got {}",
             PRIVACY_KEY_BYTES * 2,
             trimmed.len()
         ));
@@ -181,30 +182,57 @@ fn parse_privacy_key_hex(text: &str) -> Result<[u8; PRIVACY_KEY_BYTES], String> 
     Ok(key)
 }
 
+fn read_privacy_key_file(key_path: &Path) -> Result<[u8; PRIVACY_KEY_BYTES], String> {
+    use std::io::Read as _;
+    const MAX_PRIVACY_KEY_FILE_BYTES: usize = 256;
+    let file = open_regular_non_symlink_readonly(key_path, true, "privacy key")?;
+    let mut raw = Vec::new();
+    file.take((MAX_PRIVACY_KEY_FILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Failed to read privacy key {}: {e}", key_path.display()))?;
+    if raw.len() > MAX_PRIVACY_KEY_FILE_BYTES {
+        zeroize_bytes(&mut raw);
+        return Err(format!(
+            "privacy key '{}' exceeds maximum permitted size ({MAX_PRIVACY_KEY_FILE_BYTES} bytes)",
+            key_path.display()
+        ));
+    }
+    let result = std::str::from_utf8(&raw)
+        .map_err(|_| {
+            format!(
+                "privacy key '{}' contains invalid UTF-8",
+                key_path.display()
+            )
+        })
+        .and_then(parse_privacy_key_hex);
+    zeroize_bytes(&mut raw);
+    result
+}
+
 /// Loads the workspace pseudonymization key or creates one atomically from OS entropy (`0o600` on Unix).
 pub fn load_or_create_privacy_key(key_path: &Path) -> Result<[u8; PRIVACY_KEY_BYTES], String> {
-    if key_path.exists() {
-        let content = fs::read_to_string(key_path)
-            .map_err(|e| format!("Failed to read privacy key {}: {}", key_path.display(), e))?;
-        return parse_privacy_key_hex(&content);
+    if key_path.symlink_metadata().is_ok() {
+        return read_privacy_key_file(key_path);
     }
 
-    let key = generate_privacy_key()?;
-    let encoded = format!("{}\n", to_hex(&key));
-    if create_private_file_if_absent(key_path, encoded.as_bytes())? {
+    let mut key = generate_privacy_key()?;
+    let mut encoded = format!("{}\n", to_hex(&key)).into_bytes();
+    let created = create_private_file_if_absent(key_path, &encoded);
+    zeroize_bytes(&mut encoded);
+    if created? {
         return Ok(key);
     }
-
-    let existing = fs::read_to_string(key_path)
-        .map_err(|e| format!("Failed to read privacy key {}: {}", key_path.display(), e))?;
-    parse_privacy_key_hex(&existing)
+    zeroize_bytes(&mut key);
+    read_privacy_key_file(key_path)
 }
 
 /// Rotates the workspace pseudonymization key with fresh OS entropy (`0o600` on Unix).
 pub fn rotate_privacy_key(key_path: &Path) -> Result<[u8; PRIVACY_KEY_BYTES], String> {
     let key = generate_privacy_key()?;
-    let encoded = format!("{}\n", to_hex(&key));
-    atomic_write_file(key_path, encoded.as_bytes(), true)?;
+    let mut encoded = format!("{}\n", to_hex(&key)).into_bytes();
+    let write_res = atomic_write_file(key_path, &encoded, true);
+    zeroize_bytes(&mut encoded);
+    write_res?;
     Ok(key)
 }
 
@@ -219,8 +247,10 @@ pub fn keyed_privacy_identifier(key: &[u8], raw: &str) -> String {
 
 /// Computes a 256-bit keyed HMAC-SHA256 pseudonym using the persisted key at `key_path`.
 pub fn privacy_safe_identifier_with_key_path(raw: &str, key_path: &Path) -> Result<String, String> {
-    let key = load_or_create_privacy_key(key_path)?;
-    Ok(keyed_privacy_identifier(&key, raw))
+    let mut key = load_or_create_privacy_key(key_path)?;
+    let out = keyed_privacy_identifier(&key, raw);
+    zeroize_bytes(&mut key);
+    Ok(out)
 }
 
 /// Computes a 256-bit deterministic SHA-256 content digest for non-secret identifiers.
@@ -272,8 +302,10 @@ fn read_bounded_utf8_file(path: &Path, max_bytes: usize, label: &str) -> Result<
 pub fn privacy_safe_identifier(raw: &str) -> String {
     let key_path = Path::new(DEFAULT_PRIVACY_KEY_PATH);
     if key_path.is_file() || Path::new(".syntra").is_dir() {
-        if let Ok(key) = load_or_create_privacy_key(key_path) {
-            return keyed_privacy_identifier(&key, raw);
+        if let Ok(mut key) = load_or_create_privacy_key(key_path) {
+            let out = keyed_privacy_identifier(&key, raw);
+            zeroize_bytes(&mut key);
+            return out;
         }
     }
     keyed_privacy_identifier(ephemeral_process_privacy_key(), raw)
@@ -638,6 +670,38 @@ impl OptimizationDataset {
         Ok(dataset)
     }
 
+    /// Loads records strictly for security-critical approval evidence: fails closed on any
+    /// malformed JSONL line or invalid record rather than silently skipping tampered entries.
+    pub fn load_validated_strict_from_file(path: &Path) -> Result<Self, String> {
+        const MAX_DATASET_FILE_BYTES: usize = 64 * 1024 * 1024;
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let content = read_bounded_utf8_file(path, MAX_DATASET_FILE_BYTES, "dataset file")?;
+        let mut records = Vec::new();
+        for (idx, line) in content.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let rec = TrainingRecord::from_json_line(line).ok_or_else(|| {
+                format!(
+                    "Malformed dataset JSONL record at {}:{}",
+                    path.display(),
+                    idx + 1
+                )
+            })?;
+            rec.validate().map_err(|reason| {
+                format!(
+                    "Invalid dataset record at {}:{}: {reason}",
+                    path.display(),
+                    idx + 1
+                )
+            })?;
+            records.push(rec);
+        }
+        Ok(Self { records })
+    }
+
     /// Ingests records with validation, immediately segregating invalid/poisoned records to quarantine (LEARN-002).
     pub fn ingest_with_quarantine_checked(
         &mut self,
@@ -727,39 +791,101 @@ impl OptimizationDataset {
             .unwrap_or((0, 0))
     }
 
-    /// Splits records into training and test sets strictly by workload/program identity to prevent train/test leakage (LEARN-003)
+    /// Splits records into training and test sets strictly by connected `(workload_id, program_digest)`
+    /// identity groups so neither workload nor program digest leaks across splits (LEARN-003).
     pub fn split_train_test(&self, test_ratio: f64) -> (OptimizationDataset, OptimizationDataset) {
-        let mut workload_groups: HashMap<String, Vec<TrainingRecord>> = HashMap::new();
-        for rec in &self.records {
-            workload_groups
-                .entry(rec.workload_id.clone())
-                .or_default()
-                .push(rec.clone());
+        let n = self.records.len();
+        if n == 0 {
+            return (OptimizationDataset::new(), OptimizationDataset::new());
         }
 
-        let mut workloads: Vec<String> = workload_groups.keys().cloned().collect();
-        workloads.sort(); // Deterministic ordering
+        // Union-Find over record indices linking records that share workload_id OR program_digest.
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        fn union(parent: &mut [usize], a: usize, b: usize) {
+            let ra = find(parent, a);
+            let rb = find(parent, b);
+            if ra != rb {
+                parent[rb] = ra;
+            }
+        }
 
-        let test_count =
-            ((workloads.len() as f64 * test_ratio.clamp(0.1, 0.9)).round() as usize).max(1);
-        let (test_keys, train_keys) = if workloads.len() > 1 {
-            let split_idx = workloads.len().saturating_sub(test_count);
-            (&workloads[split_idx..], &workloads[..split_idx])
+        let mut by_workload: HashMap<&str, usize> = HashMap::new();
+        let mut by_program: HashMap<&str, usize> = HashMap::new();
+        for (idx, rec) in self.records.iter().enumerate() {
+            if let Some(&prev) = by_workload.get(rec.workload_id.as_str()) {
+                union(&mut parent, prev, idx);
+            } else {
+                by_workload.insert(rec.workload_id.as_str(), idx);
+            }
+            if let Some(&prev) = by_program.get(rec.program_digest.as_str()) {
+                union(&mut parent, prev, idx);
+            } else {
+                by_program.insert(rec.program_digest.as_str(), idx);
+            }
+        }
+
+        let mut grouped: HashMap<usize, Vec<usize>> = HashMap::new();
+        for idx in 0..n {
+            let root = find(&mut parent, idx);
+            grouped.entry(root).or_default().push(idx);
+        }
+
+        // Assign each group a deterministic canonical sort key: min (workload_id, program_digest).
+        let mut groups: Vec<(String, Vec<usize>)> = grouped
+            .into_values()
+            .map(|indices| {
+                let key = indices
+                    .iter()
+                    .map(|&i| {
+                        format!(
+                            "{}\0{}",
+                            self.records[i].workload_id, self.records[i].program_digest
+                        )
+                    })
+                    .min()
+                    .unwrap_or_default();
+                (key, indices)
+            })
+            .collect();
+        groups.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if groups.len() < 2 {
+            // Cannot hold out an independent test group without leaking program/workload identity.
+            return (
+                OptimizationDataset {
+                    records: self.records.clone(),
+                },
+                OptimizationDataset::new(),
+            );
+        }
+
+        let ratio = if test_ratio.is_finite() {
+            test_ratio.clamp(0.1, 0.9)
         } else {
-            (&workloads[..], &workloads[..])
+            0.2
         };
-
-        let test_set: HashSet<String> = test_keys.iter().cloned().collect();
-        let train_set: HashSet<String> = train_keys.iter().cloned().collect();
+        let test_count = ((groups.len() as f64 * ratio).round() as usize)
+            .max(1)
+            .min(groups.len() - 1);
+        let split_idx = groups.len() - test_count;
 
         let mut train_records = Vec::new();
         let mut test_records = Vec::new();
-
-        for (w_id, recs) in workload_groups {
-            if test_set.contains(&w_id) && !train_set.contains(&w_id) {
-                test_records.extend(recs);
+        for (group_idx, (_, indices)) in groups.into_iter().enumerate() {
+            let target = if group_idx >= split_idx {
+                &mut test_records
             } else {
-                train_records.extend(recs);
+                &mut train_records
+            };
+            for rec_idx in indices {
+                target.push(self.records[rec_idx].clone());
             }
         }
 
@@ -777,6 +903,7 @@ impl OptimizationDataset {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn sample_record() -> TrainingRecord {

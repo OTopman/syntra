@@ -157,7 +157,12 @@ pub fn read_websocket_message_ex<R: Read + Write>(
     expect_binary: bool,
 ) -> std::io::Result<Option<Vec<u8>>> {
     const MAX_CONSECUTIVE_CONTROL_FRAMES: usize = 16;
+    const MAX_CONSECUTIVE_EMPTY_CONT_FRAMES: usize = 64;
+    const MAX_FRAGMENT_FRAMES: usize = 1024;
+    const CHUNKED_READ_THRESHOLD: usize = 65_536;
     let mut consecutive_control_frames: usize = 0;
+    let mut empty_cont_frames: usize = 0;
+    let mut total_frag_frames: usize = 0;
     let mut fragmented: Option<Vec<u8>> = None;
     let send_masked = !expect_masked;
     loop {
@@ -253,14 +258,33 @@ pub fn read_websocket_message_ex<R: Read + Write>(
         }
 
         let mut payload = Vec::new();
-        payload.try_reserve_exact(payload_len).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::OutOfMemory,
-                "unable to allocate WebSocket frame",
-            )
-        })?;
-        payload.resize(payload_len, 0);
-        stream.read_exact(&mut payload)?;
+        if payload_len <= CHUNKED_READ_THRESHOLD {
+            payload.try_reserve_exact(payload_len).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    "unable to allocate WebSocket frame",
+                )
+            })?;
+            payload.resize(payload_len, 0);
+            stream.read_exact(&mut payload)?;
+        } else {
+            // Read large frames incrementally in <=64 KiB chunks so a spoofed 16 MiB
+            // length header followed by EOF cannot trigger an upfront 16 MiB allocation.
+            let mut remaining = payload_len;
+            while remaining > 0 {
+                let want = remaining.min(CHUNKED_READ_THRESHOLD);
+                let old_len = payload.len();
+                payload.try_reserve(want).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::OutOfMemory,
+                        "unable to allocate WebSocket frame chunk",
+                    )
+                })?;
+                payload.resize(old_len + want, 0);
+                stream.read_exact(&mut payload[old_len..old_len + want])?;
+                remaining -= want;
+            }
+        }
 
         if masked {
             for (i, byte) in payload.iter_mut().enumerate() {
@@ -344,6 +368,8 @@ pub fn read_websocket_message_ex<R: Read + Write>(
                     }
                     return Ok(Some(payload));
                 }
+                empty_cont_frames = 0;
+                total_frag_frames = 1;
                 fragmented = Some(payload);
             }
             opcodes::CONTINUATION => {
@@ -354,6 +380,24 @@ pub fn read_websocket_message_ex<R: Read + Write>(
                         "WebSocket continuation frame has no initial data frame",
                     ));
                 };
+                if payload.is_empty() && !fin {
+                    empty_cont_frames += 1;
+                    if empty_cont_frames > MAX_CONSECUTIVE_EMPTY_CONT_FRAMES {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "too many consecutive empty WebSocket continuation frames",
+                        ));
+                    }
+                } else {
+                    empty_cont_frames = 0;
+                }
+                total_frag_frames += 1;
+                if total_frag_frames > MAX_FRAGMENT_FRAMES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "WebSocket message exceeds maximum fragment count",
+                    ));
+                }
                 let combined_len = message.len().checked_add(payload.len()).ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -862,5 +906,30 @@ mod tests {
         let mut cursor = Cursor::new(&mut buffer);
         let decoded = read_websocket_frame(&mut cursor).unwrap();
         assert_eq!(decoded, Some("Hello, Syntra!".to_string()));
+    }
+
+    #[test]
+    fn test_phase4_rejects_excessive_empty_continuation_frames_and_chunked_eof() {
+        // 1. >64 consecutive zero-length continuation frames must be rejected
+        let mut flood = masked_frame(false, opcodes::TEXT, b"a");
+        for _ in 0..65 {
+            flood.extend(masked_frame(false, opcodes::CONTINUATION, b""));
+        }
+        flood.extend(masked_frame(true, opcodes::CONTINUATION, b"b"));
+        let mut flood_cursor = Cursor::new(flood);
+        let flood_err = read_websocket_frame(&mut flood_cursor).unwrap_err();
+        assert_eq!(flood_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(flood_err
+            .to_string()
+            .contains("empty WebSocket continuation"));
+
+        // 2. Spoofed large frame (> 64 KiB) with immediate EOF fails via chunked read UnexpectedEof
+        let mut spoof = vec![0x81, 0xFF];
+        spoof.extend_from_slice(&(1024u64 * 1024u64).to_be_bytes());
+        spoof.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]); // mask
+        spoof.extend_from_slice(b"short");
+        let mut spoof_cursor = Cursor::new(spoof);
+        let spoof_err = read_websocket_frame(&mut spoof_cursor).unwrap_err();
+        assert_eq!(spoof_err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

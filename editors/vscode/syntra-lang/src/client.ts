@@ -66,13 +66,20 @@ export class SyntraLspClient implements vscode.Disposable {
     /** Resolves the absolute path to the `syn` compiler executable on the host system. */
     public resolveSynBinary(): string {
         const config = vscode.workspace.getConfiguration('syntra');
-        const configuredRaw = config.get<string>('lsp.path')?.trim();
+        // Never allow untrusted workspace `.vscode/settings.json` to override the executable path.
+        const inspected = config.inspect<string>('lsp.path');
+        const configuredRaw = (
+            vscode.workspace.isTrusted
+                ? config.get<string>('lsp.path')
+                : inspected?.globalValue ?? inspected?.defaultValue
+        )?.trim();
         const exeName = process.platform === 'win32' ? 'syn.exe' : 'syn';
 
         if (configuredRaw && configuredRaw !== 'syn' && configuredRaw !== 'syn.exe') {
-            const expanded = configuredRaw.startsWith('~/') || configuredRaw === '~'
-                ? path.join(os.homedir(), configuredRaw.slice(1))
-                : configuredRaw;
+            const expanded =
+                configuredRaw.startsWith('~/') || configuredRaw.startsWith('~\\') || configuredRaw === '~'
+                    ? path.join(os.homedir(), configuredRaw.slice(1))
+                    : configuredRaw;
             if (fs.existsSync(expanded)) {
                 return expanded;
             }
@@ -97,18 +104,21 @@ export class SyntraLspClient implements vscode.Disposable {
             );
         }
 
-        // 2. Check standard macOS / Unix install paths (Apple Silicon + Intel Homebrew)
+        // 2. Check standard Syntra installer (~/.syntra/bin) and ~/.cargo/bin
+        const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
+        if (home) {
+            const syntraBin = path.join(home, '.syntra', 'bin', exeName);
+            if (fs.existsSync(syntraBin)) return syntraBin;
+
+            const cargoBin = path.join(home, '.cargo', 'bin', exeName);
+            if (fs.existsSync(cargoBin)) return cargoBin;
+        }
+
+        // 3. Check standard macOS / Unix install paths (Apple Silicon + Intel Homebrew)
         if (process.platform !== 'win32') {
             for (const candidate of ['/opt/homebrew/bin/syn', '/usr/local/bin/syn']) {
                 if (fs.existsSync(candidate)) return candidate;
             }
-        }
-
-        // 3. Check ~/.cargo/bin/syn
-        const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
-        if (home) {
-            const cargoBin = path.join(home, '.cargo', 'bin', exeName);
-            if (fs.existsSync(cargoBin)) return cargoBin;
         }
 
         // 4. Fallback to configured or PATH 'syn'
@@ -117,6 +127,14 @@ export class SyntraLspClient implements vscode.Disposable {
 
     /** Spawns the `syn lsp` server child process and completes the initialize handshake. */
     public start(): void {
+        if (!vscode.workspace.isTrusted) {
+            this.outputChannel.appendLine(
+                '[security] Workspace is untrusted; refusing to spawn local syn LSP process until the workspace is trusted.'
+            );
+            this.stop();
+            return;
+        }
+
         const config = vscode.workspace.getConfiguration('syntra');
         if (!config.get<boolean>('lsp.enabled', true)) {
             this.stop();

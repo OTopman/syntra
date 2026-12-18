@@ -66,9 +66,30 @@ export class SyntraTaskProvider implements vscode.TaskProvider {
         return tasks;
     }
 
+    private static readonly AllowedCommands = new Set(['run', 'build', 'test', 'check', 'doc']);
+
     public resolveTask(task: vscode.Task, _token?: vscode.CancellationToken): vscode.Task | undefined {
+        if (!vscode.workspace.isTrusted) {
+            return undefined;
+        }
         const def = task.definition as SyntraTaskDefinition;
-        if (def && def.type === SyntraTaskProvider.TaskType && def.command) {
+        if (
+            def &&
+            def.type === SyntraTaskProvider.TaskType &&
+            typeof def.command === 'string' &&
+            SyntraTaskProvider.AllowedCommands.has(def.command)
+        ) {
+            if (def.file !== undefined && typeof def.file !== 'string') {
+                return undefined;
+            }
+            if (def.args !== undefined) {
+                if (
+                    !Array.isArray(def.args) ||
+                    !def.args.every((a) => typeof a === 'string' && a !== '--allow-ffi' && !a.startsWith('--allow-ffi='))
+                ) {
+                    return undefined;
+                }
+            }
             const scope = task.scope || vscode.TaskScope.Workspace;
             return this.buildTask(scope, task.name || `syn ${def.command}`, def, task.group);
         }

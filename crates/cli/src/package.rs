@@ -820,9 +820,9 @@ pub fn compute_dependency_checksum(
         let git_dir = syntra_frontend::resolve_git_dependency(manifest_dir, dep)
             .map_err(|e| format!("Failed to resolve git dependency '{}': {e}", dep.name))?;
 
-        if !git_dir.is_dir() {
+        if !git_dir.is_dir() || !git_dir.join(".git").exists() {
             return Err(format!(
-                "Git dependency directory for '{}' does not exist at '{}'",
+                "Git dependency directory for '{}' is missing a valid .git repository at '{}'",
                 dep.name,
                 git_dir.display()
             ));
@@ -1124,6 +1124,14 @@ fn parse_manifest_or_exit(content: &str, manifest_path: &Path) -> syntra_fronten
 
 /// Loads the same strictly parsed manifest used by module resolution and
 /// verifies its lock before returning that representation to the caller.
+/// Read-only package manifest parser for interactive tooling (LSP).
+/// Never verifies lockfiles, never touches disk, and never invokes `git` or network I/O.
+pub fn load_readonly_package_manifest(
+    file: &Path,
+) -> Result<Option<(PathBuf, syntra_frontend::PackageManifest)>, Vec<String>> {
+    syntra_frontend::read_package_manifest(file)
+}
+
 pub fn load_verified_package_manifest(
     file: &Path,
 ) -> Result<Option<(PathBuf, syntra_frontend::PackageManifest)>, Vec<String>> {
@@ -1402,9 +1410,10 @@ fn create_verified_package_archive(
         let sym_meta = fs::symlink_metadata(&file)
             .map_err(|e| format!("Failed to stat '{}': {e}", file.display()))?;
         if sym_meta.file_type().is_symlink() {
-            let target = fs::read_link(&file)
-                .map_err(|e| format!("Failed to read symlink '{}': {e}", file.display()))?;
-            validate_and_normalize_symlink_target(manifest_dir, &file, &target)?;
+            return Err(format!(
+                "Symlink '{}' rejected during packaging (safe_archive unconditionally forbids symlinks)",
+                file.display()
+            ));
         } else if !sym_meta.is_file() {
             return Err(format!(
                 "Unsupported non-regular file in package: '{}'",
@@ -1449,6 +1458,13 @@ fn create_verified_package_archive(
     rel_paths.sort();
 
     let abs_archive = absolutize_path(archive_path)?;
+    #[cfg(not(windows))]
+    if abs_archive.to_string_lossy().contains(':') {
+        return Err(format!(
+            "Archive output path '{}' must not contain ':' (prevents GNU tar remote host syntax)",
+            abs_archive.display()
+        ));
+    }
     if let Some(parent) = abs_archive.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             format!(
@@ -1713,6 +1729,12 @@ pub fn publish_package(
         "syntra.lock"
     };
     let lock_path = manifest_dir.join(primary_lock);
+    if !manifest.dependencies.is_empty() && !lock_path.exists() {
+        return Err(format!(
+            "Cannot publish package '{}' with declared dependencies without a lockfile ('{}'). Run 'syn lock' first.",
+            manifest.name, primary_lock
+        ));
+    }
     if lock_path.exists() {
         let lock_str = fs::read_to_string(&lock_path)
             .map_err(|e| format!("Failed to read '{}': {e}", lock_path.display()))?;
@@ -1834,13 +1856,25 @@ pub fn install_registry_dependency_with_policy(
     }
 
     let packages_dir = manifest_dir.join(".syntra").join("packages");
-    make_tree_writable(&packages_dir)?;
     fs::create_dir_all(&packages_dir).map_err(|e| {
         format!(
             "Failed to prepare package store '{}': {e}",
             packages_dir.display()
         )
     })?;
+    // Unlock ONLY the top-level `.syntra/packages` directory (never sibling packages)
+    // so previously installed packages remain strictly read-only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(&packages_dir) {
+            if meta.file_type().is_dir() {
+                let mut perms = meta.permissions();
+                perms.set_mode(perms.mode() | 0o700);
+                let _ = fs::set_permissions(&packages_dir, perms);
+            }
+        }
+    }
 
     let stage_dir = TempStageDir::create(&packages_dir, &dep.name)?;
     crate::safe_archive::extract_verified_targz_bytes(&archive_bytes, &stage_dir.0)?;
@@ -1949,6 +1983,13 @@ pub fn pack_project(out: Option<PathBuf>, vendor: bool) {
         "syntra.lock"
     };
     let lock_path = manifest_dir.join(primary_lock);
+    if !manifest.dependencies.is_empty() && !lock_path.exists() {
+        eprintln!(
+            "❌ Cannot package '{}' with declared dependencies without a lockfile ('{}'). Run 'syn lock' first.",
+            manifest.name, primary_lock
+        );
+        exit(1);
+    }
     if lock_path.exists() {
         let lock_str = match fs::read_to_string(&lock_path) {
             Ok(s) => s,

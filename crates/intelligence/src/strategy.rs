@@ -135,9 +135,14 @@ impl StrategyContract {
 
     pub(crate) fn compute_verification_digest(&self) -> String {
         let mut hasher = Sha256::new();
+        hasher.update(b"syntra.strategy.contract.v2");
         hasher.update(self.id.len().to_le_bytes());
         hasher.update(self.id.as_bytes());
         hasher.update(self.schema_version.to_le_bytes());
+        hasher.update(self.name.len().to_le_bytes());
+        hasher.update(self.name.as_bytes());
+        hasher.update(self.agent_origin.len().to_le_bytes());
+        hasher.update(self.agent_origin.as_bytes());
         let scope_tag = match &self.scope {
             StrategyScope::Expression(s) => format!("E:{s}"),
             StrategyScope::Function(s) => format!("F:{s}"),
@@ -146,6 +151,14 @@ impl StrategyContract {
         };
         hasher.update(scope_tag.len().to_le_bytes());
         hasher.update(scope_tag.as_bytes());
+        hasher.update(self.estimated_speedup_pct.to_bits().to_le_bytes());
+        hasher.update(self.uncertainty_margin_pct.to_bits().to_le_bytes());
+        hasher.update(self.compile_cost_estimate.len().to_le_bytes());
+        hasher.update(self.compile_cost_estimate.as_bytes());
+        hasher.update(self.memory_impact.len().to_le_bytes());
+        hasher.update(self.memory_impact.as_bytes());
+        hasher.update(self.explanation.len().to_le_bytes());
+        hasher.update(self.explanation.as_bytes());
         hasher.update(self.preconditions.len().to_le_bytes());
         for p in &self.preconditions {
             hasher.update(p.description.len().to_le_bytes());
@@ -172,7 +185,9 @@ impl StrategyContract {
     }
 
     pub fn has_valid_verification_digest(&self) -> bool {
-        self.verified_digest.as_deref() == Some(self.compute_verification_digest().as_str())
+        self.estimated_speedup_pct.is_finite()
+            && self.uncertainty_margin_pct.is_finite()
+            && self.verified_digest.as_deref() == Some(self.compute_verification_digest().as_str())
     }
 
     pub(crate) fn mark_verified_internal(&mut self) -> Result<(), String> {
@@ -181,6 +196,11 @@ impl StrategyContract {
                 "Only proposed strategies can be verified; current status is {:?}",
                 self.status
             ));
+        }
+        if !self.estimated_speedup_pct.is_finite() || !self.uncertainty_margin_pct.is_finite() {
+            return Err(
+                "Strategy estimated_speedup_pct and uncertainty_margin_pct must be finite".into(),
+            );
         }
         if self
             .preconditions

@@ -6,7 +6,12 @@ on:
       runner_label:
         description: 'Self-hosted Linux runner label with delegated cgroup v2 and unprivileged userns'
         required: false
+        type: choice
         default: 'self-hosted'
+        options:
+          - 'self-hosted'
+          - 'syntra-strict-sandbox'
+          - 'linux-cgroup-v2'
 
 permissions:
   contents: read
@@ -14,7 +19,7 @@ permissions:
 jobs:
   linux-strict-sandbox:
     name: Verify Linux Strict Sandbox (FIND-002)
-    runs-on: ${{ inputs.runner_label == 'self-hosted' && fromJSON('["self-hosted", "linux"]') || fromJSON(format('["self-hosted", "linux", "{0}"]', inputs.runner_label)) }}
+    runs-on: ${{ inputs.runner_label == 'syntra-strict-sandbox' && fromJSON('["self-hosted", "linux", "syntra-strict-sandbox"]') || (inputs.runner_label == 'linux-cgroup-v2' && fromJSON('["self-hosted", "linux", "linux-cgroup-v2"]') || fromJSON('["self-hosted", "linux"]')) }}
 
     steps:
       - name: Checkout repository

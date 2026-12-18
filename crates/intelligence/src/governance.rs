@@ -1,10 +1,10 @@
 use crate::json::{
-    ensure_parent_dir, parse_json_object, push_json_raw_field, push_json_string_field, sha256_hex,
-    take_number, take_string,
+    ensure_parent_dir, open_regular_non_symlink_readonly, parse_json_object, push_json_raw_field,
+    push_json_string_field, sha256_hex, take_number, take_string, FileLockGuard,
 };
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_AUDIT_LINE_BYTES: usize = 64 * 1024;
@@ -150,14 +150,25 @@ impl GovernanceAuditLog {
         Ok(())
     }
 
+    fn lock_path_for(path: &Path) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+
     pub fn record(
         &mut self,
         mut entry: GovernanceAuditEntry,
         path: Option<&Path>,
     ) -> Result<(), String> {
+        let _lock_guard = match path {
+            Some(p) => Some(FileLockGuard::acquire_exclusive(&Self::lock_path_for(p))?),
+            None => None,
+        };
+
         if let Some(p) = path {
             if p.exists() {
-                let existing = Self::load_from_file(p)?;
+                let existing = Self::load_from_file_unlocked(p)?;
                 self.entries = existing.entries;
             }
         }
@@ -170,11 +181,22 @@ impl GovernanceAuditLog {
 
         if let Some(p) = path {
             ensure_parent_dir(p, false)?;
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
+            let mut options = OpenOptions::new();
+            options.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            }
+            let mut file = options
                 .open(p)
                 .map_err(|e| format!("Failed to open audit log {}: {}", p.display(), e))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("Failed to stat audit log {}: {}", p.display(), e))?;
+            if !meta.file_type().is_file() {
+                return Err(format!("Audit log {} must be a regular file", p.display()));
+            }
             let line = format!("{}\n", entry.to_json_line());
             file.write_all(line.as_bytes())
                 .map_err(|e| format!("Failed to write audit log {}: {}", p.display(), e))?;
@@ -187,13 +209,20 @@ impl GovernanceAuditLog {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        if !path.exists() {
+            return Ok(Self::new());
+        }
+        let _lock_guard = FileLockGuard::acquire_exclusive(&Self::lock_path_for(path))?;
+        Self::load_from_file_unlocked(path)
+    }
+
+    fn load_from_file_unlocked(path: &Path) -> Result<Self, String> {
         use std::io::Read as _;
         const MAX_AUDIT_LOG_BYTES: usize = 32 * 1024 * 1024;
         if !path.exists() {
             return Ok(Self::new());
         }
-        let file = fs::File::open(path)
-            .map_err(|e| format!("Failed to open audit log {}: {e}", path.display()))?;
+        let file = open_regular_non_symlink_readonly(path, false, "audit log")?;
         let mut raw = Vec::new();
         file.take((MAX_AUDIT_LOG_BYTES as u64).saturating_add(1))
             .read_to_end(&mut raw)
@@ -252,6 +281,7 @@ impl std::fmt::Display for QuarantineReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::path::PathBuf;
 
     struct TempDir(PathBuf);

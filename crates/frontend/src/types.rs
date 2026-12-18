@@ -17,6 +17,7 @@ pub enum Type {
         params: Vec<Type>,
         return_type: Box<Type>,
     },
+    Any,
     Unknown,
 }
 
@@ -38,7 +39,7 @@ impl Type {
                 "bool" | "c_bool" => Type::Bool,
                 "string" => Type::String,
                 "void" => Type::Void,
-                "any" => Type::Unknown,
+                "any" => Type::Any,
                 custom => {
                     if !generic_args.is_empty() {
                         Type::GenericInstance(custom.to_string(), generic_args)
@@ -85,8 +86,17 @@ impl Type {
     }
 
     pub fn is_assignable_to(&self, target: &Type) -> bool {
-        if self == target || *self == Type::Unknown || *target == Type::Unknown {
+        if self == target
+            || *self == Type::Unknown
+            || *target == Type::Unknown
+            || *target == Type::Any
+        {
             return true;
+        }
+        // `Type::Any` is a sound top type only: any value widens to `any`,
+        // but `any` NEVER implicitly narrows to a concrete type.
+        if *self == Type::Any {
+            return false;
         }
 
         if let (Type::GenericParam(p1), Type::GenericParam(p2)) = (self, target) {
@@ -109,12 +119,12 @@ impl Type {
             return false;
         }
 
-        // Allow safe widening from parameterized built-in handles to raw unparameterized
-        // handles (e.g. `Channel<int>[]` passed to `Channel.select(Channel[])`), while
-        // rejecting unsound narrowing (`Channel -> Channel<int>`, `Task -> Task<int>`,
-        // `Map -> Map<string, int>`).
+        // Allow safe widening ONLY from immutable producer handles (`Task<T>` -> raw `Task`,
+        // where raw `Task.join()` / `await Task` returns `Type::Any` and cannot mutate T).
+        // Mutable containers (`Map<K, V>`, `Channel<T>`) are strictly invariant and NEVER
+        // implicitly erase to raw handles.
         if let (Type::GenericInstance(cls1, _), Type::Class(cls2)) = (self, target) {
-            return cls1 == cls2 && matches!(cls1.as_str(), "Channel" | "Task" | "Map");
+            return cls1 == cls2 && cls1 == "Task";
         }
 
         if let (
@@ -170,6 +180,7 @@ impl fmt::Display for Type {
                     .join(", ");
                 write!(f, "func({params_str}): {return_type}")
             }
+            Type::Any => write!(f, "any"),
             Type::Unknown => write!(f, "<unknown>"),
         }
     }

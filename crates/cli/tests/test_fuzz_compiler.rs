@@ -210,10 +210,12 @@ fn mutate_source(rng: &mut XorShift64, base: &str, seeds: &[String]) -> String {
 fn verify_sir_module(
     module: &syntra_sir::SirModule,
 ) -> Result<(), Vec<syntra_diagnostics::Diagnostic>> {
-    for func in &module.functions {
-        syntra_sir::SirVerifier::new(func).verify()?;
+    let errs = syntra_sir::verify_module(module);
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs)
     }
-    Ok(())
 }
 
 fn exercise_full_pipeline(src: &str) {

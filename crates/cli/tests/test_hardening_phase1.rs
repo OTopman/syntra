@@ -241,7 +241,7 @@ class Box {
     }
 }
 
-func makeCounter(): any {
+func makeCounter(): () => int {
     int count = 10;
     return () => {
         count = count + 1;
@@ -253,7 +253,7 @@ func main(): int {
     // 1. Escaped lambda capture isolation & persistence:
     // Caller defines a local `count` with the SAME name; invoking the closure must NOT
     // overwrite caller's `count`, and the closure's own captured `count` must persist.
-    any counter = makeCounter();
+    () => int counter = makeCounter();
     int count = 999;
     int c1 = counter();
     int c2 = counter();

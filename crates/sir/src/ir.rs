@@ -86,12 +86,14 @@ pub struct SirExternFunc {
     pub return_c_type: FfiCType,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SirModule {
     pub name: String,
     pub functions: Vec<SirFunction>,
     pub class_sizes: HashMap<String, usize>,
     pub extern_funcs: Vec<SirExternFunc>,
+    pub class_parents: HashMap<String, String>,
+    pub interface_implementors: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Hash)]

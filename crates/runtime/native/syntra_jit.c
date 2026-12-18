@@ -50,8 +50,11 @@ void* syntra_jit_alloc_exec(const uint8_t* code, size_t len) {
     }
     pthread_jit_write_protect_np(0);
     memcpy(mem, code, len);
+    if (alloc_len > len) {
+        memset((uint8_t*)mem + len, 0, alloc_len - len);
+    }
     pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(mem, len);
+    sys_icache_invalidate(mem, alloc_len);
     return mem;
 #else
     /* Strict W^X: allocate RW only, copy machine code, then transition to RX only. */
@@ -60,6 +63,9 @@ void* syntra_jit_alloc_exec(const uint8_t* code, size_t len) {
         return NULL;
     }
     memcpy(mem, code, len);
+    if (alloc_len > len) {
+        memset((uint8_t*)mem + len, 0, alloc_len - len);
+    }
     if (mprotect(mem, alloc_len, PROT_READ | PROT_EXEC) != 0) {
         munmap(mem, alloc_len);
         return NULL;
@@ -84,21 +90,36 @@ void syntra_jit_free_exec(void* ptr, size_t len) {
 #include <stdint.h>
 #include <string.h>
 
+static size_t syntra_jit_align_page_win(size_t len) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    size_t page_size = (si.dwPageSize > 0) ? (size_t)si.dwPageSize : 4096u;
+    if (len > SIZE_MAX - page_size) return 0;
+    return ((len + page_size - 1u) / page_size) * page_size;
+}
+
 void* syntra_jit_alloc_exec(const uint8_t* code, size_t len) {
     if (!code || len == 0 || len > (16u * 1024u * 1024u)) {
         return NULL;
     }
-    void* mem = VirtualAlloc(NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    size_t alloc_len = syntra_jit_align_page_win(len);
+    if (alloc_len == 0) {
+        return NULL;
+    }
+    void* mem = VirtualAlloc(NULL, alloc_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!mem) {
         return NULL;
     }
     memcpy(mem, code, len);
+    if (alloc_len > len) {
+        memset((uint8_t*)mem + len, 0, alloc_len - len);
+    }
     DWORD old_protect = 0;
-    if (!VirtualProtect(mem, len, PAGE_EXECUTE_READ, &old_protect)) {
+    if (!VirtualProtect(mem, alloc_len, PAGE_EXECUTE_READ, &old_protect)) {
         VirtualFree(mem, 0, MEM_RELEASE);
         return NULL;
     }
-    FlushInstructionCache(GetCurrentProcess(), mem, len);
+    FlushInstructionCache(GetCurrentProcess(), mem, alloc_len);
     return mem;
 }
 

@@ -75,6 +75,7 @@ impl TypeChecker {
             | Type::Bool
             | Type::String
             | Type::Void
+            | Type::Any
             | Type::Unknown
             | Type::GenericParam(_) => {}
             Type::Array(inner) => self.validate_type(inner, span),
@@ -182,7 +183,7 @@ impl TypeChecker {
             {
                 self.class_implements_interface(c_src, c_dst)
             }
-            (Type::Array(s_in), Type::Array(d_in)) => self.is_assignable(s_in, d_in),
+            // Mutable arrays are strictly invariant (already handled by `src.is_assignable_to(dst)`).
             _ => false,
         }
     }
@@ -338,7 +339,7 @@ impl TypeChecker {
                 name: "set".to_string(),
                 params: vec![
                     ("key".to_string(), Type::String),
-                    ("val".to_string(), Type::Unknown),
+                    ("val".to_string(), Type::Any),
                 ],
                 return_type: Type::Void,
                 is_public: true,
@@ -354,7 +355,7 @@ impl TypeChecker {
             MethodSymbol {
                 name: "get".to_string(),
                 params: vec![("key".to_string(), Type::String)],
-                return_type: Type::Unknown,
+                return_type: Type::Any,
                 is_public: true,
                 is_static: false,
                 is_override: false,
@@ -452,7 +453,7 @@ impl TypeChecker {
             MethodSymbol {
                 name: "values".to_string(),
                 params: vec![],
-                return_type: Type::Array(Box::new(Type::Unknown)),
+                return_type: Type::Array(Box::new(Type::Any)),
                 is_public: true,
                 is_static: false,
                 is_override: false,
@@ -528,7 +529,7 @@ impl TypeChecker {
             MethodSymbol {
                 name: "join".to_string(),
                 params: vec![],
-                return_type: Type::Unknown,
+                return_type: Type::Any,
                 is_public: true,
                 is_static: false,
                 is_override: false,
@@ -542,7 +543,7 @@ impl TypeChecker {
             MethodSymbol {
                 name: "wait".to_string(),
                 params: vec![],
-                return_type: Type::Unknown,
+                return_type: Type::Any,
                 is_public: true,
                 is_static: false,
                 is_override: false,
@@ -556,7 +557,7 @@ impl TypeChecker {
             MethodSymbol {
                 name: "await".to_string(),
                 params: vec![],
-                return_type: Type::Unknown,
+                return_type: Type::Any,
                 is_public: true,
                 is_static: false,
                 is_override: false,
@@ -2200,20 +2201,59 @@ impl TypeChecker {
                     progress = true;
                     continue;
                 };
-                // Inherit parent fields not shadowed by child
+                // Inherit parent fields; reject subclass field shadowing to prevent layout corruption
                 for (fname, fsym) in &parent_sym.fields {
-                    child_sym
-                        .fields
-                        .entry(fname.clone())
-                        .or_insert_with(|| fsym.clone());
+                    if let Some(child_field) = child_sym.fields.get(fname) {
+                        self.error(
+                            format!(
+                                "Field '{fname}' in subclass '{name}' cannot shadow inherited field from parent '{parent_name}'"
+                            ),
+                            child_field.span,
+                        );
+                    } else {
+                        child_sym.fields.insert(fname.clone(), fsym.clone());
+                    }
                 }
-                // Check override validity on child methods
+                // Check override validity on child methods (arity, parameter types, return type,
+                // static/async parity, and non-narrowing visibility)
                 for (mname, cm) in &child_sym.methods {
                     if let Some(pm) = parent_sym.methods.get(mname) {
-                        if cm.params.len() != pm.params.len() || cm.return_type != pm.return_type {
+                        let params_match = cm.params.len() == pm.params.len()
+                            && cm
+                                .params
+                                .iter()
+                                .zip(pm.params.iter())
+                                .all(|((_, ct), (_, pt))| ct == pt);
+                        let ret_match = cm.return_type == pm.return_type
+                            || self.is_assignable(&cm.return_type, &pm.return_type);
+                        if !params_match || !ret_match {
                             self.error(
                                 format!(
                                     "Method '{mname}' in subclass '{name}' has incompatible signature with parent '{parent_name}'"
+                                ),
+                                cm.span,
+                            );
+                        }
+                        if cm.is_static != pm.is_static {
+                            self.error(
+                                format!(
+                                    "Method '{mname}' in subclass '{name}' cannot change static modifier of parent '{parent_name}'"
+                                ),
+                                cm.span,
+                            );
+                        }
+                        if cm.is_async != pm.is_async {
+                            self.error(
+                                format!(
+                                    "Method '{mname}' in subclass '{name}' cannot change async modifier of parent '{parent_name}'"
+                                ),
+                                cm.span,
+                            );
+                        }
+                        if pm.is_public && !cm.is_public {
+                            self.error(
+                                format!(
+                                    "Method '{mname}' in subclass '{name}' cannot narrow visibility from public to private"
                                 ),
                                 cm.span,
                             );
@@ -4131,7 +4171,24 @@ impl TypeChecker {
                                                 *span,
                                             );
                                         } else {
-                                            self.check_expression(&args[0]);
+                                            let arg_ty = self.check_expression(&args[0]);
+                                            let is_heap_ref = matches!(
+                                                arg_ty,
+                                                Type::Class(_)
+                                                    | Type::GenericInstance(_, _)
+                                                    | Type::Interface(_)
+                                                    | Type::Array(_)
+                                                    | Type::String
+                                                    | Type::Unknown
+                                            );
+                                            if !is_heap_ref {
+                                                self.error(
+                                                    format!(
+                                                        "System.free expects a heap-allocated reference (class, array, map, or string), found '{arg_ty}'"
+                                                    ),
+                                                    args[0].span(),
+                                                );
+                                            }
                                         }
                                         return Type::Void;
                                     }
@@ -4303,7 +4360,7 @@ impl TypeChecker {
                                         }
                                         return Type::GenericInstance(
                                             "Map".to_string(),
-                                            vec![Type::String, Type::Unknown],
+                                            vec![Type::String, Type::Any],
                                         );
                                     }
                                     "parseArray" => {
@@ -4320,7 +4377,7 @@ impl TypeChecker {
                                                 self.error(format!("Json.parseArray expects string argument, found '{a_ty}'"), args[0].span());
                                             }
                                         }
-                                        return Type::Array(Box::new(Type::Unknown));
+                                        return Type::Array(Box::new(Type::Any));
                                     }
                                     "parseValue" => {
                                         if args.len() != 1 {
@@ -4338,7 +4395,7 @@ impl TypeChecker {
                                         }
                                         return Type::GenericInstance(
                                             "Map".to_string(),
-                                            vec![Type::String, Type::Unknown],
+                                            vec![Type::String, Type::Any],
                                         );
                                     }
                                     "stringify" => {
@@ -5789,7 +5846,7 @@ impl TypeChecker {
                                         && matches!(cls_name.as_str(), "Channel" | "Task" | "Map")
                                     {
                                         for gp in &cls.generic_params {
-                                            raw_builtin_mapping.insert(gp.clone(), Type::Unknown);
+                                            raw_builtin_mapping.insert(gp.clone(), Type::Any);
                                         }
                                     }
                                     if m.params.len() != args.len() {
@@ -6176,10 +6233,7 @@ impl TypeChecker {
                         }
                         return Type::GenericInstance("Map".to_string(), gen_types);
                     } else {
-                        return Type::GenericInstance(
-                            "Map".to_string(),
-                            vec![Type::String, Type::Unknown],
-                        );
+                        return Type::Class("Map".to_string());
                     }
                 }
                 if class_name == "Channel" {
@@ -6418,7 +6472,7 @@ impl TypeChecker {
                     {
                         args[0].clone()
                     }
-                    Type::Class(ref name) if name == "Task" => Type::Unknown,
+                    Type::Class(ref name) if name == "Task" => Type::Any,
                     Type::Unknown => Type::Unknown,
                     other => {
                         self.error(

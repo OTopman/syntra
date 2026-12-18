@@ -302,13 +302,16 @@ impl EscapeAnalyzer {
                                 val,
                                 field_name,
                                 ..
-                            } if aliases.contains(val) && !aliases.contains(object) => {
+                            } if aliases.contains(val) && *object != alloc_val => {
+                                // Never negate the flow-insensitive `aliases` may-alias set:
+                                // if a local slot held both an escaping parameter and `alloc_val`,
+                                // `aliases.contains(object)` would falsely suppress escape detection.
                                 escape_reason =
                                     Some(EscapeReason::StoredToHeap(field_name.clone()));
                                 break;
                             }
                             Op::SetIndex { array, val, .. }
-                                if aliases.contains(val) && !aliases.contains(array) =>
+                                if aliases.contains(val) && *array != alloc_val =>
                             {
                                 escape_reason = Some(EscapeReason::StoredToArray);
                                 break;

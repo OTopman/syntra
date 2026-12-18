@@ -314,6 +314,7 @@ mod tests {
             functions: Vec::new(),
             class_sizes: HashMap::new(),
             extern_funcs: Vec::new(),
+            ..Default::default()
         };
         let features = ProgramFeatures {
             total_functions: 1,

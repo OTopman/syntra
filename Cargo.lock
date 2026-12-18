@@ -724,12 +724,14 @@ dependencies = [
 name = "syntra_intelligence"
 version = "1.0.0"
 dependencies = [
+ "libc",
  "sha2",
  "syntra_analysis",
  "syntra_diagnostics",
  "syntra_runtime",
  "syntra_sir",
  "syntra_syntax",
+ "windows-sys",
 ]
 
 [[package]]

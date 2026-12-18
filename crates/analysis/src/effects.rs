@@ -132,12 +132,24 @@ impl EffectAnalyzer {
             .map(|function| function.name.as_str())
             .collect();
 
-        // 1. Initial base effects per function from local instructions
+        // 1. Initial base effects per function from local instructions & CFG cycles
         for func in &module.functions {
-            effects.insert(
-                func.name.clone(),
-                Self::analyze_function_base(func, &module_functions),
-            );
+            let mut base = Self::analyze_function_base(func, &module_functions);
+            if Self::has_cfg_cycle(func) {
+                // Functions with loops may diverge (infinite loop is observable behavior);
+                // mark non-eliminable so DCE never deletes potentially non-terminating calls.
+                base.can_deopt = true;
+            }
+            effects.insert(func.name.clone(), base);
+        }
+
+        // 1.5 Call-graph recursion/cycles may also diverge -> mark participating functions non-pure.
+        for func in &module.functions {
+            if Self::can_reach_self_in_call_graph(&func.name, call_graph) {
+                if let Some(eff) = effects.get_mut(&func.name) {
+                    eff.can_deopt = true;
+                }
+            }
         }
 
         // 2. Fixed-point interprocedural propagation along call graph edges
@@ -280,6 +292,84 @@ impl EffectAnalyzer {
         eff
     }
 
+    fn has_cfg_cycle(func: &SirFunction) -> bool {
+        use syntra_sir::ir::{BlockId, Terminator};
+        let mut adj: HashMap<BlockId, Vec<BlockId>> = HashMap::with_capacity(func.blocks.len());
+        for blk in &func.blocks {
+            let mut succs = Vec::new();
+            match &blk.terminator {
+                Terminator::Branch(t, _, _) => succs.push(*t),
+                Terminator::CondBranch {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    succs.push(*then_block);
+                    succs.push(*else_block);
+                }
+                Terminator::Return(_, _) => {}
+            }
+            for inst in &blk.instructions {
+                if let Op::Guard { deopt_target, .. } = &inst.op {
+                    succs.push(*deopt_target);
+                }
+            }
+            adj.insert(blk.id, succs);
+        }
+        // Standard 3-color DFS (0 = unvisited, 1 = on stack, 2 = done)
+        let mut color: HashMap<BlockId, u8> = HashMap::with_capacity(func.blocks.len());
+        for blk in &func.blocks {
+            if color.get(&blk.id).copied().unwrap_or(0) != 0 {
+                continue;
+            }
+            let mut stack: Vec<(BlockId, usize)> = vec![(blk.id, 0)];
+            color.insert(blk.id, 1);
+            while let Some((cur, idx)) = stack.last_mut() {
+                let succs = adj.get(cur).map(|v| v.as_slice()).unwrap_or(&[]);
+                if *idx < succs.len() {
+                    let next = succs[*idx];
+                    *idx += 1;
+                    match color.get(&next).copied().unwrap_or(0) {
+                        1 => return true,
+                        0 => {
+                            color.insert(next, 1);
+                            stack.push((next, 0));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    color.insert(*cur, 2);
+                    stack.pop();
+                }
+            }
+        }
+        false
+    }
+
+    fn can_reach_self_in_call_graph(start: &str, call_graph: &CallGraph) -> bool {
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<&str> = Vec::new();
+        if let Some(node) = call_graph.nodes.get(start) {
+            for callee in &node.callees {
+                stack.push(callee.as_str());
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            if cur == start {
+                return true;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(node) = call_graph.nodes.get(cur) {
+                for callee in &node.callees {
+                    stack.push(callee.as_str());
+                }
+            }
+        }
+        false
+    }
+
     fn intrinsic_effect(name: &str) -> EffectSet {
         fn effect(
             reads_memory: bool,
@@ -299,8 +389,16 @@ impl EffectAnalyzer {
         }
 
         const PURE: EffectSet = EffectSet::PURE;
+        const MAY_THROW: EffectSet = EffectSet {
+            reads_memory: true,
+            writes_memory: false,
+            allocates: false,
+            io: false,
+            concurrency: false,
+            can_deopt: true,
+        };
         match name {
-            // Deterministic scalar operations.
+            // Deterministic total scalar operations (never set runtime error / trap).
             "syntra_math_abs"
             | "syntra_math_abs_f64"
             | "syntra_math_min"
@@ -309,25 +407,27 @@ impl EffectAnalyzer {
             | "syntra_math_max_f64"
             | "syntra_math_clamp"
             | "syntra_math_clamp_f64"
-            | "syntra_math_pow"
-            | "syntra_math_pow_f64"
-            | "syntra_math_sqrt"
-            | "syntra_math_sqrt_f64"
             | "syntra_str_eq"
             | "syntra_str_contains"
             | "syntra_str_ends_with"
-            | "syntra_str_index"
             | "syntra_str_index_of"
             | "syntra_str_is_empty"
-            | "syntra_str_char_code_at"
             | "syntra_str_len"
             | "syntra_str_scalar_len"
             | "syntra_str_byte_len"
             | "syntra_str_starts_with"
-            | "syntra_str_to_int"
             | "syntra_f64_to_bits"
             | "syntra_bits_to_f64"
             | "syntra_bool_to_i64" => PURE,
+
+            // Operations that may set a catchable runtime error (OOB, invalid parse, negative sqrt/pow).
+            "syntra_str_index"
+            | "syntra_str_char_code_at"
+            | "syntra_str_to_int"
+            | "syntra_math_sqrt"
+            | "syntra_math_sqrt_f64"
+            | "syntra_math_pow"
+            | "syntra_math_pow_f64" => MAY_THROW,
 
             // Console, filesystem, process, environment, clock and entropy effects.
             "syntra_println_int" | "syntra_println_str" | "syntra_print_str" | "syntra_readln" => {

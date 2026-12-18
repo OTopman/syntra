@@ -136,7 +136,7 @@ func main(): int {
     ThreadPool pool = new ThreadPool(4);
     if (pool.workers() != 4) { return 10; }
 
-    Task[] tasks = [];
+    Task<int>[] tasks = [];
     int t = 0;
     while (t < 8) {
         tasks.push(pool.submit(() => {
@@ -175,7 +175,7 @@ func main(): int {
     int port = listener.port();
     if (port <= 0) { return 20; }
 
-    Task clientTask = Task.spawn(() => {
+    Task<int> clientTask = Task.spawn(() => {
         TcpStream c = TcpStream.connect("127.0.0.1", port);
         c.setWriteTimeout(2000);
         c.setReadTimeout(200);
@@ -364,7 +364,7 @@ func main(): int {
     router.addRoute("GET", "/static/*", (Context ctx) => {});
 
     ThreadPool rPool = new ThreadPool(4);
-    Task[] rTasks = [];
+    Task<int>[] rTasks = [];
     int tid = 0;
     while (tid < 6) {
         int workerId = tid;
