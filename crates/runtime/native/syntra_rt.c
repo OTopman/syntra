@@ -1,3 +1,11 @@
+#ifdef _WIN32
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS 1
+#endif
+#ifndef _CRT_NONSTDC_NO_DEPRECATE
+#define _CRT_NONSTDC_NO_DEPRECATE 1
+#endif
+#endif
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
@@ -35,14 +43,20 @@ void syntra_set_error(const char* msg);
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#endif
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#endif
+#ifndef strdup
+#define strdup _strdup
+#endif
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #define __thread __declspec(thread)
 #ifndef __builtin_expect
 #define __builtin_expect(x, expected) (x)
-#endif
-#ifndef strdup
-#define strdup _strdup
 #endif
 #define __ATOMIC_RELAXED 0
 #define __ATOMIC_CONSUME 1
@@ -250,10 +264,10 @@ static inline int pthread_detach(pthread_t t) {
 #define SYNTRA_HAS_CC_SHA256 1
 #endif
 #endif
+#define syntra_access access
+#endif
 #if defined(__SSSE3__)
 #include <tmmintrin.h>
-#endif
-#define syntra_access access
 #endif
 
 void syntra_print_str(const char* s) {
