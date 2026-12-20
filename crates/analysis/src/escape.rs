@@ -360,13 +360,10 @@ impl EscapeAnalyzer {
                             }
                             Op::NewObject {
                                 class_name, args, ..
-                            } => {
-                                if args.iter().any(|arg| aliases.contains(arg)) {
-                                    escape_reason = Some(EscapeReason::PassedToCall(format!(
-                                        "{class_name}_new"
-                                    )));
-                                    break;
-                                }
+                            } if args.iter().any(|arg| aliases.contains(arg)) => {
+                                escape_reason =
+                                    Some(EscapeReason::PassedToCall(format!("{class_name}_new")));
+                                break;
                             }
                             _ => {}
                         }
