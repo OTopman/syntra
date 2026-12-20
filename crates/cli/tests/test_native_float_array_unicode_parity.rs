@@ -20,7 +20,7 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
 fn run_differential(tmp: &std::path::Path, stem: &str, source: &str) -> (String, i32) {
     let syn = syn_bin();
     let src_path = tmp.join(format!("{stem}.syn"));
-    let bin_path = tmp.join(format!("{stem}_bin"));
+    let bin_path = tmp.join(format!("{stem}_bin{}", std::env::consts::EXE_SUFFIX));
     fs::write(&src_path, source).expect("write source");
 
     let interp = Command::new(&syn)

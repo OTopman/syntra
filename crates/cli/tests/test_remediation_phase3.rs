@@ -41,8 +41,8 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
 fn run_3way_parity(tmp: &Path, stem: &str, source: &str) -> (String, i32) {
     let syn = syn_bin();
     let src_path = tmp.join(format!("{stem}.syn"));
-    let cranelift_bin = tmp.join(format!("{stem}_cl"));
-    let llvm_bin = tmp.join(format!("{stem}_llvm"));
+    let cranelift_bin = tmp.join(format!("{stem}_cl{}", std::env::consts::EXE_SUFFIX));
+    let llvm_bin = tmp.join(format!("{stem}_llvm{}", std::env::consts::EXE_SUFFIX));
     fs::write(&src_path, source).expect("write source");
 
     let interp = Command::new(&syn)

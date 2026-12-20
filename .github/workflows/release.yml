@@ -222,7 +222,17 @@ jobs:
           & $synExe --version
           & $synExe check $smokeFile
           $out = (& $synExe run $smokeFile) -join "`n"
-          if ($out -notmatch '(?m)^smoke_win_ok=1\r?$') { throw "Unexpected Windows smoke output: $out" }
+          if ($out -notmatch '(?m)^smoke_win_ok=1\r?$') { throw "Unexpected Windows run output: $out" }
+          $clBin = Join-Path $smokeDir "smoke_cl.exe"
+          & $synExe build $smokeFile -o $clBin
+          if ($LASTEXITCODE -ne 0) { throw "Windows Cranelift smoke build failed" }
+          $clOut = (& $clBin) -join "`n"
+          if ($clOut -notmatch '(?m)^smoke_win_ok=1\r?$') { throw "Unexpected Windows Cranelift output: $clOut" }
+          $llBin = Join-Path $smokeDir "smoke_llvm.exe"
+          & $synExe build --release $smokeFile -o $llBin
+          if ($LASTEXITCODE -ne 0) { throw "Windows LLVM smoke build failed" }
+          $llOut = (& $llBin) -join "`n"
+          if ($llOut -notmatch '(?m)^smoke_win_ok=1\r?$') { throw "Unexpected Windows LLVM output: $llOut" }
           Remove-Item -Recurse -Force $smokeDir, $stage
 
       - name: Upload release archive

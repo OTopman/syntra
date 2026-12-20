@@ -37,7 +37,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             &["-lm", "-ldl", "-lpthread"]
         } else if cfg!(target_os = "windows") {
-            &["-lbcrypt", "-lws2_32"]
+            &["-lbcrypt", "-lws2_32", "-lcrypt32"]
         } else {
             &[]
         }
@@ -1055,12 +1055,12 @@ int main(void) {
 "#;
         let dir = temp_test_dir("gc_c_api");
         let src_c = dir.join("test_gc.c");
-        let bin = dir.join("test_gc_bin");
+        let bin = dir.join(format!("test_gc_bin{}", std::env::consts::EXE_SUFFIX));
         fs::write(&src_c, test_c_code).unwrap();
 
         let rt_path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/native/syntra_rt.c");
-        let status = Command::new("cc")
+        let status = Command::new(crate::compiler::resolve_c_compiler())
             .arg(&src_c)
             .arg(&rt_path)
             .arg("-O0")
@@ -2218,7 +2218,7 @@ int main(void) {
 
         let rt_path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/native/syntra_rt.c");
-        let status = Command::new("cc")
+        let status = Command::new(crate::compiler::resolve_c_compiler())
             .arg(&src_c)
             .arg(&rt_path)
             .arg("-O2")
@@ -2420,7 +2420,7 @@ int main(void) {
 
         let rt_path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/native/syntra_rt.c");
-        let status = Command::new("cc")
+        let status = Command::new(crate::compiler::resolve_c_compiler())
             .arg(&src_c)
             .arg(&rt_path)
             .arg("-O2")

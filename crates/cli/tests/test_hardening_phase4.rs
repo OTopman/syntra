@@ -1065,7 +1065,7 @@ func main(): int {
     );
 
     // Backend 2: Cranelift native
-    let cl_bin = tmp.join("p4e_cl");
+    let cl_bin = tmp.join(format!("p4e_cl{}", std::env::consts::EXE_SUFFIX));
     let cl_build = Command::new(syn_bin())
         .args([
             "build",
@@ -1091,7 +1091,7 @@ func main(): int {
     );
 
     // Backend 3: LLVM --release
-    let llvm_bin = tmp.join("p4e_llvm");
+    let llvm_bin = tmp.join(format!("p4e_llvm{}", std::env::consts::EXE_SUFFIX));
     let llvm_build = Command::new(syn_bin())
         .args([
             "build",

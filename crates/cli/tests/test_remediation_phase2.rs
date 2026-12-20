@@ -48,19 +48,25 @@ fn run_syn_cmd(args: &[&str], cwd: &Path) -> std::process::Output {
 fn test_remediation_p2_ffi_f32_three_way_parity() {
     let tmp = unique_tmp_dir("ffi_f32");
     let src_path = tmp.join("ffi_f32_parity.syn");
-    let cranelift_bin = tmp.join("ffi_f32_cranelift");
-    let llvm_bin = tmp.join("ffi_f32_llvm");
+    let cranelift_bin = tmp.join(format!("ffi_f32_cranelift{}", std::env::consts::EXE_SUFFIX));
+    let llvm_bin = tmp.join(format!("ffi_f32_llvm{}", std::env::consts::EXE_SUFFIX));
 
     // fmaf(2.0f, 3.0f, 4.0f) == 10.0f; if passed as double bits instead of float32,
     // the low 32 bits of 2.0/3.0/4.0 in IEEE-754 f64 are 0x00000000 -> returns 0.0!
-    // Testing BOTH dynamic ("libm") and direct static extern "C" linkage.
-    let src = r#"
-extern "C" "libm" as "fmaxf" func c_fmaxf_dyn(f32 a, f32 b): f32;
-extern "C" "libm" as "fmaf" func c_fmaf_dyn(f32 a, f32 b, f32 c): f32;
+    // Testing BOTH dynamic (libm / ucrtbase.dll) and direct static extern "C" linkage.
+    let libm_name = if cfg!(windows) {
+        "ucrtbase.dll"
+    } else {
+        "libm"
+    };
+    let src = format!(
+        r#"
+extern "C" "{libm_name}" as "fmaxf" func c_fmaxf_dyn(f32 a, f32 b): f32;
+extern "C" "{libm_name}" as "fmaf" func c_fmaf_dyn(f32 a, f32 b, f32 c): f32;
 extern "C" as "fmaxf" func c_fmaxf_direct(f32 a, f32 b): f32;
 extern "C" as "fmaf" func c_fmaf_direct(f32 a, f32 b, f32 c): f32;
 
-func main(): void {
+func main(): void {{
     float m1 = c_fmaxf_dyn(1.5, 4.25);
     float f1 = c_fmaf_dyn(2.0, 3.0, 4.0);
     float m2 = c_fmaxf_direct(1.5, 4.25);
@@ -71,14 +77,15 @@ func main(): void {
     print(m2);
     print(f2);
 
-    if (m1 < 4.24 || m1 > 4.26) { throw "dyn fmaxf mismatch"; }
-    if (f1 < 9.99 || f1 > 10.01) { throw "dyn fmaf mismatch"; }
-    if (m2 < 4.24 || m2 > 4.26) { throw "dir fmaxf mismatch"; }
-    if (f2 < 9.99 || f2 > 10.01) { throw "dir fmaf mismatch"; }
+    if (m1 < 4.24 || m1 > 4.26) {{ throw "dyn fmaxf mismatch"; }}
+    if (f1 < 9.99 || f1 > 10.01) {{ throw "dyn fmaf mismatch"; }}
+    if (m2 < 4.24 || m2 > 4.26) {{ throw "dir fmaxf mismatch"; }}
+    if (f2 < 9.99 || f2 > 10.01) {{ throw "dir fmaf mismatch"; }}
     print("F32_FFI_PARITY_OK");
-}
-"#;
-    fs::write(&src_path, src).expect("write source");
+}}
+"#
+    );
+    fs::write(&src_path, &src).expect("write source");
 
     // 1. Interpreter (`syn run --allow-ffi`)
     let interp = run_syn_cmd(&["run", "--allow-ffi", src_path.to_str().unwrap()], &tmp);
@@ -168,8 +175,8 @@ func main(): void {
 fn test_remediation_p2_multithreaded_gc_and_cache_parity() {
     let tmp = unique_tmp_dir("mt_gc");
     let src_path = tmp.join("mt_gc_cache.syn");
-    let cl_bin = tmp.join("mt_gc_cl");
-    let llvm_bin = tmp.join("mt_gc_llvm");
+    let cl_bin = tmp.join(format!("mt_gc_cl{}", std::env::consts::EXE_SUFFIX));
+    let llvm_bin = tmp.join(format!("mt_gc_llvm{}", std::env::consts::EXE_SUFFIX));
 
     let src = r#"
 func worker(int id): int {

@@ -48,7 +48,7 @@ fn run_three_way_parity(test_name: &str, source: &str) -> (String, String, Strin
     let interp_stdout = String::from_utf8_lossy(&interp_out.stdout).to_string();
 
     // 2. Native Cranelift
-    let cl_bin = dir.join("prog_cl");
+    let cl_bin = dir.join(format!("prog_cl{}", std::env::consts::EXE_SUFFIX));
     let cl_build = Command::new(syn_bin())
         .arg("build")
         .arg(&src_path)
@@ -77,7 +77,7 @@ fn run_three_way_parity(test_name: &str, source: &str) -> (String, String, Strin
     let cl_stdout = String::from_utf8_lossy(&cl_run.stdout).to_string();
 
     // 3. Native LLVM --release
-    let ll_bin = dir.join("prog_llvm");
+    let ll_bin = dir.join(format!("prog_llvm{}", std::env::consts::EXE_SUFFIX));
     let ll_build = Command::new(syn_bin())
         .arg("build")
         .arg(&src_path)

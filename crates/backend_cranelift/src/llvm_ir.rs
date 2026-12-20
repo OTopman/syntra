@@ -3681,7 +3681,17 @@ pub fn compile_and_link_llvm_release_full(
                         } else if macos_target {
                             link_cmd.arg("-dead_strip");
                         } else if windows_target {
-                            link_cmd.arg("-lbcrypt").arg("-lws2_32");
+                            let msvc_target = target.is_some_and(|t| t.contains("msvc"))
+                                || (target.is_none()
+                                    && cfg!(all(target_os = "windows", target_env = "msvc")));
+                            if msvc_target {
+                                link_cmd
+                                    .arg("bcrypt.lib")
+                                    .arg("ws2_32.lib")
+                                    .arg("crypt32.lib");
+                            } else {
+                                link_cmd.arg("-lbcrypt").arg("-lws2_32").arg("-lcrypt32");
+                            }
                         } else {
                             link_cmd.arg("-lm").arg("-lpthread");
                         }

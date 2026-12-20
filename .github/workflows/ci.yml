@@ -80,10 +80,10 @@ jobs:
       - name: Run Windows-supported test suite
         if: runner.os == 'Windows'
         run: |
-          cargo test -p syntra_diagnostics -p syntra_syntax -p syntra_frontend -p syntra_sir -p syntra_analysis -p syntra_opt -p syntra_provenance -p syntra_intelligence -p syntra_runtime --all-targets -- --test-threads=1
-          cargo test -p syntra_sandbox --lib -- --test-threads=1
+          cargo test -p syntra_diagnostics -p syntra_syntax -p syntra_frontend -p syntra_sir -p syntra_analysis -p syntra_opt -p syntra_provenance -p syntra_intelligence -p syntra_runtime -p syntra_backend_cranelift --all-targets -- --test-threads=1
+          cargo test -p syntra_sandbox --all-targets -- --test-threads=1
           cargo test -p syntra_cli --lib -- --test-threads=1
-          cargo test -p syntra_cli --test test_cli_sprint3 --test test_ffi_and_security --test test_provenance_manifest --test test_stdlib_sprint4 -- --test-threads=1
+          cargo test -p syntra_cli --test test_cli_sprint3 --test test_ffi_and_security --test test_provenance_manifest --test test_stdlib_sprint4 --test test_native_float_array_unicode_parity --test test_hardening_phase1 --test test_hardening_phase2 --test test_hardening_phase3 --test test_hardening_phase4 --test test_hardening_phase5 --test test_remediation_phase1 --test test_remediation_phase2 --test test_remediation_phase3 --test test_remediation_phase4 -- --test-threads=1
 
       - name: Run self-hosting SIR smoke example
         shell: bash

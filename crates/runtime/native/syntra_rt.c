@@ -35,7 +35,7 @@ void syntra_set_error(const char* msg);
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #define __thread __declspec(thread)
 #ifndef __builtin_expect
@@ -114,7 +114,7 @@ static inline int syntra_msvc_atomic_cas(volatile void* ptr, void* expected, int
 #define __atomic_compare_exchange_n(ptr, exp, des, weak, sm, fm) \
     ((void)(weak), (void)(sm), (void)(fm), syntra_msvc_atomic_cas((ptr), (exp), (int64_t)(des), sizeof(*(ptr))))
 #define __atomic_thread_fence(mo) ((void)(mo), MemoryBarrier())
-#endif /* _MSC_VER */
+#endif /* _MSC_VER && !__clang__ */
 
 // Native Win32 pthread compatibility shim (zero dependency on libwinpthread / MinGW pthreads)
 typedef SRWLOCK pthread_mutex_t;
@@ -6380,7 +6380,7 @@ void* File_readLines(void* this_ptr) {
 static int g_syntra_argc = 0;
 static char** g_syntra_argv = NULL;
 
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__)
 static void __cdecl syntra_capture_cli_args_win(void) {
     g_syntra_argc = __argc;
     g_syntra_argv = __argv;

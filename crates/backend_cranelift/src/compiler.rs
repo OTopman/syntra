@@ -4468,9 +4468,44 @@ fn compiler_version_fingerprint(compiler: &str) -> String {
     parts
 }
 
+pub(crate) fn resolve_c_compiler() -> &'static str {
+    static COMPILER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    COMPILER
+        .get_or_init(|| {
+            for var in ["SYNTRA_CC", "CC"] {
+                if let Ok(val) = std::env::var(var) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+            let candidates: &[&str] = if cfg!(target_os = "windows") {
+                &["clang", "cc", "gcc"]
+            } else {
+                &["cc", "clang", "gcc"]
+            };
+            for candidate in candidates {
+                if Command::new(candidate)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+                {
+                    return (*candidate).to_string();
+                }
+            }
+            if cfg!(target_os = "windows") {
+                "clang".to_string()
+            } else {
+                "cc".to_string()
+            }
+        })
+        .as_str()
+}
+
 fn cc_version_id() -> &'static str {
     static CC_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    CC_ID.get_or_init(|| compiler_version_fingerprint("cc"))
+    CC_ID.get_or_init(|| compiler_version_fingerprint(resolve_c_compiler()))
 }
 
 fn clang_version_id() -> &'static str {
@@ -4550,7 +4585,8 @@ pub(crate) fn ensure_cached_runtime_object(
     let tmp_o = cache_dir.join(format!("{name}_{key}_{pid}_{seq}.tmp.o"));
     fs::write(&tmp_c, source)?;
 
-    let mut cc = Command::new("cc");
+    let c_compiler = resolve_c_compiler();
+    let mut cc = Command::new(c_compiler);
     cc.arg("-c")
         .arg(&tmp_c)
         .arg("-DSYNTRA_ENABLE_TLS")
@@ -4569,7 +4605,7 @@ pub(crate) fn ensure_cached_runtime_object(
 
     let output = cc
         .output()
-        .map_err(|e| BackendError::Linker(format!("Failed to execute 'cc': {e}")))?;
+        .map_err(|e| BackendError::Linker(format!("Failed to execute '{c_compiler}': {e}")))?;
     let _ = fs::remove_file(&tmp_c);
 
     if !output.status.success() {
@@ -4742,8 +4778,9 @@ pub fn link_executable_with_libs(
         seq,
     )?;
 
+    let c_compiler = resolve_c_compiler();
     let mut temp_sources = Vec::new();
-    let mut cmd = Command::new("cc");
+    let mut cmd = Command::new(c_compiler);
     cmd.arg(obj_path);
 
     if let (Some(rt_o), Some(tls_o), Some(ffi_o), Some(db_o), Some(crypto_o)) =
@@ -4791,12 +4828,13 @@ pub fn link_executable_with_libs(
 
     let windows_target = target.is_some_and(|triple| triple.contains("windows"))
         || (target.is_none() && cfg!(target_os = "windows"));
-    let msvc_target = target.is_some_and(|triple| triple.contains("msvc"));
+    let msvc_target = target.is_some_and(|triple| triple.contains("msvc"))
+        || (target.is_none() && cfg!(all(target_os = "windows", target_env = "msvc")));
     if windows_target {
         if msvc_target {
-            cmd.arg("bcrypt.lib").arg("ws2_32.lib");
+            cmd.arg("bcrypt.lib").arg("ws2_32.lib").arg("crypt32.lib");
         } else {
-            cmd.arg("-lbcrypt").arg("-lws2_32");
+            cmd.arg("-lbcrypt").arg("-lws2_32").arg("-lcrypt32");
         }
     }
 
@@ -4822,7 +4860,7 @@ pub fn link_executable_with_libs(
 
     let output = cmd
         .output()
-        .map_err(|e| BackendError::Linker(format!("Failed to execute 'cc': {e}")))?;
+        .map_err(|e| BackendError::Linker(format!("Failed to execute '{c_compiler}': {e}")))?;
 
     for tmp in temp_sources {
         let _ = fs::remove_file(tmp);
