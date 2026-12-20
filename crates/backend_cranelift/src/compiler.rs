@@ -4828,14 +4828,8 @@ pub fn link_executable_with_libs(
 
     let windows_target = target.is_some_and(|triple| triple.contains("windows"))
         || (target.is_none() && cfg!(target_os = "windows"));
-    let msvc_target = target.is_some_and(|triple| triple.contains("msvc"))
-        || (target.is_none() && cfg!(all(target_os = "windows", target_env = "msvc")));
     if windows_target {
-        if msvc_target {
-            cmd.arg("bcrypt.lib").arg("ws2_32.lib").arg("crypt32.lib");
-        } else {
-            cmd.arg("-lbcrypt").arg("-lws2_32").arg("-lcrypt32");
-        }
+        cmd.arg("-lbcrypt").arg("-lws2_32").arg("-lcrypt32");
     }
 
     let macos_target = target
@@ -4851,11 +4845,7 @@ pub fn link_executable_with_libs(
         cmd.arg("-lm").arg("-lpthread");
     }
     for lib in link_libs {
-        if msvc_target {
-            cmd.arg(format!("{lib}.lib"));
-        } else {
-            cmd.arg(format!("-l{lib}"));
-        }
+        cmd.arg(format!("-l{lib}"));
     }
 
     let output = cmd
