@@ -27,9 +27,13 @@ use syntra_intelligence::{
 use syntra_provenance::ed25519::Ed25519KeyPair;
 use syntra_provenance::{BuildIdentity, BuildIdentityInputs};
 use syntra_runtime::{FunctionProfile, RuntimeProfileData};
+#[cfg(unix)]
 use syntra_sandbox::candidate::{Candidate, StrategyKind};
+#[cfg(unix)]
 use syntra_sandbox::config::EnforcementMode;
+#[cfg(unix)]
 use syntra_sandbox::runner::SandboxRunner;
+#[cfg(unix)]
 use syntra_sandbox::verifier::EquivalenceVerifier;
 use syntra_sir::ir::{
     BasicBlock, BlockId, Instruction, Op, SirFunction, SirModule, Terminator, ValueId,

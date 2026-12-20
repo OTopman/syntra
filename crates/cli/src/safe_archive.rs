@@ -662,7 +662,10 @@ enum VerifiedTarEntry<'a> {
     },
 }
 
-fn parse_and_validate_tar<'a>(tar_bytes: &'a [u8]) -> Result<Vec<VerifiedTarEntry<'a>>, String> {
+fn parse_and_validate_tar<'a>(
+    tar_bytes: &'a [u8],
+    max_uncompressed_bytes: usize,
+) -> Result<Vec<VerifiedTarEntry<'a>>, String> {
     let mut entries = Vec::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     let mut seen_dirs: HashSet<String> = HashSet::new();
@@ -818,9 +821,9 @@ fn parse_and_validate_tar<'a>(tar_bytes: &'a [u8]) -> Result<Vec<VerifiedTarEntr
                 ));
             }
             total_file_bytes = total_file_bytes.saturating_add(payload.len());
-            if total_file_bytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
+            if total_file_bytes > max_uncompressed_bytes {
                 return Err(format!(
-                    "Package archive exceeds maximum extracted size ({MAX_ARCHIVE_UNCOMPRESSED_BYTES} bytes)"
+                    "Package archive exceeds maximum extracted size ({max_uncompressed_bytes} bytes)"
                 ));
             }
             let mode = parse_tar_number(&header[100..108])?;
@@ -881,13 +884,23 @@ fn ensure_safe_directory_chain(root: &Path, rel_dir: &Path) -> Result<(), String
 }
 
 /// Validates and extracts a verified `.tar.gz` / `.synpkg` byte slice directly into `dest_dir`
-/// without invoking external `tar` or re-reading the archive path from disk.
+/// without invoking external `tar` or re-reading the archive path from disk, enforcing `MAX_ARCHIVE_UNCOMPRESSED_BYTES`.
 pub fn extract_verified_targz_bytes(
     archive_bytes: &[u8],
     dest_dir: &Path,
 ) -> Result<usize, String> {
-    let tar_bytes = gunzip_verified(archive_bytes, MAX_ARCHIVE_UNCOMPRESSED_BYTES)?;
-    let entries = parse_and_validate_tar(&tar_bytes)?;
+    extract_verified_targz_bytes_with_limit(archive_bytes, dest_dir, MAX_ARCHIVE_UNCOMPRESSED_BYTES)
+}
+
+/// Validates and extracts a verified `.tar.gz` byte slice directly into `dest_dir`
+/// up to an explicit `max_uncompressed_bytes` budget.
+pub fn extract_verified_targz_bytes_with_limit(
+    archive_bytes: &[u8],
+    dest_dir: &Path,
+    max_uncompressed_bytes: usize,
+) -> Result<usize, String> {
+    let tar_bytes = gunzip_verified(archive_bytes, max_uncompressed_bytes)?;
+    let entries = parse_and_validate_tar(&tar_bytes, max_uncompressed_bytes)?;
 
     let root_meta = fs::symlink_metadata(dest_dir).map_err(|e| {
         format!(
@@ -966,6 +979,6 @@ pub fn extract_verified_targz_bytes(
 /// Validates a `.tar.gz` / `.synpkg` byte slice without writing anything to disk.
 pub fn validate_targz_bytes(archive_bytes: &[u8]) -> Result<usize, String> {
     let tar_bytes = gunzip_verified(archive_bytes, MAX_ARCHIVE_UNCOMPRESSED_BYTES)?;
-    let entries = parse_and_validate_tar(&tar_bytes)?;
+    let entries = parse_and_validate_tar(&tar_bytes, MAX_ARCHIVE_UNCOMPRESSED_BYTES)?;
     Ok(entries.len())
 }

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[cfg(unix)]
-use syntra_cli::safe_archive::extract_verified_targz_bytes;
+use syntra_cli::safe_archive::extract_verified_targz_bytes_with_limit;
 
 fn syn_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_syn"))
@@ -182,10 +182,11 @@ fn phase5_installed_release_tarball_smoke_test() {
         .expect("create release tarball");
     assert!(tar_status.success(), "tarball assembly failed");
 
-    // Extract using Syntra's own fail-closed pure-Rust safe archive extractor into an isolated directory.
+    // Extract using Syntra's own fail-closed pure-Rust safe archive extractor into an isolated directory
+    // (debug test binaries on Linux with DWARF exceed 128 MiB, while package archives stay capped at 128 MiB).
     let isolated = make_temp_dir("release_isolated");
     let archive_bytes = fs::read(&archive).expect("read archive bytes");
-    extract_verified_targz_bytes(&archive_bytes, &isolated)
+    extract_verified_targz_bytes_with_limit(&archive_bytes, &isolated, 512 * 1024 * 1024)
         .expect("release tarball must pass pure-Rust safe_archive extraction");
 
     let installed_syn = isolated.join(stage_name).join("bin/syn");
