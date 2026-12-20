@@ -7,6 +7,7 @@ fn syn_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_syn"))
 }
 
+#[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
