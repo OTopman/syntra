@@ -5,7 +5,7 @@ mod linux_supervisor {
     use std::fs;
     use std::io::Read;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::{Path, PathBuf};
     use syntra_sandbox::security_checks::{

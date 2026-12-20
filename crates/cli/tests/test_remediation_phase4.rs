@@ -16,6 +16,7 @@ fn syn_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_syn"))
 }
 
+#[cfg(unix)]
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
