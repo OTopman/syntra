@@ -2851,8 +2851,9 @@ func main(): int {
         // diffs = 9 * 10 = 90 (prev must NOT alias cur!)
         // m = 42 + 3 + 9 = 54
         // f = 9 + 3 + 2 + 6 = 20
+        let normalized_stdout = stdout_p.replace("\r\n", "\n");
         assert!(
-            stdout_p.contains("16384\n90\n54\n20"),
+            normalized_stdout.contains("16384\n90\n54\n20"),
             "Unexpected output:\n{stdout_p}"
         );
 

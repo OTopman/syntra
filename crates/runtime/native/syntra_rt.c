@@ -31,6 +31,7 @@ void syntra_set_error(const char* msg);
 
 #ifdef _WIN32
 #include <io.h>
+#include <fcntl.h>
 #include <direct.h>
 #include <sys/stat.h>
 #include <signal.h>
@@ -6398,6 +6399,8 @@ static char** g_syntra_argv = NULL;
 static void __cdecl syntra_capture_cli_args_win(void) {
     g_syntra_argc = __argc;
     g_syntra_argv = __argv;
+    if (_fileno(stdout) >= 0) (void)_setmode(_fileno(stdout), _O_BINARY);
+    if (_fileno(stderr) >= 0) (void)_setmode(_fileno(stderr), _O_BINARY);
     syntra_gc_init_stack_base();
 }
 #pragma section(".CRT$XCU", read)
@@ -6407,6 +6410,8 @@ __attribute__((constructor))
 static void syntra_capture_cli_args(void) {
     g_syntra_argc = __argc;
     g_syntra_argv = __argv;
+    if (_fileno(stdout) >= 0) (void)_setmode(_fileno(stdout), _O_BINARY);
+    if (_fileno(stderr) >= 0) (void)_setmode(_fileno(stderr), _O_BINARY);
     syntra_gc_init_stack_base();
 }
 #else

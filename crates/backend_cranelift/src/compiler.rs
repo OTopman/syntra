@@ -388,9 +388,18 @@ fn op_may_set_runtime_error_cl(op: &Op, non_null_vals: &HashSet<ValueId>) -> boo
     }
 }
 
+#[cfg(test)]
 pub(crate) fn declare_runtime_imports(
     cl_module: &mut ObjectModule,
     ptr_type: types::Type,
+) -> Result<HashMap<String, FuncId>, BackendError> {
+    declare_runtime_imports_internal(cl_module, ptr_type, true)
+}
+
+fn declare_runtime_imports_internal(
+    cl_module: &mut ObjectModule,
+    ptr_type: types::Type,
+    include_testing_hooks: bool,
 ) -> Result<HashMap<String, FuncId>, BackendError> {
     // 1. Declare C Runtime extern functions
     let mut func_ids: HashMap<String, FuncId> = HashMap::new();
@@ -2515,12 +2524,17 @@ pub(crate) fn declare_runtime_imports(
             ],
             Some(types::I64),
         ),
-        ("syntra_tcp_test_wrap_fd", &[types::I32], Some(ptr_type)),
         ("syntra_try_free_pooled_map", &[ptr_type], Some(types::I32)),
+    ];
+    let testing_decls: &[(&str, &[types::Type], Option<types::Type>)] = &[
+        ("syntra_tcp_test_wrap_fd", &[types::I32], Some(ptr_type)),
         ("syntra_test_force_array_realloc_fail", &[types::I32], None),
         ("syntra_ws_test_random_enable", &[types::I32], None),
     ];
-    for &(name, params, ret_ty) in sq_decls {
+    let all_decls = sq_decls
+        .iter()
+        .chain(testing_decls.iter().filter(|_| include_testing_hooks));
+    for &(name, params, ret_ty) in all_decls {
         let mut sig = cl_module.make_signature();
         sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
         for &pt in params {
@@ -2582,8 +2596,9 @@ pub fn compile_module_to_object_with_debug(
     .map_err(|e| BackendError::Module(e.to_string()))?;
     let mut cl_module = ObjectModule::new(obj_builder);
 
-    // 1. Declare C Runtime extern functions
-    let mut func_ids = declare_runtime_imports(&mut cl_module, ptr_type)?;
+    // 1. Declare C Runtime extern functions (omit SYNTRA_TESTING-only hooks so COFF linkers
+    // do not fail with unresolved externals on unused test symbols).
+    let mut func_ids = declare_runtime_imports_internal(&mut cl_module, ptr_type, false)?;
 
     // 2. Define static string literals in rodata
     let mut string_data_ids: HashMap<String, DataId> = HashMap::new();
@@ -4610,7 +4625,7 @@ pub(crate) fn ensure_cached_runtime_object(
 
     if !output.status.success() {
         let _ = fs::remove_file(&tmp_o);
-        let err_msg = String::from_utf8_lossy(&output.stderr);
+        let err_msg = format_command_diagnostics(&output);
         return Err(BackendError::Linker(format!(
             "Failed to compile native runtime '{name}':\n{err_msg}"
         )));
@@ -4857,9 +4872,20 @@ pub fn link_executable_with_libs(
     }
 
     if !output.status.success() {
-        let err_msg = String::from_utf8_lossy(&output.stderr);
+        let err_msg = format_command_diagnostics(&output);
         return Err(BackendError::Linker(format!("Linker failed:\n{err_msg}")));
     }
 
     Ok(())
+}
+
+fn format_command_diagnostics(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stdout.into_owned(),
+        (true, false) => stderr.into_owned(),
+        (false, false) => format!("{stdout}\n{stderr}"),
+    }
 }

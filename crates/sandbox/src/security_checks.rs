@@ -1522,15 +1522,32 @@ mod tests {
         assert!(verify_mountinfo_topology(&no_dev_null, &[]).is_err());
 
         // Reject traversal path in allowlist
-        assert!(validate_allowlist_path(Path::new("/lib/../etc/passwd")).is_err());
-        assert!(validate_allowlist_path(Path::new("relative/libfoo.so")).is_err());
-        assert!(validate_allowlist_path(Path::new("/lib64/libc.so.6")).is_ok());
-        assert!(validate_approved_system_library_path(Path::new("/lib/libc.so.6")).is_ok());
-        assert!(
-            validate_approved_system_library_path(Path::new("/usr/lib64/libsyntra.so")).is_ok()
-        );
-        assert!(validate_approved_system_library_path(Path::new("/etc/passwd")).is_err());
-        assert!(validate_approved_system_library_path(Path::new("/liberty/libbad.so")).is_err());
+        #[cfg(unix)]
+        {
+            assert!(validate_allowlist_path(Path::new("/lib/../etc/passwd")).is_err());
+            assert!(validate_allowlist_path(Path::new("relative/libfoo.so")).is_err());
+            assert!(validate_allowlist_path(Path::new("/lib64/libc.so.6")).is_ok());
+            assert!(validate_approved_system_library_path(Path::new("/lib/libc.so.6")).is_ok());
+            assert!(
+                validate_approved_system_library_path(Path::new("/usr/lib64/libsyntra.so")).is_ok()
+            );
+            assert!(validate_approved_system_library_path(Path::new("/etc/passwd")).is_err());
+            assert!(
+                validate_approved_system_library_path(Path::new("/liberty/libbad.so")).is_err()
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert!(validate_allowlist_path(Path::new(r"C:\Windows\..\evil.dll")).is_err());
+            assert!(validate_allowlist_path(Path::new(r"relative\libfoo.dll")).is_err());
+            assert!(
+                validate_allowlist_path(Path::new(r"C:\Windows\System32\kernel32.dll")).is_ok()
+            );
+            assert!(validate_approved_system_library_path(Path::new(
+                r"C:\Windows\System32\kernel32.dll"
+            ))
+            .is_err());
+        }
     }
 
     fn mk_nl_link_msg(ifindex: i32, flags: u32, name: &str) -> Vec<u8> {
