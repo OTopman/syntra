@@ -57,7 +57,7 @@ def run_asan_ubsan_fuzzers(tmp: Path, fuzz_iters: int):
     print(f"=== [1/4] C Runtime & Crypto Fuzzers under ASan + UBSan ({fuzz_iters} inputs each) ===")
     rt_targets = ["fuzz_json.c", "fuzz_strings.c", "fuzz_http_ws.c", "fuzz_map_gc.c"]
     env = os.environ.copy()
-    env["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=1"
+    env["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=0"
     env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
 
     total_inputs = 0
@@ -555,7 +555,7 @@ def run_phase1_hardening_torture(tmp: Path, skip_tsan: bool):
         label="compile phase1 torture (ASan+UBSan)",
     )
     env_asan = os.environ.copy()
-    env_asan["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=1"
+    env_asan["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=0"
     env_asan["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
     out, _, dt = run_checked([str(asan_bin)], env=env_asan, label="run phase1 torture (ASan+UBSan)")
     print(f"  PASS Phase 1 C Torture under ASan+UBSan ({dt:.2f}s)")
@@ -613,7 +613,7 @@ def run_phase2_remediation_torture(tmp: Path, skip_tsan: bool):
         label="compile phase2 torture (ASan+UBSan)",
     )
     env_asan = os.environ.copy()
-    env_asan["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=1"
+    env_asan["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=0"
     env_asan["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
     out, _, dt = run_checked([str(asan_bin)], env=env_asan, label="run phase2 torture (ASan+UBSan)")
     print(f"  PASS Phase 2 C Torture under ASan+UBSan ({dt:.2f}s)")

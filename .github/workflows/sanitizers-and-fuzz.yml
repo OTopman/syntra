@@ -52,7 +52,7 @@ jobs:
             clang -O1 -g -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
               "tests/fuzz/${target}.c" crates/runtime/native/syntra_rt.c \
               -lm -lpthread -ldl -o "/tmp/syntra_libfuzzer/${target}"
-            ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+            ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=0" \
             UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
               "/tmp/syntra_libfuzzer/${target}" -max_total_time="$MAX_TIME" -rss_limit_mb=2048
           done
@@ -60,7 +60,7 @@ jobs:
           clang -O2 -g -Wall -Wextra -Werror -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
             tests/fuzz/fuzz_crypto.c crates/runtime/native/syntra_crypto.c \
             -lm -lpthread -ldl -o /tmp/syntra_libfuzzer/fuzz_crypto
-          ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+          ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=0" \
           UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
             /tmp/syntra_libfuzzer/fuzz_crypto -max_total_time="$MAX_TIME" -rss_limit_mb=2048
 

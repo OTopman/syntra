@@ -1071,7 +1071,7 @@ char* syntra_concat_str(const char* a, const char* b) {
     return syntra_concat_str_new(a, b);
 }
 
-static const char g_digits100[200] =
+static const char g_digits100[] =
     "0001020304050607080910111213141516171819"
     "2021222324252627282930313233343536373839"
     "4041424344454647484950515253545556575859"
@@ -1213,7 +1213,7 @@ char* syntra_bool_to_str(int64_t v) {
 }
 
 #if !defined(__SSSE3__)
-static const char hex_pairs[512] =
+static const char hex_pairs[] =
     "000102030405060708090a0b0c0d0e0f"
     "101112131415161718191a1b1c1d1e1f"
     "202122232425262728292a2b2c2d2e2f"
@@ -11943,7 +11943,7 @@ char* syntra_crypto_secure_random_hex(int64_t count) {
         return NULL;
     }
     char* out = (char*)(hdr + 1);
-    static const char hex_chars[16] = "0123456789abcdef";
+    static const char hex_chars[] = "0123456789abcdef";
     uint8_t random_block[4096];
     int64_t offset = 0;
     while (offset < count) {
@@ -13181,7 +13181,7 @@ char* syntra_crypto_sha512_str(const char* input) {
     size_t len = strlen(input);
     uint8_t out[64];
     syntra_crypto_sha512_raw((const uint8_t*)input, len, out);
-    static const char hex[16] = "0123456789abcdef";
+    static const char hex[] = "0123456789abcdef";
     syntra_str_hdr_t* hdr = syntra_alloc_str_hdr_bytes(129u);
     if (!hdr) {
         syntra_crypto_zeroize_buf(out, sizeof(out));

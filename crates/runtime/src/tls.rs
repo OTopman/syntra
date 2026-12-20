@@ -367,8 +367,12 @@ impl TlsTcpStream {
                 }
                 self.conn = std::ptr::null_mut();
             }
-            if let TlsSocketBacking::Tcp(ref tcp) = self.backing {
-                let _ = tcp.shutdown(std::net::Shutdown::Both);
+            match &self.backing {
+                TlsSocketBacking::Tcp(tcp) => {
+                    let _ = tcp.shutdown(std::net::Shutdown::Both);
+                }
+                #[cfg(unix)]
+                TlsSocketBacking::Owned(_) => {}
             }
         }
     }

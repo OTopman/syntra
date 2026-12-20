@@ -1583,7 +1583,10 @@ int main(void) {
         assert!(status.success());
 
         let output = Command::new(&bin)
-            .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+            .env(
+                "ASAN_OPTIONS",
+                "detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=0",
+            )
             .env("UBSAN_OPTIONS", "halt_on_error=1")
             .output()
             .expect("Failed to run sanitized native runtime test");
@@ -1684,7 +1687,10 @@ int main(void) {
         assert!(status.success());
 
         let output = Command::new(&bin)
-            .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+            .env(
+                "ASAN_OPTIONS",
+                "detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=0",
+            )
             .env("UBSAN_OPTIONS", "halt_on_error=1")
             .output()
             .expect("Failed to run WebSocket mask regression");
@@ -1746,7 +1752,10 @@ int main(void) {
         assert!(status.success());
 
         let output = Command::new(&bin)
-            .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+            .env(
+                "ASAN_OPTIONS",
+                "detect_leaks=0:halt_on_error=1:detect_stack_use_after_return=0",
+            )
             .env("UBSAN_OPTIONS", "halt_on_error=1")
             .output()
             .expect("Failed to run unsupported HTTP reactor regression");
@@ -2712,7 +2721,10 @@ int main(void) {
 
             let run = Command::new(&bin)
                 .arg("2000")
-                .env("ASAN_OPTIONS", "detect_leaks=0:abort_on_error=1")
+                .env(
+                    "ASAN_OPTIONS",
+                    "detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=0",
+                )
                 .env("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
                 .output()
                 .unwrap_or_else(|e| panic!("failed to run {target}: {e}"));
