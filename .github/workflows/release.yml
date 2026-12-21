@@ -83,7 +83,7 @@ jobs:
             artifact: macos-x86_64
             ext: tar.gz
             include_supervisor: false
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact: macos-arm64
             ext: tar.gz
