@@ -116,7 +116,6 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release syn binary
-        shell: bash
         run: cargo build --release --bin syn --target ${{ matrix.target }}
 
       - name: Build release Linux Tier-1 sandbox supervisor
