@@ -20,7 +20,7 @@
 #define SYNTRA_SQLITE_OPEN_READWRITE 0x00000002
 #define SYNTRA_SQLITE_OPEN_CREATE 0x00000004
 #define SYNTRA_SQLITE_OPEN_FULLMUTEX 0x00010000
-#define SYNTRA_SQLITE_TRANSIENT ((void (*)(void*))(-1))
+#define SYNTRA_SQLITE_TRANSIENT ((void (*)(void*))(intptr_t)(-1))
 
 #define SYNTRA_DB_MAX_CONNS_CAP 4096u
 #define SYNTRA_DB_MAX_STMTS_CAP 16384u
@@ -134,54 +134,64 @@ static void sq_load_syms_impl(void) {
 #endif
         NULL
     };
-    void* lib = NULL;
     for (size_t i = 0; candidates[i] != NULL; i++) {
 #if defined(_WIN32)
-        lib = (void*)LoadLibraryA(candidates[i]);
+        void* lib = (void*)LoadLibraryA(candidates[i]);
 #else
-        lib = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
+        void* lib = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
 #endif
-        if (lib) break;
-    }
-    if (!lib) return;
+        if (!lib) continue;
 
-    g_sq.lib = lib;
-    *(void**)(&g_sq.open_v2) = sq_dlsym(lib, "sqlite3_open_v2");
-    *(void**)(&g_sq.close_v2) = sq_dlsym(lib, "sqlite3_close_v2");
-    *(void**)(&g_sq.busy_timeout) = sq_dlsym(lib, "sqlite3_busy_timeout");
-    *(void**)(&g_sq.exec) = sq_dlsym(lib, "sqlite3_exec");
-    *(void**)(&g_sq.free_fn) = sq_dlsym(lib, "sqlite3_free");
-    *(void**)(&g_sq.errmsg) = sq_dlsym(lib, "sqlite3_errmsg");
-    *(void**)(&g_sq.changes) = sq_dlsym(lib, "sqlite3_changes");
-    *(void**)(&g_sq.last_insert_rowid) = sq_dlsym(lib, "sqlite3_last_insert_rowid");
-    *(void**)(&g_sq.prepare_v2) = sq_dlsym(lib, "sqlite3_prepare_v2");
-    *(void**)(&g_sq.bind_int64) = sq_dlsym(lib, "sqlite3_bind_int64");
-    *(void**)(&g_sq.bind_double) = sq_dlsym(lib, "sqlite3_bind_double");
-    *(void**)(&g_sq.bind_text) = sq_dlsym(lib, "sqlite3_bind_text");
-    *(void**)(&g_sq.bind_blob) = sq_dlsym(lib, "sqlite3_bind_blob");
-    *(void**)(&g_sq.bind_null) = sq_dlsym(lib, "sqlite3_bind_null");
-    *(void**)(&g_sq.step) = sq_dlsym(lib, "sqlite3_step");
-    *(void**)(&g_sq.reset) = sq_dlsym(lib, "sqlite3_reset");
-    *(void**)(&g_sq.clear_bindings) = sq_dlsym(lib, "sqlite3_clear_bindings");
-    *(void**)(&g_sq.finalize) = sq_dlsym(lib, "sqlite3_finalize");
-    *(void**)(&g_sq.column_count) = sq_dlsym(lib, "sqlite3_column_count");
-    *(void**)(&g_sq.column_name) = sq_dlsym(lib, "sqlite3_column_name");
-    *(void**)(&g_sq.column_type) = sq_dlsym(lib, "sqlite3_column_type");
-    *(void**)(&g_sq.column_int64) = sq_dlsym(lib, "sqlite3_column_int64");
-    *(void**)(&g_sq.column_double) = sq_dlsym(lib, "sqlite3_column_double");
-    *(void**)(&g_sq.column_text) = sq_dlsym(lib, "sqlite3_column_text");
-    *(void**)(&g_sq.column_blob) = sq_dlsym(lib, "sqlite3_column_blob");
-    *(void**)(&g_sq.column_bytes) = sq_dlsym(lib, "sqlite3_column_bytes");
+        syntra_sqlite_syms_t tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.lib = lib;
+        *(void**)(&tmp.open_v2) = sq_dlsym(lib, "sqlite3_open_v2");
+        *(void**)(&tmp.close_v2) = sq_dlsym(lib, "sqlite3_close_v2");
+        *(void**)(&tmp.busy_timeout) = sq_dlsym(lib, "sqlite3_busy_timeout");
+        *(void**)(&tmp.exec) = sq_dlsym(lib, "sqlite3_exec");
+        *(void**)(&tmp.free_fn) = sq_dlsym(lib, "sqlite3_free");
+        *(void**)(&tmp.errmsg) = sq_dlsym(lib, "sqlite3_errmsg");
+        *(void**)(&tmp.changes) = sq_dlsym(lib, "sqlite3_changes");
+        *(void**)(&tmp.last_insert_rowid) = sq_dlsym(lib, "sqlite3_last_insert_rowid");
+        *(void**)(&tmp.prepare_v2) = sq_dlsym(lib, "sqlite3_prepare_v2");
+        *(void**)(&tmp.bind_int64) = sq_dlsym(lib, "sqlite3_bind_int64");
+        *(void**)(&tmp.bind_double) = sq_dlsym(lib, "sqlite3_bind_double");
+        *(void**)(&tmp.bind_text) = sq_dlsym(lib, "sqlite3_bind_text");
+        *(void**)(&tmp.bind_blob) = sq_dlsym(lib, "sqlite3_bind_blob");
+        *(void**)(&tmp.bind_null) = sq_dlsym(lib, "sqlite3_bind_null");
+        *(void**)(&tmp.step) = sq_dlsym(lib, "sqlite3_step");
+        *(void**)(&tmp.reset) = sq_dlsym(lib, "sqlite3_reset");
+        *(void**)(&tmp.clear_bindings) = sq_dlsym(lib, "sqlite3_clear_bindings");
+        *(void**)(&tmp.finalize) = sq_dlsym(lib, "sqlite3_finalize");
+        *(void**)(&tmp.column_count) = sq_dlsym(lib, "sqlite3_column_count");
+        *(void**)(&tmp.column_name) = sq_dlsym(lib, "sqlite3_column_name");
+        *(void**)(&tmp.column_type) = sq_dlsym(lib, "sqlite3_column_type");
+        *(void**)(&tmp.column_int64) = sq_dlsym(lib, "sqlite3_column_int64");
+        *(void**)(&tmp.column_double) = sq_dlsym(lib, "sqlite3_column_double");
+        *(void**)(&tmp.column_text) = sq_dlsym(lib, "sqlite3_column_text");
+        *(void**)(&tmp.column_blob) = sq_dlsym(lib, "sqlite3_column_blob");
+        *(void**)(&tmp.column_bytes) = sq_dlsym(lib, "sqlite3_column_bytes");
 
-    if (g_sq.open_v2 && g_sq.close_v2 && g_sq.exec && g_sq.free_fn && g_sq.errmsg
-        && g_sq.prepare_v2 && g_sq.bind_int64 && g_sq.bind_double && g_sq.bind_text
-        && g_sq.bind_null && g_sq.step && g_sq.reset && g_sq.finalize
-        && g_sq.column_count && g_sq.column_name && g_sq.column_type
-        && g_sq.column_int64 && g_sq.column_double && g_sq.column_text) {
+        if (tmp.open_v2 && tmp.close_v2 && tmp.exec && tmp.free_fn && tmp.errmsg
+            && tmp.prepare_v2 && tmp.bind_int64 && tmp.bind_double && tmp.bind_text
+            && tmp.bind_null && tmp.step && tmp.reset && tmp.finalize
+            && tmp.column_count && tmp.column_name && tmp.column_type
+            && tmp.column_int64 && tmp.column_double && tmp.column_text) {
+            int (*init_fn)(void) = NULL;
+            *(void**)(&init_fn) = sq_dlsym(lib, "sqlite3_initialize");
+            if (init_fn) (void)init_fn();
+            g_sq = tmp;
 #if defined(_MSC_VER)
-        InterlockedExchange((volatile LONG*)&g_sq.ready, 1);
+            InterlockedExchange((volatile LONG*)&g_sq.ready, 1);
 #else
-        __atomic_store_n(&g_sq.ready, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_sq.ready, 1, __ATOMIC_RELEASE);
+#endif
+            return;
+        }
+#if defined(_WIN32)
+        FreeLibrary((HMODULE)lib);
+#else
+        dlclose(lib);
 #endif
     }
 }

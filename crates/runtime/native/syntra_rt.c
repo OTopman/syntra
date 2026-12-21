@@ -6245,8 +6245,74 @@ void* syntra_dir_list(const char* path) {
         return syntra_alloc_array(0);
     }
 #ifdef _WIN32
-    syntra_set_error("Dir.list not implemented on Win32 yet");
-    return syntra_alloc_array(0);
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        syntra_set_error("Dir.list failed to open directory");
+        return syntra_alloc_array(0);
+    }
+    size_t plen = strlen(path);
+    if (plen > 32000u) {
+        syntra_set_error("Dir.list path too long");
+        return syntra_alloc_array(0);
+    }
+    char* pattern = (char*)malloc(plen + 3u);
+    if (!pattern) {
+        syntra_set_error("Dir.list allocation failed");
+        return syntra_alloc_array(0);
+    }
+    memcpy(pattern, path, plen);
+    if (path[plen - 1u] == '/' || path[plen - 1u] == '\\') {
+        pattern[plen] = '*';
+        pattern[plen + 1u] = '\0';
+    } else {
+        pattern[plen] = '\\';
+        pattern[plen + 1u] = '*';
+        pattern[plen + 2u] = '\0';
+    }
+    WIN32_FIND_DATAA ffd;
+    HANDLE hfind = FindFirstFileA(pattern, &ffd);
+    free(pattern);
+    if (hfind == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+            return syntra_alloc_array(0);
+        }
+        syntra_set_error("Dir.list failed to open directory");
+        return syntra_alloc_array(0);
+    }
+    size_t cap = 32, count = 0;
+    char** names = (char**)malloc(cap * sizeof(char*));
+    if (!names) {
+        FindClose(hfind);
+        syntra_set_error("Dir.list allocation failed");
+        return syntra_alloc_array(0);
+    }
+    do {
+        if (strcmp(ffd.cFileName, ".") == 0 || strcmp(ffd.cFileName, "..") == 0) continue;
+        if (count == cap) {
+            size_t next_cap = cap * 2u;
+            char** grown = (char**)realloc(names, next_cap * sizeof(char*));
+            if (!grown) break;
+            names = grown;
+            cap = next_cap;
+        }
+        char* copy = strdup(ffd.cFileName);
+        if (!copy) break;
+        names[count++] = copy;
+    } while (FindNextFileA(hfind, &ffd) != 0);
+    FindClose(hfind);
+    if (count > 1) {
+        qsort(names, count, sizeof(char*), syntra_cstr_cmp);
+    }
+    syntra_array_t* arr = (syntra_array_t*)syntra_alloc_array((int64_t)count);
+    for (size_t i = 0; i < count; i++) {
+        if (arr && arr->elements) {
+            arr->elements[i] = (int64_t)(uintptr_t)syntra_owned_string_register(names[i]);
+        } else {
+            free(names[i]);
+        }
+    }
+    free(names);
+    return arr ? (void*)arr : syntra_alloc_array(0);
 #else
     DIR* dir = opendir(path);
     if (!dir) {

@@ -41,7 +41,8 @@ fn run_three_way_parity(test_name: &str, source: &str) -> (String, String, Strin
         .expect("run interpreter");
     assert!(
         interp_out.status.success(),
-        "[{test_name}] interpreter failed:\nstdout:\n{}\nstderr:\n{}",
+        "[{test_name}] interpreter failed (code {:?}):\nstdout:\n{}\nstderr:\n{}",
+        interp_out.status.code(),
         String::from_utf8_lossy(&interp_out.stdout),
         String::from_utf8_lossy(&interp_out.stderr)
     );
