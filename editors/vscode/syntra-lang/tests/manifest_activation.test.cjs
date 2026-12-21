@@ -37,6 +37,14 @@ assert.doesNotMatch(snippetText, /\$\{7\|/, 'package snippet must not skip tabst
 const packageExample = fs.readFileSync(path.join(extensionRoot, '..', '..', '..', 'Package.syn'), 'utf8');
 assert.doesNotMatch(packageExample, /memory_domains/, 'the checked-in package example must not select an unsupported mode');
 
+const commandsSrc = fs.readFileSync(path.join(extensionRoot, 'src', 'commands.ts'), 'utf8');
+const contributedCommands = new Set((manifest.contributes.commands || []).map((c) => c.command));
+for (const cmd of ['syntra.runFile', 'syntra.runFast', 'syntra.buildNative', 'syntra.buildRelease']) {
+  assert.ok(contributedCommands.has(cmd), `package.json must contribute command ${cmd}`);
+  assert.ok(commandsSrc.includes(`'${cmd}'`), `commands.ts must register command ${cmd}`);
+}
+assert.ok(commandsSrc.includes('vscode.workspace.isTrusted'), 'commands.ts must enforce workspace trust before running syn tasks');
+
 assert.ok(fs.existsSync(path.join(extensionRoot, '.vscodeignore')), '.vscodeignore must exist for clean VSIX packaging');
 
 process.stdout.write('Syntra manifest, activation, debugger, tasks, and packaging checks passed.\n');

@@ -77,6 +77,11 @@ export class SyntraStatusBar {
                 command: 'syntra.runFile',
             },
             {
+                label: '$(flame) Run Current File (Native Fast)',
+                detail: 'Compile and execute via cached Cranelift native binary (syn run --fast)',
+                command: 'syntra.runFast',
+            },
+            {
                 label: '$(debug-alt) Debug Current File',
                 detail: 'Start interactive DAP debug session (syn debug --dap)',
                 command: 'syntra.debugFile',
@@ -100,6 +105,11 @@ export class SyntraStatusBar {
                 label: '$(package) Build Native Standalone Binary',
                 detail: 'Compile to native binary via Cranelift (syn build)',
                 command: 'syntra.buildNative',
+            },
+            {
+                label: '$(rocket) Build Release Binary (LLVM -O3)',
+                detail: 'Compile to maximum-speed native binary via LLVM -O3 + ThinLTO (syn build --release)',
+                command: 'syntra.buildRelease',
             },
             {
                 label: '$(bug) Build Native with Debug Info (-g --debug-map)',

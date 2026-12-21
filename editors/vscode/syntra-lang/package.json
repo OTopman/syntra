@@ -294,6 +294,12 @@
         "icon": "$(play)"
       },
       {
+        "command": "syntra.runFast",
+        "title": "Syntra: Run File (Native Fast)",
+        "category": "Syntra",
+        "icon": "$(flame)"
+      },
+      {
         "command": "syntra.debugFile",
         "title": "Syntra: Debug Active File",
         "category": "Syntra",
@@ -310,6 +316,12 @@
         "title": "Syntra: Build Native Standalone Binary",
         "category": "Syntra",
         "icon": "$(package)"
+      },
+      {
+        "command": "syntra.buildRelease",
+        "title": "Syntra: Build Release Binary (LLVM -O3)",
+        "category": "Syntra",
+        "icon": "$(rocket)"
       },
       {
         "command": "syntra.buildDebug",
@@ -396,8 +408,13 @@
         },
         {
           "when": "resourceLangId == syntra",
-          "command": "syntra.checkFile",
+          "command": "syntra.buildRelease",
           "group": "Syntra@5"
+        },
+        {
+          "when": "resourceLangId == syntra",
+          "command": "syntra.checkFile",
+          "group": "Syntra@6"
         }
       ],
       "editor/title": [

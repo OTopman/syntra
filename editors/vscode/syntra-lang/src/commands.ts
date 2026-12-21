@@ -12,6 +12,12 @@ import { SyntraLspClient } from './client';
 
 export function registerCommands(context: vscode.ExtensionContext, client: SyntraLspClient): void {
     const runTaskCommand = async (label: string, args: string[], cwd: string): Promise<void> => {
+        if (!vscode.workspace.isTrusted) {
+            vscode.window.showWarningMessage(
+                'Syntra CLI commands are disabled in untrusted workspaces. Trust this workspace to run local syn commands.'
+            );
+            return;
+        }
         const binary = client.resolveSynBinary();
         const exec = new vscode.ProcessExecution(binary, args, { cwd });
         const task = new vscode.Task(
@@ -53,6 +59,12 @@ export function registerCommands(context: vscode.ExtensionContext, client: Syntr
             await runTaskCommand(`Run ${path.basename(file)}`, ['run', file], path.dirname(file));
         }),
 
+        vscode.commands.registerCommand('syntra.runFast', async () => {
+            const file = await getSavedActiveSynFile();
+            if (!file) return;
+            await runTaskCommand(`Run Fast ${path.basename(file)}`, ['run', '--fast', file], path.dirname(file));
+        }),
+
         vscode.commands.registerCommand('syntra.debugFile', async () => {
             const file = await getSavedActiveSynFile();
             if (!file) return;
@@ -81,6 +93,16 @@ export function registerCommands(context: vscode.ExtensionContext, client: Syntr
             const file = await getSavedActiveSynFile();
             if (!file) return;
             await runTaskCommand(`Build ${path.basename(file)}`, ['build', file], path.dirname(file));
+        }),
+
+        vscode.commands.registerCommand('syntra.buildRelease', async () => {
+            const file = await getSavedActiveSynFile();
+            if (!file) return;
+            await runTaskCommand(
+                `Build Release ${path.basename(file)}`,
+                ['build', '--release', file],
+                path.dirname(file)
+            );
         }),
 
         vscode.commands.registerCommand('syntra.buildDebug', async () => {

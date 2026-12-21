@@ -88,23 +88,23 @@
         },
         {
           "name": "constant.numeric.hex.syntra",
-          "match": "\\b0x[0-9a-fA-F_]+\\b"
+          "match": "\\b0[xX][0-9a-fA-F]+\\b"
         },
         {
           "name": "constant.numeric.octal.syntra",
-          "match": "\\b0o[0-7_]+\\b"
+          "match": "\\b0[oO][0-7]+\\b"
         },
         {
           "name": "constant.numeric.binary.syntra",
-          "match": "\\b0b[01_]+\\b"
+          "match": "\\b0[bB][01]+\\b"
         },
         {
           "name": "constant.numeric.float.syntra",
-          "match": "\\b[0-9][0-9_]*(?:\\.[0-9][0-9_]*(?:[eE][+-]?[0-9_]+)?|[eE][+-]?[0-9_]+)\\b"
+          "match": "\\b[0-9]+(?:\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)\\b"
         },
         {
           "name": "constant.numeric.integer.syntra",
-          "match": "\\b[0-9][0-9_]*\\b"
+          "match": "\\b[0-9]+\\b"
         }
       ]
     },
@@ -112,7 +112,7 @@
       "patterns": [
         {
           "name": "keyword.control.syntra",
-          "match": "\\b(if|else|while|for|in|break|continue|match|return|try|catch|finally|throw|select|case|default)\\b"
+          "match": "\\b(if|else|while|for|in|break|continue|return|try|catch|finally|throw)\\b"
         },
         {
           "name": "keyword.declaration.function.syntra",
@@ -120,11 +120,11 @@
         },
         {
           "name": "keyword.declaration.type.syntra",
-          "match": "\\b(class|interface|enum|struct|namespace|package)\\b"
+          "match": "\\b(class|interface|struct|namespace|package)\\b"
         },
         {
           "name": "keyword.other.syntra",
-          "match": "\\b(import|new|this|super|public|private|static|override|const|let|mut|async|await|implements|extends|extern|custom)\\b"
+          "match": "\\b(import|new|this|super|public|private|static|override|const|async|await|implements|extends|extern|custom)\\b"
         }
       ]
     },
@@ -163,7 +163,7 @@
       "patterns": [
         {
           "name": "keyword.operator.arrow.syntra",
-          "match": "=>|->"
+          "match": "=>"
         },
         {
           "name": "keyword.operator.comparison.syntra",
@@ -171,7 +171,7 @@
         },
         {
           "name": "keyword.operator.assignment.compound.syntra",
-          "match": "<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^="
+          "match": "\\+=|-=|\\*=|/=|%="
         },
         {
           "name": "keyword.operator.assignment.syntra",

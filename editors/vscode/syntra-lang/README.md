@@ -1,79 +1,72 @@
-# Syntra Language Extension for VS Code (`syntra-lang`)
+# Syntra Language Support for VS Code (`syntra-lang`)
 
-Official lightweight VS Code extension for the **Syntra** programming language.
+Official VS Code and Cursor extension for the **Syntra** programming language (`v1.0.0`).
 
 ## Features
 
-- **Full Syntax Highlighting**: TextMate grammar for keywords (`fn`, `class`, `Task`, `Channel`, `ThreadPool`, `select`), strings with string interpolation (`\{expr}`), doc-comments (`///`), and types.
-- **Interactive Language Server Protocol (LSP)**: Direct zero-dependency connection to `syn lsp`:
-  - **Live Diagnostics**: Real-time syntax and type error squiggles as you type.
-  - **Autocomplete & IntelliSense**: Keywords, built-in standard library classes, methods, and functions.
-  - **Hover Documentation**: Detailed type signatures and markdown doc-comments on hover.
-  - **Go to Definition**: Jump directly to functions, classes, and variable declarations (`F12`).
-  - **Document Outline / Symbols**: File outline of classes, functions, and methods (`Ctrl+Shift+O` / `Cmd+Shift+O`).
+- **Syntax Highlighting**: TextMate grammars for `.syn` / `.sy` / `Package.syn` (including `$"...{expr}"` string interpolation, nested block comments `/* ... */`, doc comments `///`, and all v1.0.0 standard-library types) and dedicated `syntra.toml` manifest highlighting.
+- **Language Server Protocol (`syn lsp`)**:
+  - Live syntax, type, and memory-domain diagnostics.
+  - Autocomplete, signature help, hover docs, go-to-definition (`F12`), scope-aware rename, and document outline (`Ctrl+Shift+O` / `Cmd+Shift+O`).
+- **Interactive Debugging (`syn debug --dap`)**: Breakpoints, call stacks, local variables, stepping, and expression evaluation directly in VS Code.
+- **Built-in Commands & Quick Actions Menu**:
+  - Run (`syn run`), Run Fast (`syn run --fast`), Run with SAR (`syn run --sar`)
+  - Build Native (`syn build`), Build Release LLVM `-O3` (`syn build --release`), Build Debug (`syn build -g --debug-map`)
+  - Test Explorer & commands (`syn test`, `syn test --native`)
+  - Check (`syn check`), Format (`syn fmt`), Docs (`syn doc`), Install (`syn install`), and SECE Experiments (`syn experiment`)
+- **Workspace Trust Security**: Syntax highlighting and offline editing work in untrusted workspaces; spawning local `syn` binaries (LSP, DAP, tasks, tests, and CLI commands) requires a trusted workspace.
 
 ---
 
 ## Installation
 
-### Method 1: Automated Script (Fastest & Recommended)
-Run the automated installation script from the project root:
+### Method 1: Install `.vsix` from GitHub Releases (Recommended)
+Download `syntra-lang-1.0.0.vsix` from the Syntra GitHub Release page, then run:
+
+```bash
+code --install-extension syntra-lang-1.0.0.vsix
+```
+
+### Method 2: Automated Script from Source (macOS / Linux)
+From the repository root:
 
 ```bash
 ./install_extension.sh
 ```
 
-Then in VS Code, press `Cmd+Shift+P` (or `Ctrl+Shift+P`) and run **`Developer: Reload Window`**.
+Then press `Cmd+Shift+P` (or `Ctrl+Shift+P`) and run **`Developer: Reload Window`**.
 
----
+### Method 3: Manual Copy (Windows / macOS / Linux)
+Compile the extension first (`cd editors/vscode/syntra-lang && npm ci && npm run compile`), then copy the extension files into your editor's extensions directory:
 
-### Method 2: Manual Copy
-
-Set `SYNTRA_ROOT` to your Syntra checkout, then copy the extension folder:
-
-```bash
-# macOS / Linux
-SYNTRA_ROOT="/path/to/syntra"
-mkdir -p ~/.vscode/extensions/syntra-lang
-cp -R "$SYNTRA_ROOT/editors/vscode/syntra-lang/." ~/.vscode/extensions/syntra-lang/
-
-# Windows (Command Prompt)
-set SYNTRA_ROOT=C:\path\to\syntra
-xcopy /E /I "%SYNTRA_ROOT%\editors\vscode\syntra-lang" "%USERPROFILE%\.vscode\extensions\syntra-lang"
+```powershell
+# Windows (PowerShell)
+$src = "C:\path\to\syntra\editors\vscode\syntra-lang"
+$dst = "$env:USERPROFILE\.vscode\extensions\syntra-lang"
+New-Item -ItemType Directory -Force $dst | Out-Null
+Copy-Item -Recurse -Force "$src\package.json","$src\README.md","$src\language-configuration.json","$src\toml-language-configuration.json","$src\out","$src\syntaxes","$src\snippets","$src\icons" $dst
 ```
 
-Then restart or reload VS Code:
-1. Press `Cmd+Shift+P` (macOS) or `Ctrl+Shift+P` (Windows/Linux).
-2. Select **`Developer: Reload Window`**.
-
----
-
-### Method 3: Symlink
-
-If you prefer symlinking for live development:
-
-```bash
-SYNTRA_ROOT="$(git rev-parse --show-toplevel)"
-ln -sfn "$SYNTRA_ROOT/editors/vscode/syntra-lang" ~/.vscode/extensions/syntra-lang
-```
+Then reload VS Code (**`Developer: Reload Window`**).
 
 ---
 
 ## Configuration & Automatic Binary Detection
 
-The extension automatically looks for the `syn` executable in:
-1. `${workspaceFolder}/target/debug/syn` (automatic when working inside this repository!)
-2. `${workspaceFolder}/target/release/syn`
-3. `~/.cargo/bin/syn`
-4. Standard system `PATH`
+In a trusted workspace, the extension automatically resolves `syn` in this order:
+1. Configured `syntra.lsp.path` (application-scoped setting; supports `~` expansion)
+2. `${workspaceFolder}/target/debug/syn` or `${workspaceFolder}/target/release/syn`
+3. `~/.syntra/bin/syn` (standard Syntra installer location)
+4. `~/.cargo/bin/syn`
+5. `/opt/homebrew/bin/syn` or `/usr/local/bin/syn` (macOS / Unix)
+6. System `PATH` (`syn` / `syn.exe`)
 
-If you have installed `syn` in a custom directory, you can specify its path in your VS Code `settings.json`:
+Custom configuration example (`settings.json`):
 
 ```json
 {
-  "syntra.lsp.path": "/path/to/syn",
-  "syntra.lsp.enabled": true
+  "syntra.lsp.path": "~/.syntra/bin/syn",
+  "syntra.lsp.enabled": true,
+  "syntra.format.onSave": false
 }
 ```
-
-Use `"syn"` to resolve the executable from `PATH`. When this repository is the active workspace, the extension automatically detects its local debug or release binary.
