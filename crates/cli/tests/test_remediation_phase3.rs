@@ -546,7 +546,7 @@ fn test_r3a_module_loader_blocks_absolute_and_traversal_dep_paths() {
     // Absolute dependency path must be rejected by manifest parser AND ModuleLoader
     let abs_toml = format!(
         "[package]\nname = \"proj\"\nversion = \"0.1.0\"\n\n[dependencies]\nevil = {{ path = \"{}\" }}\n",
-        outside.display()
+        outside.to_string_lossy().replace('\\', "/")
     );
     let abs_parse_errs = PackageManifest::parse_checked(&abs_toml)
         .expect_err("manifest parser must reject absolute dependency path");

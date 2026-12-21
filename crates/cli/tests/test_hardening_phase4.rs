@@ -853,7 +853,12 @@ func topHelper(int[] xs): int { return xs.length(); }
 fn phase4d_lsp_phase3_builtins_and_scope_aware_rename() {
     let tmp = make_temp_dir("lsp_p4");
     let doc_path = tmp.join("scope_test.syn");
-    let doc_uri = format!("file://{}", doc_path.display());
+    let doc_raw = doc_path.to_string_lossy().replace('\\', "/");
+    let doc_uri = if doc_raw.starts_with('/') {
+        format!("file://{doc_raw}")
+    } else {
+        format!("file:///{doc_raw}")
+    };
     let src = concat!(
         "func first(): int {\n",
         "    int x = 1;\n",

@@ -267,7 +267,9 @@ fn test_remediation_p2_windows_msvc_and_hardening_static_invariants() {
     // 1. syntra_rt.c: pthread.h must be guarded behind #ifndef _WIN32,
     //    MSVC atomic/TLS shims and .CRT$XCU constructor guard must exist,
     //    per-thread sig_resume_sem must replace global resume semaphore.
-    let rt_c = fs::read_to_string(root.join("crates/runtime/native/syntra_rt.c")).unwrap();
+    let rt_c = fs::read_to_string(root.join("crates/runtime/native/syntra_rt.c"))
+        .unwrap()
+        .replace("\r\n", "\n");
     assert!(
         rt_c.contains("#ifndef _WIN32\n#include <pthread.h>\n#endif"),
         "syntra_rt.c must guard <pthread.h> behind #ifndef _WIN32"

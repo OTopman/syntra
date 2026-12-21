@@ -120,7 +120,9 @@ fn phase5_version_and_license_parity() {
     }
 
     // Verify LICENSE-APACHE preserves verbatim official Sections 7, 8, and 9 protections.
-    let apache = fs::read_to_string(root.join("LICENSE-APACHE")).expect("read LICENSE-APACHE");
+    let apache = fs::read_to_string(root.join("LICENSE-APACHE"))
+        .expect("read LICENSE-APACHE")
+        .replace("\r\n", "\n");
     assert!(
         apache.contains("TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A")
             && apache.contains("solely responsible for determining the")
@@ -315,7 +317,9 @@ fn phase5_installed_release_tarball_smoke_test() {
 #[test]
 fn phase5_installer_scripts_syntax_and_safety_audit() {
     let root = workspace_root();
-    let install_sh = fs::read_to_string(root.join("scripts/install.sh")).expect("read install.sh");
+    let install_sh = fs::read_to_string(root.join("scripts/install.sh"))
+        .expect("read install.sh")
+        .replace("\r\n", "\n");
     assert!(
         install_sh.starts_with("#!/bin/sh\n"),
         "scripts/install.sh must be strictly POSIX /bin/sh compatible"
