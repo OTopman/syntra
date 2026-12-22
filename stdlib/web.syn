@@ -1710,6 +1710,9 @@ class OpenApiGenerator {
         ];
 
         Map<string, string> schemaCollector = new Map<string, string>();
+        Map<string, string> pathOps = new Map<string, string>();
+        Map<string, bool> seenPathVerb = new Map<string, bool>();
+        string[] pathOrder = [];
         Route[] routes = app.router.routes;
 
         int i = 0;
@@ -1739,22 +1742,27 @@ class OpenApiGenerator {
             }
 
             string verb = OpenApiGenerator.escapeJson(r.method.toLower());
-            out.push("    \"");
-            out.push(OpenApiGenerator.escapeJson(openApiPath));
-            out.push("\": {\n");
-            out.push("      \"");
-            out.push(verb);
-            out.push("\": {\n");
-            out.push("        \"tags\": [\"");
-            out.push(OpenApiGenerator.escapeJson(r.routeTag));
-            out.push("\"],\n");
-            out.push("        \"summary\": \"");
-            out.push(OpenApiGenerator.escapeJson(r.routeSummary));
-            out.push("\",\n");
+            string pvKey = openApiPath + "\n" + verb;
+            if (seenPathVerb.has(pvKey)) {
+                i = i + 1;
+                continue;
+            }
+            seenPathVerb.set(pvKey, true);
+
+            string[] op = [];
+            op.push("      \"");
+            op.push(verb);
+            op.push("\": {\n");
+            op.push("        \"tags\": [\"");
+            op.push(OpenApiGenerator.escapeJson(r.routeTag));
+            op.push("\"],\n");
+            op.push("        \"summary\": \"");
+            op.push(OpenApiGenerator.escapeJson(r.routeSummary));
+            op.push("\",\n");
             if (r.routeDescription.length() > 0) {
-                out.push("        \"description\": \"");
-                out.push(OpenApiGenerator.escapeJson(r.routeDescription));
-                out.push("\",\n");
+                op.push("        \"description\": \"");
+                op.push(OpenApiGenerator.escapeJson(r.routeDescription));
+                op.push("\",\n");
             }
 
             string[] pathParts = r.path.split("/");
@@ -1773,28 +1781,28 @@ class OpenApiGenerator {
             }
 
             if (paramEntries.length() > 0) {
-                out.push("        \"parameters\": [\n");
-                out.push(paramEntries.join(",\n"));
-                out.push("\n        ],\n");
+                op.push("        \"parameters\": [\n");
+                op.push(paramEntries.join(",\n"));
+                op.push("\n        ],\n");
             }
 
             if (r.requestSchemaName.length() > 0) {
                 schemaCollector.set(r.requestSchemaName, r.requestSchemaJson);
-                out.push("        \"requestBody\": {\n");
-                out.push("          \"required\": true,\n");
-                out.push("          \"content\": {\n");
-                out.push("            \"application/json\": {\n");
-                out.push("              \"schema\": {\n");
-                out.push("                \"$ref\": \"#/components/schemas/");
-                out.push(OpenApiGenerator.escapeJson(r.requestSchemaName));
-                out.push("\"\n");
-                out.push("              }\n");
-                out.push("            }\n");
-                out.push("          }\n");
-                out.push("        },\n");
+                op.push("        \"requestBody\": {\n");
+                op.push("          \"required\": true,\n");
+                op.push("          \"content\": {\n");
+                op.push("            \"application/json\": {\n");
+                op.push("              \"schema\": {\n");
+                op.push("                \"$ref\": \"#/components/schemas/");
+                op.push(OpenApiGenerator.escapeJson(r.requestSchemaName));
+                op.push("\"\n");
+                op.push("              }\n");
+                op.push("            }\n");
+                op.push("          }\n");
+                op.push("        },\n");
             }
 
-            out.push("        \"responses\": {\n");
+            op.push("        \"responses\": {\n");
             int statusCode = r.responseStatusCode;
             if (statusCode == 0) {
                 statusCode = 200;
@@ -1804,39 +1812,56 @@ class OpenApiGenerator {
                 desc = "OK";
             }
 
-            out.push("          \"");
-            out.push("" + statusCode);
-            out.push("\": {\n");
-            out.push("            \"description\": \"");
-            out.push(OpenApiGenerator.escapeJson(desc));
-            out.push("\"");
+            op.push("          \"");
+            op.push("" + statusCode);
+            op.push("\": {\n");
+            op.push("            \"description\": \"");
+            op.push(OpenApiGenerator.escapeJson(desc));
+            op.push("\"");
 
             if (r.responseSchemaName.length() > 0) {
                 schemaCollector.set(r.responseSchemaName, r.responseSchemaJson);
-                out.push(",\n");
-                out.push("            \"content\": {\n");
-                out.push("              \"application/json\": {\n");
-                out.push("                \"schema\": {\n");
-                out.push("                  \"$ref\": \"#/components/schemas/");
-                out.push(OpenApiGenerator.escapeJson(r.responseSchemaName));
-                out.push("\"\n");
-                out.push("                }\n");
-                out.push("              }\n");
-                out.push("            }\n");
+                op.push(",\n");
+                op.push("            \"content\": {\n");
+                op.push("              \"application/json\": {\n");
+                op.push("                \"schema\": {\n");
+                op.push("                  \"$ref\": \"#/components/schemas/");
+                op.push(OpenApiGenerator.escapeJson(r.responseSchemaName));
+                op.push("\"\n");
+                op.push("                }\n");
+                op.push("              }\n");
+                op.push("            }\n");
             } else {
-                out.push("\n");
+                op.push("\n");
             }
-            out.push("          }\n");
-            out.push("        }\n");
-            out.push("      }\n");
-            out.push("    }");
+            op.push("          }\n");
+            op.push("        }\n");
+            op.push("      }");
 
-            if (i + 1 < routes.length()) {
-                out.push(",\n");
+            string opJson = op.join("");
+            if (pathOps.has(openApiPath)) {
+                pathOps.set(openApiPath, pathOps.get(openApiPath) + ",\n" + opJson);
             } else {
-                out.push("\n");
+                pathOrder.push(openApiPath);
+                pathOps.set(openApiPath, opJson);
             }
             i = i + 1;
+        }
+
+        int pi = 0;
+        while (pi < pathOrder.length()) {
+            string pKey = pathOrder[pi];
+            out.push("    \"");
+            out.push(OpenApiGenerator.escapeJson(pKey));
+            out.push("\": {\n");
+            out.push(pathOps.get(pKey));
+            out.push("\n    }");
+            if (pi + 1 < pathOrder.length()) {
+                out.push(",\n");
+            } else {
+                out.push("\n");
+            }
+            pi = pi + 1;
         }
 
         out.push("  },\n");
@@ -2444,7 +2469,29 @@ class App {
             return new KeepAliveOutcome(false, []);
         }
 
-        HttpResponse res = this.handleRequest(req);
+        HttpResponse res = new HttpResponse();
+        bool handlerThrew = false;
+        string handlerErr = "";
+        try {
+            res = this.handleRequest(req);
+        } catch (err) {
+            handlerThrew = true;
+            handlerErr = "" + err;
+        }
+        if (handlerThrew) {
+            println("Unhandled exception in " + req.method + " " + req.path + ": " + handlerErr);
+            try {
+                HttpResponse errRes = new HttpResponse();
+                errRes.statusCode = 500;
+                errRes.statusText = "Internal Server Error";
+                errRes.body = "Internal Server Error";
+                errRes.setHeader("Content-Type", "text/plain");
+                server.sendResponse(client, errRes);
+            } catch (sendErr) {
+                client.close();
+            }
+            System.exit(1);
+        }
         bool keepAlive = allowKeepAlive && req.isKeepAlive()
             && res.getHeader("Connection").toLower() != "close";
         if (keepAlive) {
