@@ -129,13 +129,14 @@ export class SyntraDocumentSymbolProvider implements vscode.DocumentSymbolProvid
             inBlockComment = braceDelta.inBlockComment;
 
             if (!wasInBlockComment) {
-                const classMatch = trimmed.match(/^class\s+([a-zA-Z0-9_]+)/);
-                const ifaceMatch = classMatch ? null : trimmed.match(/^interface\s+([a-zA-Z0-9_]+)/);
-                const nsMatch = classMatch || ifaceMatch ? null : trimmed.match(/^namespace\s+([a-zA-Z0-9_]+)/);
-                const fnMatch = classMatch || ifaceMatch || nsMatch
+                const classMatch = trimmed.match(/^(?:public\s+|private\s+)?class\s+([a-zA-Z0-9_]+)/);
+                const ifaceMatch = classMatch ? null : trimmed.match(/^(?:public\s+|private\s+)?interface\s+([a-zA-Z0-9_]+)/);
+                const enumMatch = classMatch || ifaceMatch ? null : trimmed.match(/^(?:public\s+|private\s+)?enum\s+([a-zA-Z0-9_]+)/);
+                const nsMatch = classMatch || ifaceMatch || enumMatch ? null : trimmed.match(/^(?:public\s+|private\s+)?namespace\s+([a-zA-Z0-9_]+)/);
+                const fnMatch = classMatch || ifaceMatch || enumMatch || nsMatch
                     ? null
                     : trimmed.match(/^(?:public\s+|private\s+|static\s+|override\s+|async\s+)*(?:func|fn)\s+([a-zA-Z0-9_]+)\s*\(/);
-                const ctorMatch = classMatch || ifaceMatch || nsMatch || fnMatch
+                const ctorMatch = classMatch || ifaceMatch || enumMatch || nsMatch || fnMatch
                     ? null
                     : trimmed.match(/^new\s*\(/);
 
@@ -151,6 +152,9 @@ export class SyntraDocumentSymbolProvider implements vscode.DocumentSymbolProvid
                     symbols.push(sym);
                     currentClass = sym;
                     currentClassBraceDepth = 0;
+                } else if (enumMatch) {
+                    const range = new vscode.Range(l, 0, l, line.length);
+                    symbols.push(new vscode.DocumentSymbol(enumMatch[1], 'enum', vscode.SymbolKind.Enum, range, range));
                 } else if (nsMatch) {
                     const range = new vscode.Range(l, 0, l, line.length);
                     symbols.push(new vscode.DocumentSymbol(nsMatch[1], 'namespace', vscode.SymbolKind.Namespace, range, range));

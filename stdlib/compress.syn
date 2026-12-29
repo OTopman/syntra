@@ -4,7 +4,7 @@
 // trailer checksum verification.
 
 /// UTF-8 conversion helpers used by checksum and compression codecs.
-class CompressUtf8 {
+public class CompressUtf8 {
     public static func encodeString(string text): int[] {
         int[] bytes = [];
         int i = 0;
@@ -171,7 +171,7 @@ class CompressUtf8 {
 /// IEEE 802.3 CRC-32 checksum calculator (reflected polynomial 0xEDB88320).
 ///
 /// @since v0.1.0
-class Crc32 {
+public class Crc32 {
     public static func computeBytes(int[] data): int {
         int crc = 4294967295; // 0xFFFFFFFF
         int poly = 3988292384; // 0xEDB88320
@@ -207,7 +207,7 @@ class Crc32 {
 /// RFC 1950 Adler-32 rolling checksum calculator (modulus 65521).
 ///
 /// @since v0.1.0
-class Adler32 {
+public class Adler32 {
     public static func computeBytes(int[] data): int {
         int modBase = 65521;
         int s1 = 1;
@@ -243,7 +243,7 @@ class Adler32 {
 /// and trailer checksum verification before returning decoded bytes.
 ///
 /// @since v0.1.0
-class LzCodec {
+public class LzCodec {
     private static func pushU32Le(int[] buf, int val) {
         int u = val & 4294967295;
         buf.push(u & 255);

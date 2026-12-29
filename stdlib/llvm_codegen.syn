@@ -7,7 +7,7 @@ import "../stdlib/checker.syn";
 import "../stdlib/sir.syn";
 
 /// Self-hosted UB-free LLVM IR code generator for `syn-self --release` / `--emit-llvm`.
-class LlvmCodegen {
+public class LlvmCodegen {
     public SirModule module;
     public string[] strLiterals;
     public string[] externNames;

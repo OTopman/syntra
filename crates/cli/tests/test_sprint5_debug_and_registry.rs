@@ -109,14 +109,14 @@ package Config {
     .expect("write mathlib Package.syn");
 
     fs::write(
-        pkg_dir.join("src/mathlib.syn"),
+        pkg_dir.join("src/main.syn"),
         r#"
-func triple(int x): int {
+public func triple(int x): int {
     return x * 3;
 }
 "#,
     )
-    .expect("write mathlib.syn");
+    .expect("write main.syn");
 
     // 1. Publish signed release to static registry directory
     let pub_out = Command::new(syn_bin())
@@ -197,11 +197,19 @@ func main(): int {
         .current_dir(&consumer_dir)
         .output()
         .expect("run syn install with valid signer");
+    let install_stdout = String::from_utf8_lossy(&ok_install.stdout);
     assert!(
         ok_install.status.success(),
         "syn install failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&ok_install.stdout),
+        install_stdout,
         String::from_utf8_lossy(&ok_install.stderr)
+    );
+    assert!(
+        install_stdout.contains("Installing 1 dependency")
+            && install_stdout.contains("[1/1]")
+            && install_stdout.contains("verified & installed")
+            && install_stdout.contains("Generated Package.lock"),
+        "syn install should emit step-by-step progress output, got:\n{install_stdout}"
     );
     assert!(consumer_dir.join("Package.lock").is_file());
 

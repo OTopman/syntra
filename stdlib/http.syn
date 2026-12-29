@@ -4,7 +4,7 @@
 // Enforces RFC 9110 / RFC 9112 framing, binary-safe payloads, and O(N) parsing.
 
 /// Outcome of RFC 9112 Transfer-Encoding: chunked decoding.
-class ChunkedDecodeResult {
+public class ChunkedDecodeResult {
     public bool ok;
     public bool complete;
     public string body;
@@ -24,7 +24,7 @@ class ChunkedDecodeResult {
 
 /// Incremental RFC 9112 byte-level chunked transfer decoder (O(N) across socket reads).
 /// Maintains cursor state so multi-packet chunked bodies are never reparsed from byte 0.
-class ChunkedBytesDecoder {
+public class ChunkedBytesDecoder {
     public bool ok;
     public bool complete;
     public int[] decoded;
@@ -257,7 +257,7 @@ class ChunkedBytesDecoder {
 
 /// RFC 9110 / RFC 9112 HTTP/1.1 framing codec for validation, exact UTF-8 byte slicing,
 /// binary-safe byte helpers, and bounded O(N) chunked decoding.
-class HttpCodec {
+public class HttpCodec {
     public static func hexValue(int ch): int {
         if (ch >= 48 && ch <= 57) {
             return ch - 48;
@@ -775,7 +775,7 @@ class HttpCodec {
 /// key-value header mappings, UTF-8 text body, and binary-safe `bodyBytes`.
 ///
 /// @since v0.1.0
-class HttpRequest {
+public class HttpRequest {
     /// The HTTP verb string (e.g. `"GET"`, `"POST"`, `"PUT"`, `"DELETE"`, `"PATCH"`, `"OPTIONS"`).
     public string method;
 
@@ -1197,7 +1197,7 @@ class HttpRequest {
 /// Represents an HTTP response message sent by an HTTP server or returned by a client.
 ///
 /// @since v0.1.0
-class HttpResponse {
+public class HttpResponse {
     /// 3-digit HTTP status code (e.g. 200, 201, 400, 404, 500).
     public int statusCode;
 
@@ -1815,7 +1815,7 @@ class HttpResponse {
 /// A synchronous HTTP server with bounded binary-safe request/response handling.
 ///
 /// @since v0.1.0
-class HttpServer {
+public class HttpServer {
     /// The port number bound by this server.
     public int port;
 
@@ -1900,7 +1900,7 @@ class HttpServer {
 /// timeout detection, binary-safe payloads, and guaranteed socket cleanup via `try/finally`.
 ///
 /// @since v0.1.0
-class HttpClient {
+public class HttpClient {
     private static func validateHeaderSegment(string value, string label): void {
         if (HttpCodec.isValidHeaderValue(value) == false) {
             throw "HttpClient rejected CR/LF, NUL, or control characters in " + label;

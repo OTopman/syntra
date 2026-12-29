@@ -15,7 +15,7 @@ import "../stdlib/syntax.syn";
 /// println(arrTy.toString()); // "int[]"
 /// ```
 /// @since v0.1.0
-class Type {
+public class Type {
     /// Type discriminator kind (`"int"`, `"float"`, `"bool"`, `"string"`, `"void"`, `"class"`, or `"unknown"`).
     public string kind;
 
@@ -183,7 +183,7 @@ class Type {
 /// Contains error code (e.g. `"LANG-020"`), descriptive error message, and source span.
 ///
 /// @since v0.1.0
-class Diagnostic {
+public class Diagnostic {
     /// Standard error rule code identifier.
     public string code;
 
@@ -219,7 +219,7 @@ class Diagnostic {
 /// Tracks identifier name, semantic type, mutability (`isConst`), and declaration span.
 ///
 /// @since v0.1.0
-class VarSymbol {
+public class VarSymbol {
     /// Variable identifier name.
     public string name;
 
@@ -252,7 +252,7 @@ class VarSymbol {
 /// Tracks function name, formal parameter names, parameter types, return type, and span.
 ///
 /// @since v0.1.0
-class FnSymbol {
+public class FnSymbol {
     /// Function identifier name.
     public string name;
 
@@ -310,7 +310,7 @@ class FnSymbol {
 /// Encapsulates class name, field names, field types, and member method symbols.
 ///
 /// @since v0.1.0
-class ClassSymbol {
+public class ClassSymbol {
     /// Class identifier name.
     public string name;
 
@@ -455,7 +455,7 @@ class ClassSymbol {
 /// Implements standard innermost-first scope resolution.
 ///
 /// @since v0.1.0
-class Scope {
+public class Scope {
     /// Variables declared within this specific scope block.
     public VarSymbol[] symbols;
 
@@ -522,7 +522,7 @@ class Scope {
 /// }
 /// ```
 /// @since v0.1.0
-class TypeChecker {
+public class TypeChecker {
     /// Active lexical scope stack frames.
     public Scope[] scopeStack;
 

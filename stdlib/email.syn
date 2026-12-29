@@ -20,7 +20,7 @@ import "json";
 /// to eliminate SMTP envelope and header injection vulnerabilities.
 ///
 /// @since v0.1.0
-class EmailAddress {
+public class EmailAddress {
     /// Optional human-readable display name (e.g. `"Alice Smith"`).
     public string name;
 
@@ -181,7 +181,7 @@ class EmailAddress {
 }
 
 /// Represents an email attachment or embedded inline MIME body part.
-class EmailAttachment {
+public class EmailAttachment {
     public string filename;
     public string content;
     public string contentType;
@@ -236,7 +236,7 @@ class EmailAttachment {
 }
 
 /// Fluent builder and container for composing RFC 5322 email messages.
-class EmailMessage {
+public class EmailMessage {
     public EmailAddress from;
     public EmailAddress[] to;
     public EmailAddress[] cc;
@@ -448,7 +448,7 @@ class EmailMessage {
 }
 
 /// Serializes structured `EmailMessage` models into RFC 5322 / RFC 2045 / RFC 2047 MIME documents.
-class MimeSerializer {
+public class MimeSerializer {
     private static func isValidFieldName(string name): bool {
         int len = name.length();
         if (len <= 0 || len > 128) {
@@ -839,7 +839,7 @@ class MimeSerializer {
 
 /// Inbound RFC 5322 and MIME email parser with header unfolding, comma-list address splitting,
 /// multi-word RFC 2047 `?B?` and `?Q?` decoding, and Quoted-Printable / Base64 CTE decoding.
-class EmailParser {
+public class EmailParser {
     private static func hexVal(int ch): int {
         if (ch >= 48 && ch <= 57) { return ch - 48; }
         if (ch >= 65 && ch <= 70) { return ch - 55; }
@@ -1389,7 +1389,7 @@ class EmailParser {
 }
 
 /// RFC 6376 DomainKeys Identified Mail (DKIM) Canonicalization and Verification Engine.
-class DkimConfig {
+public class DkimConfig {
     public string selector;
     public string domain;
     public string privateKey;
@@ -1499,7 +1499,7 @@ class DkimConfig {
 }
 
 /// Result envelope returned by email transports upon delivery attempt.
-class EmailSendResult {
+public class EmailSendResult {
     public bool success;
     public string messageId;
     public int statusCode;
@@ -1525,7 +1525,7 @@ class EmailSendResult {
 }
 
 /// Zero-network, in-memory email test inbox for automated unit testing.
-class TestInboxTransport {
+public class TestInboxTransport {
     public EmailMessage[] messages;
 
     public static func create(): TestInboxTransport {
@@ -1582,7 +1582,7 @@ class TestInboxTransport {
 /// Verified-TLS SMTP transport supporting implicit TLS (port 465) and mandatory STARTTLS.
 /// Enforces RFC 5321 address validation, AUTH PLAIN + AUTH LOGIN fallback, guaranteed
 /// `try/finally` socket cleanup, transient-only backoff retries, and O(N) dot-stuffing.
-class SmtpTransport {
+public class SmtpTransport {
     public string host;
     public int port;
     public string username;
@@ -1982,7 +1982,7 @@ class SmtpTransport {
     }
 }
 
-class EmailJsonHelper {
+public class EmailJsonHelper {
     /// RFC 8259 compliant JSON string escaping (including `\b`, `\f`, and `\u00xx` for all `< 0x20` CTLs) in O(N).
     public static func escape(string s): string {
         string[] parts = [];
@@ -2042,7 +2042,7 @@ class EmailJsonHelper {
 }
 
 /// Resend API transport over verified HTTPS with Bearer authorization.
-class ResendTransport {
+public class ResendTransport {
     public string apiKey;
     public string caPemPath;
     public string endpointHost;
@@ -2118,7 +2118,7 @@ class ResendTransport {
 }
 
 /// SendGrid API transport over verified HTTPS with Bearer authorization.
-class SendGridTransport {
+public class SendGridTransport {
     public string apiKey;
     public string caPemPath;
     public string endpointHost;
@@ -2195,7 +2195,7 @@ class SendGridTransport {
 }
 
 /// Postmark API transport over verified HTTPS with `X-Postmark-Server-Token`.
-class PostmarkTransport {
+public class PostmarkTransport {
     public string serverToken;
     public string caPemPath;
     public string endpointHost;
@@ -2272,7 +2272,7 @@ class PostmarkTransport {
 }
 
 /// Mailgun API transport over verified HTTPS with HTTP Basic authentication and strict domain validation.
-class MailgunTransport {
+public class MailgunTransport {
     public string domain;
     public string apiKey;
     public string caPemPath;

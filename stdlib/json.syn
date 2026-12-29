@@ -16,7 +16,7 @@
 /// ```
 ///
 /// @since v0.1.0
-class JsonHelper {
+public class JsonHelper {
     /// Parses a JSON formatted string into a Syntra Map representation.
     ///
     /// ```syntra

@@ -161,9 +161,18 @@ impl<'a> Parser<'a> {
 
     fn parse_item_inner(&mut self) -> Result<Item, Diagnostic> {
         let doc = self.parse_doc_comments();
+        let (visibility, has_vis) = if self.match_token(&Token::Public) {
+            (Visibility::Public, true)
+        } else if self.match_token(&Token::Private) {
+            (Visibility::Private, true)
+        } else {
+            (Visibility::Package, false)
+        };
         let is_async = self.match_token(&Token::Async);
         if self.check(&Token::Func) {
-            Ok(Item::Function(self.parse_function(doc, is_async)?))
+            Ok(Item::Function(
+                self.parse_function(doc, is_async, visibility)?,
+            ))
         } else if is_async {
             let span = self.peek_span();
             Err(Diagnostic::error(
@@ -175,17 +184,24 @@ impl<'a> Parser<'a> {
                 span,
             ))
         } else if self.check(&Token::Extern) {
-            Ok(Item::ExternFunc(self.parse_extern_func(doc)?))
+            Ok(Item::ExternFunc(self.parse_extern_func(doc, visibility)?))
         } else if self.check(&Token::Class)
             || self.check(&Token::Custom)
             || self.check(&Token::Struct)
         {
-            Ok(Item::Class(self.parse_class(doc)?))
+            Ok(Item::Class(self.parse_class(doc, visibility)?))
         } else if self.check(&Token::Interface) {
-            Ok(Item::Interface(self.parse_interface(doc)?))
+            Ok(Item::Interface(self.parse_interface(doc, visibility)?))
         } else if self.check(&Token::Namespace) {
-            Ok(Item::Namespace(self.parse_namespace(doc)?))
+            Ok(Item::Namespace(self.parse_namespace(doc, visibility)?))
         } else if self.check(&Token::Import) {
+            if has_vis {
+                return Err(Diagnostic::error(
+                    "LANG-010",
+                    "Import statements cannot have 'public' or 'private' modifiers",
+                    self.peek_span(),
+                ));
+            }
             Ok(Item::Import(self.parse_import()?))
         } else {
             let span = self.peek_span();
@@ -203,7 +219,11 @@ impl<'a> Parser<'a> {
     //   extern "C" "libm" func hypot(float x, float y): float;
     //   extern "C" as "abs" func c_abs(int x): int;
     //   extern "C" "libm" as "hypot" func c_hypot(float x, float y): float;
-    fn parse_extern_func(&mut self, doc: Option<String>) -> Result<ExternFuncDecl, Diagnostic> {
+    fn parse_extern_func(
+        &mut self,
+        doc: Option<String>,
+        visibility: Visibility,
+    ) -> Result<ExternFuncDecl, Diagnostic> {
         let extern_span = self.expect(&Token::Extern, "Expected 'extern'")?;
 
         let abi = match self.peek_token().cloned() {
@@ -267,6 +287,7 @@ impl<'a> Parser<'a> {
         let symbol = explicit_symbol.unwrap_or_else(|| name.clone());
 
         Ok(ExternFuncDecl {
+            visibility,
             abi,
             library,
             symbol,
@@ -279,7 +300,11 @@ impl<'a> Parser<'a> {
     }
 
     // --- Namespace Parsing ---
-    fn parse_namespace(&mut self, doc: Option<String>) -> Result<NamespaceDecl, Diagnostic> {
+    fn parse_namespace(
+        &mut self,
+        doc: Option<String>,
+        visibility: Visibility,
+    ) -> Result<NamespaceDecl, Diagnostic> {
         let ns_span = self.expect(&Token::Namespace, "Expected 'namespace'")?;
         let (name, _) = self.expect_ident("Expected namespace name")?;
         self.expect(&Token::LBrace, "Expected '{' after namespace name")?;
@@ -291,6 +316,7 @@ impl<'a> Parser<'a> {
 
         let rbrace_span = self.expect(&Token::RBrace, "Expected '}' to close namespace")?;
         Ok(NamespaceDecl {
+            visibility,
             name,
             doc,
             items,
@@ -299,31 +325,105 @@ impl<'a> Parser<'a> {
     }
 
     // --- Import Parsing ---
+    // Forms:
+    //   import "pkg";
+    //   import "pkg" as alias;
+    //   import { Sym, Other as Local } from "pkg";
+    //   import mod.sub [as alias];
     fn parse_import(&mut self) -> Result<ImportDecl, Diagnostic> {
         let import_span = self.expect(&Token::Import, "Expected 'import'")?;
-        let path = if let Some(Token::StringLit(s)) = self.peek_token() {
+
+        // Selective import: `import { A, B as C } from "pkg";`
+        if self.match_token(&Token::LBrace) {
+            let mut symbols = Vec::new();
+            while !self.check(&Token::RBrace) && !self.is_at_end() {
+                let (sym_name, sym_span) =
+                    self.expect_ident("Expected symbol name inside 'import { ... }'")?;
+                let (alias, end_span) = if matches!(self.peek_token(), Some(Token::Ident(s)) if s == "as")
+                {
+                    self.advance();
+                    let (al, al_span) =
+                        self.expect_ident("Expected alias identifier after 'as'")?;
+                    (Some(al), al_span)
+                } else {
+                    (None, sym_span)
+                };
+                symbols.push(ImportSymbol {
+                    name: sym_name,
+                    alias,
+                    span: sym_span.merge(end_span),
+                });
+                if !self.match_token(&Token::Comma) {
+                    break;
+                }
+            }
+            if symbols.is_empty() {
+                return Err(Diagnostic::error(
+                    "LANG-010",
+                    "Selective import 'import { ... }' must list at least one symbol",
+                    self.peek_span(),
+                ));
+            }
+            self.expect(&Token::RBrace, "Expected '}' after selective import list")?;
+            if matches!(self.peek_token(), Some(Token::Ident(s)) if s == "from") {
+                self.advance();
+            } else {
+                return Err(Diagnostic::error(
+                    "LANG-010",
+                    "Expected 'from' after 'import { ... }'",
+                    self.peek_span(),
+                ));
+            }
+            let path = self.parse_import_path()?;
+            let semi_span =
+                self.expect(&Token::Semicolon, "Expected ';' after import statement")?;
+            return Ok(ImportDecl {
+                path,
+                kind: ImportKind::Selective(symbols),
+                span: import_span.merge(semi_span),
+            });
+        }
+
+        let path = self.parse_import_path()?;
+        let kind = if matches!(self.peek_token(), Some(Token::Ident(s)) if s == "as") {
+            self.advance();
+            let (alias, _) = self.expect_ident("Expected namespace alias identifier after 'as'")?;
+            ImportKind::Aliased(alias)
+        } else {
+            ImportKind::Wildcard
+        };
+        let semi_span = self.expect(&Token::Semicolon, "Expected ';' after import statement")?;
+        Ok(ImportDecl {
+            path,
+            kind,
+            span: import_span.merge(semi_span),
+        })
+    }
+
+    fn parse_import_path(&mut self) -> Result<String, Diagnostic> {
+        if let Some(Token::StringLit(s)) = self.peek_token() {
             let s = s.clone();
             self.advance();
-            s
+            Ok(s)
         } else {
             let mut path_parts = Vec::new();
-            let (first, _) = self.expect_ident("Expected module name after 'import'")?;
+            let (first, _) =
+                self.expect_ident("Expected module path string or name after 'import'")?;
             path_parts.push(first);
             while self.match_token(&Token::Dot) {
                 let (part, _) = self.expect_ident("Expected identifier after '.'")?;
                 path_parts.push(part);
             }
-            path_parts.join(".")
-        };
-        let semi_span = self.expect(&Token::Semicolon, "Expected ';' after import statement")?;
-        Ok(ImportDecl {
-            path,
-            span: import_span.merge(semi_span),
-        })
+            Ok(path_parts.join("."))
+        }
     }
 
     // --- Interface Parsing ---
-    fn parse_interface(&mut self, doc: Option<String>) -> Result<InterfaceDecl, Diagnostic> {
+    fn parse_interface(
+        &mut self,
+        doc: Option<String>,
+        visibility: Visibility,
+    ) -> Result<InterfaceDecl, Diagnostic> {
         let iface_span = self.expect(&Token::Interface, "Expected 'interface'")?;
         let (name, _) = self.expect_ident("Expected interface name")?;
         self.expect(&Token::LBrace, "Expected '{' after interface name")?;
@@ -374,6 +474,7 @@ impl<'a> Parser<'a> {
 
         let rbrace_span = self.expect(&Token::RBrace, "Expected '}' to close interface")?;
         Ok(InterfaceDecl {
+            visibility,
             name,
             doc,
             methods,
@@ -382,7 +483,11 @@ impl<'a> Parser<'a> {
     }
 
     // --- Class / Custom / Struct Parsing ---
-    fn parse_class(&mut self, doc: Option<String>) -> Result<ClassDecl, Diagnostic> {
+    fn parse_class(
+        &mut self,
+        doc: Option<String>,
+        visibility: Visibility,
+    ) -> Result<ClassDecl, Diagnostic> {
         let is_custom_or_struct = self.check(&Token::Custom) || self.check(&Token::Struct);
         let class_span = if self.match_token(&Token::Class)
             || self.match_token(&Token::Custom)
@@ -437,6 +542,7 @@ impl<'a> Parser<'a> {
 
         let rbrace_span = self.expect(&Token::RBrace, "Expected '}' to close type declaration")?;
         Ok(ClassDecl {
+            visibility,
             name,
             generic_params,
             doc,
@@ -506,17 +612,23 @@ impl<'a> Parser<'a> {
         let is_async = self.match_token(&Token::Async);
         if self.check(&Token::Func) {
             let fn_span = self.peek_span();
-            let func = self.parse_function(doc, is_async)?;
+            let effective_public = if has_explicit_visibility {
+                is_public
+            } else {
+                true
+            };
+            let func_vis = if effective_public {
+                Visibility::Public
+            } else {
+                Visibility::Private
+            };
+            let func = self.parse_function(doc, is_async, func_vis)?;
             let span = fn_span.merge(func.span);
             return Ok(ClassMember::Method(MethodDecl {
                 // Methods default to public in every type form. Fields retain
                 // the type-specific default: private in classes, public in
                 // custom and struct declarations.
-                is_public: if has_explicit_visibility {
-                    is_public
-                } else {
-                    true
-                },
+                is_public: effective_public,
                 is_static,
                 is_override,
                 func,
@@ -590,6 +702,7 @@ impl<'a> Parser<'a> {
         &mut self,
         doc: Option<String>,
         is_async: bool,
+        visibility: Visibility,
     ) -> Result<FunctionDecl, Diagnostic> {
         let func_span = self.expect(&Token::Func, "Expected 'func'")?;
         let (name, _) = self.expect_ident("Expected function name")?;
@@ -618,6 +731,7 @@ impl<'a> Parser<'a> {
         let span = func_span.merge(body.span);
 
         Ok(FunctionDecl {
+            visibility,
             is_async,
             name,
             generic_params,
@@ -882,9 +996,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement_inner(&mut self) -> Result<Stmt, Diagnostic> {
-        // 1. Const variable declaration: const int MAX = 100;
+        // 1. Const variable declaration: `const int MAX = 100;` or `const func f = (int x) => x * 2;`
         if self.match_token(&Token::Const) {
-            let ty = self.parse_type()?;
+            let ty = if self.match_token(&Token::Func) {
+                TypeRef::simple("func", self.prev_span())
+            } else {
+                self.parse_type()?
+            };
             let (name, name_span) = self.expect_ident("Expected variable name after 'const'")?;
             self.expect(&Token::Assign, "Expected '=' in variable declaration")?;
             let init = self.parse_expression(0)?;
@@ -1165,7 +1283,32 @@ impl<'a> Parser<'a> {
             });
         }
 
-        // 5. Check if it's a typed variable declaration: e.g. "int x = 10;" or "Player p = ...;"
+        // 5a. Inferred function/lambda variable declaration: `func doubleIt = (int x) => x * 2;`
+        if self.check(&Token::Func)
+            && matches!(
+                self.tokens.get(self.cursor + 1).map(|(t, _)| t),
+                Some(Token::Ident(_))
+            )
+            && self.tokens.get(self.cursor + 2).map(|(t, _)| t) == Some(&Token::Assign)
+        {
+            let func_span = self.peek_span();
+            self.advance();
+            let ty = TypeRef::simple("func", func_span);
+            let (name, name_span) = self.expect_ident("Expected variable name")?;
+            self.expect(&Token::Assign, "Expected '=' in variable declaration")?;
+            let init = self.parse_expression(0)?;
+            let semi_span =
+                self.expect(&Token::Semicolon, "Expected ';' after variable declaration")?;
+            return Ok(Stmt::VarDecl {
+                is_const: false,
+                ty,
+                name,
+                init,
+                span: func_span.merge(name_span).merge(semi_span),
+            });
+        }
+
+        // 5b. Check if it's a typed variable declaration: e.g. "int x = 10;" or "Player p = ...;"
         if self.is_start_of_type_decl(true) {
             let ty = self.parse_type()?;
             let (name, name_span) = self.expect_ident("Expected variable name")?;
@@ -1292,6 +1435,7 @@ impl<'a> Parser<'a> {
                                 }
                             }
                             Token::Ident(_)
+                            | Token::Dot
                             | Token::IntType
                             | Token::FloatType
                             | Token::BoolType

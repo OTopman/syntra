@@ -563,7 +563,7 @@ pub fn extract_module_doc(
 
     for item in &program.items {
         match item {
-            Item::Namespace(ns) => {
+            Item::Namespace(ns) if ns.visibility != Visibility::Private => {
                 collect_namespace_items(
                     "",
                     ns,
@@ -573,19 +573,19 @@ pub fn extract_module_doc(
                     &mut interfaces,
                 );
             }
-            Item::Class(cls) => {
+            Item::Class(cls) if cls.visibility != Visibility::Private => {
                 classes.push(extract_class_doc(cls));
             }
-            Item::Interface(iface) => {
+            Item::Interface(iface) if iface.visibility != Visibility::Private => {
                 interfaces.push(extract_interface_doc(iface));
             }
-            Item::Function(func) => {
+            Item::Function(func) if func.visibility != Visibility::Private => {
                 functions.push(extract_function_doc(func));
             }
-            Item::ExternFunc(ext) => {
+            Item::ExternFunc(ext) if ext.visibility != Visibility::Private => {
                 functions.push(extract_extern_func_doc(ext));
             }
-            Item::Import(_) => {}
+            _ => {}
         }
     }
 

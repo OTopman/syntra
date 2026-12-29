@@ -5,7 +5,7 @@
 /// catchable errors on double-close or invalid handles.
 
 /// A compiled SQLite3 prepared statement with typed positional parameter binding (1-based).
-class SqliteStmt {
+public class SqliteStmt {
     public int handle;
 
     public constructor(int handle) {
@@ -138,7 +138,7 @@ class SqliteStmt {
 
 /// Typed parameter value for high-level parameterized SQLite queries (`queryTyped` / `executeTyped`).
 /// Supports SQL `NULL`, 64-bit `int`, `float`, UTF-8 `string`, and binary `BLOB` (`int[]`).
-class SqliteParam {
+public class SqliteParam {
     public string kind;
     public int intVal;
     public float floatVal;
@@ -197,7 +197,7 @@ class SqliteParam {
 }
 
 /// A thread-safe SQLite3 database connection with WAL mode, transactions, and prepared queries.
-class SqliteDb {
+public class SqliteDb {
     public int handle;
 
     public constructor(int handle) {

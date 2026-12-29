@@ -2372,6 +2372,19 @@ impl TypeChecker {
         self.symbols
     }
 
+    fn extract_dotted_ident_chain(expr: &Expr) -> Option<(String, String)> {
+        match expr {
+            Expr::Variable(name, _) => Some((name.clone(), name.clone())),
+            Expr::MemberAccess { object, member, .. } => {
+                let (root, mut prefix) = Self::extract_dotted_ident_chain(object)?;
+                prefix.push('_');
+                prefix.push_str(member);
+                Some((root, prefix))
+            }
+            _ => None,
+        }
+    }
+
     fn error(&mut self, message: impl Into<String>, span: Span) {
         self.diagnostics
             .push(Diagnostic::error("LANG-020", message, span));
@@ -2590,10 +2603,14 @@ impl TypeChecker {
         }
 
         if self.symbols.classes.contains_key(&cls.name) {
-            self.error(
-                format!("Duplicate or reserved built-in class name '{}'", cls.name),
+            self.diagnostics.push(Diagnostic::error(
+                "LANG-023",
+                format!(
+                    "Duplicate or reserved built-in class name '{}' (if imported from multiple packages, use `import \"<pkg>\" as <alias>;` or `import {{ {} as LocalName }} from \"<pkg>\";`)",
+                    cls.name, cls.name
+                ),
                 cls.span,
-            );
+            ));
         } else {
             self.symbols.classes.insert(
                 cls.name.clone(),
@@ -3004,22 +3021,43 @@ impl TypeChecker {
                 init,
                 span,
             } => {
-                let declared_ty = self.resolve_type(ty);
-                self.validate_type(&declared_ty, ty.span);
-                let init_ty = self.check_expression(init);
+                let is_inferred_func = ty.name == "func"
+                    && ty.fn_params.is_none()
+                    && ty.generic_args.is_empty()
+                    && !ty.is_array;
+                let var_ty = if is_inferred_func {
+                    let init_ty = self.check_expression(init);
+                    match &init_ty {
+                        Type::Function { .. } | Type::Unknown => init_ty,
+                        other => {
+                            self.error(
+                                format!(
+                                    "'func' variable '{name}' must be initialized with a function or lambda, found '{other}'"
+                                ),
+                                *span,
+                            );
+                            Type::Unknown
+                        }
+                    }
+                } else {
+                    let declared_ty = self.resolve_type(ty);
+                    self.validate_type(&declared_ty, ty.span);
+                    let init_ty = self.check_expression(init);
 
-                if !self.is_assignable(&init_ty, &declared_ty) {
-                    self.error(
-                        format!(
-                            "Cannot assign value of type '{init_ty}' to variable '{name}' of type '{declared_ty}'"
-                        ),
-                        *span,
-                    );
-                }
+                    if !self.is_assignable(&init_ty, &declared_ty) {
+                        self.error(
+                            format!(
+                                "Cannot assign value of type '{init_ty}' to variable '{name}' of type '{declared_ty}'"
+                            ),
+                            *span,
+                        );
+                    }
+                    declared_ty
+                };
 
                 if let Err(_existing) = self.symbols.define_var(VariableSymbol {
                     name: name.clone(),
-                    ty: declared_ty,
+                    ty: var_ty,
                     is_const: *is_const,
                     span: *span,
                 }) {
@@ -4852,6 +4890,105 @@ impl TypeChecker {
                                     }
                                 }
                             }
+                        } else if let Some((root_name, chain_name)) =
+                            Self::extract_dotted_ident_chain(object)
+                        {
+                            // Qualified aliased static class methods & nested namespace functions:
+                            // e.g. `alias.Client.connect(...)` -> class `alias_Client`, static method `connect`
+                            if self.symbols.lookup_var(&root_name).is_none() {
+                                let ns_fn_name = format!("{chain_name}_{member}");
+                                if let Some(func) = self.symbols.functions.get(&ns_fn_name).cloned()
+                                {
+                                    if func.params.len() != args.len() {
+                                        self.error(
+                                            format!(
+                                                "Function '{}.{}' expects {} arguments, but got {}",
+                                                chain_name,
+                                                member,
+                                                func.params.len(),
+                                                args.len()
+                                            ),
+                                            *span,
+                                        );
+                                        for arg in args {
+                                            self.check_expression(arg);
+                                        }
+                                        return func.return_type;
+                                    }
+                                    for (arg_expr, (_, param_ty)) in args.iter().zip(&func.params) {
+                                        let arg_ty = self.check_expression(arg_expr);
+                                        if !self.is_assignable(&arg_ty, param_ty) {
+                                            self.error(
+                                                format!("Argument type '{arg_ty}' does not match parameter type '{param_ty}'"),
+                                                arg_expr.span(),
+                                            );
+                                        }
+                                    }
+                                    return func.return_type;
+                                }
+                                if let Some(cls) = self.symbols.classes.get(&chain_name).cloned() {
+                                    if let Some(m) = cls.methods.get(member) {
+                                        self.check_member_visibility(
+                                            &chain_name,
+                                            member,
+                                            m.is_public,
+                                            *m_span,
+                                        );
+                                        if m.is_static {
+                                            if m.params.len() != args.len() {
+                                                self.error(
+                                                    format!(
+                                                        "Static method '{}.{}' expects {} arguments, but got {}",
+                                                        chain_name,
+                                                        member,
+                                                        m.params.len(),
+                                                        args.len()
+                                                    ),
+                                                    *span,
+                                                );
+                                                for a in args {
+                                                    self.check_expression(a);
+                                                }
+                                            } else {
+                                                for (arg_expr, (_, param_ty)) in
+                                                    args.iter().zip(&m.params)
+                                                {
+                                                    let arg_ty = self.check_expression(arg_expr);
+                                                    if !self.is_assignable(&arg_ty, param_ty) {
+                                                        self.error(
+                                                            format!("Argument type '{arg_ty}' does not match parameter type '{param_ty}'"),
+                                                            arg_expr.span(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            return m.return_type.clone();
+                                        } else {
+                                            for a in args {
+                                                self.check_expression(a);
+                                            }
+                                            self.error(
+                                                format!(
+                                                    "Cannot invoke instance method '{member}' on class '{chain_name}' without an instance"
+                                                ),
+                                                *m_span,
+                                            );
+                                            return Type::Unknown;
+                                        }
+                                    } else {
+                                        for a in args {
+                                            self.check_expression(a);
+                                        }
+                                        self.error(
+                                            format!(
+                                                "No static method named '{member}' found on class '{chain_name}'"
+                                            ),
+                                            *m_span,
+                                        );
+                                        return Type::Unknown;
+                                    }
+                                }
+                            }
                         }
 
                         let obj_ty = self.check_expression(object);
@@ -6129,13 +6266,13 @@ impl TypeChecker {
                 member,
                 span,
             } => {
-                // Static field access on class name (`ClassName.staticField`) — reject instance fields!
-                if let Expr::Variable(obj_name, _) = object.as_ref() {
-                    if self.symbols.lookup_var(obj_name).is_none() {
-                        if let Some(cls) = self.symbols.classes.get(obj_name).cloned() {
+                // Static field access on class name (`ClassName.staticField` or `alias.ClassName.staticField`)
+                if let Some((root_name, cls_name)) = Self::extract_dotted_ident_chain(object) {
+                    if self.symbols.lookup_var(&root_name).is_none() {
+                        if let Some(cls) = self.symbols.classes.get(&cls_name).cloned() {
                             if let Some(field) = cls.fields.get(member) {
                                 self.check_member_visibility(
-                                    obj_name,
+                                    &cls_name,
                                     member,
                                     field.is_public,
                                     *span,
@@ -6143,7 +6280,7 @@ impl TypeChecker {
                                 if !field.is_static {
                                     self.error(
                                         format!(
-                                            "Cannot access instance field '{member}' on class '{obj_name}' without an instance"
+                                            "Cannot access instance field '{member}' on class '{cls_name}' without an instance"
                                         ),
                                         *span,
                                     );
@@ -6153,7 +6290,7 @@ impl TypeChecker {
                             } else {
                                 self.error(
                                     format!(
-                                        "No static field '{member}' found on class '{obj_name}'"
+                                        "No static field '{member}' found on class '{cls_name}'"
                                     ),
                                     *span,
                                 );
@@ -6821,5 +6958,85 @@ fn substitute_type_mapping(ty: &Type, mapping: &HashMap<String, Type>) -> Type {
             }
         }
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod func_var_type_tests {
+    fn check_src(src: &str) -> Result<(), Vec<syntra_diagnostics::Diagnostic>> {
+        let prog = syntra_syntax::parse(src).expect("should parse");
+        crate::check(&prog)
+    }
+
+    #[test]
+    fn inferred_func_lambda_variables_typecheck_and_enforce_signatures() {
+        let valid = r#"
+func apply((int) => int f, int x): int {
+    return f(x);
+}
+
+func main(): int {
+    int factor = 3;
+    func doubleIt = (int x) => x * 2;
+    const func sum = (int a, int b) => {
+        return a + b;
+    };
+    fn scale = (int x) => x * factor;
+    func alias = doubleIt;
+    doubleIt = (int y) => y + 10;
+    return sum(apply(scale, 7), alias(5)) + doubleIt(1);
+}
+"#;
+        assert!(
+            check_src(valid).is_ok(),
+            "valid func lambda declarations should typecheck: {:?}",
+            check_src(valid)
+        );
+
+        // Non-function initializer must be rejected
+        let non_fn = "func main(): void { func bad = 42; }";
+        let errs = check_src(non_fn).expect_err("non-function init must fail");
+        assert!(
+            errs.iter().any(|d| d
+                .message
+                .contains("must be initialized with a function or lambda")),
+            "unexpected error: {errs:?}"
+        );
+
+        // Wrong argument type when calling inferred func variable must be rejected
+        let wrong_arg = r#"
+func main(): void {
+    func doubleIt = (int x) => x * 2;
+    int r = doubleIt("bad");
+}
+"#;
+        assert!(
+            check_src(wrong_arg).is_err(),
+            "calling inferred func variable with wrong argument type must fail"
+        );
+
+        // Reassigning const func variable must be rejected
+        let const_reassign = r#"
+func main(): void {
+    const func f = (int x) => x;
+    f = (int x) => x + 1;
+}
+"#;
+        assert!(
+            check_src(const_reassign).is_err(),
+            "reassigning const func must fail"
+        );
+
+        // Reassigning incompatible signature must be rejected
+        let bad_sig = r#"
+func main(): void {
+    func f = (int x) => x * 2;
+    f = (string s) => s;
+}
+"#;
+        assert!(
+            check_src(bad_sig).is_err(),
+            "reassigning func with incompatible signature must fail"
+        );
     }
 }

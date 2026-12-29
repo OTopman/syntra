@@ -8,7 +8,7 @@
 /// avoid floating-point drift across pre-1970, epoch, and post-2038 dates.
 ///
 /// @since v0.1.0
-class DateTime {
+public class DateTime {
     /// Four-digit proleptic Gregorian year (e.g. `2026`).
     public int year;
     /// Month of year (`1`..`12`).

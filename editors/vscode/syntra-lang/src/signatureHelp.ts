@@ -62,8 +62,15 @@ export class SyntraSignatureHelpProvider implements vscode.SignatureHelpProvider
         _context: vscode.SignatureHelpContext
     ): Promise<vscode.SignatureHelp | null> {
         // 1. Try LSP server first
-        if (this.client?.isRunning()) {
+        const ready = this.client
+            ? (this.client.isRunning()
+                || (typeof this.client.waitUntilReady === 'function' && (await this.client.waitUntilReady(1000))))
+            : false;
+        if (ready && this.client) {
             try {
+                if (typeof this.client.ensureDocumentSynced === 'function') {
+                    this.client.ensureDocumentSynced(document);
+                }
                 const res = await this.client.sendRequest(
                     'textDocument/signatureHelp',
                     {

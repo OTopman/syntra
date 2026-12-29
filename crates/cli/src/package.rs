@@ -649,7 +649,7 @@ pub fn parse_toml_string(raw: &str, line_num: usize) -> Result<String, String> {
     Ok(out)
 }
 
-/// Structured representation of a package recorded in the lockfile
+/// Structured representation of a package recorded in the lockfile (v1 and v2)
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockPackageEntry {
@@ -659,6 +659,12 @@ pub struct LockPackageEntry {
     #[serde(default)]
     pub commit: Option<String>,
     pub checksum: String,
+    #[serde(default)]
+    pub signer: Option<String>,
+    #[serde(default)]
+    pub archive_sha256: Option<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
 }
 
 /// Root package declaration in lockfile
@@ -691,9 +697,9 @@ impl Lockfile {
         let mut schema: LockfileSchema =
             toml::from_str(input).map_err(|e| format!("Lockfile schema validation failed: {e}"))?;
 
-        if schema.version != 1 {
+        if schema.version != 1 && schema.version != 2 {
             return Err(format!(
-                "Unsupported lockfile schema version '{}'; expected version = 1",
+                "Unsupported lockfile schema version '{}'; expected version = 1 or 2",
                 schema.version
             ));
         }
@@ -721,6 +727,28 @@ impl Lockfile {
                 ));
             }
             pkg.checksum = clean_csum.to_lowercase();
+
+            if let Some(ref mut signer) = pkg.signer {
+                let s = signer.trim().to_lowercase();
+                if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "Malformed Ed25519 signer public key '{}' for package '{}' (must be 64 hexadecimal characters)",
+                        signer, pkg.name
+                    ));
+                }
+                *signer = s;
+            }
+
+            if let Some(ref mut arch_sha) = pkg.archive_sha256 {
+                let a = arch_sha.trim().to_lowercase();
+                if a.len() != 64 || !a.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "Malformed archive_sha256 '{}' for package '{}' (must be 64 hexadecimal characters)",
+                        arch_sha, pkg.name
+                    ));
+                }
+                *arch_sha = a;
+            }
 
             if pkg.source.starts_with("git+") {
                 if let Some(commit) = &pkg.commit {
@@ -791,7 +819,20 @@ impl Lockfile {
             if let Some(commit) = &p.commit {
                 out.push_str(&format!("commit = {}\n", escape_toml(commit)));
             }
-            out.push_str(&format!("checksum = {}\n\n", escape_toml(&p.checksum)));
+            out.push_str(&format!("checksum = {}\n", escape_toml(&p.checksum)));
+            if let Some(signer) = &p.signer {
+                out.push_str(&format!("signer = {}\n", escape_toml(signer)));
+            }
+            if let Some(arch_sha) = &p.archive_sha256 {
+                out.push_str(&format!("archive_sha256 = {}\n", escape_toml(arch_sha)));
+            }
+            if !p.dependencies.is_empty() {
+                let mut deps = p.dependencies.clone();
+                deps.sort();
+                let formatted: Vec<String> = deps.iter().map(|d| escape_toml(d)).collect();
+                out.push_str(&format!("dependencies = [{}]\n", formatted.join(", ")));
+            }
+            out.push('\n');
         }
         out
     }
@@ -864,12 +905,16 @@ pub fn compute_dependency_checksum(
             )
         })?;
 
+        let normalized_git = git.trim().strip_prefix("git+").unwrap_or(git.trim());
         Ok(LockPackageEntry {
             name: dep.name.clone(),
             version: ver.to_string(),
-            source: format!("git+{git}{ref_info}"),
+            source: format!("git+{normalized_git}{ref_info}"),
             commit: Some(commit),
             checksum: tree_hash,
+            signer: None,
+            archive_sha256: None,
+            dependencies: Vec::new(),
         })
     } else if let Some(p) = &dep.path {
         let resolved_path = manifest_dir.join(p);
@@ -901,12 +946,15 @@ pub fn compute_dependency_checksum(
             source: format!("path:{p}"),
             commit: None,
             checksum: tree_hash,
+            signer: None,
+            archive_sha256: None,
+            dependencies: Vec::new(),
         })
     } else {
         let pkg_dir = manifest_dir
             .join(".syntra")
             .join("packages")
-            .join(&dep.name);
+            .join(package_rel_path(&dep.name));
 
         if !pkg_dir.is_dir() {
             return Err(format!(
@@ -923,31 +971,180 @@ pub fn compute_dependency_checksum(
             )
         })?;
 
+        // When a manifest uses a SemVer range (`^1.0.0`, `~0.2.0`, `latest`, etc.),
+        // resolve the pinned exact version from the installed package's own manifest
+        // and verify it satisfies the requirement.
+        let resolved_version = {
+            let mut installed_ver: Option<String> = None;
+            for mf_name in ["Package.syn", "syntra.toml"] {
+                let mf_path = pkg_dir.join(mf_name);
+                if mf_path.is_file() {
+                    if let Ok(raw) = fs::read_to_string(&mf_path) {
+                        if let Ok(pkg_mf) = syntra_frontend::PackageManifest::parse_checked(&raw) {
+                            installed_ver = Some(pkg_mf.version);
+                        }
+                    }
+                    break;
+                }
+            }
+            if let Some(inst) = installed_ver {
+                if !crate::registry::version_satisfies_req(&inst, ver) {
+                    return Err(format!(
+                        "Installed version '{}@{}' does not satisfy manifest requirement '{ver}'",
+                        dep.name, inst
+                    ));
+                }
+                inst
+            } else {
+                ver.to_string()
+            }
+        };
+
         Ok(LockPackageEntry {
             name: dep.name.clone(),
-            version: ver.to_string(),
+            version: resolved_version,
             source: "registry:syntra".to_string(),
             commit: None,
             checksum: tree_hash,
+            signer: None,
+            archive_sha256: None,
+            dependencies: Vec::new(),
         })
     }
 }
 
-/// Generates lockfile content for dependencies specified in manifest.
-/// Returns Ok((lock_content, resolved_count)) on success, or Err on failure.
-pub fn generate_lock_content(
+fn read_installed_package_manifest(pkg_dir: &Path) -> Option<syntra_frontend::PackageManifest> {
+    for mf_name in ["Package.syn", "syntra.toml"] {
+        let mf_path = pkg_dir.join(mf_name);
+        if mf_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&mf_path) {
+                if let Ok(mf) = syntra_frontend::PackageManifest::parse_checked(&raw) {
+                    return Some(mf);
+                }
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn resolve_dep_dir(
+    root_manifest_dir: &Path,
+    owner_dir: &Path,
+    dep: &syntra_frontend::PackageDependency,
+) -> Option<PathBuf> {
+    if dep.git.is_some() {
+        syntra_frontend::git_dependency_cache_dir(root_manifest_dir, dep)
+            .ok()
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                syntra_frontend::git_dependency_cache_dir(owner_dir, dep)
+                    .ok()
+                    .filter(|p| p.is_dir())
+            })
+    } else if let Some(ref rel) = dep.path {
+        let p = owner_dir.join(rel);
+        p.is_dir().then_some(p)
+    } else {
+        let p = root_manifest_dir
+            .join(".syntra")
+            .join("packages")
+            .join(package_rel_path(&dep.name));
+        p.is_dir().then_some(p)
+    }
+}
+
+/// Optional metadata carried from registry resolution into `Package.lock` v2.
+#[derive(Debug, Clone, Default)]
+pub struct LockInstallMetadata {
+    pub signers: HashMap<String, String>,
+    pub archive_sha256s: HashMap<String, String>,
+}
+
+/// Generates lockfile content for the full transitive dependency closure.
+/// Writes schema v2 whenever signer pins, archive hashes, or transitive dependencies
+/// are present, and v1 for simple direct-only manifests without signer metadata.
+pub fn generate_lock_content_with_meta(
     manifest_dir: &Path,
     manifest: &syntra_frontend::PackageManifest,
+    meta: &LockInstallMetadata,
 ) -> Result<(String, usize), String> {
-    let mut packages = Vec::with_capacity(manifest.dependencies.len());
+    let mut entries_by_name: HashMap<String, LockPackageEntry> = HashMap::new();
+    let mut dep_edges: HashMap<String, Vec<String>> = HashMap::new();
+    let mut queue: Vec<(PathBuf, syntra_frontend::PackageDependency)> = manifest
+        .dependencies
+        .iter()
+        .cloned()
+        .map(|d| (manifest_dir.to_path_buf(), d))
+        .collect();
+    let mut visited: HashSet<String> = HashSet::new();
 
-    for dep in &manifest.dependencies {
-        let entry = compute_dependency_checksum(manifest_dir, dep)?;
-        packages.push(entry);
+    while let Some((owner_dir, dep)) = queue.pop() {
+        if !visited.insert(dep.name.clone()) {
+            continue;
+        }
+        let base_dir_for_dep = if dep.path.is_some() {
+            owner_dir.as_path()
+        } else {
+            manifest_dir
+        };
+        let mut entry = compute_dependency_checksum(base_dir_for_dep, &dep)?;
+        if let Some(signer) = meta.signers.get(&dep.name) {
+            entry.signer = Some(signer.to_lowercase());
+        }
+        if let Some(arch_sha) = meta.archive_sha256s.get(&dep.name) {
+            entry.archive_sha256 = Some(arch_sha.to_lowercase());
+        }
+
+        if let Some(dep_dir) = resolve_dep_dir(manifest_dir, &owner_dir, &dep) {
+            if let Some(sub_mf) = read_installed_package_manifest(&dep_dir) {
+                let mut child_names = Vec::new();
+                for sub_dep in sub_mf.dependencies {
+                    child_names.push(sub_dep.name.clone());
+                    if !visited.contains(&sub_dep.name) {
+                        queue.push((dep_dir.clone(), sub_dep));
+                    }
+                }
+                dep_edges.insert(dep.name.clone(), child_names);
+            }
+        }
+        entries_by_name.insert(dep.name.clone(), entry);
     }
 
+    // Annotate each entry's `dependencies` with `<name>@<resolved_version>`
+    let versions_snapshot: HashMap<String, String> = entries_by_name
+        .iter()
+        .map(|(k, v)| (k.clone(), v.version.clone()))
+        .collect();
+    for (pkg_name, child_names) in dep_edges {
+        if let Some(entry) = entries_by_name.get_mut(&pkg_name) {
+            let mut formatted: Vec<String> = child_names
+                .into_iter()
+                .filter_map(|cn| versions_snapshot.get(&cn).map(|cv| format!("{cn}@{cv}")))
+                .collect();
+            formatted.sort();
+            formatted.dedup();
+            entry.dependencies = formatted;
+        }
+    }
+
+    let mut packages: Vec<LockPackageEntry> = entries_by_name.into_values().collect();
+    packages.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let direct_names: HashSet<&str> = manifest
+        .dependencies
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
+    let needs_v2 = packages.iter().any(|p| {
+        p.signer.is_some()
+            || p.archive_sha256.is_some()
+            || !p.dependencies.is_empty()
+            || !direct_names.contains(p.name.as_str())
+    });
+
     let lockfile = Lockfile {
-        version: 1,
+        version: if needs_v2 { 2 } else { 1 },
         package: LockRootPackage {
             name: manifest.name.clone(),
             version: manifest.version.clone(),
@@ -959,9 +1156,17 @@ pub fn generate_lock_content(
     Ok((lockfile.to_canonical_string(), count))
 }
 
+/// Generates lockfile content for dependencies specified in manifest (including transitive deps).
+/// Returns Ok((lock_content, resolved_count)) on success, or Err on failure.
+pub fn generate_lock_content(
+    manifest_dir: &Path,
+    manifest: &syntra_frontend::PackageManifest,
+) -> Result<(String, usize), String> {
+    generate_lock_content_with_meta(manifest_dir, manifest, &LockInstallMetadata::default())
+}
+
 /// Verifies that dependencies in the workspace match the complete recorded dependency identity
-/// (Root name & version, dependency name, version, source URI, Git revision, and canonical SHA-256 content checksum).
-/// Returns Ok(()) on verification success, or Err(mismatches) if any discrepancy is detected.
+/// across the entire direct AND transitive dependency closure.
 pub fn verify_locked_dependencies(
     manifest_dir: &Path,
     manifest: &syntra_frontend::PackageManifest,
@@ -995,38 +1200,69 @@ pub fn verify_locked_dependencies(
         locked_map.insert(pkg.name.clone(), pkg);
     }
 
-    // 1. Check for missing dependencies
-    for dep in &manifest.dependencies {
-        if !locked_map.contains_key(&dep.name) {
+    // Collect full reachable dependency closure (direct + transitive).
+    let mut expected_deps: HashMap<String, (PathBuf, syntra_frontend::PackageDependency)> =
+        HashMap::new();
+    let mut queue: Vec<(PathBuf, syntra_frontend::PackageDependency)> = manifest
+        .dependencies
+        .iter()
+        .cloned()
+        .map(|d| (manifest_dir.to_path_buf(), d))
+        .collect();
+
+    while let Some((owner_dir, dep)) = queue.pop() {
+        if expected_deps.contains_key(&dep.name) {
+            continue;
+        }
+        let dep_dir = resolve_dep_dir(manifest_dir, &owner_dir, &dep);
+        if let Some(ref dir) = dep_dir {
+            if let Some(sub_mf) = read_installed_package_manifest(dir) {
+                for sub_dep in sub_mf.dependencies {
+                    if !expected_deps.contains_key(&sub_dep.name) {
+                        queue.push((dir.clone(), sub_dep));
+                    }
+                }
+            }
+        }
+        expected_deps.insert(dep.name.clone(), (owner_dir, dep));
+    }
+
+    // 1. Check for missing dependencies (direct & transitive)
+    for dep_name in expected_deps.keys() {
+        if !locked_map.contains_key(dep_name) {
             mismatches.push(format!(
-                "Dependency '{}' is present in manifest but missing from lockfile.",
-                dep.name
+                "Dependency '{dep_name}' is present in dependency graph but missing from lockfile."
             ));
         }
     }
 
-    // 2. Check for unexpected dependencies
-    let manifest_dep_names: HashSet<&str> = manifest
-        .dependencies
-        .iter()
-        .map(|d| d.name.as_str())
-        .collect();
+    // 2. Check for unexpected dependencies not reachable from manifest
     for pkg_name in locked_map.keys() {
-        if !manifest_dep_names.contains(pkg_name.as_str()) {
+        if !expected_deps.contains_key(pkg_name) {
             mismatches.push(format!(
                 "Lockfile contains unexpected dependency '{pkg_name}' not declared in package manifest."
             ));
         }
     }
 
-    // 3. Verify each declared dependency's complete identity and content checksum
-    for dep in &manifest.dependencies {
+    // 3. Verify each reachable dependency's complete identity and content checksum
+    let mut dep_names: Vec<String> = expected_deps.keys().cloned().collect();
+    dep_names.sort();
+    for dep_name in dep_names {
+        let Some((owner_dir, dep)) = expected_deps.get(&dep_name) else {
+            continue;
+        };
         let locked_entry = match locked_map.get(&dep.name) {
             Some(e) => e,
             None => continue,
         };
 
-        let actual_entry = match compute_dependency_checksum(manifest_dir, dep) {
+        let base_dir_for_dep = if dep.path.is_some() {
+            owner_dir.as_path()
+        } else {
+            manifest_dir
+        };
+        let actual_entry = match compute_dependency_checksum(base_dir_for_dep, dep) {
             Ok(entry) => entry,
             Err(e) => {
                 mismatches.push(format!("Failed to inspect dependency '{}': {e}", dep.name));
@@ -1329,10 +1565,45 @@ impl Drop for TempStageDir {
     }
 }
 
-fn validate_package_name(name: &str) -> Result<(), String> {
+pub fn validate_package_name(name: &str) -> Result<(), String> {
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return Err(format!(
+                "Invalid scoped package name '{name}' (expected '@scope/name')"
+            ));
+        };
+        let valid_scope = !scope.is_empty()
+            && scope.len() <= 39
+            && scope
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && scope
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+        let valid_pkg = !pkg.is_empty()
+            && pkg.len() <= 64
+            && pkg
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && pkg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+        if !valid_scope || !valid_pkg {
+            return Err(format!(
+                "Invalid scoped package name '{name}' (must match '@[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*')"
+            ));
+        }
+        return Ok(());
+    }
     if name.is_empty()
-        || name.len() > 128
+        || name.len() > 64
         || name.starts_with('-')
+        || !name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -1342,7 +1613,95 @@ fn validate_package_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_package_version(version: &str) -> Result<(), String> {
+/// Returns the safe flat filename token for a package name (`@acme/kestrel` -> `@acme--kestrel`).
+pub fn package_safe_fs_token(name: &str) -> String {
+    name.replace('/', "--")
+}
+
+/// Returns the canonical archive filename (`@acme/kestrel` + `1.0.0` -> `@acme--kestrel-1.0.0.synpkg`).
+pub fn package_archive_file_name(name: &str, version: &str) -> String {
+    format!("{}-{version}.synpkg", package_safe_fs_token(name))
+}
+
+/// Returns the canonical relative storage path (`@acme/kestrel` -> `@acme/kestrel`, `kestrel` -> `kestrel`).
+pub fn package_rel_path(name: &str) -> PathBuf {
+    let mut pb = PathBuf::new();
+    for seg in name.split('/') {
+        pb.push(seg);
+    }
+    pb
+}
+
+/// Extracts `@scope` from a scoped package name (`@acme/kestrel` -> `Some("@acme")`).
+pub fn package_scope(name: &str) -> Option<&str> {
+    if name.starts_with('@') {
+        name.split_once('/').map(|(s, _)| s)
+    } else {
+        None
+    }
+}
+
+/// Global content-addressed verified package cache directory (`~/.syntra/cache/packages`).
+pub fn global_package_cache_dir() -> Result<PathBuf, String> {
+    if let Ok(custom) = std::env::var("SYNTRA_PACKAGE_CACHE_DIR") {
+        if !custom.trim().is_empty() {
+            return Ok(PathBuf::from(custom.trim()));
+        }
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map_err(|_| "Cannot locate home directory for ~/.syntra/cache/packages".to_string())?;
+    Ok(PathBuf::from(home)
+        .join(".syntra")
+        .join("cache")
+        .join("packages"))
+}
+
+/// Saves a cryptographically verified archive + signed release manifest into the global
+/// content-addressed cache `~/.syntra/cache/packages/<archive_sha256>/`.
+pub fn cache_verified_release(
+    release: &PackageReleaseManifest,
+    archive_bytes: &[u8],
+) -> Result<(), String> {
+    let cache_root = global_package_cache_dir()?;
+    let entry_dir = cache_root.join(&release.archive_sha256);
+    fs::create_dir_all(&entry_dir)
+        .map_err(|e| format!("Failed to create cache dir '{}': {e}", entry_dir.display()))?;
+    let arch_path = entry_dir.join(&release.archive_file);
+    let sig_path = entry_dir.join(format!("{}.sig.json", release.archive_file));
+    if !arch_path.is_file() {
+        atomic_write_bytes(&arch_path, archive_bytes)
+            .map_err(|e| format!("Failed to write cached archive: {e}"))?;
+    }
+    if !sig_path.is_file() {
+        atomic_write_file(&sig_path, &release.to_json())
+            .map_err(|e| format!("Failed to write cached sig manifest: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Loads `(sig_json, archive_bytes)` from the global content-addressed cache if present
+/// and matching `archive_sha256`.
+pub fn load_cached_verified_release(
+    archive_sha256: &str,
+    archive_file: &str,
+) -> Option<(String, Vec<u8>)> {
+    if archive_sha256.len() != 64 || !archive_sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let cache_root = global_package_cache_dir().ok()?;
+    let entry_dir = cache_root.join(archive_sha256.to_lowercase());
+    let arch_path = entry_dir.join(archive_file);
+    let sig_path = entry_dir.join(format!("{archive_file}.sig.json"));
+    let sig_raw = fs::read_to_string(&sig_path).ok()?;
+    let bytes = fs::read(&arch_path).ok()?;
+    if hash_bytes_sha256(&bytes) != archive_sha256.to_lowercase() {
+        return None;
+    }
+    Some((sig_raw, bytes))
+}
+
+pub fn validate_package_version(version: &str) -> Result<(), String> {
     if version.is_empty()
         || version.len() > 64
         || version.starts_with('-')
@@ -1504,6 +1863,12 @@ fn create_verified_package_archive(
     Ok((rel_paths.len(), hash_bytes_sha256(&bytes)))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RegistryDepSpec {
+    pub name: String,
+    pub version_req: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct PackageReleaseManifest {
     pub format_version: u32,
@@ -1512,16 +1877,25 @@ pub struct PackageReleaseManifest {
     pub archive_file: String,
     pub archive_sha256: String,
     pub tree_sha256: String,
+    pub dependencies: Vec<RegistryDepSpec>,
     pub signer_public_key: Option<String>,
     pub signature: Option<String>,
 }
 
 impl PackageReleaseManifest {
     pub fn signing_payload(&self) -> String {
-        format!(
+        let mut payload = format!(
             "syntra-package-release-v1\nname={}\nversion={}\narchive_file={}\narchive_sha256={}\ntree_sha256={}\n",
             self.name, self.version, self.archive_file, self.archive_sha256, self.tree_sha256
-        )
+        );
+        if !self.dependencies.is_empty() {
+            let mut sorted = self.dependencies.clone();
+            sorted.sort_by(|a, b| a.name.cmp(&b.name));
+            for dep in sorted {
+                payload.push_str(&format!("dep.{}={}\n", dep.name, dep.version_req));
+            }
+        }
+        payload
     }
 
     pub fn sign_with_seed_hex(&mut self, seed_hex: &str) -> Result<(), String> {
@@ -1549,7 +1923,7 @@ impl PackageReleaseManifest {
         }
         validate_package_name(&self.name)?;
         validate_package_version(&self.version)?;
-        let expected_archive = format!("{}-{}.synpkg", self.name, self.version);
+        let expected_archive = package_archive_file_name(&self.name, &self.version);
         if self.archive_file != expected_archive {
             return Err(format!(
                 "Release manifest archive_file '{}' does not match expected '{}'",
@@ -1625,6 +1999,20 @@ impl PackageReleaseManifest {
             "tree_sha256".to_string(),
             JsonValue::String(self.tree_sha256.clone()),
         );
+        if !self.dependencies.is_empty() {
+            let mut sorted = self.dependencies.clone();
+            sorted.sort_by(|a, b| a.name.cmp(&b.name));
+            let deps_arr = sorted
+                .into_iter()
+                .map(|d| {
+                    let mut m = HashMap::new();
+                    m.insert("name".to_string(), JsonValue::String(d.name));
+                    m.insert("version_req".to_string(), JsonValue::String(d.version_req));
+                    JsonValue::Object(m)
+                })
+                .collect();
+            root.insert("dependencies".to_string(), JsonValue::Array(deps_arr));
+        }
         if let Some(ref pk) = self.signer_public_key {
             root.insert(
                 "signer_public_key".to_string(),
@@ -1654,6 +2042,7 @@ impl PackageReleaseManifest {
                     | "archive_file"
                     | "archive_sha256"
                     | "tree_sha256"
+                    | "dependencies"
                     | "signer_public_key"
                     | "signature"
             ) {
@@ -1675,6 +2064,30 @@ impl PackageReleaseManifest {
                 .ok_or_else(|| format!("Missing or non-string '{k}' in release manifest"))
         };
 
+        let mut dependencies = Vec::new();
+        if let Some(arr) = obj.get("dependencies").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(dep_obj) = item.as_object() else {
+                    return Err("Invalid dependency entry in release manifest".to_string());
+                };
+                let d_name = dep_obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Release manifest dependency missing 'name'".to_string())?;
+                let d_req = dep_obj
+                    .get("version_req")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        "Release manifest dependency missing 'version_req'".to_string()
+                    })?;
+                validate_package_name(d_name)?;
+                dependencies.push(RegistryDepSpec {
+                    name: d_name.to_string(),
+                    version_req: d_req.to_string(),
+                });
+            }
+        }
+
         Ok(Self {
             format_version,
             name: req_str("name")?,
@@ -1682,6 +2095,7 @@ impl PackageReleaseManifest {
             archive_file: req_str("archive_file")?,
             archive_sha256: req_str("archive_sha256")?,
             tree_sha256: req_str("tree_sha256")?,
+            dependencies,
             signer_public_key: obj
                 .get("signer_public_key")
                 .and_then(|v| v.as_str())
@@ -1694,13 +2108,13 @@ impl PackageReleaseManifest {
     }
 }
 
-/// Publishes the current project as a cryptographically signed `.synpkg` release
-/// into a static registry directory (`<registry>/<name>/<version>/`).
-pub fn publish_package(
-    registry_dir: &Path,
+/// Builds a deterministic `.synpkg` archive for the current project, computes both
+/// archive and canonical extracted-tree SHA-256 digests, and signs the release manifest
+/// with the provided Ed25519 64-hex seed file.
+pub fn build_signed_package_release(
     sign_key_path: &Path,
     vendor: bool,
-) -> Result<(PathBuf, PathBuf, String), String> {
+) -> Result<(PackageReleaseManifest, Vec<u8>, String), String> {
     let manifest_path =
         syntra_frontend::find_package_manifest(Path::new(".")).ok_or_else(|| {
             "No package manifest found ('Package.syn' or 'syntra.toml'). Run 'syn init' first."
@@ -1719,6 +2133,67 @@ pub fn publish_package(
     validate_package_version(&manifest.version)?;
 
     let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let entry_file = manifest_dir.join("src").join("main.syn");
+    if !entry_file.is_file() {
+        return Err(format!(
+            "Cannot publish package '{}': required entry file '{}' does not exist.",
+            manifest.name,
+            entry_file.display()
+        ));
+    }
+    let mut loader = syntra_frontend::ModuleLoader::new()
+        .with_package_manifest(manifest_path.clone(), manifest.clone());
+    let loaded_program = loader.load_program(&entry_file).map_err(|diags| {
+        let msgs: Vec<String> = diags
+            .into_iter()
+            .map(|d| format!("[{}] {}", d.code, d.message))
+            .collect();
+        format!(
+            "Cannot publish package '{}': failed to load '{}': {}",
+            manifest.name,
+            entry_file.display(),
+            msgs.join("; ")
+        )
+    })?;
+    syntra_frontend::check_with_domains(&loaded_program, manifest.strict_memory_domains())
+        .map_err(|diags| {
+            let msgs: Vec<String> = diags
+                .into_iter()
+                .map(|d| format!("[{}] {}", d.code, d.message))
+                .collect();
+            format!(
+                "Cannot publish package '{}': type check failed for '{}': {}",
+                manifest.name,
+                entry_file.display(),
+                msgs.join("; ")
+            )
+        })?;
+    let canon_pkg_src = manifest_dir
+        .join("src")
+        .canonicalize()
+        .unwrap_or_else(|_| manifest_dir.join("src"));
+    let has_public_export = loader.sources.iter().any(|(path, src)| {
+        if !path.starts_with(&canon_pkg_src) {
+            return false;
+        }
+        let Ok(parsed) = syntra_syntax::parse(src) else {
+            return false;
+        };
+        parsed.items.iter().any(|item| {
+            matches!(
+                syntra_frontend::item_name_and_visibility(item),
+                Some((_, syntra_syntax::ast::Visibility::Public))
+            )
+        })
+    });
+    if !has_public_export {
+        return Err(format!(
+            "Cannot publish package '{}': '{}' exports no `public` declarations. Mark your package's public classes, interfaces, functions, or namespaces with `public`.",
+            manifest.name,
+            entry_file.display()
+        ));
+    }
+
     let is_syn = manifest_path
         .file_name()
         .map(|n| n == "Package.syn")
@@ -1743,6 +2218,33 @@ pub fn publish_package(
         })?;
     }
 
+    // Block publishing packages with unvendored local path or git dependencies
+    let mut signed_dependencies: Vec<RegistryDepSpec> = Vec::new();
+    for dep in &manifest.dependencies {
+        if dep.path.is_some() && !vendor {
+            return Err(format!(
+                "Cannot publish package '{}' with unvendored local path dependency '{}'. Replace with Dependency.version(...) or pass --vendor.",
+                manifest.name, dep.name
+            ));
+        }
+        if dep.git.is_some() && !vendor {
+            return Err(format!(
+                "Cannot publish package '{}' with unvendored git dependency '{}'. Replace with Dependency.version(...) or pass --vendor.",
+                manifest.name, dep.name
+            ));
+        }
+        if dep.path.is_none() && dep.git.is_none() {
+            let ver_req = dep.version.as_deref().unwrap_or("*").to_string();
+            validate_package_name(&dep.name)?;
+            crate::registry::VersionReq::parse(&ver_req)?;
+            signed_dependencies.push(RegistryDepSpec {
+                name: dep.name.clone(),
+                version_req: ver_req,
+            });
+        }
+    }
+    signed_dependencies.sort_by(|a, b| a.name.cmp(&b.name));
+
     let seed_hex = fs::read_to_string(sign_key_path).map_err(|e| {
         format!(
             "Failed to read signing key '{}': {e}",
@@ -1750,8 +2252,9 @@ pub fn publish_package(
         )
     })?;
 
-    let stage_root = TempStageDir::create(registry_dir, "publish")?;
-    let archive_name = format!("{}-{}.synpkg", manifest.name, manifest.version);
+    let stage_base = std::env::temp_dir();
+    let stage_root = TempStageDir::create(&stage_base, "publish")?;
+    let archive_name = package_archive_file_name(&manifest.name, &manifest.version);
     let stage_archive = stage_root.0.join(&archive_name);
     let (_, _) = create_verified_package_archive(
         manifest_dir,
@@ -1775,83 +2278,56 @@ pub fn publish_package(
         format_version: 1,
         name: manifest.name.clone(),
         version: manifest.version.clone(),
-        archive_file: archive_name.clone(),
+        archive_file: archive_name,
         archive_sha256,
         tree_sha256,
+        dependencies: signed_dependencies,
         signer_public_key: None,
         signature: None,
     };
     release.sign_with_seed_hex(&seed_hex)?;
     let signer_pub = release.signer_public_key.clone().unwrap_or_default();
 
-    let dest_dir = registry_dir.join(&manifest.name).join(&manifest.version);
-    let dest_archive = dest_dir.join(&archive_name);
-    let dest_sig = dest_dir.join(format!("{archive_name}.sig.json"));
+    Ok((release, archive_bytes, signer_pub))
+}
 
-    atomic_write_bytes(&dest_archive, &archive_bytes)
-        .map_err(|e| format!("Failed to write '{}': {e}", dest_archive.display()))?;
-    atomic_write_file(&dest_sig, &release.to_json())
-        .map_err(|e| format!("Failed to write '{}': {e}", dest_sig.display()))?;
-
+/// Publishes the current project as a cryptographically signed `.synpkg` release
+/// into a static registry directory (`<registry>/<name>/<version>/`) and updates
+/// the sparse package and global registry indices.
+pub fn publish_package(
+    registry_dir: &Path,
+    sign_key_path: &Path,
+    vendor: bool,
+) -> Result<(PathBuf, PathBuf, String), String> {
+    let (release, archive_bytes, signer_pub) = build_signed_package_release(sign_key_path, vendor)?;
+    let (dest_archive, dest_sig) = crate::registry::store_release_in_local_registry(
+        registry_dir,
+        &release,
+        &archive_bytes,
+        "",
+    )?;
     Ok((dest_archive, dest_sig, signer_pub))
 }
 
-/// Verifies and installs a signed package dependency from a static registry directory
-/// into `<manifest_dir>/.syntra/packages/<name>` using verify-before-extract & staging.
-pub fn install_registry_dependency(
+/// Verifies Ed25519 signature, archive SHA-256, extracts to an isolated staging directory,
+/// verifies extracted tree SHA-256, and atomically installs read-only into
+/// `<manifest_dir>/.syntra/packages/<pkg_name>`.
+pub fn extract_and_install_verified_package(
     manifest_dir: &Path,
-    dep: &syntra_frontend::PackageDependency,
-    registry_dir: &Path,
-    expected_signer: Option<&str>,
-) -> Result<(), String> {
-    install_registry_dependency_with_policy(manifest_dir, dep, registry_dir, expected_signer, false)
-}
-
-/// Verifies and installs a signed package dependency with an explicit untrusted-signer policy.
-pub fn install_registry_dependency_with_policy(
-    manifest_dir: &Path,
-    dep: &syntra_frontend::PackageDependency,
-    registry_dir: &Path,
+    pkg_name: &str,
+    release: &PackageReleaseManifest,
+    archive_bytes: &[u8],
     expected_signer: Option<&str>,
     allow_untrusted_signer: bool,
 ) -> Result<(), String> {
-    validate_package_name(&dep.name)?;
-    let version = dep.version.as_deref().ok_or_else(|| {
-        format!(
-            "Registry dependency '{}' must declare an explicit version",
-            dep.name
-        )
-    })?;
-    validate_package_version(version)?;
-
-    let release_dir = registry_dir.join(&dep.name).join(version);
-    let archive_name = format!("{}-{}.synpkg", dep.name, version);
-    let sig_path = release_dir.join(format!("{archive_name}.sig.json"));
-    let archive_path = release_dir.join(&archive_name);
-
-    let sig_raw = fs::read_to_string(&sig_path).map_err(|e| {
-        format!(
-            "Missing signed release manifest '{}': {e}",
-            sig_path.display()
-        )
-    })?;
-    let release = PackageReleaseManifest::from_json(&sig_raw)?;
-    if release.name != dep.name || release.version != version {
-        return Err(format!(
-            "Release manifest identity ({}@{}) does not match requested '{}@{}'",
-            release.name, release.version, dep.name, version
-        ));
-    }
+    validate_package_name(pkg_name)?;
     release.verify_with_policy(expected_signer, allow_untrusted_signer)?;
 
-    // Read archive bytes ONCE to prevent TOCTOU swaps between SHA-256 verification and extraction.
-    let archive_bytes = fs::read(&archive_path)
-        .map_err(|e| format!("Missing package archive '{}': {e}", archive_path.display()))?;
-    let actual_archive_sha = hash_bytes_sha256(&archive_bytes);
+    let actual_archive_sha = hash_bytes_sha256(archive_bytes);
     if actual_archive_sha != release.archive_sha256 {
         return Err(format!(
             "Archive SHA-256 mismatch for '{}': expected {}, got {}",
-            archive_name, release.archive_sha256, actual_archive_sha
+            release.archive_file, release.archive_sha256, actual_archive_sha
         ));
     }
 
@@ -1862,8 +2338,6 @@ pub fn install_registry_dependency_with_policy(
             packages_dir.display()
         )
     })?;
-    // Unlock ONLY the top-level `.syntra/packages` directory (never sibling packages)
-    // so previously installed packages remain strictly read-only.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1876,18 +2350,38 @@ pub fn install_registry_dependency_with_policy(
         }
     }
 
-    let stage_dir = TempStageDir::create(&packages_dir, &dep.name)?;
-    crate::safe_archive::extract_verified_targz_bytes(&archive_bytes, &stage_dir.0)?;
+    let safe_token = package_safe_fs_token(pkg_name);
+    let stage_dir = TempStageDir::create(&packages_dir, &safe_token)?;
+    crate::safe_archive::extract_verified_targz_bytes(archive_bytes, &stage_dir.0)?;
 
     let actual_tree_sha = hash_directory_tree_sha256(&stage_dir.0)?;
     if actual_tree_sha != release.tree_sha256 {
         return Err(format!(
             "Extracted package tree SHA-256 mismatch for '{}': expected {}, got {}",
-            dep.name, release.tree_sha256, actual_tree_sha
+            pkg_name, release.tree_sha256, actual_tree_sha
         ));
     }
 
-    let dest_dir = packages_dir.join(&dep.name);
+    let dest_dir = packages_dir.join(package_rel_path(pkg_name));
+    if let Some(parent_scope_dir) = dest_dir.parent() {
+        fs::create_dir_all(parent_scope_dir).map_err(|e| {
+            format!(
+                "Failed to prepare package scope dir '{}': {e}",
+                parent_scope_dir.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::symlink_metadata(parent_scope_dir) {
+                if meta.file_type().is_dir() {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(perms.mode() | 0o700);
+                    let _ = fs::set_permissions(parent_scope_dir, perms);
+                }
+            }
+        }
+    }
     let mut backup_dir: Option<PathBuf> = None;
     if let Ok(meta) = fs::symlink_metadata(&dest_dir) {
         if meta.file_type().is_symlink() {
@@ -1899,7 +2393,7 @@ pub fn install_registry_dependency_with_policy(
         make_tree_writable(&dest_dir)?;
         let backup = packages_dir.join(format!(
             ".backup_{}_{}_{}",
-            dep.name,
+            safe_token,
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1939,6 +2433,36 @@ pub fn install_registry_dependency_with_policy(
         let _ = fs::remove_dir_all(&backup);
     }
     Ok(())
+}
+
+/// Verifies and installs a signed package dependency from a static registry directory
+/// into `<manifest_dir>/.syntra/packages/<name>` using verify-before-extract & staging.
+pub fn install_registry_dependency(
+    manifest_dir: &Path,
+    dep: &syntra_frontend::PackageDependency,
+    registry_dir: &Path,
+    expected_signer: Option<&str>,
+) -> Result<(), String> {
+    install_registry_dependency_with_policy(manifest_dir, dep, registry_dir, expected_signer, false)
+}
+
+/// Verifies and installs a signed package dependency with an explicit untrusted-signer policy.
+pub fn install_registry_dependency_with_policy(
+    manifest_dir: &Path,
+    dep: &syntra_frontend::PackageDependency,
+    registry_dir: &Path,
+    expected_signer: Option<&str>,
+    allow_untrusted_signer: bool,
+) -> Result<(), String> {
+    let target = crate::registry::RegistryTarget::LocalDir(registry_dir.to_path_buf());
+    crate::registry::install_from_registry(
+        manifest_dir,
+        dep,
+        &target,
+        expected_signer,
+        allow_untrusted_signer,
+    )
+    .map(|_| ())
 }
 
 /// Package current project into a distributable .synpkg archive (syn pack)

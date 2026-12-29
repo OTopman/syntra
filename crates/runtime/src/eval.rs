@@ -1045,6 +1045,19 @@ impl Interpreter {
         }
     }
 
+    fn extract_dotted_ident_chain(expr: &Expr) -> Option<(String, String)> {
+        match expr {
+            Expr::Variable(name, _) => Some((name.clone(), name.clone())),
+            Expr::MemberAccess { object, member, .. } => {
+                let (root, mut prefix) = Self::extract_dotted_ident_chain(object)?;
+                prefix.push('_');
+                prefix.push_str(member);
+                Some((root, prefix))
+            }
+            _ => None,
+        }
+    }
+
     fn lookup_method_in_hierarchy(
         &self,
         start_class: &str,
@@ -1288,12 +1301,14 @@ impl Interpreter {
                         self.set_variable(name, val);
                     }
                     Expr::MemberAccess { object, member, .. } => {
-                        if let Expr::Variable(cls_name, _) = object.as_ref() {
-                            if self.get_variable(cls_name).is_none()
-                                && self.classes.contains_key(cls_name)
+                        if let Some((root_name, cls_name)) =
+                            Self::extract_dotted_ident_chain(object)
+                        {
+                            if self.get_variable(&root_name).is_none()
+                                && self.classes.contains_key(&cls_name)
                             {
                                 lock_unpoison(&self.static_fields)
-                                    .insert((cls_name.clone(), member.clone()), val);
+                                    .insert((cls_name, member.clone()), val);
                                 return Ok(());
                             }
                         }
@@ -1453,11 +1468,13 @@ impl Interpreter {
                         self.set_variable(name, next);
                     }
                     Expr::MemberAccess { object, member, .. } => {
-                        if let Expr::Variable(cls_name, _) = object.as_ref() {
-                            if self.get_variable(cls_name).is_none()
-                                && self.classes.contains_key(cls_name)
+                        if let Some((root_name, cls_name)) =
+                            Self::extract_dotted_ident_chain(object)
+                        {
+                            if self.get_variable(&root_name).is_none()
+                                && self.classes.contains_key(&cls_name)
                             {
-                                let key = (cls_name.clone(), member.clone());
+                                let key = (cls_name, member.clone());
                                 let cur_opt = lock_unpoison(&self.static_fields).get(&key).cloned();
                                 if let Some(cur) = cur_opt {
                                     let next = apply_op(cur, rhs).map_err(ControlFlow::Error)?;
@@ -3983,6 +4000,46 @@ impl Interpreter {
                             }
                         }
 
+                        // Qualified/aliased static methods (`a.Client.label()`) and nested namespaces (`a.Util.fn()`)
+                        if let Some((root_name, chain_name)) =
+                            Self::extract_dotted_ident_chain(object)
+                        {
+                            if self.get_variable(&root_name).is_none() {
+                                let ns_fn_name = format!("{chain_name}_{member}");
+                                if let Some(func) = self.functions.get(&ns_fn_name).cloned() {
+                                    return match self.call_function(&func, evaluated_args) {
+                                        Ok(val) => Ok(val),
+                                        Err(ControlFlow::Return(val)) => Ok(val),
+                                        Err(other) => Err(other.into_unexpected_error()),
+                                    };
+                                }
+                                if let Some(ext) = self.extern_funcs.get(&ns_fn_name).cloned() {
+                                    return crate::ffi::invoke_extern_func(&ext, &evaluated_args)
+                                        .map_err(|msg| RuntimeError::General {
+                                            message: msg,
+                                            span: *span,
+                                        });
+                                }
+                                if let Some(cls) = self.classes.get(&chain_name).cloned() {
+                                    for m in &cls.members {
+                                        if let ClassMember::Method(method) = m {
+                                            if method.func.name == *member && method.is_static {
+                                                return match self
+                                                    .call_function(&method.func, evaluated_args)
+                                                {
+                                                    Ok(val) => Ok(val),
+                                                    Err(ControlFlow::Return(val)) => Ok(val),
+                                                    Err(other) => {
+                                                        Err(other.into_unexpected_error())
+                                                    }
+                                                };
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         let obj_val = self.eval_expr(object)?;
 
                         if let Value::String(s) = &obj_val {
@@ -5814,11 +5871,12 @@ impl Interpreter {
                 member,
                 span,
             } => {
-                if let Expr::Variable(cls_name, _) = object.as_ref() {
-                    if self.get_variable(cls_name).is_none() && self.classes.contains_key(cls_name)
+                if let Some((root_name, cls_name)) = Self::extract_dotted_ident_chain(object) {
+                    if self.get_variable(&root_name).is_none()
+                        && self.classes.contains_key(&cls_name)
                     {
                         if let Some(val) = lock_unpoison(&self.static_fields)
-                            .get(&(cls_name.clone(), member.clone()))
+                            .get(&(cls_name, member.clone()))
                             .cloned()
                         {
                             return Ok(val);

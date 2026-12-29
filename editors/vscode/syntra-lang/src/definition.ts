@@ -47,8 +47,13 @@ export class SyntraDefinitionProvider implements vscode.DefinitionProvider {
         position: vscode.Position,
         token: vscode.CancellationToken
     ): Promise<vscode.Location | vscode.Location[] | null> {
-        if (this.client.isRunning()) {
+        const ready = this.client.isRunning()
+            || (typeof this.client.waitUntilReady === 'function' && (await this.client.waitUntilReady(1000)));
+        if (ready) {
             try {
+                if (typeof this.client.ensureDocumentSynced === 'function') {
+                    this.client.ensureDocumentSynced(document);
+                }
                 const res = await this.client.sendRequest(
                     'textDocument/definition',
                     {
@@ -75,8 +80,9 @@ export class SyntraDefinitionProvider implements vscode.DefinitionProvider {
 
         const lines = document.getText().split('\n');
         const patterns = [
-            new RegExp(`\\bclass\\s+(${escaped})\\b`),
+            new RegExp(`\\b(?:class|custom)\\s+(${escaped})\\b`),
             new RegExp(`\\binterface\\s+(${escaped})\\b`),
+            new RegExp(`\\bnamespace\\s+(${escaped})\\b`),
             new RegExp(`\\b(?:async\\s+)?(?:func|fn)\\s+(${escaped})\\b`),
             new RegExp(`\\bconst\\s+[^=]+\\b(${escaped})\\s*=`),
             new RegExp(`\\blet\\s+(${escaped})\\s*=`),

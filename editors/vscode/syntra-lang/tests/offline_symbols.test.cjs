@@ -29,6 +29,7 @@ const vscodeStub = {
         Class: 5,
         Method: 6,
         Constructor: 9,
+        Enum: 9,
         Interface: 11,
         Function: 12,
     },
@@ -66,17 +67,18 @@ async function main() {
 
     const provider = new SyntraDocumentSymbolProvider({ isRunning: () => false });
     const source = [
-        'class Sample {',
+        'public class Sample {',
         '  public func first(): int {',
         '    if (true) {',
         '      string marker = "}"; // }',
         '    }',
         '  }',
-        '  public func second(): int {',
+        '  private func second(): int {',
         '    return 2;',
         '  }',
         '}',
-        'func topLevel(): int {',
+        'public enum Role { ADMIN, USER }',
+        'public func topLevel(): int {',
         '  return 0;',
         '}',
     ].join('\n');
@@ -87,10 +89,11 @@ async function main() {
     };
 
     const symbols = await provider.provideDocumentSymbols(document, {});
-    assert.deepEqual(symbols.map((symbol) => symbol.name), ['Sample', 'topLevel']);
+    assert.deepEqual(symbols.map((symbol) => symbol.name), ['Sample', 'Role', 'topLevel']);
     assert.deepEqual(symbols[0].children.map((symbol) => symbol.name), ['first', 'second']);
     assert.equal(symbols[0].range.end.line, 9);
-    assert.equal(symbols[1].kind, vscodeStub.SymbolKind.Function);
+    assert.equal(symbols[1].kind, vscodeStub.SymbolKind.Enum);
+    assert.equal(symbols[2].kind, vscodeStub.SymbolKind.Function);
 }
 
 main().catch((error) => {

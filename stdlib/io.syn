@@ -14,7 +14,7 @@
 /// @param path Filesystem path string (relative to workspace or absolute).
 /// @return `true` if target path exists and is accessible; `false` otherwise.
 /// @since v0.1.0
-func fileExists(string path): bool {
+public func fileExists(string path): bool {
     return File.exists(path);
 }
 
@@ -35,7 +35,7 @@ func fileExists(string path): bool {
 /// @return The decoded UTF-8 string contents of the file.
 /// @throws RuntimeException If the file does not exist, permission is denied, or I/O fails.
 /// @since v0.1.0
-func readFile(string path): string {
+public func readFile(string path): string {
     return File.readText(path);
 }
 
@@ -55,7 +55,7 @@ func readFile(string path): string {
 /// @param content UTF-8 string data to write.
 /// @return `true` if write succeeded; `false` if an error occurred.
 /// @since v0.1.0
-func writeFile(string path, string content): bool {
+public func writeFile(string path, string content): bool {
     return File.writeText(path, content);
 }
 
@@ -71,7 +71,7 @@ func writeFile(string path, string content): bool {
 /// @param content UTF-8 string payload to append.
 /// @return `true` on successful append; `false` otherwise.
 /// @since v0.1.0
-func appendFile(string path, string content): bool {
+public func appendFile(string path, string content): bool {
     return File.appendText(path, content);
 }
 
@@ -88,7 +88,7 @@ func appendFile(string path, string content): bool {
 /// @param path Target filesystem path to remove.
 /// @return `true` if file was successfully deleted; `false` otherwise.
 /// @since v0.1.0
-func deleteFile(string path): bool {
+public func deleteFile(string path): bool {
     return File.delete(path);
 }
 
@@ -106,7 +106,7 @@ func deleteFile(string path): bool {
 /// @param path Target filesystem path to inspect.
 /// @return 64-bit integer file size in bytes, or `-1` on error.
 /// @since v0.1.0
-func fileSize(string path): int {
+public func fileSize(string path): int {
     return File.size(path);
 }
 
@@ -115,7 +115,7 @@ func fileSize(string path): int {
 /// @param path Target filesystem path.
 /// @return Byte array (`int[]` with values 0..255).
 /// @since v1.0.0
-func readFileBytes(string path): int[] {
+public func readFileBytes(string path): int[] {
     return File.readBytes(path);
 }
 
@@ -125,7 +125,7 @@ func readFileBytes(string path): int[] {
 /// @param data Byte array (`int[]` with values 0..255).
 /// @return `true` on success.
 /// @since v1.0.0
-func writeFileBytes(string path, int[] data): bool {
+public func writeFileBytes(string path, int[] data): bool {
     return File.writeBytes(path, data);
 }
 
@@ -134,7 +134,7 @@ func writeFileBytes(string path, int[] data): bool {
 /// @param path Target filesystem path.
 /// @return Array of lines.
 /// @since v1.0.0
-func readFileLines(string path): string[] {
+public func readFileLines(string path): string[] {
     return File.readLines(path);
 }
 
@@ -143,7 +143,7 @@ func readFileLines(string path): string[] {
 /// @param path Filesystem path.
 /// @return `true` if regular file.
 /// @since v1.0.0
-func isRegularFile(string path): bool {
+public func isRegularFile(string path): bool {
     return File.isFile(path);
 }
 
@@ -152,7 +152,7 @@ func isRegularFile(string path): bool {
 /// @param path Filesystem path.
 /// @return `true` if directory.
 /// @since v1.0.0
-func isDirectory(string path): bool {
+public func isDirectory(string path): bool {
     return File.isDir(path);
 }
 
@@ -161,26 +161,26 @@ func isDirectory(string path): bool {
 /// @param path Filesystem path.
 /// @return Unix epoch milliseconds.
 /// @since v1.0.0
-func fileModifiedMs(string path): int {
+public func fileModifiedMs(string path): int {
     return File.modifiedMs(path);
 }
 
 /// Checks whether directory `path` exists.
-func dirExists(string path): bool {
+public func dirExists(string path): bool {
     return Dir.exists(path);
 }
 
 /// Recursively creates directory `path` and missing parents.
-func dirCreate(string path): bool {
+public func dirCreate(string path): bool {
     return Dir.create(path);
 }
 
 /// Lists sorted directory entry names (excluding `.` and `..`).
-func dirList(string path): string[] {
+public func dirList(string path): string[] {
     return Dir.list(path);
 }
 
 /// Removes directory `path`.
-func dirRemove(string path): bool {
+public func dirRemove(string path): bool {
     return Dir.remove(path);
 }

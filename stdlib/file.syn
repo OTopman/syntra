@@ -16,7 +16,7 @@ import io;
 /// ```
 ///
 /// @since v0.1.0
-namespace File {
+public namespace File {
     /// Check whether a file exists at the specified path.
     ///
     /// @param path Target filesystem path.

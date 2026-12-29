@@ -12,7 +12,7 @@
 /// @param ms Sleep duration in milliseconds.
 /// @return void
 /// @since v0.1.0
-fn sleepMs(int ms): void {
+public fn sleepMs(int ms): void {
     Task.sleep(ms);
 }
 
@@ -31,7 +31,7 @@ fn sleepMs(int ms): void {
 ///
 /// @return A new `Channel` instance.
 /// @since v0.1.0
-fn createChannel(): Channel {
+public fn createChannel(): Channel {
     return new Channel();
 }
 
@@ -54,7 +54,7 @@ fn createChannel(): Channel {
 /// @return A new `ThreadPool` instance.
 /// @throws RuntimeException If workers is less than or equal to 0.
 /// @since v0.1.0
-fn createThreadPool(int workers): ThreadPool {
+public fn createThreadPool(int workers): ThreadPool {
     return new ThreadPool(workers);
 }
 
@@ -62,7 +62,7 @@ fn createThreadPool(int workers): ThreadPool {
 ///
 /// @return A new unlocked `Mutex` instance.
 /// @since v1.0.0
-fn createMutex(): Mutex {
+public fn createMutex(): Mutex {
     return new Mutex();
 }
 
@@ -71,7 +71,7 @@ fn createMutex(): Mutex {
 /// @param initial Initial 64-bit integer value.
 /// @return A new `AtomicInt` instance.
 /// @since v1.0.0
-fn createAtomicInt(int initial): AtomicInt {
+public fn createAtomicInt(int initial): AtomicInt {
     return new AtomicInt(initial);
 }
 
@@ -95,6 +95,6 @@ fn createAtomicInt(int initial): AtomicInt {
 /// @param channels Array of `Channel` instances to poll.
 /// @return Zero-based index of the ready channel, or -1 if none ready.
 /// @since v0.1.0
-fn selectChannels(Channel[] channels): int {
+public fn selectChannels(Channel[] channels): int {
     return Channel.select(channels);
 }

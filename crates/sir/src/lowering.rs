@@ -1623,6 +1623,7 @@ impl Lowerer {
         };
         let has_return_val = body_expr.is_some() || Self::block_has_value_return(&body_blk);
         let func_decl = FunctionDecl {
+            visibility: Visibility::Private,
             is_async: false,
             name: synthetic_name.clone(),
             generic_params: Vec::new(),
@@ -3263,6 +3264,19 @@ impl Lowerer {
         }
     }
 
+    fn extract_dotted_ident_chain(expr: &Expr) -> Option<(String, String)> {
+        match expr {
+            Expr::Variable(name, _) => Some((name.clone(), name.clone())),
+            Expr::MemberAccess { object, member, .. } => {
+                let (root, mut prefix) = Self::extract_dotted_ident_chain(object)?;
+                prefix.push('_');
+                prefix.push_str(member);
+                Some((root, prefix))
+            }
+            _ => None,
+        }
+    }
+
     fn collect_expr_throw_info(
         expr: &Expr,
         direct_throw: &mut bool,
@@ -3348,11 +3362,14 @@ impl Lowerer {
                         ) {
                             *direct_throw = true;
                         }
-                        if let Expr::Variable(cls, _) = object.as_ref() {
-                            if cls == "Sqlite" {
+                        if let Some((root, chain)) = Self::extract_dotted_ident_chain(object) {
+                            if root == "Sqlite" {
                                 *direct_throw = true;
                             }
-                            callees.push(format!("{cls}_{member}"));
+                            callees.push(format!("{chain}_{member}"));
+                            if root != chain {
+                                callees.push(format!("{root}_{member}"));
+                            }
                         } else {
                             Self::collect_expr_throw_info(
                                 object,
@@ -5079,14 +5096,16 @@ impl Lowerer {
                             }
                         }
                         Expr::MemberAccess { object, member, .. } => {
-                            // Static field assignment: `ClassName.staticField = val`
-                            if let Expr::Variable(cls_name, _) = object.as_ref() {
-                                if !self.variables.contains_key(cls_name)
-                                    && !self.parent_variable_types.contains_key(cls_name)
+                            // Static field assignment: `ClassName.staticField = val` or `ns.ClassName.staticField = val`
+                            if let Some((root_name, cls_name)) =
+                                Self::extract_dotted_ident_chain(object)
+                            {
+                                if !self.variables.contains_key(&root_name)
+                                    && !self.parent_variable_types.contains_key(&root_name)
                                 {
                                     if let Some((slot_id, fty)) = self
                                         .static_field_slots
-                                        .get(&(cls_name.clone(), member.clone()))
+                                        .get(&(cls_name, member.clone()))
                                         .cloned()
                                     {
                                         let marshaled = self.marshal_static_value(val, &fty, *span);
@@ -9870,6 +9889,49 @@ impl Lowerer {
                                 }
                                 return res;
                             }
+                        } else if let Some((root_name, chain_name)) =
+                            Self::extract_dotted_ident_chain(object)
+                        {
+                            // Qualified namespace-aliased static method or nested namespace function:
+                            // e.g. `alias.Client.connect(...)` -> `alias_Client_connect`
+                            if !self.variables.contains_key(&root_name)
+                                && !self.parent_variable_types.contains_key(&root_name)
+                            {
+                                let ns_fn_name = format!("{chain_name}_{member}");
+                                if self.generic_functions.contains_key(&ns_fn_name)
+                                    || self.function_return_types.contains_key(&ns_fn_name)
+                                {
+                                    let arg_tys: Vec<Type> = arg_vals
+                                        .iter()
+                                        .map(|v| {
+                                            self.value_types
+                                                .get(v)
+                                                .cloned()
+                                                .unwrap_or(Type::Unknown)
+                                        })
+                                        .collect();
+                                    let (target_fn, ret_ty) =
+                                        self.resolve_called_function(&ns_fn_name, &arg_tys);
+                                    let res = self.alloc_val();
+                                    self.current_instructions.push(Instruction {
+                                        result: res,
+                                        ty: ret_ty.clone(),
+                                        op: Op::Call {
+                                            func_name: target_fn.clone(),
+                                            args: arg_vals,
+                                        },
+                                        span: *span,
+                                    });
+                                    self.value_types.insert(res, ret_ty);
+                                    if !self.try_stack.is_empty()
+                                        || self.may_throw_functions.contains(&ns_fn_name)
+                                        || self.may_throw_functions.contains(&target_fn)
+                                    {
+                                        self.propagate_native_error(*span);
+                                    }
+                                    return res;
+                                }
+                            }
                         }
 
                         let obj_val =
@@ -12246,14 +12308,14 @@ impl Lowerer {
                 member,
                 span,
             } => {
-                // Static field access: `ClassName.staticField`
-                if let Expr::Variable(cls_name, _) = object.as_ref() {
-                    if !self.variables.contains_key(cls_name)
-                        && !self.parent_variable_types.contains_key(cls_name)
+                // Static field access: `ClassName.staticField` or `ns.ClassName.staticField`
+                if let Some((root_name, cls_name)) = Self::extract_dotted_ident_chain(object) {
+                    if !self.variables.contains_key(&root_name)
+                        && !self.parent_variable_types.contains_key(&root_name)
                     {
                         if let Some((slot_id, fty)) = self
                             .static_field_slots
-                            .get(&(cls_name.clone(), member.clone()))
+                            .get(&(cls_name, member.clone()))
                             .cloned()
                         {
                             let slot_v = self.alloc_val();

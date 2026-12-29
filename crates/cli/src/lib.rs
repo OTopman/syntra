@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
+pub mod config;
 pub mod debug;
 pub mod doc;
 pub mod fmt;
@@ -15,7 +16,12 @@ pub mod learn;
 pub mod lsp;
 pub mod mail;
 pub mod package;
+pub mod registry;
+pub mod registry_auth;
+pub mod registry_s3;
+pub mod resolver;
 pub mod safe_archive;
+pub mod trust;
 
 use learn::{handle_learn_command, LearnCommand};
 use mail::{handle_mail_command, MailCommand};
@@ -37,10 +43,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Fast-execute a Syntra source file
+    /// Fast-execute a Syntra source file (defaults to src/main.syn)
     Run {
-        /// Path to the .syn source file
-        file: PathBuf,
+        /// Path to the .syn source file (defaults to src/main.syn)
+        file: Option<PathBuf>,
+        /// Run a named project binary from src/bin/<name>.syn
+        #[arg(long)]
+        bin: Option<String>,
         /// Enable Self-Adapting Runtime (SAR) dynamic governor
         #[arg(long)]
         sar: bool,
@@ -54,10 +63,13 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Compile a Syntra source file into a native standalone binary
+    /// Compile a Syntra source file into a native standalone binary (defaults to src/main.syn)
     Build {
-        /// Path to the .syn source file
-        file: PathBuf,
+        /// Path to the .syn source file (defaults to src/main.syn)
+        file: Option<PathBuf>,
+        /// Build a named project binary from src/bin/<name>.syn
+        #[arg(long)]
+        bin: Option<String>,
         /// Name of the output executable binary
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -89,10 +101,13 @@ enum Commands {
         #[arg(long = "link-lib")]
         link_libs: Vec<String>,
     },
-    /// Check a Syntra source file for syntax and type errors
+    /// Check a Syntra source file for syntax and type errors (defaults to src/main.syn)
     Check {
-        /// Path to the .syn source file
-        file: PathBuf,
+        /// Path to the .syn source file (defaults to src/main.syn)
+        file: Option<PathBuf>,
+        /// Check a named project binary from src/bin/<name>.syn
+        #[arg(long)]
+        bin: Option<String>,
         /// Print the parsed Abstract Syntax Tree
         #[arg(long)]
         dump_ast: bool,
@@ -157,13 +172,19 @@ enum Commands {
     },
     /// Initialize a new Syntra package in the current directory
     Init {
-        /// Package name (defaults to current directory name)
+        /// Package name (defaults to current directory name; supports `@scope/name`)
         name: Option<String>,
+        /// Scaffold a publish-ready reusable library (`src/main.syn`, `tests/`, `.github/workflows/ci.yml`)
+        #[arg(long)]
+        lib: bool,
     },
     /// Create a new Syntra project in a new directory
     New {
         /// Path/name of the new project directory
         path: PathBuf,
+        /// Scaffold a publish-ready reusable library (`src/main.syn`, `tests/`, `.github/workflows/ci.yml`)
+        #[arg(long)]
+        lib: bool,
     },
     /// Add a dependency to Package.syn / syntra.toml
     Add {
@@ -193,29 +214,144 @@ enum Commands {
         /// Dependency package name to remove
         package: String,
     },
-    /// Install dependencies specified in syntra.toml and generate syntra.lock
+    /// Install dependencies specified in Package.syn/syntra.toml and generate lockfile
     Install {
-        /// Static package registry root directory (or SYNTRA_REGISTRY_DIR env var)
+        /// Registry directory path or HTTP(S) URL (or SYNTRA_REGISTRY_URL / SYNTRA_REGISTRY_DIR)
         #[arg(long)]
-        registry: Option<PathBuf>,
+        registry: Option<String>,
         /// Expected Ed25519 public key (64-hex) for signed registry packages (or SYNTRA_REGISTRY_SIGNER)
         #[arg(long)]
         expected_signer: Option<String>,
         /// Explicitly allow installing packages signed by an unpinned signer key (insecure; local dev only)
         #[arg(long)]
         allow_untrusted_signer: bool,
-    },
-    /// Publish a cryptographically signed .synpkg release to a static registry directory
-    Publish {
-        /// Destination static registry directory
+        /// Require an existing up-to-date Package.lock and refuse to modify it (CI reproducibility)
         #[arg(long)]
-        registry: PathBuf,
+        locked: bool,
+        /// Install strictly from the global verified cache (~/.syntra/cache/packages) with zero network access
+        #[arg(long)]
+        offline: bool,
+        /// Strict enterprise trust mode: reject unpinned first-installs (requires explicit trust.toml keys)
+        #[arg(long)]
+        strict_trust: bool,
+    },
+    /// Update dependencies to the latest SemVer-compatible versions and rewrite Package.lock
+    Update {
+        /// Specific package name to update (omit to update all packages)
+        package: Option<String>,
+        /// Registry directory path or HTTP(S) URL (or SYNTRA_REGISTRY_URL / SYNTRA_REGISTRY_DIR)
+        #[arg(long)]
+        registry: Option<String>,
+        /// Expected Ed25519 public key (64-hex) for signed registry packages
+        #[arg(long)]
+        expected_signer: Option<String>,
+        /// Explicitly allow installing packages signed by an unpinned signer key (local dev only)
+        #[arg(long)]
+        allow_untrusted_signer: bool,
+        /// Strict enterprise trust mode: reject unpinned signers
+        #[arg(long)]
+        strict_trust: bool,
+    },
+    /// Manage trusted Ed25519 package signers, org scopes, registry root keys, rotations, and revocations
+    Trust {
+        #[command(subcommand)]
+        command: TrustCommand,
+    },
+    /// Display the resolved direct and transitive dependency tree for this project
+    Tree,
+    /// Audit locked dependencies against registry security advisories, yanked releases, and revoked signers
+    Audit {
+        /// Registry directory path or HTTP(S) URL (or SYNTRA_REGISTRY_URL / Package.syn / ~/.syntra/config.toml)
+        #[arg(long)]
+        registry: Option<String>,
+        /// Minimum severity that causes a non-zero exit (`low`, `medium`, `high`, `critical`)
+        #[arg(long, default_value = "low", value_parser = ["low", "medium", "high", "critical"])]
+        fail_on: String,
+    },
+    /// Publish a cryptographically signed .synpkg release to a static directory or HTTP(S) registry
+    Publish {
+        /// Destination registry directory path or HTTP(S) URL (or SYNTRA_REGISTRY_URL / SYNTRA_REGISTRY_DIR)
+        #[arg(long)]
+        registry: Option<String>,
         /// Path to Ed25519 64-hex seed signing key file
         #[arg(long)]
         sign_key: PathBuf,
+        /// Short package summary shown in registry search & web portal
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Bearer auth token for HTTP(S) registry (or SYNTRA_REGISTRY_TOKEN / ~/.syntra/credentials.toml)
+        #[arg(long)]
+        token: Option<String>,
         /// Bundle vendored dependencies inside the published archive
         #[arg(long)]
         vendor: bool,
+    },
+    /// Generate a new Ed25519 publisher signing keypair
+    Keygen {
+        /// Output path for the private 64-hex signing seed (0600 permissions)
+        #[arg(short, long, default_value = "syntra-publisher.key")]
+        out: PathBuf,
+    },
+    /// Save an authentication token for a remote HTTP(S) Syntra Registry
+    Login {
+        /// Registry HTTP(S) URL (or SYNTRA_REGISTRY_URL)
+        #[arg(long)]
+        registry: String,
+        /// API Bearer token (or pass via SYNTRA_REGISTRY_TOKEN)
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Remove saved authentication credentials for a remote Syntra Registry
+    Logout {
+        /// Registry HTTP(S) URL
+        #[arg(long)]
+        registry: String,
+    },
+    /// Search packages in a Syntra Package Registry
+    Search {
+        /// Search query (matches package name or description; omit to list all)
+        #[arg(default_value = "")]
+        query: String,
+        /// Registry directory path or HTTP(S) URL (or SYNTRA_REGISTRY_URL / SYNTRA_REGISTRY_DIR)
+        #[arg(long)]
+        registry: Option<String>,
+    },
+    /// Show metadata, published versions, and Ed25519 signer details for a registry package
+    Info {
+        /// Package name to inspect
+        package: String,
+        /// Registry directory path or HTTP(S) URL (or SYNTRA_REGISTRY_URL / SYNTRA_REGISTRY_DIR)
+        #[arg(long)]
+        registry: Option<String>,
+    },
+    /// Yank or un-yank a published package version (`<name>@<version>`)
+    Yank {
+        /// Package and exact version in `<name>@<version>` format
+        spec: String,
+        /// Registry directory path or HTTP(S) URL (or SYNTRA_REGISTRY_URL / SYNTRA_REGISTRY_DIR)
+        #[arg(long)]
+        registry: Option<String>,
+        /// Un-yank a previously yanked version
+        #[arg(long)]
+        undo: bool,
+        /// Bearer auth token for HTTP(S) registry
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Host and manage a Syntra Package Registry server + web portal
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommand,
+    },
+    /// Create, list, and revoke scoped multi-tenant registry API tokens
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+    /// Manage package ownership and server-pinned Ed25519 signers on a remote registry
+    Owner {
+        #[command(subcommand)]
+        command: OwnerCommand,
     },
     /// Freeze dependencies and verify cryptographic checksums in Package.lock
     Lock {
@@ -2165,7 +2301,155 @@ fn start_repl() {
     }
 }
 
-fn init_package(name: Option<String>) {
+fn scaffold_project_files(root: &Path, pkg_name: &str, lib: bool) {
+    let manifest_content = if lib {
+        format!(
+            r#"// Package.syn - Syntra Library Package Manifest
+package Config {{
+    name = "{pkg_name}"
+    version = "0.1.0"
+    edition = "2026"
+
+    dependencies = [
+    ]
+}}
+"#
+        )
+    } else {
+        format!(
+            r#"// Package.syn - Syntra Package Manifest
+package Config {{
+    name = "{pkg_name}"
+    version = "0.1.0"
+    edition = "2026"
+
+    dependencies = [
+    ]
+}}
+"#
+        )
+    };
+
+    let manifest_path = root.join("Package.syn");
+    if let Err(e) = fs::write(&manifest_path, manifest_content) {
+        eprintln!("❌ Failed to write {}: {e}", manifest_path.display());
+        exit(1);
+    }
+
+    let src_dir = root.join("src");
+    let _ = fs::create_dir_all(&src_dir);
+    let main_path = src_dir.join("main.syn");
+    if !main_path.exists() {
+        let main_content = if lib {
+            format!(
+                r#"/// Public entry point for `{pkg_name}` (strict Option 1 visibility).
+/// Exported APIs use `public`; omit the modifier for package-private helpers,
+/// or use `private` for file-local helpers.
+
+// Package-private helper (callable inside `{pkg_name}`, hidden from consumers)
+func formatGreeting(string target): string {{
+    return "Hello, " + target + "!";
+}}
+
+/// Public library client class exported to downstream consumers.
+public class Greeter {{
+    private string prefix;
+
+    new(string prefix) {{
+        this.prefix = prefix;
+    }}
+
+    public func greet(string target): string {{
+        return this.prefix + ": " + formatGreeting(target);
+    }}
+}}
+
+/// Public factory function exported to downstream consumers.
+public func greet(string target): string {{
+    return formatGreeting(target);
+}}
+"#
+            )
+        } else {
+            r#"func main(): void {
+    println("Hello from Syntra!");
+}
+"#
+            .to_string()
+        };
+        if let Err(e) = fs::write(&main_path, main_content) {
+            eprintln!("❌ Failed to write {}: {e}", main_path.display());
+            exit(1);
+        }
+    }
+
+    if lib {
+        let tests_dir = root.join("tests");
+        let _ = fs::create_dir_all(&tests_dir);
+        let test_stem = pkg_name
+            .rsplit('/')
+            .next()
+            .unwrap_or(pkg_name)
+            .replace('-', "_");
+        let test_path = tests_dir.join(format!("test_{test_stem}.syn"));
+        if !test_path.exists() {
+            let test_content = format!(
+                r#"import "{pkg_name}";
+
+func main(): int {{
+    string msg = greet("Syntra");
+    if (msg != "Hello, Syntra!") {{
+        return 1;
+    }}
+    Greeter g = new Greeter("pkg");
+    if (g.greet("World") != "pkg: Hello, World!") {{
+        return 2;
+    }}
+    return 0;
+}}
+"#
+            );
+            let _ = fs::write(&test_path, test_content);
+        }
+
+        let wf_dir = root.join(".github").join("workflows");
+        let _ = fs::create_dir_all(&wf_dir);
+        let ci_path = wf_dir.join("ci.yml");
+        if !ci_path.exists() {
+            let ci_content = r#"name: Syntra CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check package
+        run: syn check
+      - name: Run unit tests (interpreter & native)
+        run: |
+          syn test
+          syn test --native
+"#;
+            let _ = fs::write(&ci_path, ci_content);
+        }
+    }
+
+    let gitignore_path = root.join(".gitignore");
+    if !gitignore_path.exists() {
+        let gitignore = if lib {
+            "/target/\n/.syntra/\n*.key\n*.synpkg\n"
+        } else {
+            "/target/\n/.syntra/\nPackage.lock\nsyntra.lock\n"
+        };
+        let _ = fs::write(gitignore_path, gitignore);
+    }
+}
+
+fn init_package(name: Option<String>, lib: bool) {
     let manifest_syn = Path::new("Package.syn");
     let manifest_toml = Path::new("syntra.toml");
     if manifest_syn.exists() || manifest_toml.exists() {
@@ -2179,54 +2463,37 @@ fn init_package(name: Option<String>) {
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
             .unwrap_or_else(|| "my_syntra_project".to_string())
     });
-    let pkg_name = sanitize_package_name(&raw_pkg_name);
-    if !valid_package_identifier(&pkg_name) {
-        eprintln!("❌ Error: Invalid package name '{raw_pkg_name}'. Use ASCII letters, digits, '_' or '-'.");
+    let pkg_name = if raw_pkg_name.trim().starts_with('@') {
+        raw_pkg_name.trim().to_string()
+    } else {
+        sanitize_package_name(&raw_pkg_name)
+    };
+    if let Err(e) = package::validate_package_name(&pkg_name) {
+        eprintln!("❌ Error: Invalid package name '{raw_pkg_name}': {e}");
         exit(1);
     }
 
-    let manifest_content = format!(
-        r#"// Package.syn - Syntra Package Manifest
-package Config {{
-    name = "{pkg_name}"
-    version = "0.1.0"
-    edition = "2026"
+    scaffold_project_files(Path::new("."), &pkg_name, lib);
 
-    dependencies = [
-    ]
-}}
-"#
-    );
-
-    if let Err(e) = fs::write(manifest_syn, manifest_content) {
-        eprintln!("❌ Failed to write Package.syn: {e}");
-        exit(1);
+    if lib {
+        let test_stem = pkg_name
+            .rsplit('/')
+            .next()
+            .unwrap_or(&pkg_name)
+            .replace('-', "_");
+        println!("✨ Initialized publish-ready Syntra library '{pkg_name}'");
+        println!("   Created Package.syn");
+        println!("   Created src/main.syn");
+        println!("   Created tests/test_{test_stem}.syn");
+        println!("   Created .github/workflows/ci.yml");
+    } else {
+        println!("✨ Initialized Syntra package '{pkg_name}'");
+        println!("   Created Package.syn");
+        println!("   Created src/main.syn");
     }
-
-    let _ = fs::create_dir_all("src");
-    let main_path = Path::new("src/main.syn");
-    if !main_path.exists() {
-        let main_content = r#"fn main(): void {
-    println("Hello from Syntra!");
-}
-"#;
-        let _ = fs::write(main_path, main_content);
-    }
-
-    let gitignore_path = Path::new(".gitignore");
-    if !gitignore_path.exists() {
-        let _ = fs::write(
-            gitignore_path,
-            "/target/\n/.syntra/\nPackage.lock\nsyntra.lock\n",
-        );
-    }
-
-    println!("✨ Initialized Syntra package '{pkg_name}'");
-    println!("   Created Package.syn");
-    println!("   Created src/main.syn");
 }
 
-fn new_project(path: PathBuf) {
+fn new_project(path: PathBuf, lib: bool) {
     if path.exists()
         && fs::read_dir(&path)
             .map(|mut d| d.next().is_some())
@@ -2249,47 +2516,16 @@ fn new_project(path: PathBuf) {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "my_syntra_project".to_string());
     let pkg_name = sanitize_package_name(&raw_pkg_name);
-    if !valid_package_identifier(&pkg_name) {
-        eprintln!("❌ Error: Invalid project name '{raw_pkg_name}'. Use ASCII letters, digits, '_' or '-'.");
+    if let Err(e) = package::validate_package_name(&pkg_name) {
+        eprintln!("❌ Error: Invalid project name '{raw_pkg_name}': {e}");
         exit(1);
     }
 
-    let manifest_content = format!(
-        r#"// Package.syn - Syntra Package Manifest
-package Config {{
-    name = "{pkg_name}"
-    version = "0.1.0"
-    edition = "2026"
-
-    dependencies = [
-    ]
-}}
-"#
-    );
-
-    let manifest_path = path.join("Package.syn");
-    if let Err(e) = fs::write(&manifest_path, manifest_content) {
-        eprintln!("❌ Failed to write Package.syn: {e}");
-        exit(1);
-    }
-
-    let src_dir = path.join("src");
-    let _ = fs::create_dir_all(&src_dir);
-    let main_path = src_dir.join("main.syn");
-    let main_content = r#"fn main(): void {
-    println("Hello from Syntra!");
-}
-"#;
-    let _ = fs::write(main_path, main_content);
-
-    let gitignore_path = path.join(".gitignore");
-    let _ = fs::write(
-        gitignore_path,
-        "/target/\n/.syntra/\nPackage.lock\nsyntra.lock\n",
-    );
+    scaffold_project_files(&path, &pkg_name, lib);
 
     println!(
-        "✨ Created new Syntra project '{}' at '{}'",
+        "✨ Created new Syntra {} '{}' at '{}'",
+        if lib { "library" } else { "project" },
         pkg_name,
         path.display()
     );
@@ -2823,10 +3059,277 @@ fn remove_dependency(package: String) {
     );
 }
 
+#[derive(Subcommand)]
+enum RegistryCommand {
+    /// Start a production-hardened HTTP/HTTPS Syntra Package Registry server + web portal
+    Serve {
+        /// Local directory where published .synpkg archives and sparse indices are stored
+        #[arg(long, default_value = "./syntra-registry")]
+        dir: PathBuf,
+        /// Optional storage URI (local directory path or `s3://bucket/prefix`)
+        #[arg(long)]
+        storage: Option<String>,
+        /// Optional custom S3-compatible endpoint URL (e.g. R2/MinIO/LocalStack)
+        #[arg(long)]
+        s3_endpoint: Option<String>,
+        /// Optional AWS S3 region (defaults to AWS_REGION or us-east-1)
+        #[arg(long)]
+        s3_region: Option<String>,
+        /// Socket address to listen on (e.g. 127.0.0.1:8787 or 0.0.0.0:443)
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: String,
+        /// Admin Bearer token (or SYNTRA_REGISTRY_SERVER_TOKEN)
+        #[arg(long)]
+        token: Option<String>,
+        /// Optional Ed25519 64-hex seed file to cryptographically sign `index.json.sig` (TUF-lite)
+        #[arg(long)]
+        root_sign_key: Option<PathBuf>,
+        /// Optional PEM certificate chain for HTTPS
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// Optional PEM private key for HTTPS
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// Bounded worker pool thread count
+        #[arg(long, default_value_t = 32)]
+        workers: usize,
+        /// Bounded pending connection queue capacity before returning 503
+        #[arg(long, default_value_t = 256)]
+        max_queue: usize,
+        /// Sliding-window per-IP request limit per minute
+        #[arg(long, default_value_t = 600)]
+        rate_limit: usize,
+        /// Trust `X-Forwarded-For` / `CF-Connecting-IP` headers from a reverse proxy
+        #[arg(long)]
+        trust_proxy: bool,
+    },
+    /// Manage multi-tenant registry users and organization scopes (admin)
+    User {
+        #[command(subcommand)]
+        command: RegistryUserCommand,
+    },
+    /// Publish a security advisory for a package on a remote registry (admin)
+    Advisory {
+        #[command(subcommand)]
+        command: RegistryAdvisoryCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum RegistryUserCommand {
+    /// Register a new user or update their role / @org memberships (admin)
+    Add {
+        /// Username (alphanumeric, `_`, `-`)
+        username: String,
+        /// Role: `user` or `admin`
+        #[arg(long, default_value = "user")]
+        role: String,
+        /// Organization scopes the user belongs to (repeatable, e.g. `--org @acme`)
+        #[arg(long = "org")]
+        orgs: Vec<String>,
+        /// Registry HTTP(S) URL (or SYNTRA_REGISTRY_URL / ~/.syntra/config.toml)
+        #[arg(long)]
+        registry: Option<String>,
+        /// Admin Bearer token (or SYNTRA_REGISTRY_TOKEN / saved credentials)
+        #[arg(long)]
+        token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RegistryAdvisoryCommand {
+    /// Attach a security advisory to a package's sparse index (admin)
+    Add {
+        /// Package name (e.g. `kestrel` or `@acme/sdk`)
+        package: String,
+        /// Advisory identifier (e.g. `SYN-2026-0001` or `CVE-2026-12345`)
+        #[arg(long)]
+        id: String,
+        /// Severity: `low`, `medium`, `high`, or `critical`
+        #[arg(long, default_value = "high")]
+        severity: String,
+        /// Affected SemVer range (e.g. `<1.2.3`)
+        #[arg(long)]
+        affected: String,
+        /// Concise advisory summary
+        #[arg(long)]
+        title: String,
+        /// Advisory reference URL
+        #[arg(long, default_value = "")]
+        url: String,
+        /// Registry HTTP(S) URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Admin Bearer token
+        #[arg(long)]
+        token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    /// Mint a new scoped, salted SHA-256 registry API token (`syn_tok_*`)
+    Create {
+        /// Human-readable label for this token (e.g. `ci-release`)
+        name: String,
+        /// Permission scopes (repeatable: `publish`, `yank`, `owner`, `admin`)
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+        /// Optional package allowlist restriction (repeatable)
+        #[arg(long = "package")]
+        packages: Vec<String>,
+        /// Optional token lifetime in days
+        #[arg(long)]
+        days: Option<u64>,
+        /// Target username (admin only; defaults to authenticated caller)
+        #[arg(long)]
+        user: Option<String>,
+        /// Registry HTTP(S) URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Auth Bearer token
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// List active API tokens (secrets are never returned)
+    List {
+        /// Registry HTTP(S) URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Auth Bearer token
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Immediately revoke an API token by its token ID (`tok_...`)
+    Revoke {
+        /// Token ID returned during creation or `syn token list`
+        id: String,
+        /// Registry HTTP(S) URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Auth Bearer token
+        #[arg(long)]
+        token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum OwnerCommand {
+    /// List owners and server-pinned Ed25519 signers for a package
+    List {
+        /// Package name (`kestrel` or `@acme/sdk`)
+        package: String,
+        /// Registry HTTP(S) URL
+        #[arg(long)]
+        registry: Option<String>,
+    },
+    /// Add a co-owner username to a package
+    Add {
+        /// Package name
+        package: String,
+        /// Username to grant ownership
+        username: String,
+        /// Registry HTTP(S) URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Auth Bearer token
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Remove an owner from a package
+    Remove {
+        /// Package name
+        package: String,
+        /// Username to remove
+        username: String,
+        /// Registry HTTP(S) URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Auth Bearer token
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Authorize an additional Ed25519 signing public key for a package on the registry
+    AddSigner {
+        /// Package name
+        package: String,
+        /// Ed25519 public key (64-hex)
+        key: String,
+        /// Registry HTTP(S) URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Auth Bearer token
+        #[arg(long)]
+        token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrustCommand {
+    /// Trust an Ed25519 public key for a package, @scope, or --registry root
+    Add {
+        /// Package name (`kestrel`), scoped package (`@org/pkg`), or scope (`@org`)
+        target: Option<String>,
+        /// Ed25519 public key (64-hex)
+        key: Option<String>,
+        /// Trust a registry root key (`--registry <url_or_dir> <root_pub_hex>`)
+        #[arg(long)]
+        registry: Option<String>,
+        /// Save to project `.syntra/trust.toml` instead of user `~/.syntra/trust.toml`
+        #[arg(long)]
+        project: bool,
+    },
+    /// List trusted registry root keys, scopes, packages, rotations, and revocations
+    List {
+        /// Inspect only project `.syntra/trust.toml`
+        #[arg(long)]
+        project: bool,
+    },
+    /// Remove a trusted Ed25519 key from a package, @scope, or --registry root
+    Remove {
+        /// Package name, @scope, or registry key
+        target: Option<String>,
+        /// Ed25519 public key (64-hex)
+        key: Option<String>,
+        /// Remove from registry root keys (`--registry <url_or_dir>`)
+        #[arg(long)]
+        registry: Option<String>,
+        /// Edit project `.syntra/trust.toml` instead of user `~/.syntra/trust.toml`
+        #[arg(long)]
+        project: bool,
+    },
+    /// Explicitly authorize a signer key rotation for a locked package
+    Rotate {
+        /// Package name (`shared` or `@org/pkg`)
+        package: String,
+        /// New Ed25519 public key (64-hex)
+        new_key: String,
+        /// Save to project `.syntra/trust.toml` instead of user `~/.syntra/trust.toml`
+        #[arg(long)]
+        project: bool,
+    },
+    /// Permanently revoke a compromised Ed25519 signer public key
+    Revoke {
+        /// Compromised Ed25519 public key (64-hex)
+        key: String,
+        /// Save to project `.syntra/trust.toml` instead of user `~/.syntra/trust.toml`
+        #[arg(long)]
+        project: bool,
+    },
+    /// Verify every package in Package.lock against active trust policy and revocation lists
+    Verify,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn install_dependencies(
-    registry: Option<PathBuf>,
+    registry: Option<String>,
     expected_signer: Option<String>,
     allow_untrusted_signer: bool,
+    locked: bool,
+    offline: bool,
+    strict_trust: bool,
+    update_mode: bool,
+    update_package: Option<String>,
 ) {
     let manifest_path = match syntra_frontend::find_package_manifest(Path::new(".")) {
         Some(p) => p,
@@ -2877,43 +3380,6 @@ fn install_dependencies(
         exit(1);
     }
 
-    let resolved_registry = registry.or_else(|| {
-        std::env::var_os("SYNTRA_REGISTRY_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    });
-    let resolved_signer = expected_signer.or_else(|| {
-        std::env::var("SYNTRA_REGISTRY_SIGNER")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-    });
-
-    // Resolve remote git or signed registry dependencies
-    for dep in &manifest.dependencies {
-        if dep.git.is_some() {
-            if let Err(e) = syntra_frontend::resolve_git_dependency(manifest_dir, dep) {
-                eprintln!("❌ Failed to resolve git dependency '{}': {e}", dep.name);
-                exit(1);
-            }
-        } else if dep.path.is_none() {
-            if let Some(ref reg_dir) = resolved_registry {
-                if let Err(e) = package::install_registry_dependency_with_policy(
-                    manifest_dir,
-                    dep,
-                    reg_dir,
-                    resolved_signer.as_deref(),
-                    allow_untrusted_signer,
-                ) {
-                    eprintln!(
-                        "❌ Failed to install signed registry dependency '{}': {e}",
-                        dep.name
-                    );
-                    exit(1);
-                }
-            }
-        }
-    }
-
     let is_syn = manifest_path
         .file_name()
         .map(|n| n == "Package.syn")
@@ -2925,37 +3391,428 @@ fn install_dependencies(
     };
     let lock_path = manifest_dir.join(primary_lock);
 
-    // Verify existing lockfile integrity if present
-    if lock_path.exists() {
-        let existing = match fs::read_to_string(&lock_path) {
+    let existing_lock: Option<(String, package::Lockfile)> = if lock_path.is_file() {
+        let raw = match fs::read_to_string(&lock_path) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("❌ Error reading lockfile {}: {e}", lock_path.display());
                 exit(1);
             }
         };
-
-        if let Err(mismatches) =
-            package::verify_locked_dependencies(manifest_dir, &manifest, &existing)
-        {
-            let _ = package::protect_package_store_readonly(&packages_dir);
-            for m in &mismatches {
-                eprintln!("❌ Security Error: {m}");
+        match package::Lockfile::parse(&raw) {
+            Ok(parsed) => Some((raw, parsed)),
+            Err(e) => {
+                eprintln!("❌ Invalid lockfile {}: {e}", lock_path.display());
+                exit(1);
             }
-            eprintln!("❌ Dependency verification failed! Run 'syn lock' to update if changes were intentional.");
-            exit(1);
         }
-        println!("✅ Verified dependencies against {primary_lock}");
-        if let Err(error) = package::protect_package_store_readonly(&packages_dir) {
+    } else {
+        if locked {
             eprintln!(
-                "❌ Failed to harden package store '{}': {error}",
-                packages_dir.display()
+                "❌ --locked requires an existing '{primary_lock}', but none was found. Run 'syn install' first."
             );
             exit(1);
         }
+        None
+    };
+
+    let resolved_registries = if offline {
+        Vec::new()
     } else {
+        match registry::resolve_registry_targets(registry.as_deref(), manifest.registry.as_deref())
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("❌ Invalid registry target: {e}");
+                exit(1);
+            }
+        }
+    };
+    let resolved_signer = expected_signer.or_else(|| {
+        std::env::var("SYNTRA_REGISTRY_SIGNER")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    });
+
+    use std::collections::{HashMap, HashSet};
+    use std::io::{self, Write};
+    use std::time::Instant;
+    let total_start = Instant::now();
+
+    let mut lock_meta = package::LockInstallMetadata::default();
+    let mut locked_versions: HashMap<String, String> = HashMap::new();
+    let mut locked_signers: HashMap<String, String> = HashMap::new();
+    if let Some((_, ref lf)) = existing_lock {
+        for p in &lf.packages {
+            locked_versions.insert(p.name.clone(), p.version.clone());
+            if let Some(ref s) = p.signer {
+                locked_signers.insert(p.name.clone(), s.clone());
+                lock_meta.signers.insert(p.name.clone(), s.clone());
+            }
+            if let Some(ref a) = p.archive_sha256 {
+                lock_meta.archive_sha256s.insert(p.name.clone(), a.clone());
+            }
+        }
+    }
+
+    let mut trust_ctx = match trust::LayeredTrustContext::load(
+        manifest_dir,
+        resolved_signer.clone(),
+        allow_untrusted_signer,
+        strict_trust,
+        locked_signers.clone(),
+    ) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            eprintln!("❌ Failed to load trust policy: {e}");
+            exit(1);
+        }
+    };
+
+    // 1. Handle local path & git dependencies
+    let mut registry_root_deps: Vec<package::RegistryDepSpec> = Vec::new();
+    for dep in &manifest.dependencies {
+        if let Some(ref git_url) = dep.git {
+            if offline {
+                match syntra_frontend::git_dependency_cache_dir(manifest_dir, dep) {
+                    Ok(dir) if dir.is_dir() => {
+                        println!("  ✓ '{}' (offline cached git)", dep.name);
+                    }
+                    _ => {
+                        eprintln!(
+                            "❌ Offline mode (--offline): git dependency '{}' is not cached locally.",
+                            dep.name
+                        );
+                        exit(1);
+                    }
+                }
+                continue;
+            }
+            let dep_start = Instant::now();
+            let display_url = git_url
+                .trim()
+                .strip_prefix("git+")
+                .unwrap_or(git_url.trim());
+            let ref_label = dep
+                .rev
+                .as_deref()
+                .map(|r| format!(" @ rev {r}"))
+                .or_else(|| dep.tag.as_deref().map(|t| format!(" @ tag {t}")))
+                .or_else(|| dep.branch.as_deref().map(|b| format!(" @ branch {b}")))
+                .unwrap_or_default();
+            println!(
+                "  ⬇ Fetching git dependency '{}' ({display_url}{ref_label})...",
+                dep.name
+            );
+            let _ = io::stdout().flush();
+            match syntra_frontend::resolve_git_dependency_with_progress(manifest_dir, dep, true) {
+                Ok((_, was_cached)) => {
+                    let status_word = if was_cached { "cached" } else { "cloned" };
+                    println!(
+                        "  ✓ '{}' {status_word} ({:.2}s)",
+                        dep.name,
+                        dep_start.elapsed().as_secs_f64()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("❌ Failed to resolve git dependency '{}': {e}", dep.name);
+                    exit(1);
+                }
+            }
+        } else if let Some(ref local_path) = dep.path {
+            println!("  ✓ '{}' (local path: {local_path})", dep.name);
+        } else {
+            registry_root_deps.push(package::RegistryDepSpec {
+                name: dep.name.clone(),
+                version_req: dep.version.clone().unwrap_or_else(|| "latest".to_string()),
+            });
+        }
+    }
+
+    // 2. Resolve & install registry dependencies (direct + full transitive closure)
+    if !registry_root_deps.is_empty() {
+        if locked || (offline && existing_lock.is_some()) {
+            let Some((_, ref lf)) = existing_lock else {
+                eprintln!(
+                    "❌ Offline/locked install requires an existing '{primary_lock}' with resolved versions."
+                );
+                exit(1);
+            };
+            // Verify every direct manifest requirement matches the locked version
+            for req_dep in &registry_root_deps {
+                let Some(locked_entry) = lf.packages.iter().find(|p| p.name == req_dep.name) else {
+                    eprintln!(
+                        "❌ Lockfile '{primary_lock}' is out of date: missing direct dependency '{}'.",
+                        req_dep.name
+                    );
+                    exit(1);
+                };
+                if !registry::version_satisfies_req(&locked_entry.version, &req_dep.version_req) {
+                    eprintln!(
+                        "❌ Lockfile '{primary_lock}' is out of date: locked '{}@{}' does not satisfy '{}'.",
+                        req_dep.name, locked_entry.version, req_dep.version_req
+                    );
+                    exit(1);
+                }
+            }
+            let reg_entries: Vec<&package::LockPackageEntry> = lf
+                .packages
+                .iter()
+                .filter(|p| p.source == "registry:syntra")
+                .collect();
+            let total_reg = reg_entries.len();
+            println!(
+                "📦 Installing {total_reg} locked dependenc{} for '{}'{}...",
+                if total_reg == 1 { "y" } else { "ies" },
+                manifest.name,
+                if offline { " (offline cache)" } else { "" }
+            );
+            let _ = io::stdout().flush();
+            for (i, entry) in reg_entries.iter().enumerate() {
+                let step = i + 1;
+                let step_start = Instant::now();
+                if let Some(ref signer_hex) = entry.signer {
+                    if trust_ctx.is_signer_revoked(signer_hex) {
+                        eprintln!(
+                            "❌ Security Error: Locked package '{}@{}' is signed by REVOKED key '{signer_hex}'!",
+                            entry.name, entry.version
+                        );
+                        exit(1);
+                    }
+                }
+                let pkg_dir = packages_dir.join(package::package_rel_path(&entry.name));
+                let already_valid = pkg_dir.is_dir()
+                    && package::hash_directory_tree_sha256(&pkg_dir)
+                        .is_ok_and(|h| h == entry.checksum);
+                if already_valid {
+                    println!(
+                        "  [{step}/{total_reg}] ✓ '{}@{}' already verified",
+                        entry.name, entry.version
+                    );
+                    continue;
+                }
+                match registry::install_resolved_package_with_mirrors(
+                    manifest_dir,
+                    &entry.name,
+                    &entry.version,
+                    entry.archive_sha256.as_deref(),
+                    None,
+                    None,
+                    &resolved_registries,
+                    &trust_ctx,
+                    offline,
+                ) {
+                    Ok((signer_pub, arch_sha)) => {
+                        if !signer_pub.is_empty() {
+                            lock_meta.signers.insert(entry.name.clone(), signer_pub);
+                        }
+                        lock_meta
+                            .archive_sha256s
+                            .insert(entry.name.clone(), arch_sha);
+                        println!(
+                            "  [{step}/{total_reg}] ✓ '{}@{}' verified & installed ({:.2}s)",
+                            entry.name,
+                            entry.version,
+                            step_start.elapsed().as_secs_f64()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "❌ Failed to install locked dependency '{}@{}': {e}",
+                            entry.name, entry.version
+                        );
+                        exit(1);
+                    }
+                }
+            }
+        } else if !resolved_registries.is_empty() {
+            println!(
+                "🔎 Resolving dependency graph for '{}' from {}...",
+                manifest.name,
+                resolved_registries[0].display_str()
+            );
+            let _ = io::stdout().flush();
+
+            let mut update_set = HashSet::new();
+            let update_all = update_mode && update_package.is_none();
+            if let Some(ref pkg) = update_package {
+                update_set.insert(pkg.clone());
+            }
+            let resolve_opts = resolver::ResolveOptions {
+                locked_versions: locked_versions.clone(),
+                update_all,
+                update_packages: update_set,
+            };
+
+            let mut root_attested_packages: HashSet<String> = HashSet::new();
+            let mut registry_revoked: Vec<String> = Vec::new();
+
+            let resolved_graph = match resolver::resolve_dependency_graph(
+                &manifest.name,
+                &registry_root_deps,
+                &resolve_opts,
+                |pkg_name| {
+                    let (idx, verified_sig, _) =
+                        registry::fetch_verified_package_index_with_mirrors(
+                            &resolved_registries,
+                            pkg_name,
+                            &trust_ctx,
+                        )?;
+                    if let Some(sig) = verified_sig {
+                        root_attested_packages.insert(pkg_name.to_string());
+                        registry_revoked.extend(sig.revoked_signers);
+                    }
+                    Ok(idx)
+                },
+            ) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("❌ Dependency resolution failed:\n{e}");
+                    exit(1);
+                }
+            };
+            for rev in registry_revoked {
+                trust_ctx
+                    .registry_revoked_signers
+                    .insert(rev.to_lowercase());
+            }
+
+            let total_reg = resolved_graph.packages.len();
+            println!(
+                "📦 Installing {total_reg} dependenc{} for '{}'...",
+                if total_reg == 1 { "y" } else { "ies" },
+                manifest.name
+            );
+            let _ = io::stdout().flush();
+
+            for (i, pkg) in resolved_graph.packages.iter().enumerate() {
+                let step = i + 1;
+                let dep_start = Instant::now();
+                println!(
+                    "  [{step}/{total_reg}] ⬇ Installing '{}@{}'...",
+                    pkg.name, pkg.version
+                );
+                let _ = io::stdout().flush();
+
+                let root_attested_signer = if root_attested_packages.contains(&pkg.name)
+                    && !pkg.signer_public_key.is_empty()
+                {
+                    Some(pkg.signer_public_key.as_str())
+                } else {
+                    None
+                };
+
+                match registry::install_resolved_package_with_mirrors(
+                    manifest_dir,
+                    &pkg.name,
+                    &pkg.version,
+                    (!pkg.archive_sha256.is_empty()).then_some(pkg.archive_sha256.as_str()),
+                    Some(&pkg.dependencies),
+                    root_attested_signer,
+                    &resolved_registries,
+                    &trust_ctx,
+                    false,
+                ) {
+                    Ok((signer_pub, arch_sha)) => {
+                        if !signer_pub.is_empty() {
+                            lock_meta.signers.insert(pkg.name.clone(), signer_pub);
+                        }
+                        lock_meta.archive_sha256s.insert(pkg.name.clone(), arch_sha);
+                        println!(
+                            "  [{step}/{total_reg}] ✓ '{}@{}' verified & installed ({:.2}s)",
+                            pkg.name,
+                            pkg.version,
+                            dep_start.elapsed().as_secs_f64()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "❌ Failed to install signed registry dependency '{}@{}': {e}",
+                            pkg.name, pkg.version
+                        );
+                        exit(1);
+                    }
+                }
+            }
+        } else if offline {
+            eprintln!(
+                "❌ Offline mode (--offline) requires an existing '{primary_lock}' so cached packages can be verified."
+            );
+            exit(1);
+        } else {
+            for dep in &registry_root_deps {
+                println!(
+                    "  ⚠ '{}' (no --registry, SYNTRA_REGISTRY_URL, or SYNTRA_REGISTRY_DIR configured; using local store if present)",
+                    dep.name
+                );
+            }
+        }
+    }
+
+    // 3. Verify or generate Package.lock (v2 when transitive/signers present)
+    if let Some((existing_raw, _)) = existing_lock {
+        if update_mode && !locked {
+            println!("🔒 Updating {primary_lock}...");
+            let _ = io::stdout().flush();
+            let (lock_content, resolved_count) =
+                match package::generate_lock_content_with_meta(manifest_dir, &manifest, &lock_meta)
+                {
+                    Ok(res) => res,
+                    Err(e) => {
+                        eprintln!("❌ Error updating lockfile: {e}");
+                        exit(1);
+                    }
+                };
+            if let Err(e) =
+                package::write_lockfile_atomic(manifest_dir, primary_lock, &lock_content, is_syn)
+            {
+                eprintln!("❌ Failed to write {primary_lock} atomically: {e}");
+                exit(1);
+            }
+            if let Err(error) = package::protect_package_store_readonly(&packages_dir) {
+                eprintln!(
+                    "❌ Failed to harden package store '{}': {error}",
+                    packages_dir.display()
+                );
+                exit(1);
+            }
+            println!(
+                "✅ Updated {primary_lock} with {} package(s) ({:.2}s)",
+                resolved_count,
+                total_start.elapsed().as_secs_f64()
+            );
+        } else {
+            println!("🔒 Verifying dependencies against {primary_lock}...");
+            let _ = io::stdout().flush();
+            if let Err(mismatches) =
+                package::verify_locked_dependencies(manifest_dir, &manifest, &existing_raw)
+            {
+                let _ = package::protect_package_store_readonly(&packages_dir);
+                for m in &mismatches {
+                    eprintln!("❌ Security Error: {m}");
+                }
+                eprintln!(
+                    "❌ Dependency verification failed! Run 'syn update' or 'syn lock' if changes were intentional."
+                );
+                exit(1);
+            }
+            if let Err(error) = package::protect_package_store_readonly(&packages_dir) {
+                eprintln!(
+                    "❌ Failed to harden package store '{}': {error}",
+                    packages_dir.display()
+                );
+                exit(1);
+            }
+            println!(
+                "✅ Verified dependencies against {primary_lock} ({:.2}s)",
+                total_start.elapsed().as_secs_f64()
+            );
+        }
+    } else {
+        println!("🔒 Computing checksums and generating {primary_lock}...");
+        let _ = io::stdout().flush();
         let (lock_content, resolved_count) =
-            match package::generate_lock_content(manifest_dir, &manifest) {
+            match package::generate_lock_content_with_meta(manifest_dir, &manifest, &lock_meta) {
                 Ok(res) => res,
                 Err(e) => {
                     eprintln!("❌ Error resolving dependencies: {e}");
@@ -2981,7 +3838,601 @@ fn install_dependencies(
             );
             exit(1);
         }
-        println!("🔒 Generated {primary_lock}");
+        println!(
+            "🔒 Generated {primary_lock} ({:.2}s)",
+            total_start.elapsed().as_secs_f64()
+        );
+    }
+}
+
+fn current_manifest_registry_opt() -> Option<String> {
+    syntra_frontend::find_package_manifest(Path::new("."))
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| syntra_frontend::PackageManifest::parse_checked(&raw).ok())
+        .and_then(|m| m.registry)
+}
+
+fn severity_rank(s: &str) -> u8 {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "critical" => 4,
+        "high" => 3,
+        "medium" | "moderate" => 2,
+        "low" => 1,
+        _ => 1,
+    }
+}
+
+fn audit_dependencies(registry: Option<String>, fail_on: String) {
+    let manifest_path = match syntra_frontend::find_package_manifest(Path::new(".")) {
+        Some(p) => p,
+        None => {
+            eprintln!("❌ No package manifest found ('Package.syn' or 'syntra.toml').");
+            exit(1);
+        }
+    };
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let manifest_raw = fs::read_to_string(&manifest_path).unwrap_or_default();
+    let manifest_reg = syntra_frontend::PackageManifest::parse_checked(&manifest_raw)
+        .ok()
+        .and_then(|m| m.registry);
+
+    let Some(lock_path) = package::find_lockfile(manifest_dir) else {
+        eprintln!(
+            "❌ No lockfile ('Package.lock' or 'syntra.lock') found. Run 'syn install' first."
+        );
+        exit(1);
+    };
+    let lock_raw = match fs::read_to_string(&lock_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("❌ Failed reading '{}': {e}", lock_path.display());
+            exit(1);
+        }
+    };
+    let lockfile = match package::Lockfile::parse(&lock_raw) {
+        Ok(lf) => lf,
+        Err(e) => {
+            eprintln!("❌ Invalid lockfile: {e}");
+            exit(1);
+        }
+    };
+
+    let targets = match registry::resolve_registry_targets(
+        registry.as_deref(),
+        manifest_reg.as_deref(),
+    ) {
+        Ok(t) if !t.is_empty() => t,
+        Ok(_) => {
+            eprintln!(
+                    "❌ Missing --registry (or SYNTRA_REGISTRY_URL / Package.syn registry / ~/.syntra/config.toml)"
+                );
+            exit(1);
+        }
+        Err(e) => {
+            eprintln!("❌ Invalid registry target: {e}");
+            exit(1);
+        }
+    };
+
+    let mut trust_ctx = match trust::LayeredTrustContext::load(
+        manifest_dir,
+        None,
+        false,
+        false,
+        std::collections::HashMap::new(),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("❌ Failed loading trust policy: {e}");
+            exit(1);
+        }
+    };
+
+    let threshold = severity_rank(&fail_on);
+    let mut findings: Vec<(u8, String)> = Vec::new();
+    let reg_pkgs: Vec<&package::LockPackageEntry> = lockfile
+        .packages
+        .iter()
+        .filter(|p| p.source == "registry:syntra")
+        .collect();
+
+    println!(
+        "🛡️  Auditing {} locked registry package(s) (fail threshold: {fail_on})...",
+        reg_pkgs.len()
+    );
+
+    for entry in &reg_pkgs {
+        let (idx, verified_sig, _) = match registry::fetch_verified_package_index_with_mirrors(
+            &targets,
+            &entry.name,
+            &trust_ctx,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("❌ Audit failed fetching index for '{}': {e}", entry.name);
+                exit(1);
+            }
+        };
+        if let Some(sig) = verified_sig {
+            for rev in sig.revoked_signers {
+                trust_ctx
+                    .registry_revoked_signers
+                    .insert(rev.to_lowercase());
+            }
+        }
+        if let Some(ref signer) = entry.signer {
+            if trust_ctx.is_signer_revoked(signer) {
+                findings.push((
+                    4,
+                    format!(
+                        "[CRITICAL] {}@{} — signed by REVOKED Ed25519 key {}",
+                        entry.name, entry.version, signer
+                    ),
+                ));
+            }
+        }
+        if let Some(ver_rec) = idx.versions.iter().find(|v| v.version == entry.version) {
+            if ver_rec.yanked {
+                findings.push((
+                    3,
+                    format!(
+                        "[HIGH] {}@{} — release has been YANKED from the registry",
+                        entry.name, entry.version
+                    ),
+                ));
+            }
+        }
+        for adv in &idx.advisories {
+            let affected = registry::VersionReq::parse(&adv.affected_req)
+                .map(|r| r.matches_str(&entry.version))
+                .unwrap_or(true);
+            if affected {
+                let rank = severity_rank(&adv.severity);
+                let url_suffix = if adv.url.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", adv.url)
+                };
+                findings.push((
+                    rank,
+                    format!(
+                        "[{}] {}@{} — {} ({}): {}{url_suffix}",
+                        adv.severity.to_ascii_uppercase(),
+                        entry.name,
+                        entry.version,
+                        adv.id,
+                        adv.affected_req,
+                        adv.title
+                    ),
+                ));
+            }
+        }
+    }
+
+    if findings.is_empty() {
+        println!(
+            "✅ Audit passed: 0 advisories, 0 yanked releases, 0 revoked signers across {} package(s).",
+            reg_pkgs.len()
+        );
+        return;
+    }
+
+    let mut failing_count = 0usize;
+    for (rank, msg) in &findings {
+        if *rank >= threshold {
+            failing_count += 1;
+            eprintln!("  ❌ {msg}");
+        } else {
+            println!("  ⚠️  {msg}");
+        }
+    }
+    if failing_count > 0 {
+        eprintln!(
+            "❌ Audit failed: {failing_count} finding(s) meet or exceed '--fail-on {fail_on}'."
+        );
+        exit(1);
+    }
+    println!(
+        "✅ Audit passed threshold '--fail-on {fail_on}' ({} lower-severity notice(s)).",
+        findings.len()
+    );
+}
+
+fn resolve_http_registry_url_or_exit(cli_arg: Option<&str>) -> String {
+    let manifest_reg = current_manifest_registry_opt();
+    match config::GlobalSyntraConfig::resolve_targets(cli_arg, manifest_reg.as_deref()) {
+        Ok(targets) => {
+            for t in targets {
+                if let registry::RegistryTarget::Http(url) = t {
+                    return url;
+                }
+            }
+            eprintln!("❌ Missing HTTP(S) --registry URL (or SYNTRA_REGISTRY_URL / ~/.syntra/config.toml [registry].default)");
+            exit(1);
+        }
+        Err(e) => {
+            eprintln!("❌ Invalid registry target: {e}");
+            exit(1);
+        }
+    }
+}
+
+fn handle_trust_command(cmd: TrustCommand) {
+    let manifest_dir = syntra_frontend::find_package_manifest(Path::new("."))
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let store_path = |project: bool| -> PathBuf {
+        if project {
+            trust::project_trust_file_path(&manifest_dir)
+        } else {
+            match trust::user_trust_file_path() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+            }
+        }
+    };
+
+    match cmd {
+        TrustCommand::Add {
+            target,
+            key,
+            registry,
+            project,
+        } => {
+            let path = store_path(project);
+            let mut store = match trust::TrustStore::load_if_exists(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+            };
+            if let Some(reg_url) = registry {
+                let pub_hex = match (key, target) {
+                    (Some(k), _) | (None, Some(k)) => k,
+                    (None, None) => {
+                        eprintln!("❌ Missing Ed25519 root public key (64-hex)");
+                        exit(1);
+                    }
+                };
+                if let Err(e) = store.add_registry_root_key(&reg_url, &pub_hex) {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+                if let Err(e) = store.save(&path) {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+                println!(
+                    "✅ Trusted registry root key for '{}' in {}",
+                    reg_url,
+                    path.display()
+                );
+            } else {
+                let (Some(tgt), Some(pub_hex)) = (target, key) else {
+                    eprintln!(
+                        "❌ Usage: syn trust add <pkg|@scope> <pub_hex> [--project]  OR  syn trust add --registry <url> <root_pub_hex> [--project]"
+                    );
+                    exit(1);
+                };
+                if let Err(e) = store.add_target_key(&tgt, &pub_hex) {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+                if let Err(e) = store.save(&path) {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+                println!("✅ Trusted signer for '{tgt}' in {}", path.display());
+            }
+        }
+        TrustCommand::List { project } => {
+            let path = store_path(project);
+            let store = match trust::TrustStore::load_if_exists(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+            };
+            println!("🔐 Trust Keyring ({})", path.display());
+            println!("   strict = {}", store.settings.strict);
+            if !store.registries.is_empty() {
+                println!("   Registries:");
+                for (r, e) in &store.registries {
+                    println!("     • {r}: {}", e.root_keys.join(", "));
+                }
+            }
+            if !store.scopes.is_empty() {
+                println!("   Scopes:");
+                for (sc, keys) in &store.scopes {
+                    println!("     • {sc}: {}", keys.join(", "));
+                }
+            }
+            if !store.packages.is_empty() {
+                println!("   Packages:");
+                for (pkg, keys) in &store.packages {
+                    println!("     • {pkg}: {}", keys.join(", "));
+                }
+            }
+            if !store.rotations.is_empty() {
+                println!("   Authorized Rotations:");
+                for (pkg, k) in &store.rotations {
+                    println!("     • {pkg} -> {k}");
+                }
+            }
+            if !store.revoked_signers.is_empty() {
+                println!("   Revoked Signers:");
+                for k in &store.revoked_signers {
+                    println!("     • {k}");
+                }
+            }
+        }
+        TrustCommand::Remove {
+            target,
+            key,
+            registry,
+            project,
+        } => {
+            let path = store_path(project);
+            let mut store = match trust::TrustStore::load_if_exists(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+            };
+            let (tgt, pub_hex) = if let Some(reg_url) = registry {
+                let k = match (key, target) {
+                    (Some(k), _) | (None, Some(k)) => k,
+                    _ => {
+                        eprintln!("❌ Missing Ed25519 public key to remove");
+                        exit(1);
+                    }
+                };
+                (reg_url, k)
+            } else {
+                match (target, key) {
+                    (Some(t), Some(k)) => (t, k),
+                    _ => {
+                        eprintln!("❌ Usage: syn trust remove <target> <pub_hex> [--project]");
+                        exit(1);
+                    }
+                }
+            };
+            match store.remove_target_key(&tgt, &pub_hex) {
+                Ok(true) => {
+                    if let Err(e) = store.save(&path) {
+                        eprintln!("❌ {e}");
+                        exit(1);
+                    }
+                    println!("✅ Removed trusted key for '{tgt}' from {}", path.display());
+                }
+                Ok(false) => {
+                    println!(
+                        "ℹ️  No matching key found for '{tgt}' in {}",
+                        path.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+            }
+        }
+        TrustCommand::Rotate {
+            package,
+            new_key,
+            project,
+        } => {
+            let path = store_path(project);
+            let mut store = match trust::TrustStore::load_if_exists(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+            };
+            if let Err(e) = store.rotate_package_key(&package, &new_key) {
+                eprintln!("❌ {e}");
+                exit(1);
+            }
+            if let Err(e) = store.save(&path) {
+                eprintln!("❌ {e}");
+                exit(1);
+            }
+            println!(
+                "✅ Authorized signer rotation for '{package}' -> {new_key} in {}",
+                path.display()
+            );
+        }
+        TrustCommand::Revoke { key, project } => {
+            let path = store_path(project);
+            let mut store = match trust::TrustStore::load_if_exists(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+            };
+            if let Err(e) = store.revoke_key(&key) {
+                eprintln!("❌ {e}");
+                exit(1);
+            }
+            if let Err(e) = store.save(&path) {
+                eprintln!("❌ {e}");
+                exit(1);
+            }
+            println!("🚫 Revoked signer key '{key}' in {}", path.display());
+        }
+        TrustCommand::Verify => {
+            let Some(lock_path) = package::find_lockfile(&manifest_dir) else {
+                eprintln!(
+                    "❌ No Package.lock or syntra.lock found in '{}'",
+                    manifest_dir.display()
+                );
+                exit(1);
+            };
+            let raw = match fs::read_to_string(&lock_path) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("❌ Failed to read '{}': {e}", lock_path.display());
+                    exit(1);
+                }
+            };
+            let lf = match package::Lockfile::parse(&raw) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("❌ Invalid lockfile: {e}");
+                    exit(1);
+                }
+            };
+            let trust_ctx = match trust::LayeredTrustContext::load(
+                &manifest_dir,
+                None,
+                false,
+                false,
+                std::collections::HashMap::new(),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("❌ Failed to load trust policy: {e}");
+                    exit(1);
+                }
+            };
+            let mut failures = Vec::new();
+            let mut checked = 0usize;
+            for pkg in &lf.packages {
+                if pkg.source != "registry:syntra" {
+                    continue;
+                }
+                checked += 1;
+                match pkg.signer.as_deref() {
+                    Some(signer) => {
+                        if trust_ctx.is_signer_revoked(signer) {
+                            failures.push(format!(
+                                "{}@{} uses REVOKED signer '{signer}'",
+                                pkg.name, pkg.version
+                            ));
+                        }
+                    }
+                    None => {
+                        failures.push(format!(
+                            "{}@{} has no pinned Ed25519 signer in Package.lock",
+                            pkg.name, pkg.version
+                        ));
+                    }
+                }
+            }
+            if failures.is_empty() {
+                println!("✅ Verified {checked} locked registry package(s) against trust policy.");
+            } else {
+                for f in failures {
+                    eprintln!("❌ Trust verification failed: {f}");
+                }
+                exit(1);
+            }
+        }
+    }
+}
+
+fn print_dependency_tree() {
+    let manifest_path = match syntra_frontend::find_package_manifest(Path::new(".")) {
+        Some(p) => p,
+        None => {
+            eprintln!("❌ Error: No package manifest found ('Package.syn' or 'syntra.toml').");
+            exit(1);
+        }
+    };
+    let content = match fs::read_to_string(&manifest_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("❌ Failed to read '{}': {e}", manifest_path.display());
+            exit(1);
+        }
+    };
+    let manifest = match syntra_frontend::PackageManifest::parse_checked(&content) {
+        Ok(m) => m,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("❌ {e}");
+            }
+            exit(1);
+        }
+    };
+    let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let lockfile = package::find_lockfile(manifest_dir)
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| package::Lockfile::parse(&raw).ok());
+
+    println!("{} v{}", manifest.name, manifest.version);
+    if manifest.dependencies.is_empty() {
+        println!("(no dependencies)");
+        return;
+    }
+
+    let mut locked_by_name: std::collections::HashMap<String, package::LockPackageEntry> =
+        std::collections::HashMap::new();
+    if let Some(ref lf) = lockfile {
+        for p in &lf.packages {
+            locked_by_name.insert(p.name.clone(), p.clone());
+        }
+    }
+
+    let mut printed: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    fn render_node(
+        name: &str,
+        fallback_ver: &str,
+        prefix: &str,
+        is_last: bool,
+        locked: &std::collections::HashMap<String, package::LockPackageEntry>,
+        printed: &mut std::collections::HashSet<String>,
+    ) {
+        let branch = if is_last { "└── " } else { "├── " };
+        let child_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
+        let (ver, children) = match locked.get(name) {
+            Some(entry) => (entry.version.as_str(), entry.dependencies.clone()),
+            None => (fallback_ver, Vec::new()),
+        };
+        let is_dup = !printed.insert(name.to_string());
+        let dup_mark = if is_dup { " (*)" } else { "" };
+        println!("{prefix}{branch}{name} v{ver}{dup_mark}");
+        if is_dup {
+            return;
+        }
+        let len = children.len();
+        for (idx, child_spec) in children.iter().enumerate() {
+            let (child_name, child_ver) = match child_spec.rsplit_once('@') {
+                Some((n, v)) if !n.is_empty() => (n, v),
+                _ => (child_spec.as_str(), "*"),
+            };
+            render_node(
+                child_name,
+                child_ver,
+                &child_prefix,
+                idx + 1 == len,
+                locked,
+                printed,
+            );
+        }
+    }
+
+    let len = manifest.dependencies.len();
+    for (idx, dep) in manifest.dependencies.iter().enumerate() {
+        let fallback = dep.version.as_deref().unwrap_or("local");
+        render_node(
+            &dep.name,
+            fallback,
+            "",
+            idx + 1 == len,
+            &locked_by_name,
+            &mut printed,
+        );
     }
 }
 
@@ -3306,25 +4757,91 @@ pub fn run() {
     }
 }
 
+fn resolve_project_entry_file(file: Option<PathBuf>, bin: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(bin_name) = bin {
+        if bin_name.is_empty()
+            || bin_name.contains('/')
+            || bin_name.contains('\\')
+            || bin_name.contains("..")
+            || !bin_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!(
+                "Invalid --bin target '{bin_name}': must be a simple binary name (letters, digits, '_', '-')."
+            ));
+        }
+        let base_dir = syntra_frontend::find_package_manifest(Path::new("."))
+            .and_then(|mp| mp.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let candidate = base_dir
+            .join("src")
+            .join("bin")
+            .join(format!("{bin_name}.syn"));
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        return Err(format!(
+            "Binary target '{}' not found at '{}'. Create 'src/bin/{}.syn' or pass an explicit file path.",
+            bin_name,
+            candidate.display(),
+            bin_name
+        ));
+    }
+    if let Some(path) = file {
+        return Ok(path);
+    }
+    let direct = PathBuf::from("src/main.syn");
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    if let Some(manifest_path) = syntra_frontend::find_package_manifest(Path::new(".")) {
+        if let Some(manifest_dir) = manifest_path.parent() {
+            let candidate = manifest_dir.join("src").join("main.syn");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("No source file specified and 'src/main.syn' was not found. Pass a .syn file path, use --bin <name>, or create 'src/main.syn'.".to_string())
+}
+
 fn run_inner() {
     let cli = Cli::parse();
 
     match cli.command {
         Some(Commands::Run {
             file,
+            bin,
             sar,
             fast,
             allow_ffi,
-            args,
+            mut args,
         }) => {
-            if fast {
-                execute_file_fast(&file, args, allow_ffi);
+            let (entry_opt, extra_arg) = if bin.is_some() {
+                (None, file.map(|p| p.to_string_lossy().into_owned()))
             } else {
-                execute_file(&file, args, sar, allow_ffi);
+                (file, None)
+            };
+            if let Some(first_arg) = extra_arg {
+                args.insert(0, first_arg);
+            }
+            let target_file = match resolve_project_entry_file(entry_opt, bin.as_deref()) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+            };
+            if fast {
+                execute_file_fast(&target_file, args, allow_ffi);
+            } else {
+                execute_file(&target_file, args, sar, allow_ffi);
             }
         }
         Some(Commands::Build {
             file,
+            bin,
             output,
             target,
             pgo,
@@ -3336,8 +4853,15 @@ fn run_inner() {
             allow_ffi,
             link_libs,
         }) => {
+            let target_file = match resolve_project_entry_file(file, bin.as_deref()) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+            };
             build_native_binary(
-                &file,
+                &target_file,
                 NativeBuildOptions {
                     output,
                     target,
@@ -3354,10 +4878,18 @@ fn run_inner() {
         }
         Some(Commands::Check {
             file,
+            bin,
             dump_ast,
             dump_sir,
         }) => {
-            check_file(&file, dump_ast, dump_sir);
+            let target_file = match resolve_project_entry_file(file, bin.as_deref()) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("❌ {e}");
+                    exit(1);
+                }
+            };
+            check_file(&target_file, dump_ast, dump_sir);
         }
         Some(Commands::Sir { file }) => {
             let filename = file.display().to_string();
@@ -3406,11 +4938,11 @@ fn run_inner() {
         }) => {
             generate_docs(&file, &format, output);
         }
-        Some(Commands::Init { name }) => {
-            init_package(name);
+        Some(Commands::Init { name, lib }) => {
+            init_package(name, lib);
         }
-        Some(Commands::New { path }) => {
-            new_project(path);
+        Some(Commands::New { path, lib }) => {
+            new_project(path, lib);
         }
         Some(Commands::Add {
             package,
@@ -3430,25 +4962,467 @@ fn run_inner() {
             registry,
             expected_signer,
             allow_untrusted_signer,
+            locked,
+            offline,
+            strict_trust,
         }) => {
-            install_dependencies(registry, expected_signer, allow_untrusted_signer);
+            install_dependencies(
+                registry,
+                expected_signer,
+                allow_untrusted_signer,
+                locked,
+                offline,
+                strict_trust,
+                false,
+                None,
+            );
+        }
+        Some(Commands::Update {
+            package,
+            registry,
+            expected_signer,
+            allow_untrusted_signer,
+            strict_trust,
+        }) => {
+            install_dependencies(
+                registry,
+                expected_signer,
+                allow_untrusted_signer,
+                false,
+                false,
+                strict_trust,
+                true,
+                package,
+            );
+        }
+        Some(Commands::Trust { command }) => {
+            handle_trust_command(command);
+        }
+        Some(Commands::Tree) => {
+            print_dependency_tree();
+        }
+        Some(Commands::Audit { registry, fail_on }) => {
+            audit_dependencies(registry, fail_on);
         }
         Some(Commands::Publish {
             registry,
             sign_key,
+            description,
+            token,
             vendor,
-        }) => match package::publish_package(&registry, &sign_key, vendor) {
-            Ok((archive_path, sig_path, signer_pub)) => {
-                println!(
-                    "✅ Published signed package archive: {}",
-                    archive_path.display()
-                );
-                println!("🔏 Signature manifest: {}", sig_path.display());
-                println!("🔑 Signer public key:  {signer_pub}");
+        }) => {
+            let mf_reg = current_manifest_registry_opt();
+            let target = match registry::resolve_registry_target_with_manifest(
+                registry.as_deref(),
+                mf_reg.as_deref(),
+            ) {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    eprintln!(
+                        "❌ Missing --registry (or SYNTRA_REGISTRY_URL / Package.syn registry / ~/.syntra/config.toml)"
+                    );
+                    exit(1);
+                }
+                Err(e) => {
+                    eprintln!("❌ Invalid registry target: {e}");
+                    exit(1);
+                }
+            };
+            match registry::publish_to_registry(
+                &target,
+                &sign_key,
+                &description,
+                token.as_deref(),
+                vendor,
+            ) {
+                Ok((pkg_id, location, signer_pub)) => {
+                    println!("✅ Published signed package {pkg_id}");
+                    println!("📦 Destination:       {location}");
+                    println!("🔑 Signer public key: {signer_pub}");
+                }
+                Err(err) => {
+                    eprintln!("❌ Publish failed: {err}");
+                    exit(1);
+                }
+            }
+        }
+        Some(Commands::Keygen { out }) => match registry::generate_signing_keypair(&out) {
+            Ok((path, pub_hex)) => {
+                println!("🔐 Generated Ed25519 signing keypair:");
+                println!("   Private seed file: {} (keep secret!)", path.display());
+                println!("   Public key (hex):  {pub_hex}");
             }
             Err(err) => {
-                eprintln!("❌ Publish failed: {err}");
+                eprintln!("❌ Keygen failed: {err}");
                 exit(1);
+            }
+        },
+        Some(Commands::Login { registry, token }) => {
+            let tok = token
+                .or_else(|| std::env::var("SYNTRA_REGISTRY_TOKEN").ok())
+                .unwrap_or_default();
+            if tok.trim().is_empty() {
+                eprintln!("❌ Provide a token via --token <TOKEN> or SYNTRA_REGISTRY_TOKEN");
+                exit(1);
+            }
+            match registry::save_registry_token(&registry, &tok) {
+                Ok(path) => println!(
+                    "✅ Saved credentials for '{}' in {}",
+                    registry,
+                    path.display()
+                ),
+                Err(err) => {
+                    eprintln!("❌ Login failed: {err}");
+                    exit(1);
+                }
+            }
+        }
+        Some(Commands::Logout { registry }) => match registry::remove_registry_token(&registry) {
+            Ok(true) => println!("✅ Removed credentials for '{registry}'"),
+            Ok(false) => println!("ℹ️  No saved credentials found for '{registry}'"),
+            Err(err) => {
+                eprintln!("❌ Logout failed: {err}");
+                exit(1);
+            }
+        },
+        Some(Commands::Search { query, registry }) => {
+            let mf_reg = current_manifest_registry_opt();
+            let target = match registry::resolve_registry_target_with_manifest(
+                registry.as_deref(),
+                mf_reg.as_deref(),
+            ) {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    eprintln!(
+                        "❌ Missing --registry (or SYNTRA_REGISTRY_URL / Package.syn registry / ~/.syntra/config.toml)"
+                    );
+                    exit(1);
+                }
+                Err(e) => {
+                    eprintln!("❌ Invalid registry target: {e}");
+                    exit(1);
+                }
+            };
+            match registry::search_registry(&target, &query) {
+                Ok(entries) => {
+                    if entries.is_empty() {
+                        println!("No packages found matching '{query}'.");
+                    } else {
+                        for e in entries {
+                            let desc = if e.description.is_empty() {
+                                "(no description)"
+                            } else {
+                                e.description.as_str()
+                            };
+                            println!(
+                                "{} v{} ({} release(s)) — {}",
+                                e.name, e.latest, e.versions_count, desc
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("❌ Search failed: {err}");
+                    exit(1);
+                }
+            }
+        }
+        Some(Commands::Info { package, registry }) => {
+            let mf_reg = current_manifest_registry_opt();
+            let target = match registry::resolve_registry_target_with_manifest(
+                registry.as_deref(),
+                mf_reg.as_deref(),
+            ) {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    eprintln!(
+                        "❌ Missing --registry (or SYNTRA_REGISTRY_URL / Package.syn registry / ~/.syntra/config.toml)"
+                    );
+                    exit(1);
+                }
+                Err(e) => {
+                    eprintln!("❌ Invalid registry target: {e}");
+                    exit(1);
+                }
+            };
+            match registry::info_registry_package(&target, &package) {
+                Ok(idx) => {
+                    println!("📦 {}", idx.name);
+                    if !idx.description.is_empty() {
+                        println!("   {}", idx.description);
+                    }
+                    if let Some(latest) = idx.latest_non_yanked() {
+                        println!("   Latest: v{latest}");
+                    }
+                    println!("   Versions ({}):", idx.versions.len());
+                    for v in idx.versions.iter().rev() {
+                        let flag = if v.yanked { " [YANKED]" } else { "" };
+                        println!(
+                            "     - v{}{flag}  sha256:{}  signer:{}",
+                            v.version,
+                            &v.archive_sha256[..v.archive_sha256.len().min(16)],
+                            &v.signer_public_key[..v.signer_public_key.len().min(16)]
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!("❌ Info failed: {err}");
+                    exit(1);
+                }
+            }
+        }
+        Some(Commands::Yank {
+            spec,
+            registry,
+            undo,
+            token,
+        }) => {
+            let Some((pkg_name, version)) = spec.rsplit_once('@') else {
+                eprintln!("❌ Expected '<name>@<version>', got '{spec}'");
+                exit(1);
+            };
+            if pkg_name.is_empty() || version.is_empty() {
+                eprintln!("❌ Expected '<name>@<version>', got '{spec}'");
+                exit(1);
+            }
+            let mf_reg = current_manifest_registry_opt();
+            let target = match registry::resolve_registry_target_with_manifest(
+                registry.as_deref(),
+                mf_reg.as_deref(),
+            ) {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    eprintln!(
+                        "❌ Missing --registry (or SYNTRA_REGISTRY_URL / Package.syn registry / ~/.syntra/config.toml)"
+                    );
+                    exit(1);
+                }
+                Err(e) => {
+                    eprintln!("❌ Invalid registry target: {e}");
+                    exit(1);
+                }
+            };
+            match registry::yank_registry_package(
+                &target,
+                pkg_name,
+                version,
+                undo,
+                token.as_deref(),
+            ) {
+                Ok(()) => {
+                    if undo {
+                        println!("✅ Un-yanked {pkg_name}@{version}");
+                    } else {
+                        println!("✅ Yanked {pkg_name}@{version}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("❌ Yank failed: {err}");
+                    exit(1);
+                }
+            }
+        }
+        Some(Commands::Registry { command }) => match command {
+            RegistryCommand::Serve {
+                dir,
+                storage,
+                s3_endpoint,
+                s3_region,
+                bind,
+                token,
+                root_sign_key,
+                tls_cert,
+                tls_key,
+                workers,
+                max_queue,
+                rate_limit,
+                trust_proxy,
+            } => {
+                let auth_token = token.or_else(|| {
+                    std::env::var("SYNTRA_REGISTRY_SERVER_TOKEN")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+                let cfg = registry::RegistryServerConfig {
+                    storage_dir: dir,
+                    storage_uri: storage,
+                    s3_endpoint,
+                    s3_region,
+                    bind_addr: bind,
+                    auth_token,
+                    root_sign_key,
+                    tls_cert,
+                    tls_key,
+                    workers,
+                    max_queue,
+                    rate_limit_per_min: rate_limit,
+                    trust_proxy,
+                };
+                if let Err(err) = registry::serve_registry_blocking(cfg) {
+                    eprintln!("❌ Registry server failed: {err}");
+                    exit(1);
+                }
+            }
+            RegistryCommand::User { command } => match command {
+                RegistryUserCommand::Add {
+                    username,
+                    role,
+                    orgs,
+                    registry,
+                    token,
+                } => {
+                    let url = resolve_http_registry_url_or_exit(registry.as_deref());
+                    match registry::api_create_user(&url, &username, &role, &orgs, token.as_deref())
+                    {
+                        Ok(json) => println!("{json}"),
+                        Err(err) => {
+                            eprintln!("❌ {err}");
+                            exit(1);
+                        }
+                    }
+                }
+            },
+            RegistryCommand::Advisory { command } => match command {
+                RegistryAdvisoryCommand::Add {
+                    package,
+                    id,
+                    severity,
+                    affected,
+                    title,
+                    url: adv_url,
+                    registry,
+                    token,
+                } => {
+                    let reg_url = resolve_http_registry_url_or_exit(registry.as_deref());
+                    let adv = registry::SecurityAdvisory {
+                        id,
+                        severity,
+                        affected_req: affected,
+                        title,
+                        url: adv_url,
+                    };
+                    match registry::api_add_advisory(&reg_url, &package, &adv, token.as_deref()) {
+                        Ok(json) => println!("{json}"),
+                        Err(err) => {
+                            eprintln!("❌ {err}");
+                            exit(1);
+                        }
+                    }
+                }
+            },
+        },
+        Some(Commands::Token { command }) => match command {
+            TokenCommand::Create {
+                name,
+                scopes,
+                packages,
+                days,
+                user,
+                registry,
+                token,
+            } => {
+                let url = resolve_http_registry_url_or_exit(registry.as_deref());
+                let effective_scopes = if scopes.is_empty() {
+                    vec!["publish".to_string(), "yank".to_string()]
+                } else {
+                    scopes
+                };
+                match registry::api_create_token(
+                    &url,
+                    &name,
+                    &effective_scopes,
+                    &packages,
+                    days,
+                    user.as_deref(),
+                    token.as_deref(),
+                ) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("❌ {err}");
+                        exit(1);
+                    }
+                }
+            }
+            TokenCommand::List { registry, token } => {
+                let url = resolve_http_registry_url_or_exit(registry.as_deref());
+                match registry::api_list_tokens(&url, token.as_deref()) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("❌ {err}");
+                        exit(1);
+                    }
+                }
+            }
+            TokenCommand::Revoke {
+                id,
+                registry,
+                token,
+            } => {
+                let url = resolve_http_registry_url_or_exit(registry.as_deref());
+                match registry::api_revoke_token(&url, &id, token.as_deref()) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("❌ {err}");
+                        exit(1);
+                    }
+                }
+            }
+        },
+        Some(Commands::Owner { command }) => match command {
+            OwnerCommand::List { package, registry } => {
+                let url = resolve_http_registry_url_or_exit(registry.as_deref());
+                match registry::api_list_owners(&url, &package) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("❌ {err}");
+                        exit(1);
+                    }
+                }
+            }
+            OwnerCommand::Add {
+                package,
+                username,
+                registry,
+                token,
+            } => {
+                let url = resolve_http_registry_url_or_exit(registry.as_deref());
+                match registry::api_add_owner(&url, &package, &username, token.as_deref()) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("❌ {err}");
+                        exit(1);
+                    }
+                }
+            }
+            OwnerCommand::Remove {
+                package,
+                username,
+                registry,
+                token,
+            } => {
+                let url = resolve_http_registry_url_or_exit(registry.as_deref());
+                match registry::api_remove_owner(&url, &package, &username, token.as_deref()) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("❌ {err}");
+                        exit(1);
+                    }
+                }
+            }
+            OwnerCommand::AddSigner {
+                package,
+                key,
+                registry,
+                token,
+            } => {
+                let url = resolve_http_registry_url_or_exit(registry.as_deref());
+                match registry::api_add_signer(&url, &package, &key, token.as_deref()) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("❌ {err}");
+                        exit(1);
+                    }
+                }
             }
         },
         Some(Commands::Lock { check }) => {
@@ -3569,10 +5543,12 @@ mod tests {
         match cli.command {
             Some(Commands::Check {
                 file,
+                bin,
                 dump_ast,
                 dump_sir,
             }) => {
-                assert_eq!(file, PathBuf::from("test.syn"));
+                assert_eq!(file, Some(PathBuf::from("test.syn")));
+                assert_eq!(bin, None);
                 assert!(dump_ast);
                 assert!(!dump_sir);
             }
@@ -3584,12 +5560,14 @@ mod tests {
         match cli_run.command {
             Some(Commands::Run {
                 file,
+                bin,
                 sar,
                 fast,
                 args,
                 ..
             }) => {
-                assert_eq!(file, PathBuf::from("test.syn"));
+                assert_eq!(file, Some(PathBuf::from("test.syn")));
+                assert_eq!(bin, None);
                 assert!(sar);
                 assert!(!fast);
                 assert_eq!(args, vec!["arg1", "arg2"]);
@@ -3602,17 +5580,38 @@ mod tests {
         match cli_fast.command {
             Some(Commands::Run {
                 file,
+                bin,
                 sar,
                 fast,
                 args,
                 ..
             }) => {
-                assert_eq!(file, PathBuf::from("test.syn"));
+                assert_eq!(file, Some(PathBuf::from("test.syn")));
+                assert_eq!(bin, None);
                 assert!(!sar);
                 assert!(fast);
                 assert_eq!(args, vec!["arg1"]);
             }
             _ => panic!("Expected Commands::Run --fast"),
+        }
+
+        let default_run = Cli::try_parse_from(["syn", "run"]).expect("Parse default run");
+        match default_run.command {
+            Some(Commands::Run { file, bin, .. }) => {
+                assert_eq!(file, None);
+                assert_eq!(bin, None);
+            }
+            _ => panic!("Expected default Commands::Run"),
+        }
+
+        let bin_run =
+            Cli::try_parse_from(["syn", "run", "--bin", "worker"]).expect("Parse run --bin");
+        match bin_run.command {
+            Some(Commands::Run { file, bin, .. }) => {
+                assert_eq!(file, None);
+                assert_eq!(bin.as_deref(), Some("worker"));
+            }
+            _ => panic!("Expected Commands::Run --bin"),
         }
     }
 
@@ -3632,13 +5631,15 @@ mod tests {
         match cli_b.command {
             Some(Commands::Build {
                 file,
+                bin,
                 output,
                 pgo,
                 release,
                 cpu,
                 ..
             }) => {
-                assert_eq!(file, PathBuf::from("main.syn"));
+                assert_eq!(file, Some(PathBuf::from("main.syn")));
+                assert_eq!(bin, None);
                 assert_eq!(output, Some(PathBuf::from("out_bin")));
                 assert!(pgo);
                 assert!(release);

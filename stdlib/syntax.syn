@@ -11,7 +11,7 @@
 /// println(span.toString()); // "1:1"
 /// ```
 /// @since v0.1.0
-class Span {
+public class Span {
     /// 0-based start byte offset in the source buffer.
     public int start;
 
@@ -57,7 +57,7 @@ class Span {
 /// println(tok.toString());
 /// ```
 /// @since v0.1.0
-class Token {
+public class Token {
     /// Token kind tag (e.g. `"Identifier"`, `"IntLit"`, `"KwFunc"`, `"LParen"`).
     public string kind;
 
@@ -98,7 +98,7 @@ class Token {
 /// println(node.toSExpr());
 /// ```
 /// @since v0.1.0
-class AstNode {
+public class AstNode {
     /// AST node classification tag (e.g. `"Program"`, `"FunctionDecl"`, `"BinaryExpr"`).
     public string kind;
 
@@ -217,7 +217,7 @@ class AstNode {
 /// Token[] tokens = lexer.tokenize();
 /// ```
 /// @since v0.1.0
-class Lexer {
+public class Lexer {
     /// Raw source text string.
     public string src;
 
@@ -667,7 +667,7 @@ class Lexer {
 /// AstNode ast = parser.parseProgram();
 /// ```
 /// @since v0.1.0
-class Parser {
+public class Parser {
     /// Array of input tokens produced by the lexer.
     public Token[] tokens;
 
@@ -1381,6 +1381,9 @@ class Parser {
         AstNode nsNode = this.allocNode("NamespaceDecl", nameTok.text, 0, nsTok.span);
 
         while (this.check("RBrace") == false && this.isEof() == false) {
+            while (this.check("KwPublic") || this.check("KwPrivate")) {
+                this.advance();
+            }
             if (this.check("KwFunc")) {
                 nsNode.addChild(this.parseFunctionDecl());
             } else if (this.check("KwClass")) {
@@ -1546,6 +1549,9 @@ class Parser {
         AstNode prog = this.allocNode("Program", "", 0, progSpan);
 
         while (this.isEof() == false) {
+            while (this.check("KwPublic") || this.check("KwPrivate")) {
+                this.advance();
+            }
             if (this.check("KwFunc")) {
                 prog.addChild(this.parseFunctionDecl());
             } else if (this.check("KwClass")) {

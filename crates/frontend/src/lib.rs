@@ -12,8 +12,11 @@ pub mod types;
 pub use checker::TypeChecker;
 pub use domains::verify_strict_memory_domains;
 pub use loader::{
-    find_package_manifest, find_syntra_toml, read_package_manifest, resolve_git_dependency,
-    ModuleLoader, PackageDependency, PackageManifest, SecurityConfig,
+    collect_package_roots_readonly, find_package_manifest, find_syntra_toml,
+    git_dependency_cache_dir, item_name_and_visibility, read_package_manifest,
+    resolve_git_dependency, resolve_git_dependency_with_progress, resolve_package_module_file,
+    rewrite_items_with_renames, wrap_imported_module_items, ModuleLoader, PackageDependency,
+    PackageManifest, SecurityConfig,
 };
 pub use symbols::*;
 pub use types::Type;

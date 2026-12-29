@@ -171,6 +171,13 @@ function getPackageSectionCompletions(): vscode.CompletionItem[] {
         'edition = "${1|2026,2025|}"'
     ));
 
+    items.push(createFieldSnippet(
+        'registry',
+        'string (URL or directory)',
+        'Optional default Syntra Package Registry URL or directory for this project',
+        'registry = "${1:https://registry.syntralang.org}"'
+    ));
+
     // Section blocks
     items.push(createBlockSnippet(
         'optimization',

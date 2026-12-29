@@ -40,6 +40,7 @@ impl Type {
                 "string" => Type::String,
                 "void" => Type::Void,
                 "any" => Type::Any,
+                "func" => Type::Unknown,
                 custom => {
                     if !generic_args.is_empty() {
                         Type::GenericInstance(custom.to_string(), generic_args)

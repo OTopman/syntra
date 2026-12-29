@@ -63,6 +63,34 @@ export class SyntraLspClient implements vscode.Disposable {
         return this.clientProcess !== null && !this.clientProcess.killed && this.initialized;
     }
 
+    /** Waits briefly for an in-flight initialize handshake to complete before falling back. */
+    public async waitUntilReady(timeoutMs = 1500): Promise<boolean> {
+        if (this.isRunning()) {
+            return true;
+        }
+        if (!this.readyPromise) {
+            return false;
+        }
+        try {
+            await Promise.race([
+                this.readyPromise,
+                new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+            ]);
+        } catch (_) {
+            return false;
+        }
+        return this.isRunning();
+    }
+
+    /** Ensures the given Syntra document has been opened on the active LSP server. */
+    public ensureDocumentSynced(doc: vscode.TextDocument): void {
+        if (doc.languageId !== 'syntra' || !this.initialized) return;
+        const uri = doc.uri.toString();
+        if (!this.syncedUris.has(uri)) {
+            this.syncDocumentOpen(doc);
+        }
+    }
+
     /** Resolves the absolute path to the `syn` compiler executable on the host system. */
     public resolveSynBinary(): string {
         const config = vscode.workspace.getConfiguration('syntra');
@@ -90,13 +118,25 @@ export class SyntraLspClient implements vscode.Disposable {
 
         // 1. Check workspace target/debug/syn or target/release/syn ONLY in trusted workspaces
         //    to prevent untrusted repositories from executing arbitrary local binaries.
+        //    When both exist, pick whichever was rebuilt most recently so `cargo build --release`
+        //    is never shadowed by an older `target/debug/syn` binary.
         if (vscode.workspace.isTrusted && vscode.workspace.workspaceFolders) {
+            let newestWorkspaceBin: { binPath: string; mtimeMs: number } | null = null;
             for (const folder of vscode.workspace.workspaceFolders) {
-                const debugBin = path.join(folder.uri.fsPath, 'target', 'debug', exeName);
-                if (fs.existsSync(debugBin)) return debugBin;
-
-                const releaseBin = path.join(folder.uri.fsPath, 'target', 'release', exeName);
-                if (fs.existsSync(releaseBin)) return releaseBin;
+                for (const profile of ['release', 'debug']) {
+                    const candidate = path.join(folder.uri.fsPath, 'target', profile, exeName);
+                    try {
+                        if (fs.existsSync(candidate)) {
+                            const stat = fs.statSync(candidate);
+                            if (!newestWorkspaceBin || stat.mtimeMs > newestWorkspaceBin.mtimeMs) {
+                                newestWorkspaceBin = { binPath: candidate, mtimeMs: stat.mtimeMs };
+                            }
+                        }
+                    } catch (_) {}
+                }
+            }
+            if (newestWorkspaceBin) {
+                return newestWorkspaceBin.binPath;
             }
         } else if (!vscode.workspace.isTrusted && vscode.workspace.workspaceFolders) {
             this.outputChannel.appendLine(
@@ -152,9 +192,10 @@ export class SyntraLspClient implements vscode.Disposable {
         this.syncedUris.clear();
 
         const binary = this.resolveSynBinary();
-        const cwd = vscode.workspace.workspaceFolders
-            ? vscode.workspace.workspaceFolders[0].uri.fsPath
+        const firstFolder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0
+            ? vscode.workspace.workspaceFolders[0]
             : undefined;
+        const cwd = firstFolder ? firstFolder.uri.fsPath : undefined;
 
         this.outputChannel.appendLine(`[info] Starting Syntra LSP: ${binary} lsp`);
 
@@ -294,9 +335,7 @@ export class SyntraLspClient implements vscode.Disposable {
 
         this.readyPromise = this.sendRawRequest(child, 'initialize', {
             processId: process.pid,
-            rootUri: vscode.workspace.workspaceFolders
-                ? vscode.workspace.workspaceFolders[0].uri.toString()
-                : null,
+            rootUri: firstFolder ? firstFolder.uri.toString() : null,
             capabilities: {
                 textDocument: {
                     hover: { contentFormat: ['markdown', 'plaintext'] },

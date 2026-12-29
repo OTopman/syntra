@@ -57,8 +57,13 @@ export class SyntraHoverProvider implements vscode.HoverProvider {
         position: vscode.Position,
         token: vscode.CancellationToken
     ): Promise<vscode.Hover | null> {
-        if (this.client.isRunning()) {
+        const ready = this.client.isRunning()
+            || (typeof this.client.waitUntilReady === 'function' && (await this.client.waitUntilReady(1000)));
+        if (ready) {
             try {
+                if (typeof this.client.ensureDocumentSynced === 'function') {
+                    this.client.ensureDocumentSynced(document);
+                }
                 const res = await this.client.sendRequest(
                     'textDocument/hover',
                     {

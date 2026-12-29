@@ -11,7 +11,7 @@ import "../stdlib/syntax.syn";
 /// missing nested imports or syntax errors.
 ///
 /// @since v0.1.0
-class ModuleLoader {
+public class ModuleLoader {
     /// List of canonical file paths that have already been resolved and parsed to prevent cycles.
     public string[] loadedFiles;
 

@@ -18,7 +18,7 @@
 /// }
 /// ```
 /// @since v0.1.0
-class CliArgs {
+public class CliArgs {
     private Map<string, bool> flags;
     private Map<string, string> options;
     private string[] positionalArgs;
@@ -169,7 +169,7 @@ class CliArgs {
 /// Registered options always require and consume their following value token (including `-` and `-5`).
 ///
 /// @since v1.0.0
-class CliParser {
+public class CliParser {
     private Map<string, bool> knownFlags;
     private Map<string, bool> knownOptions;
     private Map<string, string> shortToLong;

@@ -6,7 +6,7 @@ import "../stdlib/syntax.syn";
 import "../stdlib/checker.syn";
 
 /// SSA Value Identifier (e.g. `v0`, `v1`, `v2`).
-class SirValue {
+public class SirValue {
     public int id;
     public Type ty;
 
@@ -21,7 +21,7 @@ class SirValue {
 }
 
 /// Low-level Static Single Assignment (SSA) instruction in SIR.
-class SirInstruction {
+public class SirInstruction {
     public SirValue result;
     public string op;
     public string operand1;
@@ -54,7 +54,7 @@ class SirInstruction {
 }
 
 /// Basic block control-flow terminator instruction.
-class SirTerminator {
+public class SirTerminator {
     public string kind;
     public string value;
     public int targetBlock1;
@@ -85,7 +85,7 @@ class SirTerminator {
 }
 
 /// Basic Block in the SSA control-flow graph (CFG).
-class SirBlock {
+public class SirBlock {
     public int id;
     public SirInstruction[] instructions;
     public SirTerminator terminator;
@@ -117,7 +117,7 @@ class SirBlock {
 }
 
 /// Lowered SIR SSA Function representation.
-class SirFunction {
+public class SirFunction {
     public string name;
     public string[] paramNames;
     public Type[] paramTypes;
@@ -164,7 +164,7 @@ class SirFunction {
 }
 
 /// Top-level compilation module containing SSA functions.
-class SirModule {
+public class SirModule {
     public string name;
     public SirFunction[] functions;
 
@@ -190,7 +190,7 @@ class SirModule {
 }
 
 /// Variable-to-SSA register mapping binding.
-class SsaVar {
+public class SsaVar {
     public string name;
     public SirValue value;
 
@@ -201,7 +201,7 @@ class SsaVar {
 }
 
 /// SIR Lowering Engine: converts type-checked AST nodes to SSA SIR modules.
-class SirLowering {
+public class SirLowering {
     public TypeChecker checker;
     public SirModule module;
     public int nextValueId;

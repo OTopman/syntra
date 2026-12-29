@@ -7,7 +7,7 @@ import "json";
 import "crypto";
 
 /// Outcome of RFC 3986 / RFC 3629 UTF-8 percent-decoding on a URL component.
-class UrlDecodeResult {
+public class UrlDecodeResult {
     public bool ok;
     public string value;
 }
@@ -17,7 +17,7 @@ class UrlDecodeResult {
 /// never alters route boundaries; query components decode with `plusAsSpace = true`.
 /// Rejects truncated/non-hex escapes, `%00` NUL bytes, overlong UTF-8 sequences,
 /// UTF-16 surrogates, and out-of-range scalars.
-class UrlCodec {
+public class UrlCodec {
     public static func hexDigit(int ch): int {
         if (ch >= 48 && ch <= 57) {
             return ch - 48;
@@ -183,7 +183,7 @@ class UrlCodec {
 }
 
 /// HTTP execution context encapsulating the incoming client request and outgoing response.
-class Context {
+public class Context {
     /// The incoming parsed HTTP client request.
     public HttpRequest req;
 
@@ -346,7 +346,7 @@ class Context {
 /// Full-duplex RFC 6455 compliant WebSocket connection over TCP/TLS stream.
 /// Supports server and client text/binary frames, fragmented reassembly, Ping/Pong,
 /// and clean RFC 6455 Close handshakes.
-class WebSocket {
+public class WebSocket {
     /// Underlying TCP/TLS network socket stream.
     public TcpStream stream;
 
@@ -761,7 +761,7 @@ class WebSocket {
 /// Thread-safe central registry and broadcast hub for active WebSocket connections.
 /// Uses an internal `Mutex` for map mutations and snapshots recipients before network I/O
 /// so locks are never held across blocking socket writes.
-class WebSocketHub {
+public class WebSocketHub {
     /// Active client connections indexed by their unique session ID.
     public Map<string, WebSocket> clients;
 
@@ -855,7 +855,7 @@ class WebSocketHub {
 }
 
 /// Routing entry binding an HTTP verb, path pattern, handler closure, and OpenAPI metadata.
-class Route {
+public class Route {
     public bool isValid;
     public string method;
     public string path;
@@ -926,7 +926,7 @@ class Route {
 }
 
 /// Fixed-segment-count bucket of dynamic routes for O(1) bucket lookup.
-class RouteBucket {
+public class RouteBucket {
     public Route[] items;
 
     new() {
@@ -935,7 +935,7 @@ class RouteBucket {
 }
 
 /// Stateless read-only Radix Trie node for O(path_len), zero-allocation, thread-safe GET routing.
-class RadixNode {
+public class RadixNode {
     public string[] litSegs;
     public RadixNode[] litChildren;
     public bool hasParam;
@@ -959,7 +959,7 @@ class RadixNode {
 
 /// Stateless, thread-safe, zero-allocation high-throughput URL pattern matcher and dispatcher.
 /// `match()` mutates zero fields on `Router` — 100% data-race-free under `App.listenConcurrent`.
-class Router {
+public class Router {
     /// Array of registered route rules.
     public Route[] routes;
 
@@ -1663,7 +1663,7 @@ class Router {
 }
 
 /// Dynamic OpenAPI 3.0.3 specification generator with O(N) assembly and RFC 8259 string escaping.
-class OpenApiGenerator {
+public class OpenApiGenerator {
     public static func escapeJson(string s): string {
         string[] parts = [];
         string hex = "0123456789abcdef";
@@ -1896,7 +1896,7 @@ class OpenApiGenerator {
 }
 
 /// Embedded zero-dependency Swagger UI bundle generator with JS/HTML XSS escaping.
-class SwaggerUi {
+public class SwaggerUi {
     public static func escapeJsString(string s): string {
         string[] parts = [];
         int len = s.length();
@@ -1963,7 +1963,7 @@ class SwaggerUi {
 }
 
 /// Internal result of serving one HTTP/1.1 Keep-Alive turn with binary-safe carry bytes.
-class KeepAliveOutcome {
+public class KeepAliveOutcome {
     public bool keepAlive;
     public int[] carry;
 
@@ -1977,7 +1977,7 @@ class KeepAliveOutcome {
 /// Supports bounded concurrent HTTP/HTTPS serving with worker-thread TLS handshakes,
 /// stateless thread-safe routing, binary-safe HTTP/1.1 framing, RFC 6455 WebSockets,
 /// and graceful shutdown via `App.stop()` or OS `Signal`.
-class App {
+public class App {
     /// Internal stateless Radix Router managing URL pattern dispatching.
     public Router router;
 

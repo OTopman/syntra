@@ -47,10 +47,15 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             }
         }
 
-        // 2. Always query LSP server first when connected (including after '.' and ':')
+        // 2. Always query LSP server first when connected (including after '.', ':', and '"')
         let lspItems: vscode.CompletionItem[] = [];
-        if (this.client.isRunning()) {
+        const lspReady = this.client.isRunning()
+            || (typeof this.client.waitUntilReady === 'function' && (await this.client.waitUntilReady(1500)));
+        if (lspReady) {
             try {
+                if (typeof this.client.ensureDocumentSynced === 'function') {
+                    this.client.ensureDocumentSynced(document);
+                }
                 const res = await this.client.sendRequest(
                     'textDocument/completion',
                     {
@@ -88,9 +93,43 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
                                     : String(item.documentation)
                             );
                         }
+                        if (typeof item.sortText === 'string') {
+                            ci.sortText = item.sortText;
+                        }
+                        if (typeof item.filterText === 'string') {
+                            ci.filterText = item.filterText;
+                        }
+                        if (Array.isArray(item.additionalTextEdits)) {
+                            const edits: vscode.TextEdit[] = [];
+                            for (const edit of item.additionalTextEdits) {
+                                if (
+                                    edit &&
+                                    edit.range &&
+                                    edit.range.start &&
+                                    edit.range.end &&
+                                    typeof edit.newText === 'string'
+                                ) {
+                                    const range = new vscode.Range(
+                                        Math.max(0, Number(edit.range.start.line) || 0),
+                                        Math.max(0, Number(edit.range.start.character) || 0),
+                                        Math.max(0, Number(edit.range.end.line) || 0),
+                                        Math.max(0, Number(edit.range.end.character) || 0)
+                                    );
+                                    edits.push(vscode.TextEdit.replace(range, edit.newText));
+                                }
+                            }
+                            if (edits.length > 0) {
+                                ci.additionalTextEdits = edits;
+                            }
+                        }
                         return ci;
                     });
-            } catch (_) {}
+            } catch (err: any) {
+                const msg = err?.message ? String(err.message) : String(err);
+                if (!msg.includes('Request cancelled') && typeof this.client.getOutputChannel === 'function') {
+                    this.client.getOutputChannel().appendLine(`[warn] completion request failed: ${msg}`);
+                }
+            }
         }
 
         if (!clientCompletionsEnabled) {
@@ -98,8 +137,16 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         }
 
         // 3. Context-specific client-side completions merged with LSP results
+        const isImportContext = /^\s*import\s+("[^"]*)?$/.test(linePrefix);
+        if (isImportContext) {
+            if (lspItems.length > 0) {
+                return lspItems;
+            }
+            return this.getImportModuleCompletions(linePrefix.includes('"'));
+        }
+
         const isMemberAccess = /\.[A-Za-z0-9_]*$/.test(linePrefix);
-        // When LSP resolved receiver-specific members (e.g. `hero.`, `this.`, `str.`),
+        // When LSP resolved receiver-specific members (e.g. `hero.`, `this.`, `ctx.`, `db.`, `str.`),
         // return them directly without polluting with unrelated generic methods.
         if (isMemberAccess && lspItems.length > 0) {
             return lspItems;
@@ -107,11 +154,24 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
 
         let localItems: vscode.CompletionItem[];
         if (isMemberAccess) {
-            localItems = this.getMemberAccessCompletions(linePrefix);
+            localItems = this.getMemberAccessCompletions(document, position, linePrefix);
         } else if (linePrefix.endsWith(':') || trimmed.endsWith(':') || /:\s*$/.test(linePrefix)) {
-            localItems = this.getTypeCompletions();
+            localItems = lspItems.length > 0
+                ? this.getTypeCompletions()
+                : [
+                    ...this.extractDocumentTypeItems(document),
+                    ...this.getTypeCompletions(),
+                ];
         } else {
-            localItems = this.getAllLanguageCompletions();
+            // When live LSP returned scope-accurate results, avoid merging offline
+            // regex-scanned locals (which could reintroduce shadowed/out-of-scope names);
+            // only merge rich client snippets and keywords not already provided by LSP.
+            localItems = lspItems.length > 0
+                ? this.getAllLanguageCompletions()
+                : [
+                    ...this.extractDocumentScopeItems(document, position),
+                    ...this.getAllLanguageCompletions(),
+                ];
         }
 
         const existingLabels = new Set(lspItems.map((i) => (typeof i.label === 'string' ? i.label : i.label.label)));
@@ -127,51 +187,493 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         return merged;
     }
 
-    private getMemberAccessCompletions(linePrefix: string): vscode.CompletionItem[] {
+    private getImportModuleCompletions(quoted: boolean): vscode.CompletionItem[] {
+        const modules: Array<[string, string]> = [
+            ['web', 'HTTP web framework, App, Context, Router, WebSocket, OpenAPI & Swagger'],
+            ['http', 'RFC 9110/9112 HTTP/1.1 server, client, request/response codec'],
+            ['sqlite', 'Native SQLite3 driver (SqliteDb, SqliteStmt, SqliteParam)'],
+            ['postgres', 'PostgreSQL v3.0 wire driver with TLS, SCRAM-SHA-256 & pooling'],
+            ['json', 'RFC 8259 JSON helpers (JsonHelper)'],
+            ['crypto', 'SHA-256/512, HMAC, PBKDF2, HKDF, AES-256-GCM, ChaCha20-Poly1305, Ed25519, Base64, Hex'],
+            ['email', 'RFC 5322 email builder, MIME parser, DKIM, SMTP & API transports'],
+            ['regex', 'Linear-time Thompson-NFA regular expression engine (Regex, RegexMatch)'],
+            ['cli', 'Typed CLI flag & option parser (CliArgs, CliParser)'],
+            ['datetime', 'UTC calendar & ISO-8601 datetime library (DateTime)'],
+            ['compress', 'CRC-32, Adler-32, and bounded SLZ1 LZ77 compression (LzCodec)'],
+            ['string_builder', 'Amortized O(n) mutable string builder (StringBuilder)'],
+            ['io', 'High-level file & directory helpers'],
+            ['file', 'File namespace utilities'],
+            ['net', 'TCP/TLS networking helpers'],
+            ['concurrency', 'Channels, ThreadPool, Mutex, AtomicInt helpers'],
+            ['map', 'Map entry helpers'],
+            ['system', 'System namespace utilities'],
+        ];
+        return modules.map(([name, desc]) => {
+            const item = new vscode.CompletionItem(name, vscode.CompletionItemKind.Module);
+            item.detail = desc;
+            item.insertText = quoted ? name : `"${name}";`;
+            return item;
+        });
+    }
+
+    private extractDocumentClasses(document: vscode.TextDocument): Map<string, vscode.CompletionItem[]> {
+        const text = document.getText();
+        const classes = new Map<string, vscode.CompletionItem[]>();
+        const classRe = /\b(?:class|custom)\s+([A-Z][A-Za-z0-9_]*)[^{]*\{/g;
+        let cm: RegExpExecArray | null;
+        while ((cm = classRe.exec(text)) !== null) {
+            const clsName = cm[1];
+            const isCustom = cm[0].trimStart().startsWith('custom');
+            const bodyStart = cm.index + cm[0].length;
+            let depth = 1;
+            let i = bodyStart;
+            while (i < text.length && depth > 0) {
+                const ch = text[i];
+                if (ch === '{') depth++;
+                else if (ch === '}') depth--;
+                i++;
+            }
+            const body = text.slice(bodyStart, Math.max(bodyStart, i - 1));
+            const members: vscode.CompletionItem[] = [];
+            const seen = new Set<string>();
+
+            if (isCustom) {
+                const dtoFieldRe = /^\s*([a-zA-Z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z0-9_<>\[\],\s]+)/gm;
+                let fm: RegExpExecArray | null;
+                while ((fm = dtoFieldRe.exec(body)) !== null) {
+                    if (seen.has(fm[1])) continue;
+                    seen.add(fm[1]);
+                    members.push(this.createProperty(fm[1], fm[2].trim(), `Field of custom DTO ${clsName}.`));
+                }
+            } else {
+                const methodRe = /\b(?:public\s+|private\s+)?(?:static\s+)?(?:override\s+)?(?:async\s+)?(?:func|fn)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)(?:\s*:\s*([A-Za-z0-9_<>\[\],\s=>()]+))?/g;
+                let mm: RegExpExecArray | null;
+                while ((mm = methodRe.exec(body)) !== null) {
+                    const name = mm[1];
+                    if (seen.has(name)) continue;
+                    seen.add(name);
+                    const params = (mm[2] || '').trim();
+                    const ret = (mm[3] || 'void').trim();
+                    const argNames = params
+                        ? params.split(',').map((p, idx) => `\${${idx + 1}:${p.trim().split(/\s+/).pop() || 'arg'}}`).join(', ')
+                        : '';
+                    members.push(this.createMethod(`${name}(${params})`, ret, `Method of class ${clsName}.`, `${name}(${argNames})`));
+                }
+
+                // Class fields at depth 0 inside the class body
+                let brace = 0;
+                for (const rawLine of body.split('\n')) {
+                    const stripped = rawLine.replace(/\/\/.*$/, '').trim();
+                    if (brace === 0 && stripped.endsWith(';') && !stripped.includes('(')) {
+                        const fieldMatch = stripped.match(/^(?:public\s+|private\s+)?(?:static\s+)?([A-Za-z_][A-Za-z0-9_<>\[\],\s]*?)\s+([a-zA-Z_][A-Za-z0-9_]*)\s*(?:=.*)?;$/);
+                        if (fieldMatch && !seen.has(fieldMatch[2])) {
+                            seen.add(fieldMatch[2]);
+                            members.push(this.createProperty(fieldMatch[2], fieldMatch[1].trim(), `Field of class ${clsName}.`));
+                        }
+                    }
+                    for (const ch of stripped) {
+                        if (ch === '{') brace++;
+                        else if (ch === '}') brace = Math.max(0, brace - 1);
+                    }
+                }
+            }
+            classes.set(clsName, members);
+        }
+        return classes;
+    }
+
+    private extractDocumentTypeItems(document: vscode.TextDocument): vscode.CompletionItem[] {
+        const text = document.getText();
+        const items: vscode.CompletionItem[] = [];
+        const seen = new Set<string>();
+        const declRe = /\b(class|custom|interface)\s+([A-Z][A-Za-z0-9_]*)/g;
+        let m: RegExpExecArray | null;
+        while ((m = declRe.exec(text)) !== null) {
+            if (seen.has(m[2])) continue;
+            seen.add(m[2]);
+            const kind = m[1] === 'interface'
+                ? vscode.CompletionItemKind.Interface
+                : vscode.CompletionItemKind.Class;
+            const item = new vscode.CompletionItem(m[2], kind);
+            item.detail = `${m[1]} ${m[2]}`;
+            items.push(item);
+        }
+        return items;
+    }
+
+    private scanBraceScopedLocals(
+        document: vscode.TextDocument,
+        position: vscode.Position
+    ): Array<{ name: string; typeName: string; isArray: boolean; isConst: boolean; isParam: boolean }> {
+        const keywords = new Set([
+            'if', 'else', 'while', 'for', 'return', 'throw', 'try', 'catch', 'finally',
+            'func', 'fn', 'async', 'await', 'class', 'custom', 'interface', 'namespace',
+            'import', 'new', 'public', 'private', 'static', 'override', 'extends',
+            'implements', 'const', 'break', 'continue', 'in', 'true', 'false', 'this', 'super',
+        ]);
+        const textBefore = document.getText(new vscode.Range(new vscode.Position(0, 0), position));
+        type Binding = { name: string; typeName: string; isArray: boolean; isConst: boolean; isParam: boolean };
+        const scopes: Binding[][] = [[]];
+        let pendingParams: Binding[] = [];
+
+        const parsePair = (seg: string): { typeName: string; isArray: boolean; name: string; isConst: boolean } | null => {
+            const cleaned = seg.trim();
+            const isConst = /^const\s+/.test(cleaned);
+            const noConst = cleaned.replace(/^const\s+/, '').trim();
+            const m = noConst.match(/^([A-Z][A-Za-z0-9_]*|string|int|float|bool|any|func|fn)(?:<[^>()]*>)?(\[\])?\s+([a-zA-Z_][A-Za-z0-9_]*)$/);
+            if (!m || keywords.has(m[3])) return null;
+            return { typeName: m[1], isArray: Boolean(m[2]), name: m[3], isConst };
+        };
+
+        for (const rawLine of textBefore.split('\n')) {
+            // Strip single-line comment outside strings
+            let code = rawLine;
+            let inS = false;
+            let esc = false;
+            for (let i = 0; i < rawLine.length; i++) {
+                const ch = rawLine[i];
+                if (inS) {
+                    if (esc) esc = false;
+                    else if (ch === '\\') esc = true;
+                    else if (ch === '"') inS = false;
+                } else if (ch === '"') {
+                    inS = true;
+                } else if (ch === '/' && rawLine[i + 1] === '/') {
+                    code = rawLine.slice(0, i);
+                    break;
+                }
+            }
+            const trimmed = code.trim();
+
+            // Extract typed parameters from `func (...)`, `new(...)`, or `(Type param) =>`
+            if (trimmed.includes('(') && (trimmed.includes('func ') || trimmed.includes('fn ') || trimmed.includes('new(') || trimmed.includes('=>'))) {
+                let pos = 0;
+                while (pos < trimmed.length) {
+                    const openIdx = trimmed.indexOf('(', pos);
+                    if (openIdx === -1) break;
+                    let depth = 0;
+                    let closeIdx = -1;
+                    for (let i = openIdx; i < trimmed.length; i++) {
+                        if (trimmed[i] === '(') depth++;
+                        else if (trimmed[i] === ')') {
+                            depth--;
+                            if (depth === 0) {
+                                closeIdx = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (closeIdx === -1) {
+                        pos = openIdx + 1;
+                        continue;
+                    }
+                    const after = trimmed.slice(closeIdx + 1).trimStart();
+                    if (after.startsWith('=>') || after.startsWith(':') || after.startsWith('{')) {
+                        const inner = trimmed.slice(openIdx + 1, closeIdx);
+                        for (const part of inner.split(',')) {
+                            const parsed = parsePair(part);
+                            if (parsed) {
+                                pendingParams.push({ ...parsed, isParam: true });
+                            }
+                        }
+                    }
+                    pos = closeIdx + 1;
+                }
+            }
+
+            // Extract local variable declarations `Type varName = ...`
+            const eqIdx = trimmed.indexOf('=');
+            if (eqIdx > 0 && trimmed[eqIdx + 1] !== '=' && trimmed[eqIdx + 1] !== '>' && !trimmed.slice(0, eqIdx).includes('(')) {
+                const parsed = parsePair(trimmed.slice(0, eqIdx));
+                if (parsed) {
+                    scopes[scopes.length - 1].push({ ...parsed, isParam: false });
+                }
+            }
+
+            // Update brace stack outside strings
+            inS = false;
+            esc = false;
+            for (let i = 0; i < trimmed.length; i++) {
+                const ch = trimmed[i];
+                if (inS) {
+                    if (esc) esc = false;
+                    else if (ch === '\\') esc = true;
+                    else if (ch === '"') inS = false;
+                    continue;
+                }
+                if (ch === '"') inS = true;
+                else if (ch === '{') {
+                    scopes.push(pendingParams);
+                    pendingParams = [];
+                } else if (ch === '}') {
+                    if (scopes.length > 1) scopes.pop();
+                }
+            }
+            if (!trimmed.includes('{') && !trimmed.endsWith(',') && !trimmed.includes('=>') && !trimmed.includes('func ') && !trimmed.includes('fn ')) {
+                pendingParams = [];
+            }
+        }
+
+        const out: Binding[] = [];
+        for (const s of scopes) {
+            out.push(...s);
+        }
+        return out;
+    }
+
+    private extractDocumentScopeItems(
+        document: vscode.TextDocument,
+        position: vscode.Position
+    ): vscode.CompletionItem[] {
+        const items: vscode.CompletionItem[] = [];
+        const seen = new Set<string>();
+
+        // 1. Brace-scoped in-scope local variables, constants, function parameters, and closure parameters
+        const locals = this.scanBraceScopedLocals(document, position);
+        for (let i = locals.length - 1; i >= 0; i--) {
+            const b = locals[i];
+            if (seen.has(b.name)) continue;
+            seen.add(b.name);
+            const ty = b.isArray ? `${b.typeName}[]` : b.typeName;
+            const item = new vscode.CompletionItem(
+                b.name,
+                b.isConst ? vscode.CompletionItemKind.Constant : vscode.CompletionItemKind.Variable
+            );
+            item.detail = b.isConst ? `const ${ty} ${b.name}` : b.isParam ? `(parameter) ${ty} ${b.name}` : `${ty} ${b.name}`;
+            item.sortText = `0_${b.name}`;
+            items.push(item);
+        }
+
+        // 2. Top-level functions, classes, custom DTOs, interfaces, namespaces in the active file
+        const fullText = document.getText();
+        const fnRe = /^\s*(?:async\s+)?(?:func|fn)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)(?:\s*:\s*([A-Za-z0-9_<>\[\],\s]+))?/gm;
+        let m: RegExpExecArray | null;
+        while ((m = fnRe.exec(fullText)) !== null) {
+            const name = m[1];
+            if (seen.has(name)) continue;
+            seen.add(name);
+            const params = (m[2] || '').trim();
+            const ret = (m[3] || 'void').trim();
+            const item = new vscode.CompletionItem(name, vscode.CompletionItemKind.Function);
+            item.detail = `func ${name}(${params}): ${ret}`;
+            item.sortText = `1_${name}`;
+            items.push(item);
+        }
+
+        for (const t of this.extractDocumentTypeItems(document)) {
+            const label = typeof t.label === 'string' ? t.label : t.label.label;
+            if (seen.has(label)) continue;
+            seen.add(label);
+            t.sortText = `1_${label}`;
+            items.push(t);
+        }
+
+        return items;
+    }
+
+    private resolveLocalReceiverType(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        receiver: string,
+        isIndexed = false
+    ): string | null {
+        if (!receiver) return null;
+        const locals = this.scanBraceScopedLocals(document, position);
+        for (let i = locals.length - 1; i >= 0; i--) {
+            if (locals[i].name === receiver) {
+                return locals[i].isArray ? (isIndexed ? locals[i].typeName : 'Array') : locals[i].typeName;
+            }
+        }
+        return null;
+    }
+
+    private resolveFluentChainType(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        linePrefix: string
+    ): string | null {
+        // Handle array indexing like `items[0].`
+        const indexMatch = linePrefix.match(/([A-Za-z_][A-Za-z0-9_]*)\[[^\]]*\]\.[A-Za-z0-9_]*$/);
+        if (indexMatch) {
+            return this.resolveLocalReceiverType(document, position, indexMatch[1], true);
+        }
+
+        // Handle balanced-paren call tails including nested calls like `ctx.json(Json.stringify(ok)).`
+        const beforeDot = linePrefix.replace(/\.[A-Za-z0-9_]*$/, '').trimEnd();
+        if (beforeDot.endsWith(')')) {
+            let depth = 0;
+            let openIdx = -1;
+            let inStr = false;
+            for (let i = beforeDot.length - 1; i >= 0; i--) {
+                const ch = beforeDot[i];
+                if (inStr) {
+                    if (ch === '"' && beforeDot[i - 1] !== '\\') inStr = false;
+                    continue;
+                }
+                if (ch === '"') inStr = true;
+                else if (ch === ')') depth++;
+                else if (ch === '(') {
+                    depth--;
+                    if (depth === 0) {
+                        openIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (openIdx > 0) {
+                const calleePrefix = beforeDot.slice(0, openIdx).trimEnd();
+                const nameMatch = calleePrefix.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
+                if (nameMatch) {
+                    const method = nameMatch[1];
+                    const routeMethods = new Set(['get', 'post', 'put', 'patch', 'delete', 'tag', 'summary', 'description', 'request', 'body', 'response', 'responseSimple', 'with']);
+                    const contextChainMethods = new Set(['status', 'setHeader', 'text', 'json', 'html', 'bytes', 'noContent', 'badRequest', 'notFound', 'sse', 'event']);
+                    const stringReturnMethods = new Set(['param', 'query', 'header', 'body', 'trim', 'toUpper', 'toUpperCase', 'toLower', 'toLowerCase', 'replace', 'slice', 'substring', 'charAt', 'getText', 'columnName', 'readText', 'stringify', 'toString', 'toJson']);
+                    const stmtChainMethods = new Set(['prepare', 'bindInt', 'bindFloat', 'bindText', 'bindBlob', 'bindNull', 'reset']);
+                    const sbChainMethods = new Set(['append', 'appendLine', 'appendInt', 'appendFloat', 'appendBool']);
+                    if (routeMethods.has(method)) return 'Route';
+                    if (contextChainMethods.has(method)) return 'Context';
+                    if (stmtChainMethods.has(method)) return 'SqliteStmt';
+                    if (sbChainMethods.has(method)) return 'StringBuilder';
+                    if (stringReturnMethods.has(method)) return 'string';
+                    if (method === 'open' || method === 'openMemory') return 'SqliteDb';
+                }
+            }
+        }
+        return null;
+    }
+
+    private getMemberAccessCompletions(
+        document: vscode.TextDocument,
+        position: vscode.Position,
+        linePrefix: string
+    ): vscode.CompletionItem[] {
         const match = linePrefix.match(/([a-zA-Z0-9_]+)\.[a-zA-Z0-9_]*$/);
         const receiver = match ? match[1] : '';
+        let resolvedType: string | null = null;
+        if (receiver) {
+            resolvedType = this.resolveLocalReceiverType(document, position, receiver) || receiver;
+        } else {
+            resolvedType = this.resolveFluentChainType(document, position, linePrefix);
+        }
 
-        // Standard Modules & Phase 3 Native Built-ins
-        if (receiver === 'System') {
+        // Check user-defined classes / custom DTOs declared in the active document first
+        if (resolvedType) {
+            const docClasses = this.extractDocumentClasses(document);
+            const userMembers = docClasses.get(resolvedType);
+            if (userMembers && userMembers.length > 0) {
+                return userMembers;
+            }
+        }
+
+        // Standard Modules, Stdlib Classes & Phase 3 Native Built-ins
+        if (resolvedType === 'string') {
+            return [
+                this.createMethod('length()', 'int', 'Returns UTF-8 character count.', 'length()'),
+                this.createMethod('byteLength()', 'int', 'Returns UTF-8 byte length.', 'byteLength()'),
+                this.createMethod('isEmpty()', 'bool', 'Returns true if string is empty.', 'isEmpty()'),
+                this.createMethod('trim()', 'string', 'Trims leading and trailing whitespace.', 'trim()'),
+                this.createMethod('slice(start, end)', 'string', 'Returns substring slice.', 'slice(${1:start}, ${2:end})'),
+                this.createMethod('substring(start, end)', 'string', 'Returns substring from start to end.', 'substring(${1:start}, ${2:end})'),
+                this.createMethod('contains(sub)', 'bool', 'Checks if substring exists.', 'contains(${1:sub})'),
+                this.createMethod('startsWith(prefix)', 'bool', 'Checks prefix.', 'startsWith(${1:prefix})'),
+                this.createMethod('endsWith(suffix)', 'bool', 'Checks suffix.', 'endsWith(${1:suffix})'),
+                this.createMethod('indexOf(sub)', 'int', 'Returns index of substring or -1.', 'indexOf(${1:sub})'),
+                this.createMethod('replace(old, new)', 'string', 'Replaces occurrences.', 'replace(${1:old}, ${2:new})'),
+                this.createMethod('split(delim)', 'string[]', 'Splits string by delimiter.', 'split(${1:delim})'),
+                this.createMethod('charAt(index)', 'string', 'Returns character at index.', 'charAt(${1:index})'),
+                this.createMethod('charCodeAt(index)', 'int', 'Returns Unicode code point at index.', 'charCodeAt(${1:index})'),
+                this.createMethod('toUpper()', 'string', 'Converts to uppercase.', 'toUpper()'),
+                this.createMethod('toLower()', 'string', 'Converts to lowercase.', 'toLower()'),
+                this.createMethod('toInt()', 'int', 'Parses base-10 integer.', 'toInt()'),
+            ];
+        } else if (resolvedType === 'Array') {
+            return [
+                this.createMethod('length()', 'int', 'Returns element count.', 'length()'),
+                this.createMethod('isEmpty()', 'bool', 'Returns true if empty.', 'isEmpty()'),
+                this.createMethod('push(item)', 'int', 'Appends element to array.', 'push(${1:item})'),
+                this.createMethod('pop()', 'T', 'Removes and returns last element.', 'pop()'),
+                this.createMethod('get(index)', 'T', 'Returns element at index.', 'get(${1:index})'),
+                this.createMethod('set(index, value)', 'void', 'Sets element at index.', 'set(${1:index}, ${2:value})'),
+                this.createMethod('join(sep)', 'string', 'Joins string elements with separator.', 'join(${1:","})'),
+                this.createMethod('contains(item)', 'bool', 'Checks if element exists.', 'contains(${1:item})'),
+                this.createMethod('map(fn)', 'Array', 'Transforms elements.', 'map(${1:fn})'),
+                this.createMethod('filter(fn)', 'Array', 'Filters elements.', 'filter(${1:fn})'),
+                this.createMethod('reduce(init, fn)', 'T', 'Reduces elements.', 'reduce(${1:init}, ${2:fn})'),
+                this.createMethod('forEach(fn)', 'void', 'Iterates over elements.', 'forEach(${1:fn})'),
+            ];
+        } else if (resolvedType === 'Map') {
+            return [
+                this.createMethod('set(key, value)', 'void', 'Inserts or updates entry.', 'set(${1:key}, ${2:value})'),
+                this.createMethod('get(key)', 'V', 'Gets value for key.', 'get(${1:key})'),
+                this.createMethod('has(key)', 'bool', 'Checks if key exists.', 'has(${1:key})'),
+                this.createMethod('delete(key)', 'bool', 'Removes key.', 'delete(${1:key})'),
+                this.createMethod('remove(key)', 'bool', 'Removes key.', 'remove(${1:key})'),
+                this.createMethod('len()', 'int', 'Returns number of entries.', 'len()'),
+                this.createMethod('size()', 'int', 'Returns number of entries.', 'size()'),
+                this.createMethod('keys()', 'K[]', 'Returns array of keys.', 'keys()'),
+                this.createMethod('values()', 'V[]', 'Returns array of values.', 'values()'),
+                this.createMethod('clear()', 'void', 'Clears all entries.', 'clear()'),
+            ];
+        } else if (resolvedType === 'System') {
             return this.getSystemMembers();
-        } else if (receiver === 'Math') {
+        } else if (resolvedType === 'Math') {
             return this.getMathMembers();
-        } else if (receiver === 'File') {
+        } else if (resolvedType === 'File') {
             return this.getFileMembers();
-        } else if (receiver === 'Dir') {
+        } else if (resolvedType === 'Dir') {
             return this.getDirMembers();
-        } else if (receiver === 'Signal') {
+        } else if (resolvedType === 'Signal') {
             return this.getSignalMembers();
-        } else if (receiver === 'Crypto') {
+        } else if (resolvedType === 'Crypto') {
             return this.getCryptoMembers();
-        } else if (receiver === 'Mutex') {
+        } else if (resolvedType === 'Mutex') {
             return this.getMutexMembers();
-        } else if (receiver === 'AtomicInt') {
+        } else if (resolvedType === 'AtomicInt') {
             return this.getAtomicIntMembers();
-        } else if (receiver === 'Sqlite') {
+        } else if (resolvedType === 'Sqlite') {
             return this.getSqliteMembers();
-        } else if (receiver === 'TcpListener') {
+        } else if (resolvedType === 'TcpListener') {
             return this.getTcpListenerMembers();
-        } else if (receiver === 'TcpStream') {
+        } else if (resolvedType === 'TcpStream') {
             return this.getTcpStreamMembers();
-        } else if (receiver === 'Json') {
+        } else if (resolvedType === 'Json') {
             return this.getJsonMembers();
-        } else if (receiver === 'Task') {
+        } else if (resolvedType === 'Task') {
             return this.getTaskMembers();
-        } else if (receiver === 'Channel') {
+        } else if (resolvedType === 'Channel') {
             return this.getChannelMembers();
-        } else if (receiver === 'ThreadPool') {
+        } else if (resolvedType === 'ThreadPool') {
             return this.getThreadPoolMembers();
-        } else if (receiver === 'CliArgs') {
+        } else if (resolvedType === 'CliArgs') {
             return this.getCliArgsMembers();
-        } else if (receiver === 'DateTime') {
+        } else if (resolvedType === 'DateTime') {
             return this.getDateTimeMembers();
-        } else if (receiver === 'Regex') {
+        } else if (resolvedType === 'Regex') {
             return this.getRegexMembers();
-        } else if (receiver === 'Crc32' || receiver === 'Adler32') {
+        } else if (resolvedType === 'Crc32' || resolvedType === 'Adler32') {
             return this.getChecksumMembers();
-        } else if (receiver === 'LzCodec') {
+        } else if (resolvedType === 'LzCodec') {
             return this.getLzCodecMembers();
+        } else if (resolvedType === 'App') {
+            return this.getAppMembers();
+        } else if (resolvedType === 'Context') {
+            return this.getContextMembers();
+        } else if (resolvedType === 'Route') {
+            return this.getRouteMembers();
+        } else if (resolvedType === 'SqliteDb') {
+            return this.getSqliteDbMembers();
+        } else if (resolvedType === 'SqliteStmt') {
+            return this.getSqliteStmtMembers();
+        } else if (resolvedType === 'SqliteParam') {
+            return this.getSqliteParamMembers();
+        } else if (resolvedType === 'PgClient' || resolvedType === 'PgPool') {
+            return this.getPgMembers();
+        } else if (resolvedType === 'HttpClient' || resolvedType === 'HttpServer' || resolvedType === 'HttpRequest' || resolvedType === 'HttpResponse') {
+            return this.getHttpStdlibMembers(resolvedType);
+        } else if (resolvedType === 'StringBuilder') {
+            return this.getStringBuilderMembers();
+        } else if (resolvedType === 'Sha256' || resolvedType === 'Sha512' || resolvedType === 'HmacSha256' || resolvedType === 'Hex' || resolvedType === 'Base64' || resolvedType === 'Ed25519' || resolvedType === 'Aes256Gcm' || resolvedType === 'ChaCha20Poly1305') {
+            return this.getCryptoStdlibMembers(resolvedType);
         } else if (receiver === 'Dependency') {
             return getDependencyStaticMethods();
         }
@@ -436,6 +938,207 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         ];
     }
 
+    private getAppMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('get(path, handler)', 'Route', 'Registers an HTTP GET route handler.', 'get(${1:"/path"}, (Context ctx) => {\n\t$0\n})'),
+            this.createMethod('post(path, handler)', 'Route', 'Registers an HTTP POST route handler.', 'post(${1:"/path"}, (Context ctx) => {\n\t$0\n})'),
+            this.createMethod('put(path, handler)', 'Route', 'Registers an HTTP PUT route handler.', 'put(${1:"/path"}, (Context ctx) => {\n\t$0\n})'),
+            this.createMethod('patch(path, handler)', 'Route', 'Registers an HTTP PATCH route handler.', 'patch(${1:"/path"}, (Context ctx) => {\n\t$0\n})'),
+            this.createMethod('delete(path, handler)', 'Route', 'Registers an HTTP DELETE route handler.', 'delete(${1:"/path"}, (Context ctx) => {\n\t$0\n})'),
+            this.createMethod('use(middleware)', 'App', 'Registers global middleware executed before routes.', 'use((Context ctx) => {\n\t$0\n})'),
+            this.createMethod('ws(path, handler)', 'App', 'Registers an RFC 6455 WebSocket endpoint.', 'ws(${1:"/ws"}, (WebSocket ws) => {\n\t$0\n})'),
+            this.createMethod('enableOpenApi(path)', 'App', 'Exposes OpenAPI 3.0 JSON specification at path.', 'enableOpenApi(${1:"/openapi.json"})'),
+            this.createMethod('enableSwagger(path)', 'App', 'Exposes interactive Swagger UI documentation at path.', 'enableSwagger(${1:"/docs"})'),
+            this.createMethod('handle(req)', 'HttpResponse', 'Dispatches an HttpRequest in-process (ideal for tests).', 'handle(${1:req})'),
+            this.createMethod('listen(port)', 'void', 'Starts the HTTP server on port.', 'listen(${1:8080})'),
+            this.createMethod('bind(host, port)', 'void', 'Binds and starts the HTTP server on host:port.', 'bind(${1:"127.0.0.1"}, ${2:8080})'),
+            this.createMethod('listenTls(port, certPem, keyPem)', 'void', 'Starts an HTTPS server on port.', 'listenTls(${1:8443}, ${2:certPem}, ${3:keyPem})'),
+        ];
+    }
+
+    private getContextMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('param(name)', 'string', 'Reads a matched route path parameter.', 'param(${1:"id"})'),
+            this.createMethod('query(name)', 'string', 'Reads a URL query parameter.', 'query(${1:"q"})'),
+            this.createMethod('header(name)', 'string', 'Reads an HTTP request header (case-insensitive).', 'header(${1:"Authorization"})'),
+            this.createMethod('body()', 'string', 'Returns the UTF-8 HTTP request body.', 'body()'),
+            this.createMethod('bodyBytes()', 'int[]', 'Returns raw HTTP request body bytes.', 'bodyBytes()'),
+            this.createMethod('status(code)', 'Context', 'Sets the HTTP response status code (chainable).', 'status(${1:200})'),
+            this.createMethod('setHeader(name, val)', 'Context', 'Sets an HTTP response header (chainable).', 'setHeader(${1:"Content-Type"}, ${2:"application/json"})'),
+            this.createMethod('json(jsonContent)', 'Context', 'Sends an application/json response.', 'json(${1:payload})'),
+            this.createMethod('text(content)', 'Context', 'Sends a text/plain response.', 'text(${1:"ok"})'),
+            this.createMethod('html(htmlContent)', 'Context', 'Sends a text/html response.', 'html(${1:"<h1>Hello</h1>"})'),
+            this.createMethod('bytes(data, contentType)', 'Context', 'Sends a binary response.', 'bytes(${1:data}, ${2:"application/octet-stream"})'),
+            this.createMethod('noContent()', 'Context', 'Sends HTTP 204 No Content.', 'noContent()'),
+            this.createMethod('badRequest(message)', 'Context', 'Sends HTTP 400 Bad Request.', 'badRequest(${1:"Invalid input"})'),
+            this.createMethod('notFound(message)', 'Context', 'Sends HTTP 404 Not Found.', 'notFound(${1:"Not found"})'),
+            this.createMethod('sse()', 'Context', 'Configures Server-Sent Events headers.', 'sse()'),
+            this.createMethod('event(eventName, data)', 'Context', 'Appends an SSE event frame.', 'event(${1:"message"}, ${2:data})'),
+            this.createProperty('req', 'HttpRequest', 'Incoming HTTP request object'),
+            this.createProperty('res', 'HttpResponse', 'Outgoing HTTP response object'),
+        ];
+    }
+
+    private getRouteMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('tag(t)', 'Route', 'Adds an OpenAPI tag to this route.', 'tag(${1:"Tasks"})'),
+            this.createMethod('summary(s)', 'Route', 'Sets the OpenAPI summary for this route.', 'summary(${1:"Summary"})'),
+            this.createMethod('description(d)', 'Route', 'Sets the OpenAPI description for this route.', 'description(${1:"Description"})'),
+            this.createMethod('request(schemaRef)', 'Route', 'Registers an OpenAPI request body DTO schema.', 'request(${1:Schema})'),
+            this.createMethod('response(statusCode, schemaRef, desc)', 'Route', 'Registers an OpenAPI response schema.', 'response(${1:200}, ${2:Schema}, ${3:"Success"})'),
+            this.createMethod('responseSimple(statusCode, desc)', 'Route', 'Registers an OpenAPI response description.', 'responseSimple(${1:204}, ${2:"No Content"})'),
+            this.createMethod('with(middleware)', 'Route', 'Attaches route-level middleware.', 'with((Context ctx) => {\n\t$0\n})'),
+        ];
+    }
+
+    private getSqliteDbMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('open(path)', 'SqliteDb', 'Opens a SQLite3 database file (static).', 'open(${1:"app.db"})'),
+            this.createMethod('openMemory()', 'SqliteDb', 'Opens an in-memory SQLite3 database (static).', 'openMemory()'),
+            this.createMethod('exec(sql)', 'void', 'Executes a SQL DDL/DML statement.', 'exec(${1:sql})'),
+            this.createMethod('prepare(sql)', 'SqliteStmt', 'Prepares a parameterized SQL statement.', 'prepare(${1:sql})'),
+            this.createMethod('query(sql, params)', 'Map<string, string>[]', 'Executes a parameterized query returning rows.', 'query(${1:sql}, [${2}])'),
+            this.createMethod('queryTyped(sql, params)', 'Map<string, string>[]', 'Executes a typed SqliteParam[] query.', 'queryTyped(${1:sql}, [${2}])'),
+            this.createMethod('executeParams(sql, params)', 'int', 'Executes parameterized DML and returns rows changed.', 'executeParams(${1:sql}, [${2}])'),
+            this.createMethod('executeTyped(sql, params)', 'int', 'Executes typed SqliteParam[] DML.', 'executeTyped(${1:sql}, [${2}])'),
+            this.createMethod('enableWal()', 'void', 'Enables SQLite WAL journal mode.', 'enableWal()'),
+            this.createMethod('begin()', 'void', 'Begins a SQLite transaction.', 'begin()'),
+            this.createMethod('commit()', 'void', 'Commits the active SQLite transaction.', 'commit()'),
+            this.createMethod('rollback()', 'void', 'Rolls back the active SQLite transaction.', 'rollback()'),
+            this.createMethod('changes()', 'int', 'Returns rows affected by last statement.', 'changes()'),
+            this.createMethod('lastInsertRowId()', 'int', 'Returns rowid of last INSERT.', 'lastInsertRowId()'),
+            this.createMethod('close()', 'void', 'Closes the SQLite database connection.', 'close()'),
+        ];
+    }
+
+    private getSqliteStmtMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('bindInt(index, val)', 'SqliteStmt', 'Binds 64-bit integer to 1-based placeholder.', 'bindInt(${1:1}, ${2:val})'),
+            this.createMethod('bindFloat(index, val)', 'SqliteStmt', 'Binds float to 1-based placeholder.', 'bindFloat(${1:1}, ${2:val})'),
+            this.createMethod('bindText(index, val)', 'SqliteStmt', 'Binds UTF-8 string to 1-based placeholder.', 'bindText(${1:1}, ${2:val})'),
+            this.createMethod('bindBlob(index, data)', 'SqliteStmt', 'Binds binary blob to 1-based placeholder.', 'bindBlob(${1:1}, ${2:bytes})'),
+            this.createMethod('bindNull(index)', 'SqliteStmt', 'Binds SQL NULL to 1-based placeholder.', 'bindNull(${1:1})'),
+            this.createMethod('step()', 'bool', 'Advances to next row; returns true if a row is available.', 'step()'),
+            this.createMethod('run()', 'void', 'Executes statement to completion.', 'run()'),
+            this.createMethod('getInt(col)', 'int', 'Reads integer column at 0-based index.', 'getInt(${1:0})'),
+            this.createMethod('getFloat(col)', 'float', 'Reads float column at 0-based index.', 'getFloat(${1:0})'),
+            this.createMethod('getText(col)', 'string', 'Reads string column at 0-based index.', 'getText(${1:0})'),
+            this.createMethod('getBlob(col)', 'int[]', 'Reads binary blob column at 0-based index.', 'getBlob(${1:0})'),
+            this.createMethod('isNull(col)', 'bool', 'Returns true if column is SQL NULL.', 'isNull(${1:0})'),
+            this.createMethod('columnCount()', 'int', 'Returns column count.', 'columnCount()'),
+            this.createMethod('columnName(col)', 'string', 'Returns column name at index.', 'columnName(${1:0})'),
+            this.createMethod('rowMap()', 'Map<string, string>', 'Reads current row as column-name map.', 'rowMap()'),
+            this.createMethod('reset()', 'SqliteStmt', 'Resets prepared statement for re-execution.', 'reset()'),
+            this.createMethod('close()', 'void', 'Finalizes and closes the prepared statement.', 'close()'),
+        ];
+    }
+
+    private getSqliteParamMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('ofInt(v)', 'SqliteParam', 'Creates an integer SQLite parameter.', 'ofInt(${1:v})'),
+            this.createMethod('ofFloat(v)', 'SqliteParam', 'Creates a float SQLite parameter.', 'ofFloat(${1:v})'),
+            this.createMethod('ofText(v)', 'SqliteParam', 'Creates a text SQLite parameter.', 'ofText(${1:v})'),
+            this.createMethod('ofBlob(v)', 'SqliteParam', 'Creates a binary blob SQLite parameter.', 'ofBlob(${1:bytes})'),
+            this.createMethod('ofNull()', 'SqliteParam', 'Creates a SQL NULL parameter.', 'ofNull()'),
+        ];
+    }
+
+    private getPgMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('connect(host, port, user, password, db)', 'PgClient', 'Connects to PostgreSQL server.', 'connect(${1:"127.0.0.1"}, ${2:5432}, ${3:user}, ${4:password}, ${5:db})'),
+            this.createMethod('connectTls(host, port, user, password, db)', 'PgClient', 'Connects to PostgreSQL over TLS.', 'connectTls(${1:host}, ${2:5432}, ${3:user}, ${4:password}, ${5:db})'),
+            this.createMethod('query(sql)', 'PgResult', 'Executes a SQL query.', 'query(${1:sql})'),
+            this.createMethod('queryParams(sql, params)', 'PgResult', 'Executes an Extended Query with typed PgParam[] bindings.', 'queryParams(${1:sql}, [${2}])'),
+            this.createMethod('close()', 'void', 'Closes the PostgreSQL connection or pool.', 'close()'),
+        ];
+    }
+
+    private getHttpStdlibMembers(typeName: string): vscode.CompletionItem[] {
+        if (typeName === 'HttpResponse') {
+            return [
+                this.createMethod('ok(content, contentType)', 'HttpResponse', 'Builds 200 OK response.', 'ok(${1:body}, ${2:"text/plain"})'),
+                this.createMethod('json(jsonContent)', 'HttpResponse', 'Builds 200 JSON response.', 'json(${1:json})'),
+                this.createMethod('text(content)', 'HttpResponse', 'Builds 200 text/plain response.', 'text(${1:text})'),
+                this.createMethod('created(content, contentType)', 'HttpResponse', 'Builds 201 Created response.', 'created(${1:body}, ${2:"application/json"})'),
+                this.createMethod('noContent()', 'HttpResponse', 'Builds 204 No Content response.', 'noContent()'),
+                this.createMethod('badRequest(msg)', 'HttpResponse', 'Builds 400 Bad Request response.', 'badRequest(${1:msg})'),
+                this.createMethod('notFound(msg)', 'HttpResponse', 'Builds 404 Not Found response.', 'notFound(${1:msg})'),
+                this.createMethod('getHeader(name)', 'string', 'Reads response header.', 'getHeader(${1:"Content-Type"})'),
+                this.createMethod('setHeader(name, val)', 'void', 'Sets response header.', 'setHeader(${1:name}, ${2:val})'),
+                this.createProperty('statusCode', 'int', 'HTTP status code'),
+                this.createProperty('body', 'string', 'HTTP response body'),
+            ];
+        }
+        if (typeName === 'HttpRequest') {
+            return [
+                this.createMethod('parse(raw)', 'HttpRequest', 'Parses raw HTTP/1.1 request.', 'parse(${1:raw})'),
+                this.createMethod('getHeader(name)', 'string', 'Reads request header (case-insensitive).', 'getHeader(${1:"Host"})'),
+                this.createProperty('method', 'string', 'HTTP method (GET, POST, etc.)'),
+                this.createProperty('path', 'string', 'HTTP request path'),
+                this.createProperty('body', 'string', 'HTTP request body'),
+            ];
+        }
+        return [
+            this.createMethod('get(url)', 'HttpResponse', 'Performs an HTTP/HTTPS GET request.', 'get(${1:"https://example.com"})'),
+            this.createMethod('post(url, body, contentType)', 'HttpResponse', 'Performs an HTTP/HTTPS POST request.', 'post(${1:url}, ${2:body}, ${3:"application/json"})'),
+            this.createMethod('send(req)', 'HttpResponse', 'Sends an HttpRequest and returns HttpResponse.', 'send(${1:req})'),
+        ];
+    }
+
+    private getStringBuilderMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('append(text)', 'StringBuilder', 'Appends text (chainable).', 'append(${1:text})'),
+            this.createMethod('appendLine(line)', 'StringBuilder', 'Appends text followed by newline.', 'appendLine(${1:line})'),
+            this.createMethod('appendInt(value)', 'StringBuilder', 'Appends integer value.', 'appendInt(${1:value})'),
+            this.createMethod('appendFloat(value)', 'StringBuilder', 'Appends float value.', 'appendFloat(${1:value})'),
+            this.createMethod('appendBool(value)', 'StringBuilder', 'Appends boolean value.', 'appendBool(${1:value})'),
+            this.createMethod('toString()', 'string', 'Materializes final concatenated string.', 'toString()'),
+            this.createMethod('clear()', 'void', 'Clears the builder buffer.', 'clear()'),
+        ];
+    }
+
+    private getCryptoStdlibMembers(typeName: string): vscode.CompletionItem[] {
+        if (typeName === 'Hex') {
+            return [
+                this.createMethod('encode(bytes)', 'string', 'Encodes bytes as lowercase hex string.', 'encode(${1:bytes})'),
+                this.createMethod('decode(hex)', 'int[]', 'Decodes hex string to bytes.', 'decode(${1:hex})'),
+            ];
+        }
+        if (typeName === 'Base64') {
+            return [
+                this.createMethod('encode(data)', 'string', 'Base64-encodes bytes.', 'encode(${1:data})'),
+                this.createMethod('encodeString(str)', 'string', 'Base64-encodes UTF-8 string.', 'encodeString(${1:str})'),
+                this.createMethod('decode(b64)', 'int[]', 'Decodes Base64 string to bytes.', 'decode(${1:b64})'),
+                this.createMethod('decodeString(b64)', 'string', 'Decodes Base64 string to UTF-8 string.', 'decodeString(${1:b64})'),
+            ];
+        }
+        if (typeName === 'Ed25519') {
+            return [
+                this.createMethod('generateSeed()', 'int[]', 'Generates a 32-byte CSPRNG Ed25519 seed.', 'generateSeed()'),
+                this.createMethod('publicKey(seed32)', 'int[]', 'Derives 32-byte Ed25519 public key.', 'publicKey(${1:seed})'),
+                this.createMethod('sign(seed32, message)', 'int[]', 'Signs message bytes with Ed25519.', 'sign(${1:seed}, ${2:msg})'),
+                this.createMethod('verify(publicKey32, message, signature64)', 'bool', 'Verifies Ed25519 signature.', 'verify(${1:pubKey}, ${2:msg}, ${3:sig})'),
+            ];
+        }
+        if (typeName === 'Aes256Gcm' || typeName === 'ChaCha20Poly1305') {
+            return [
+                this.createMethod('seal(key32, nonce12, aad, plaintext)', 'int[]', 'Authenticated AEAD encryption.', 'seal(${1:key}, ${2:nonce}, ${3:aad}, ${4:plaintext})'),
+                this.createMethod('open(key32, nonce12, aad, ciphertextAndTag)', 'int[]', 'Authenticated AEAD decryption.', 'open(${1:key}, ${2:nonce}, ${3:aad}, ${4:ciphertext})'),
+            ];
+        }
+        if (typeName === 'HmacSha256') {
+            return [
+                this.createMethod('compute(key, message)', 'string', 'Computes HMAC-SHA256 hex MAC.', 'compute(${1:key}, ${2:msg})'),
+                this.createMethod('computeBytes(keyBytes, msgBytes)', 'int[]', 'Computes raw 32-byte HMAC-SHA256.', 'computeBytes(${1:key}, ${2:msg})'),
+                this.createMethod('verify(key, message, expectedHex)', 'bool', 'Constant-time HMAC-SHA256 verification.', 'verify(${1:key}, ${2:msg}, ${3:expected})'),
+            ];
+        }
+        return [
+            this.createMethod('hash(input)', 'string', 'Computes hex digest of UTF-8 string.', 'hash(${1:input})'),
+            this.createMethod('digest(data)', 'int[]', 'Computes raw byte digest.', 'digest(${1:data})'),
+        ];
+    }
+
     private getTypeCompletions(): vscode.CompletionItem[] {
         const types = [
             { name: 'int', desc: '64-bit signed integer' },
@@ -452,6 +1155,19 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             { name: 'AtomicInt', desc: 'Lock-free 64-bit atomic integer' },
             { name: 'TcpListener', desc: 'IPv4/IPv6 TCP & TLS server listener' },
             { name: 'TcpStream', desc: 'TCP, TLS, and WebSocket stream' },
+            { name: 'App', desc: 'HTTP web framework application (import "web")' },
+            { name: 'Context', desc: 'HTTP route request/response context (import "web")' },
+            { name: 'Route', desc: 'Registered HTTP route metadata builder (import "web")' },
+            { name: 'HttpRequest', desc: 'HTTP/1.1 request model (import "http")' },
+            { name: 'HttpResponse', desc: 'HTTP/1.1 response model (import "http")' },
+            { name: 'SqliteDb', desc: 'SQLite3 database connection (import "sqlite")' },
+            { name: 'SqliteStmt', desc: 'SQLite3 prepared statement (import "sqlite")' },
+            { name: 'SqliteParam', desc: 'Typed SQLite3 bind parameter (import "sqlite")' },
+            { name: 'PgClient', desc: 'PostgreSQL client connection (import "postgres")' },
+            { name: 'PgPool', desc: 'PostgreSQL connection pool (import "postgres")' },
+            { name: 'StringBuilder', desc: 'Mutable string builder (import "string_builder")' },
+            { name: 'DateTime', desc: 'UTC calendar datetime (import "datetime")' },
+            { name: 'Regex', desc: 'Compiled regular expression (import "regex")' },
         ];
 
         return types.map((t) => {
@@ -470,8 +1186,10 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         // 1. Keywords & Structural Declarations (strictly valid Syntra syntax)
         items.push(
             this.createSnippet('func', 'Function declaration with typed return', 'func ${1:name}(${2:params}): ${3:void} {\n\t$0\n}', vscode.CompletionItemKind.Keyword),
+            this.createSnippet('func lambda', 'Inferred lambda variable declaration', 'func ${1:name} = (${2:int x}) => ${3:x};', vscode.CompletionItemKind.Keyword),
             this.createSnippet('fn', 'Function declaration (short syntax)', 'fn ${1:name}(${2:params}): ${3:void} {\n\t$0\n}', vscode.CompletionItemKind.Keyword),
             this.createSnippet('class', 'Class declaration with constructor', 'class ${1:ClassName} {\n\tpublic ${2:int} ${3:id};\n\n\tnew(${2:int} ${3:id}) {\n\t\tthis.${3:id} = ${3:id};\n\t}\n\n\t$0\n}', vscode.CompletionItemKind.Class),
+            this.createSnippet('custom', 'Custom DTO schema declaration', 'custom ${1:RequestDto} {\n\t${2:name}: ${3:string}\n}', vscode.CompletionItemKind.Struct),
             this.createSnippet('interface', 'Interface contract declaration', 'interface ${1:InterfaceName} {\n\tfunc ${2:method_name}(${3:params}): ${4:void};\n}', vscode.CompletionItemKind.Interface),
             this.createSnippet('new', 'Instantiate new class instance', 'new ${1:ClassName}(${2:args})', vscode.CompletionItemKind.Keyword),
             this.createSnippet('if', 'Conditional branch', 'if (${1:condition}) {\n\t$0\n}', vscode.CompletionItemKind.Keyword),
@@ -530,7 +1248,24 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             this.createModule('Regex', 'Linear-time Thompson-NFA regular expression engine (import regex;)'),
             this.createModule('Crc32', 'IEEE 802.3 CRC-32 checksum calculator (import compress;)'),
             this.createModule('Adler32', 'RFC 1950 Adler-32 rolling checksum (import compress;)'),
-            this.createModule('LzCodec', 'Bounded SLZ1 LZ77 stream codec with bomb protection (import compress;)'),
+            this.createModule('LzCodec', 'Bounded SLZ1 LZ77 stream codec with bomb protection (import "compress")'),
+            this.createModule('App', 'HTTP web framework, Router, OpenAPI & Swagger (import "web")'),
+            this.createModule('Context', 'HTTP request/response handler context (import "web")'),
+            this.createModule('HttpClient', 'HTTP/HTTPS client (import "http")'),
+            this.createModule('HttpServer', 'HTTP/HTTPS server (import "http")'),
+            this.createModule('SqliteDb', 'Native SQLite3 database wrapper (import "sqlite")'),
+            this.createModule('SqliteStmt', 'SQLite3 prepared statement (import "sqlite")'),
+            this.createModule('SqliteParam', 'Typed SQLite3 bind parameter (import "sqlite")'),
+            this.createModule('PgClient', 'PostgreSQL v3.0 client with TLS & SCRAM-SHA-256 (import "postgres")'),
+            this.createModule('PgPool', 'PostgreSQL connection pool (import "postgres")'),
+            this.createModule('Sha256', 'SHA-256 hashing utilities (import "crypto")'),
+            this.createModule('HmacSha256', 'HMAC-SHA256 MAC utilities (import "crypto")'),
+            this.createModule('Aes256Gcm', 'AES-256-GCM authenticated encryption (import "crypto")'),
+            this.createModule('Ed25519', 'Ed25519 digital signatures (import "crypto")'),
+            this.createModule('Hex', 'Hexadecimal encoder/decoder (import "crypto")'),
+            this.createModule('Base64', 'Base64 encoder/decoder (import "crypto")'),
+            this.createModule('EmailMessage', 'RFC 5322 email builder (import "email")'),
+            this.createModule('StringBuilder', 'Mutable O(n) string builder (import "string_builder")'),
             this.createModule('Dependency', 'Package manifest dependency constructor module (Package.syn)')
         );
 

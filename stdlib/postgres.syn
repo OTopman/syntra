@@ -18,7 +18,7 @@
 import "crypto.syn";
 
 /// Binary wire helpers for PostgreSQL v3.0 framing.
-class PgWire {
+public class PgWire {
     public static func pushI16(int[] buf, int val): void {
         buf.push((val >> 8) & 255);
         buf.push(val & 255);
@@ -269,7 +269,7 @@ class PgWire {
 
 /// Typed parameter value for PostgreSQL Extended Query `Bind` supporting real SQL `NULL`,
 /// int8, float8, bool, binary bytea, and UTF-8 text.
-class PgParam {
+public class PgParam {
     public string kind;
     public int oid;
     public int formatCode;
@@ -324,7 +324,7 @@ class PgParam {
 }
 
 /// Decoded backend PostgreSQL message frame.
-class PgFrame {
+public class PgFrame {
     public int tag;
     public int[] payload;
 
@@ -335,7 +335,7 @@ class PgFrame {
 }
 
 /// Structured result of a PostgreSQL query or command.
-class PgResult {
+public class PgResult {
     public string[] columns;
     public Map<string, string>[] rows;
     public Map<string, bool>[] nullFlags;
@@ -364,7 +364,7 @@ class PgResult {
 }
 
 /// Stateful PostgreSQL v3.0 client connection.
-class PgClient {
+public class PgClient {
     public TcpStream stream;
     public int[] rxBuf;
     public int rxPos;
@@ -901,7 +901,7 @@ class PgClient {
 /// - Hard upper bound on total active + idle connections (`maxSize`) with configurable `acquireTimeoutMs`
 /// - Automatic dirty-transaction `ROLLBACK` on `release()` (evicting connections whose rollback fails)
 /// - Idle-time (`maxIdleMs`) and lifetime (`maxLifetimeMs`) eviction + wire-level `Sync` liveness checks
-class PgPool {
+public class PgPool {
     public string host;
     public int port;
     public string user;

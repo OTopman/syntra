@@ -1,0 +1,37 @@
+# Fly.io production deployment config for Syntra Package Registry
+# Usage:
+#   fly launch --config deploy/registry/fly.toml --no-deploy
+#   fly secrets set SYNTRA_REGISTRY_SERVER_TOKEN="$(openssl rand -hex 32)" \
+#     SYNTRA_STORAGE_URI="s3://syntra-packages/prod" \
+#     SYNTRA_S3_ENDPOINT="https://<account-id>.r2.cloudflarestorage.com" \
+#     SYNTRA_S3_REGION="auto" \
+#     SYNTRA_S3_ACCESS_KEY="<key>" \
+#     SYNTRA_S3_SECRET_KEY="<secret>"
+#   fly deploy --config deploy/registry/fly.toml
+
+app = "syntra-registry"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  SYNTRA_BIND = "0.0.0.0:8787"
+  SYNTRA_WORKERS = "32"
+  SYNTRA_MAX_QUEUE = "256"
+  SYNTRA_RATE_LIMIT = "600"
+  SYNTRA_TRUST_PROXY = "1"
+
+[http_service]
+  internal_port = 8787
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/healthz"

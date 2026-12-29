@@ -15,8 +15,35 @@ pub enum Item {
     Import(ImportDecl),
 }
 
+/// Top-level declaration visibility (strict, uniform across classes, interfaces, functions, namespaces):
+/// - `Public`: visible everywhere, including external packages
+/// - `Package` (default when omitted): visible across all files in the same package, hidden from external packages
+/// - `Private`: visible only inside the declaring file
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Visibility {
+    Public,
+    #[default]
+    Package,
+    Private,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportSymbol {
+    pub name: String,
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportKind {
+    Wildcard,
+    Aliased(String),
+    Selective(Vec<ImportSymbol>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExternFuncDecl {
+    pub visibility: Visibility,
     pub abi: String,
     pub library: Option<String>,
     pub symbol: String,
@@ -29,6 +56,7 @@ pub struct ExternFuncDecl {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NamespaceDecl {
+    pub visibility: Visibility,
     pub name: String,
     pub doc: Option<String>,
     pub items: Vec<Item>,
@@ -38,11 +66,13 @@ pub struct NamespaceDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
     pub path: String,
+    pub kind: ImportKind,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionDecl {
+    pub visibility: Visibility,
     pub is_async: bool,
     pub name: String,
     pub generic_params: Vec<String>,
@@ -87,6 +117,7 @@ impl TypeRef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassDecl {
+    pub visibility: Visibility,
     pub name: String,
     pub generic_params: Vec<String>,
     pub doc: Option<String>,
@@ -133,6 +164,7 @@ pub struct MethodDecl {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InterfaceDecl {
+    pub visibility: Visibility,
     pub name: String,
     pub doc: Option<String>,
     pub methods: Vec<FunctionSig>,

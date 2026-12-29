@@ -120,11 +120,11 @@
         },
         {
           "name": "keyword.declaration.type.syntra",
-          "match": "\\b(class|interface|struct|namespace|package)\\b"
+          "match": "\\b(class|interface|enum|struct|namespace|package)\\b"
         },
         {
           "name": "keyword.other.syntra",
-          "match": "\\b(import|new|this|super|public|private|static|override|const|async|await|implements|extends|extern|custom)\\b"
+          "match": "\\b(import|from|as|new|this|super|public|private|static|override|const|async|await|implements|extends|extern|custom)\\b"
         }
       ]
     },

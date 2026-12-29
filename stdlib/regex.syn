@@ -6,7 +6,7 @@
 /// Represents a regex match span within a target string.
 ///
 /// @since v0.1.0
-class RegexMatch {
+public class RegexMatch {
     /// `true` if a match was found; `false` otherwise.
     public bool matched;
     /// 0-based inclusive Unicode scalar start offset.
@@ -24,7 +24,7 @@ class RegexMatch {
     }
 }
 
-class RegexFrag {
+public class RegexFrag {
     public int start;
     public int[] outs;
 
@@ -42,7 +42,7 @@ class RegexFrag {
 /// and NFA state count (2048 states) are strictly bounded fail-closed.
 ///
 /// @since v0.1.0
-class Regex {
+public class Regex {
     // NFA state opcodes:
     // 0 = literal charCode, 1 = any '.', 2 = split/epsilon, 3 = char class,
     // 4 = match, 5 = anchor '^', 6 = anchor '$', 7 = word boundary '\b', 8 = non-word boundary '\B'

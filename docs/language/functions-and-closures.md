@@ -25,7 +25,29 @@ Every parameter must have a declared type. Return types are declared following a
 
 ## 🎯 Anonymous Lambda Closures (`=>`)
 
-Syntra closures use arrow lambda syntax (`() => expr`, `x => expr`, or `(params) => { body }`). Closures automatically capture variables from their lexical enclosing scope:
+Syntra closures use arrow lambda syntax (`() => expr`, `x => expr`, or `(params) => { body }`). Closures automatically capture variables from their lexical enclosing scope.
+
+### Storing Lambdas in Local Variables (`func`)
+
+Use `func` (or `fn`) as the variable type to let the compiler infer the exact function signature statically from the lambda:
+
+```syntra
+func main(): void {
+    int multiplier = 3;
+
+    func doubleIt = (int x) => x * 2;
+    const func scale = (int x) => {
+        return x * multiplier;
+    };
+
+    System.println("Double: " + doubleIt(10)); // Output: Double: 20
+    System.println("Scaled: " + scale(7));     // Output: Scaled: 21
+}
+```
+
+You can still write an explicit function type when desired: `(int, int) => int sum = (int a, int b) => a + b;`.
+
+### Passing Lambdas Inline
 
 ```syntra
 func main(): void {

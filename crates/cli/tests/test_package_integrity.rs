@@ -1119,8 +1119,8 @@ fn test_compiler_consumption_gates_tampered_dependency() {
 
     let dep_dir = tmp.join("deps").join("security_lib");
     fs::create_dir_all(dep_dir.join("src")).unwrap();
-    let dep_src = dep_dir.join("src").join("lib.syn");
-    fs::write(&dep_src, "func check(): bool { return true; }").unwrap();
+    let dep_src = dep_dir.join("src").join("main.syn");
+    fs::write(&dep_src, "public func check(): bool { return true; }").unwrap();
 
     let main_syn = tmp.join("src").join("main.syn");
     fs::write(&main_syn, "import security_lib; func main(): void {}").unwrap();
@@ -1329,8 +1329,8 @@ helper = { path = "deps/helper", version = "1.0.0" }
     // Setup helper dependency in deps directory
     let dep_dir = tmp.join("deps").join("helper");
     fs::create_dir_all(dep_dir.join("src")).unwrap();
-    let dep_lib = dep_dir.join("src").join("lib.syn");
-    fs::write(&dep_lib, "func helper_val(): int { return 42; }\n").unwrap();
+    let dep_lib = dep_dir.join("src").join("main.syn");
+    fs::write(&dep_lib, "public func helper_val(): int { return 42; }\n").unwrap();
 
     // Generate valid lockfile
     let manifest = syntra_frontend::PackageManifest::parse(manifest_content);

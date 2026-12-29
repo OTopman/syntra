@@ -15,7 +15,7 @@
 /// @return A `TcpListener` instance listening on the given port.
 /// @throws NetworkException If the port is already bound or access is denied.
 /// @since v0.1.0
-func listen(int port): TcpListener {
+public func listen(int port): TcpListener {
     return TcpListener.listen(port);
 }
 
@@ -31,7 +31,7 @@ func listen(int port): TcpListener {
 /// @return A TLS-enabled `TcpListener` handle.
 /// @throws NetworkException If the PEM files are invalid/mismatched or binding fails.
 /// @since v0.2.0
-func listenTls(int port, string certPemPath, string keyPemPath): TcpListener {
+public func listenTls(int port, string certPemPath, string keyPemPath): TcpListener {
     return TcpListener.listenTls(port, certPemPath, keyPemPath);
 }
 
@@ -50,7 +50,7 @@ func listenTls(int port, string certPemPath, string keyPemPath): TcpListener {
 /// @return An active connected `TcpStream` handle.
 /// @throws NetworkException If connection is refused, times out, or host unreachable.
 /// @since v0.1.0
-func connect(string host, int port): TcpStream {
+public func connect(string host, int port): TcpStream {
     return TcpStream.connect(host, port);
 }
 
@@ -60,7 +60,7 @@ func connect(string host, int port): TcpStream {
 /// @param port Local TCP port number to bind (0 for ephemeral, or 1-65535).
 /// @return A `TcpListener` instance bound to `host:port`.
 /// @since v0.3.0
-func bind(string host, int port): TcpListener {
+public func bind(string host, int port): TcpListener {
     return TcpListener.bind(host, port);
 }
 
@@ -72,7 +72,7 @@ func bind(string host, int port): TcpListener {
 /// @param keyPemPath Path to the matching private key PEM file.
 /// @return A TLS-enabled `TcpListener` handle.
 /// @since v0.3.0
-func bindTls(string host, int port, string certPemPath, string keyPemPath): TcpListener {
+public func bindTls(string host, int port, string certPemPath, string keyPemPath): TcpListener {
     return TcpListener.bindTls(host, port, certPemPath, keyPemPath);
 }
 
@@ -86,6 +86,6 @@ func bindTls(string host, int port, string certPemPath, string keyPemPath): TcpL
 /// @return Never succeeds; raises a runtime error.
 /// @throws NetworkException Always fails closed.
 /// @since v0.1.0
-func serveHttpReactor(int port, int workers): int {
+public func serveHttpReactor(int port, int workers): int {
     return TcpListener.serveReactor(port, workers);
 }

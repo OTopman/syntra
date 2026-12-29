@@ -208,6 +208,7 @@ fn phase4a_archive_traversal_symlink_hardlink_and_signer_trust_rejected() {
         archive_file: "demo-1.0.0.synpkg".to_string(),
         archive_sha256: "a".repeat(64),
         tree_sha256: "b".repeat(64),
+        dependencies: Vec::new(),
         signer_public_key: None,
         signature: None,
     };
@@ -236,6 +237,9 @@ fn phase4a_archive_traversal_symlink_hardlink_and_signer_trust_rejected() {
             source: "path:C:\\dir\\\"quoted\"".to_string(),
             commit: None,
             checksum: format!("sha256:{}", "0".repeat(64)),
+            signer: None,
+            archive_sha256: None,
+            dependencies: Vec::new(),
         }],
     };
     let rendered = lf.to_canonical_string();

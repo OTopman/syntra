@@ -18,7 +18,7 @@
 /// int[] bytes = Hex.decode("deadbeef");
 /// ```
 /// @since v0.1.0
-class Hex {
+public class Hex {
     /// Encodes an array of byte values (0-255) into a lowercase hexadecimal string.
     ///
     /// @param bytes Array of integer byte values to encode.
@@ -104,7 +104,7 @@ class Hex {
 /// string decoded = Base64.decodeString(encoded);
 /// ```
 /// @since v0.1.0
-class Base64 {
+public class Base64 {
     /// Encodes an array of binary bytes into standard RFC 4648 Base64 format with `=` padding.
     ///
     /// @param data Array of integer byte values (0-255).
@@ -364,7 +364,7 @@ class Base64 {
 /// int[] rawBytes = Sha256.digest([1, 2, 3, 4]);
 /// ```
 /// @since v0.1.0
-class Sha256 {
+public class Sha256 {
     /// Returns the 64 round constants from the fractional cube roots of the first 64 prime numbers.
     ///
     /// @returns Array of 64 unsigned 32-bit constants.
@@ -524,7 +524,7 @@ class Sha256 {
 /// bool valid = HmacSha256.verify("secret-key", "data-payload", signature);
 /// ```
 /// @since v0.1.0
-class HmacSha256 {
+public class HmacSha256 {
     /// Computes HMAC-SHA256 over raw binary key and message byte arrays.
     ///
     /// Handles key padding and reduction according to RFC 2104.
@@ -577,7 +577,7 @@ class HmacSha256 {
 /// int[] randomBytes = SecureRandom.bytes(32);
 /// ```
 /// @since v0.1.0
-class SecureRandom {
+public class SecureRandom {
     /// Generates bytes from the operating system CSPRNG.
     ///
     /// @param count The number of random bytes to produce.
@@ -601,7 +601,7 @@ class SecureRandom {
 /// Constant-time comparison and branchless integer-selection helpers backed by native C.
 ///
 /// @since v0.1.0
-class ConstantTime {
+public class ConstantTime {
     /// Compares two byte arrays in constant time (volatile accumulator barrier).
     ///
     /// @param a First byte array.
@@ -637,7 +637,7 @@ class ConstantTime {
 /// Sensitive Memory Buffer Overwrite Subsystem backed by native C volatile/SecureZeroMemory barriers.
 ///
 /// @since v0.1.0
-class Zeroize {
+public class Zeroize {
     /// Overwrites all elements of an integer byte buffer with zeros using a compiler-barrier wipe.
     ///
     /// @param arr The buffer array to wipe.
@@ -650,7 +650,7 @@ class Zeroize {
 /// FIPS 180-4 SHA-512 Cryptographic Hash backed by native C.
 ///
 /// @since v1.0.0
-class Sha512 {
+public class Sha512 {
     public static func digest(int[] data): int[] {
         return Crypto.sha512Bytes(data);
     }
@@ -663,7 +663,7 @@ class Sha512 {
 /// PBKDF2-HMAC-SHA256 Key Derivation (RFC 2898 / RFC 6070 / RFC 7677 SCRAM-SHA-256) backed by native C.
 ///
 /// @since v1.0.0
-class Pbkdf2Sha256 {
+public class Pbkdf2Sha256 {
     /// Derives a 32-byte key from `passwordBytes` and `saltBytes` using `iterations` rounds.
     public static func derive32(int[] passwordBytes, int[] saltBytes, int iterations): int[] {
         return Crypto.pbkdf2Sha256(passwordBytes, saltBytes, iterations, 32);
@@ -678,7 +678,7 @@ class Pbkdf2Sha256 {
 /// HKDF-SHA256 Key Derivation (RFC 5869) backed by native C.
 ///
 /// @since v1.0.0
-class HkdfSha256 {
+public class HkdfSha256 {
     public static func extract(int[] salt, int[] ikm): int[] {
         return Crypto.hkdfExtract(salt, ikm);
     }
@@ -700,7 +700,7 @@ class HkdfSha256 {
 /// RFC 8439 ChaCha20-Poly1305 Authenticated Encryption (AEAD) backed by constant-time native C.
 ///
 /// @since v1.0.0
-class ChaCha20Poly1305 {
+public class ChaCha20Poly1305 {
     /// Encrypts `plaintext` and returns `ciphertext || tag16`.
     public static func seal(int[] key32, int[] nonce12, int[] aad, int[] plaintext): int[] {
         return Crypto.chacha20Poly1305Seal(key32, nonce12, aad, plaintext);
@@ -715,7 +715,7 @@ class ChaCha20Poly1305 {
 /// NIST SP 800-38D Constant-Time Bitsliced AES-256-GCM AEAD (zero S-box tables) backed by native C.
 ///
 /// @since v1.0.0
-class Aes256Gcm {
+public class Aes256Gcm {
     /// Encrypts `plaintext` and returns `ciphertext || tag16`.
     public static func seal(int[] key32, int[] nonce12, int[] aad, int[] plaintext): int[] {
         return Crypto.aes256GcmSeal(key32, nonce12, aad, plaintext);
@@ -730,7 +730,7 @@ class Aes256Gcm {
 /// RFC 8032 Constant-Time Ed25519 Digital Signatures (canonical S < L) backed by native C.
 ///
 /// @since v1.0.0
-class Ed25519 {
+public class Ed25519 {
     /// Generates a 32-byte private seed from the OS CSPRNG.
     public static func generateSeed(): int[] {
         return SecureRandom.bytes(32);

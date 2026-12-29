@@ -106,7 +106,7 @@ export function activate(context: vscode.ExtensionContext): void {
     // 1. Completion Provider (single registration with clean trigger characters)
     const completionProvider = new SyntraCompletionProvider(client);
     context.subscriptions.push(
-        vscode.languages.registerCompletionItemProvider('syntra', completionProvider, '.', ':')
+        vscode.languages.registerCompletionItemProvider('syntra', completionProvider, '.', ':', '"')
     );
 
     // 2. Hover Provider

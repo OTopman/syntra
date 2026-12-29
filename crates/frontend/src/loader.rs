@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use syntra_diagnostics::{Diagnostic, Span};
-use syntra_syntax::ast::{Item, NamespaceDecl, Program};
+use syntra_syntax::ast::{
+    Block, ClassMember, Expr, ImportDecl, ImportKind, Item, NamespaceDecl, Program, Stmt, TypeRef,
+    Visibility,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PackageDependency {
@@ -49,6 +52,7 @@ pub struct PackageManifest {
     pub name: String,
     pub version: String,
     pub edition: String,
+    pub registry: Option<String>,
     pub dependencies: Vec<PackageDependency>,
     pub optimization: OptimizationConfig,
     pub build: BuildConfig,
@@ -117,17 +121,23 @@ impl PackageManifest {
             .get("package")
             .and_then(toml::Value::as_table)
             .ok_or_else(|| vec!["Manifest is missing its [package] table".to_string()])?;
-        reject_toml_fields(package, &["name", "version", "edition"], "package")?;
+        reject_toml_fields(
+            package,
+            &["name", "version", "edition", "registry"],
+            "package",
+        )?;
         let name = required_toml_string(package, "name", "package")?;
         let version = required_toml_string(package, "version", "package")?;
         validate_manifest_name(&name)?;
         let edition = optional_toml_string(package, "edition", "package")?
             .unwrap_or_else(|| "2026".to_string());
+        let registry = optional_toml_string(package, "registry", "package")?;
 
         let mut manifest = Self {
             name,
             version,
             edition,
+            registry,
             ..Default::default()
         };
         if let Some(value) = root.get("dependencies") {
@@ -413,7 +423,7 @@ impl PackageManifest {
                 )]);
             }
             let allowed = match current_block {
-                "package" => matches!(key, "name" | "version" | "edition"),
+                "package" => matches!(key, "name" | "version" | "edition" | "registry"),
                 "optimization" => matches!(key, "pgo" | "telemetry_mode"),
                 "build" => matches!(key, "mode" | "memory_domains"),
                 "network" => key == "tls_provider",
@@ -447,6 +457,7 @@ impl PackageManifest {
             edition: values
                 .remove("package.edition")
                 .unwrap_or_else(|| "2026".to_string()),
+            registry: values.remove("package.registry"),
             dependencies: parsed_dependencies,
             ..Default::default()
         };
@@ -507,9 +518,40 @@ fn required_toml_string(
 }
 
 fn validate_manifest_name(name: &str) -> Result<(), Vec<String>> {
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return Err(vec![format!(
+                "Invalid scoped package or dependency name '{name}' (expected '@scope/name')"
+            )]);
+        };
+        let valid_scope = !scope.is_empty()
+            && scope.len() <= 39
+            && scope
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && scope
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+        let valid_pkg = !pkg.is_empty()
+            && pkg.len() <= 64
+            && pkg
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && pkg
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+        if !valid_scope || !valid_pkg {
+            return Err(vec![format!(
+                "Invalid scoped package or dependency name '{name}' (must match '@[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*')"
+            )]);
+        }
+        return Ok(());
+    }
     let bytes = name.as_bytes();
     if bytes.is_empty()
-        || bytes.len() > 128
+        || bytes.len() > 64
         || !bytes[0].is_ascii_alphanumeric()
         || !bytes
             .iter()
@@ -868,10 +910,19 @@ fn parse_manifest_dsl_dependency(entry: &str) -> Result<PackageDependency, Strin
 }
 
 pub fn find_package_manifest(start_dir: &Path) -> Option<PathBuf> {
-    let mut current = if start_dir.is_file() {
-        start_dir.parent()?.to_path_buf()
+    let base = if start_dir.is_absolute() {
+        start_dir.to_path_buf()
+    } else if let Ok(canon) = start_dir.canonicalize() {
+        canon
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(start_dir)
     } else {
         start_dir.to_path_buf()
+    };
+    let mut current = if base.is_file() {
+        base.parent()?.to_path_buf()
+    } else {
+        base
     };
     loop {
         // Look for Package.syn first
@@ -918,9 +969,10 @@ pub fn read_package_manifest(
     Ok(Some((path, manifest)))
 }
 
-/// Resolves, clones, or checks out a remote Git dependency.
+/// Computes the deterministic local cache directory for a Git dependency without
+/// performing any network or filesystem mutations (safe for read-only LSP queries).
 /// Destination path: `<manifest_dir>/.syntra/packages/git/<safe_name>-<short_hash>`
-pub fn resolve_git_dependency(
+pub fn git_dependency_cache_dir(
     manifest_dir: &Path,
     dep: &PackageDependency,
 ) -> Result<PathBuf, String> {
@@ -971,84 +1023,699 @@ pub fn resolve_git_dependency(
     } else {
         safe_name
     };
-    let dest_dir = packages_git_dir.join(format!("{safe_name}-{short_hash}"));
+    Ok(packages_git_dir.join(format!("{safe_name}-{short_hash}")))
+}
 
-    if !dest_dir.exists() {
-        fs::create_dir_all(&packages_git_dir)
-            .map_err(|e| format!("Failed to create git packages dir: {e}"))?;
+/// Resolves, clones, or checks out a remote Git dependency.
+/// Destination path: `<manifest_dir>/.syntra/packages/git/<safe_name>-<short_hash>`
+pub fn resolve_git_dependency(
+    manifest_dir: &Path,
+    dep: &PackageDependency,
+) -> Result<PathBuf, String> {
+    resolve_git_dependency_with_progress(manifest_dir, dep, false).map(|(dir, _)| dir)
+}
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let staging_dir = packages_git_dir.join(format!(
-            ".{safe_name}-{short_hash}.tmp.{}.{nanos}",
-            std::process::id()
+/// Resolves a git dependency into `<manifest_dir>/.syntra/packages/git/<name>-<hash>`,
+/// returning `(resolved_dir, was_cached)`.
+/// When `show_progress` is true, `git clone --progress` streams live transfer progress.
+pub fn resolve_git_dependency_with_progress(
+    manifest_dir: &Path,
+    dep: &PackageDependency,
+    show_progress: bool,
+) -> Result<(PathBuf, bool), String> {
+    let dest_dir = git_dependency_cache_dir(manifest_dir, dep)?;
+    let git_url = dep
+        .git
+        .as_ref()
+        .ok_or_else(|| "Not a git dependency".to_string())?;
+    let clone_url = git_url
+        .trim()
+        .strip_prefix("git+")
+        .unwrap_or(git_url.trim());
+    let packages_git_dir = manifest_dir.join(".syntra").join("packages").join("git");
+    let dir_name = dest_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("dep");
+
+    if dest_dir.exists() {
+        return Ok((dest_dir, true));
+    }
+
+    fs::create_dir_all(&packages_git_dir)
+        .map_err(|e| format!("Failed to create git packages dir: {e}"))?;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging_dir =
+        packages_git_dir.join(format!(".{dir_name}.tmp.{}.{nanos}", std::process::id()));
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+
+    let mut cmd = std::process::Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.arg("clone");
+    if show_progress {
+        cmd.arg("--progress");
+    } else {
+        cmd.arg("--quiet");
+    }
+
+    if let Some(branch) = &dep.branch {
+        cmd.arg("--branch").arg(branch);
+    } else if let Some(tag) = &dep.tag {
+        cmd.arg("--branch").arg(tag);
+    }
+
+    cmd.arg("--").arg(clone_url).arg(&staging_dir);
+
+    let status = cmd.status().map_err(|e| {
+        let _ = fs::remove_dir_all(&staging_dir);
+        format!("Failed to execute 'git clone': {e}")
+    })?;
+    if !status.success() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(format!(
+            "'git clone' exited with status {status} for {clone_url}"
         ));
-        if staging_dir.exists() {
-            let _ = fs::remove_dir_all(&staging_dir);
-        }
+    }
 
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("clone").arg("--quiet");
-
-        if let Some(branch) = &dep.branch {
-            cmd.arg("--branch").arg(branch);
-        } else if let Some(tag) = &dep.tag {
-            cmd.arg("--branch").arg(tag);
-        }
-
-        cmd.arg("--").arg(git_url).arg(&staging_dir);
-
-        let status = cmd.status().map_err(|e| {
-            let _ = fs::remove_dir_all(&staging_dir);
-            format!("Failed to execute 'git clone': {e}")
-        })?;
-        if !status.success() {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(format!(
-                "'git clone' exited with status {status} for {git_url}"
-            ));
-        }
-
-        if let Some(rev) = &dep.rev {
-            let checkout = std::process::Command::new("git")
-                .current_dir(&staging_dir)
-                .args(["checkout", "--quiet", "--", rev])
-                .status()
-                .map_err(|e| {
-                    let _ = fs::remove_dir_all(&staging_dir);
-                    format!("Failed to execute 'git checkout': {e}")
-                })?;
-            if !checkout.success() {
+    if let Some(rev) = &dep.rev {
+        let checkout = std::process::Command::new("git")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .current_dir(&staging_dir)
+            .args(["checkout", "--quiet", "--", rev])
+            .status()
+            .map_err(|e| {
                 let _ = fs::remove_dir_all(&staging_dir);
-                return Err(format!("'git checkout' failed for rev '{rev}'"));
-            }
-        }
-
-        if !dest_dir.exists() {
-            if let Err(err) = fs::rename(&staging_dir, &dest_dir) {
-                let _ = fs::remove_dir_all(&staging_dir);
-                if !dest_dir.exists() {
-                    return Err(format!(
-                        "Failed to finalize cloned git dependency '{}': {err}",
-                        dest_dir.display()
-                    ));
-                }
-            }
-        } else {
+                format!("Failed to execute 'git checkout': {e}")
+            })?;
+        if !checkout.success() {
             let _ = fs::remove_dir_all(&staging_dir);
+            return Err(format!("'git checkout' failed for rev '{rev}'"));
         }
     }
 
-    Ok(dest_dir)
+    if !dest_dir.exists() {
+        if let Err(err) = fs::rename(&staging_dir, &dest_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            if !dest_dir.exists() {
+                return Err(format!(
+                    "Failed to finalize cloned git dependency '{}': {err}",
+                    dest_dir.display()
+                ));
+            }
+        }
+    } else {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+
+    Ok((dest_dir, false))
+}
+
+/// Collects `(package_name, package_root_dir)` for all declared dependencies
+/// (path, cached git, `.syntra/packages/<name>`, and `packages/<name>`) plus
+/// transitive dependencies found in nested manifests. Strictly read-only:
+/// never runs `git clone` or mutates the filesystem.
+pub fn collect_package_roots_readonly(
+    manifest_dir: &Path,
+    manifest: &PackageManifest,
+) -> Vec<(String, PathBuf)> {
+    let mut roots: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_pairs: HashSet<(String, PathBuf)> = HashSet::new();
+    let mut visited_manifests: HashSet<PathBuf> = HashSet::new();
+    if let Ok(c) = manifest_dir.canonicalize() {
+        visited_manifests.insert(c);
+    }
+
+    let mut queue: Vec<(PathBuf, PackageManifest)> =
+        vec![(manifest_dir.to_path_buf(), manifest.clone())];
+    let mut steps = 0usize;
+
+    while let Some((cur_dir, cur_manifest)) = queue.pop() {
+        if steps >= 128 {
+            break;
+        }
+        steps += 1;
+
+        let canon_cur = cur_dir.canonicalize().unwrap_or_else(|_| cur_dir.clone());
+
+        for dep in &cur_manifest.dependencies {
+            let mut dep_candidates: Vec<PathBuf> = Vec::new();
+
+            if let Some(path) = &dep.path {
+                if validate_dependency_path(&dep.name, path).is_ok() {
+                    let direct = cur_dir.join(path);
+                    if let Ok(canon_dep) = direct.canonicalize() {
+                        if canon_dep.starts_with(&canon_cur) && canon_dep.is_dir() {
+                            dep_candidates.push(direct);
+                        }
+                    }
+                }
+            }
+
+            if dep.git.is_some() {
+                if let Ok(git_dir) = git_dependency_cache_dir(manifest_dir, dep) {
+                    if git_dir.is_dir() {
+                        dep_candidates.push(git_dir);
+                    }
+                }
+                if cur_dir != manifest_dir {
+                    if let Ok(git_dir) = git_dependency_cache_dir(&cur_dir, dep) {
+                        if git_dir.is_dir() {
+                            dep_candidates.push(git_dir);
+                        }
+                    }
+                }
+            }
+
+            for dir in [
+                manifest_dir
+                    .join(".syntra")
+                    .join("packages")
+                    .join(&dep.name),
+                cur_dir.join(".syntra").join("packages").join(&dep.name),
+                cur_dir.join("packages").join(&dep.name),
+                manifest_dir.join("packages").join(&dep.name),
+            ] {
+                if dir.is_dir() {
+                    dep_candidates.push(dir);
+                }
+            }
+
+            for root in dep_candidates {
+                let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+                if seen_pairs.insert((dep.name.clone(), canon_root.clone())) {
+                    roots.push((dep.name.clone(), root.clone()));
+                    if visited_manifests.insert(canon_root.clone()) {
+                        for mf_name in ["Package.syn", "syntra.toml"] {
+                            let mf_path = root.join(mf_name);
+                            if mf_path.is_file() {
+                                if let Ok(content) = fs::read_to_string(&mf_path) {
+                                    if let Ok(sub_manifest) =
+                                        PackageManifest::parse_checked(&content)
+                                    {
+                                        queue.push((root.clone(), sub_manifest));
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    roots
+}
+
+fn is_safe_relative_subpath(sub: &str) -> bool {
+    if sub.is_empty() || sub.starts_with('/') || sub.starts_with('\\') || sub.contains('\0') {
+        return false;
+    }
+    Path::new(sub).components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    })
+}
+
+/// Resolves an import specifier against a single named package root directory
+/// using Syntra's single universal entrypoint convention:
+/// - Package root imports (`import "kestrel"` / `import "@acme/kestrel"`):
+///   strictly `<pkg_root>/src/main.syn`
+/// - Package submodule imports (`import "kestrel/drivers/mysql"`, `import "@acme/kestrel/client"`):
+///   strictly `<pkg_root>/src/<subpath>.syn`
+///
+/// Enforces canonical containment inside `pkg_root`.
+pub fn resolve_package_module_file(
+    pkg_name: &str,
+    pkg_root: &Path,
+    import_path: &str,
+) -> Option<PathBuf> {
+    if import_path.is_empty()
+        || import_path.starts_with('/')
+        || import_path.starts_with('\\')
+        || import_path.contains('\0')
+    {
+        return None;
+    }
+    let effective_root = if pkg_root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        pkg_root
+    };
+    let canon_root = effective_root.canonicalize().ok()?;
+    let check_contained = |cand: PathBuf| -> Option<PathBuf> {
+        if !cand.is_file() {
+            return None;
+        }
+        let canon = cand.canonicalize().ok()?;
+        if canon.starts_with(&canon_root) {
+            Some(cand)
+        } else {
+            None
+        }
+    };
+
+    let normalized_pkg = pkg_name.replace('-', "_");
+    let clean_import = import_path.strip_suffix(".syn").unwrap_or(import_path);
+
+    // 1. Exact package root import: `import "<pkg>"` or `import "@scope/<pkg>"` -> strictly `src/main.syn`
+    if clean_import == pkg_name || clean_import == normalized_pkg {
+        return check_contained(effective_root.join("src").join("main.syn"));
+    }
+
+    // 2. Submodule import: `import "<pkg>/<subpath>"`, `import "@scope/<pkg>/<subpath>"`,
+    //    or dot-form `import "<pkg>.<subpath>"` (unscoped) -> strictly `src/<subpath>.syn`
+    let mut sub_opt: Option<&str> = None;
+    for prefix in [pkg_name, normalized_pkg.as_str()] {
+        if let Some(rest) = import_path.strip_prefix(prefix) {
+            if let Some(after_slash) = rest.strip_prefix('/') {
+                sub_opt = Some(after_slash);
+                break;
+            }
+            if !pkg_name.starts_with('@') {
+                if let Some(after_dot) = rest.strip_prefix('.') {
+                    sub_opt = Some(after_dot);
+                    break;
+                }
+            }
+        }
+    }
+    let sub_raw = sub_opt?;
+    if !is_safe_relative_subpath(sub_raw) {
+        return None;
+    }
+
+    if sub_raw.ends_with(".syn") {
+        return check_contained(effective_root.join("src").join(sub_raw));
+    }
+
+    let sub_rel = sub_raw.replace('.', "/");
+    if !is_safe_relative_subpath(&sub_rel) {
+        return None;
+    }
+    check_contained(effective_root.join("src").join(format!("{sub_rel}.syn")))
+}
+
+/// Returns the primary top-level identifier name and visibility of an AST item (if named).
+pub fn item_name_and_visibility(item: &Item) -> Option<(&str, Visibility)> {
+    match item {
+        Item::Class(c) => Some((c.name.as_str(), c.visibility)),
+        Item::Interface(i) => Some((i.name.as_str(), i.visibility)),
+        Item::Function(f) => Some((f.name.as_str(), f.visibility)),
+        Item::ExternFunc(e) => Some((e.name.as_str(), e.visibility)),
+        Item::Namespace(n) => Some((n.name.as_str(), n.visibility)),
+        Item::Import(_) => None,
+    }
+}
+
+fn rewrite_type_ref(ty: &mut TypeRef, renames: &HashMap<String, String>) {
+    if let Some(mapped) = renames.get(&ty.name) {
+        ty.name = mapped.clone();
+    }
+    for g in &mut ty.generic_args {
+        rewrite_type_ref(g, renames);
+    }
+    if let Some(params) = &mut ty.fn_params {
+        for p in params {
+            rewrite_type_ref(p, renames);
+        }
+    }
+    if let Some(ret) = &mut ty.fn_return {
+        rewrite_type_ref(ret, renames);
+    }
+}
+
+fn rewrite_expr(expr: &mut Expr, renames: &HashMap<String, String>, shadowed: &HashSet<String>) {
+    match expr {
+        Expr::Integer(_, _)
+        | Expr::Float(_, _)
+        | Expr::StringLit(_, _)
+        | Expr::BoolLit(_, _)
+        | Expr::This(_)
+        | Expr::Super(_) => {}
+        Expr::Variable(name, _) => {
+            if !shadowed.contains(name.as_str()) {
+                if let Some(mapped) = renames.get(name.as_str()) {
+                    *name = mapped.clone();
+                }
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            rewrite_expr(left, renames, shadowed);
+            rewrite_expr(right, renames, shadowed);
+        }
+        Expr::Unary { expr: inner, .. } | Expr::Await { expr: inner, .. } => {
+            rewrite_expr(inner, renames, shadowed);
+        }
+        Expr::Call { callee, args, .. } => {
+            rewrite_expr(callee, renames, shadowed);
+            for a in args {
+                rewrite_expr(a, renames, shadowed);
+            }
+        }
+        Expr::MemberAccess { object, .. } => {
+            rewrite_expr(object, renames, shadowed);
+        }
+        Expr::New {
+            class_name,
+            generic_args,
+            args,
+            ..
+        } => {
+            if let Some(mapped) = renames.get(class_name.as_str()) {
+                *class_name = mapped.clone();
+            }
+            for g in generic_args {
+                rewrite_type_ref(g, renames);
+            }
+            for a in args {
+                rewrite_expr(a, renames, shadowed);
+            }
+        }
+        Expr::ArrayLit { elements, .. } => {
+            for e in elements {
+                rewrite_expr(e, renames, shadowed);
+            }
+        }
+        Expr::Index { array, index, .. } => {
+            rewrite_expr(array, renames, shadowed);
+            rewrite_expr(index, renames, shadowed);
+        }
+        Expr::Lambda {
+            params,
+            body_expr,
+            body_block,
+            ..
+        } => {
+            let mut inner_shadow = shadowed.clone();
+            for p in params {
+                rewrite_type_ref(&mut p.ty, renames);
+                inner_shadow.insert(p.name.clone());
+            }
+            if let Some(e) = body_expr {
+                rewrite_expr(e, renames, &inner_shadow);
+            }
+            if let Some(b) = body_block {
+                rewrite_block(b, renames, &inner_shadow);
+            }
+        }
+    }
+}
+
+fn rewrite_stmt(
+    stmt: &mut Stmt,
+    renames: &HashMap<String, String>,
+    shadowed: &mut HashSet<String>,
+) {
+    match stmt {
+        Stmt::VarDecl { ty, name, init, .. } => {
+            rewrite_type_ref(ty, renames);
+            rewrite_expr(init, renames, shadowed);
+            shadowed.insert(name.clone());
+        }
+        Stmt::Assignment { target, value, .. } | Stmt::CompoundAssign { target, value, .. } => {
+            rewrite_expr(target, renames, shadowed);
+            rewrite_expr(value, renames, shadowed);
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        Stmt::If {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            rewrite_expr(condition, renames, shadowed);
+            rewrite_block(then_branch, renames, shadowed);
+            if let Some(eb) = else_branch {
+                rewrite_block(eb, renames, shadowed);
+            }
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            rewrite_expr(condition, renames, shadowed);
+            rewrite_block(body, renames, shadowed);
+        }
+        Stmt::For {
+            init,
+            condition,
+            update,
+            body,
+            ..
+        } => {
+            let mut loop_shadow = shadowed.clone();
+            if let Some(i) = init {
+                rewrite_stmt(i, renames, &mut loop_shadow);
+            }
+            if let Some(c) = condition {
+                rewrite_expr(c, renames, &loop_shadow);
+            }
+            if let Some(u) = update {
+                rewrite_stmt(u, renames, &mut loop_shadow);
+            }
+            rewrite_block(body, renames, &loop_shadow);
+        }
+        Stmt::ForIn {
+            item_name,
+            iterable,
+            body,
+            ..
+        } => {
+            rewrite_expr(iterable, renames, shadowed);
+            let mut loop_shadow = shadowed.clone();
+            loop_shadow.insert(item_name.clone());
+            rewrite_block(body, renames, &loop_shadow);
+        }
+        Stmt::Return { value, .. } => {
+            if let Some(v) = value {
+                rewrite_expr(v, renames, shadowed);
+            }
+        }
+        Stmt::TryCatch {
+            try_block,
+            catch_param,
+            catch_type,
+            catch_block,
+            finally_block,
+            ..
+        } => {
+            rewrite_block(try_block, renames, shadowed);
+            if let Some(ct) = catch_type {
+                rewrite_type_ref(ct, renames);
+            }
+            if let Some(cb) = catch_block {
+                let mut catch_shadow = shadowed.clone();
+                if let Some(cp) = catch_param {
+                    catch_shadow.insert(cp.clone());
+                }
+                rewrite_block(cb, renames, &catch_shadow);
+            }
+            if let Some(fb) = finally_block {
+                rewrite_block(fb, renames, shadowed);
+            }
+        }
+        Stmt::Throw { expr, .. } | Stmt::Expr { expr, .. } => {
+            rewrite_expr(expr, renames, shadowed);
+        }
+    }
+}
+
+fn rewrite_block(
+    block: &mut Block,
+    renames: &HashMap<String, String>,
+    outer_shadow: &HashSet<String>,
+) {
+    let mut local_shadow = outer_shadow.clone();
+    for stmt in &mut block.statements {
+        rewrite_stmt(stmt, renames, &mut local_shadow);
+    }
+}
+
+/// Scope-aware AST symbol renamer used to isolate file-private, package-private,
+/// aliased (`import "pkg" as p;`), and selective (`import { A as B } from "pkg";`) items
+/// cleanly across Interpreter, Cranelift, and LLVM backends without name collisions.
+pub fn rewrite_items_with_renames(items: &mut [Item], renames: &HashMap<String, String>) {
+    if renames.is_empty() {
+        return;
+    }
+    for item in items.iter_mut() {
+        match item {
+            Item::Class(cls) => {
+                if let Some(mapped) = renames.get(&cls.name) {
+                    cls.name = mapped.clone();
+                }
+                if let Some(ext) = &mut cls.extends {
+                    if let Some(mapped) = renames.get(ext.as_str()) {
+                        *ext = mapped.clone();
+                    }
+                }
+                for iface in &mut cls.implements {
+                    if let Some(mapped) = renames.get(iface.as_str()) {
+                        *iface = mapped.clone();
+                    }
+                }
+                let generic_shadow: HashSet<String> = cls.generic_params.iter().cloned().collect();
+                for member in &mut cls.members {
+                    match member {
+                        ClassMember::Field(f) => {
+                            rewrite_type_ref(&mut f.ty, renames);
+                            if let Some(init) = &mut f.init {
+                                rewrite_expr(init, renames, &generic_shadow);
+                            }
+                        }
+                        ClassMember::Constructor(c) => {
+                            let mut shadow = generic_shadow.clone();
+                            for p in &mut c.params {
+                                rewrite_type_ref(&mut p.ty, renames);
+                                shadow.insert(p.name.clone());
+                            }
+                            rewrite_block(&mut c.body, renames, &shadow);
+                        }
+                        ClassMember::Method(m) => {
+                            let mut shadow = generic_shadow.clone();
+                            for gp in &m.func.generic_params {
+                                shadow.insert(gp.clone());
+                            }
+                            for p in &mut m.func.params {
+                                rewrite_type_ref(&mut p.ty, renames);
+                                shadow.insert(p.name.clone());
+                            }
+                            if let Some(rt) = &mut m.func.return_type {
+                                rewrite_type_ref(rt, renames);
+                            }
+                            rewrite_block(&mut m.func.body, renames, &shadow);
+                        }
+                    }
+                }
+            }
+            Item::Interface(iface) => {
+                if let Some(mapped) = renames.get(&iface.name) {
+                    iface.name = mapped.clone();
+                }
+                for sig in &mut iface.methods {
+                    for p in &mut sig.params {
+                        rewrite_type_ref(&mut p.ty, renames);
+                    }
+                    if let Some(rt) = &mut sig.return_type {
+                        rewrite_type_ref(rt, renames);
+                    }
+                }
+            }
+            Item::Function(func) => {
+                if let Some(mapped) = renames.get(&func.name) {
+                    func.name = mapped.clone();
+                }
+                let mut shadow: HashSet<String> = func.generic_params.iter().cloned().collect();
+                for p in &mut func.params {
+                    rewrite_type_ref(&mut p.ty, renames);
+                    shadow.insert(p.name.clone());
+                }
+                if let Some(rt) = &mut func.return_type {
+                    rewrite_type_ref(rt, renames);
+                }
+                rewrite_block(&mut func.body, renames, &shadow);
+            }
+            Item::ExternFunc(ext) => {
+                if let Some(mapped) = renames.get(&ext.name) {
+                    ext.name = mapped.clone();
+                }
+                for p in &mut ext.params {
+                    rewrite_type_ref(&mut p.ty, renames);
+                }
+                if let Some(rt) = &mut ext.return_type {
+                    rewrite_type_ref(rt, renames);
+                }
+            }
+            Item::Namespace(ns) => {
+                if let Some(mapped) = renames.get(&ns.name) {
+                    ns.name = mapped.clone();
+                }
+                rewrite_items_with_renames(&mut ns.items, renames);
+            }
+            Item::Import(_) => {}
+        }
+    }
+}
+
+/// Wraps top-level items from an imported module using Syntra's canonical module
+/// exposure rules: classes, interfaces, and existing namespaces stay top-level,
+/// and top-level functions are exposed both under the module's namespace
+/// (`module_name.fn()`) and at top level unless a matching namespace already exists.
+/// Shared by both `ModuleLoader` and the LSP so compiler and editor semantics stay in lockstep.
+pub fn wrap_imported_module_items(
+    import_path: &str,
+    child_items: Vec<Item>,
+    import_span: Span,
+) -> Vec<Item> {
+    let clean_path = import_path.strip_suffix(".syn").unwrap_or(import_path);
+    let mod_part = clean_path.rsplit('/').next().unwrap_or(clean_path);
+    let raw_module_name = mod_part.rsplit('.').next().unwrap_or(mod_part);
+    let module_name = raw_module_name.replace('-', "_");
+
+    let mut module_items = Vec::new();
+
+    let already_has_matching_namespace = child_items.iter().any(|item| {
+        if let Item::Namespace(ns) = item {
+            ns.name.eq_ignore_ascii_case(&module_name)
+        } else {
+            false
+        }
+    });
+
+    let mut top_level_classes = Vec::new();
+    let mut top_level_funcs = Vec::new();
+    let mut other_items = Vec::new();
+
+    for item in child_items {
+        match item {
+            Item::Class(_) | Item::Interface(_) => {
+                top_level_classes.push(item);
+            }
+            Item::Function(ref f) if !f.name.starts_with("__priv_") => {
+                top_level_funcs.push(item);
+            }
+            _ => {
+                other_items.push(item);
+            }
+        }
+    }
+
+    module_items.extend(top_level_classes);
+    module_items.extend(other_items);
+
+    if already_has_matching_namespace {
+        module_items.extend(top_level_funcs);
+    } else if !top_level_funcs.is_empty() {
+        module_items.push(Item::Namespace(NamespaceDecl {
+            visibility: Visibility::Public,
+            name: module_name,
+            doc: None,
+            items: top_level_funcs.clone(),
+            span: import_span,
+        }));
+        module_items.extend(top_level_funcs);
+    }
+
+    module_items
 }
 
 /// Multi-file module loader and dependency resolver for Syntra.
 pub struct ModuleLoader {
-    loaded_files: HashSet<PathBuf>,
+    loaded_files: HashSet<(PathBuf, String)>,
     search_paths: Vec<PathBuf>,
     allowed_roots: Vec<PathBuf>,
+    package_roots: Vec<(String, PathBuf)>,
+    stdlib_roots: Vec<PathBuf>,
+    root_manifest_dir: Option<PathBuf>,
+    priv_counter: u64,
     pub sources: HashMap<PathBuf, String>,
     package_manifest: Option<(PathBuf, PackageManifest)>,
 }
@@ -1099,10 +1766,18 @@ impl ModuleLoader {
                 }
             }
         }
+        let stdlib_roots: Vec<PathBuf> = search_paths
+            .iter()
+            .filter_map(|p| p.canonicalize().ok())
+            .collect();
         Self {
             loaded_files: HashSet::new(),
             search_paths,
             allowed_roots: Vec::new(),
+            package_roots: Vec::new(),
+            stdlib_roots,
+            root_manifest_dir: None,
+            priv_counter: 0,
             sources: HashMap::new(),
             package_manifest: None,
         }
@@ -1174,7 +1849,8 @@ impl ModuleLoader {
         let canonical_root = root_path
             .canonicalize()
             .unwrap_or_else(|_| root_path.to_path_buf());
-        self.loaded_files.insert(canonical_root.clone());
+        self.loaded_files
+            .insert((canonical_root.clone(), String::new()));
 
         // Use the already integrity-checked manifest when the caller supplies
         // one. Direct loader users still get strict parsing and read failures.
@@ -1189,11 +1865,23 @@ impl ModuleLoader {
         };
         let mut manifest_dir_opt = None;
         if let Some((manifest_path, manifest)) = loaded_manifest {
-            let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+            let manifest_dir = manifest_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
             manifest_dir_opt = Some(manifest_dir.to_path_buf());
             let canon_manifest_dir = manifest_dir
                 .canonicalize()
                 .unwrap_or_else(|_| manifest_dir.to_path_buf());
+            self.root_manifest_dir = Some(canon_manifest_dir.clone());
+            // Register the current package's own root so integration tests (`tests/*.syn`)
+            // and binaries can cleanly `import "<package_name>"` and `import "<package_name>/<submod>"`.
+            if !manifest.name.is_empty() {
+                self.search_paths.push(manifest_dir.to_path_buf());
+                self.search_paths.push(manifest_dir.join("src"));
+                self.package_roots
+                    .push((manifest.name.clone(), manifest_dir.to_path_buf()));
+            }
             for dep in &manifest.dependencies {
                 if let Some(path) = &dep.path {
                     validate_dependency_path(&dep.name, path).map_err(|error| {
@@ -1214,6 +1902,7 @@ impl ModuleLoader {
                     }
                     self.search_paths.push(direct.clone());
                     self.search_paths.push(direct.join("src"));
+                    self.package_roots.push((dep.name.clone(), direct));
                 }
                 if dep.git.is_some() {
                     let git_path = resolve_git_dependency(manifest_dir, dep).map_err(|error| {
@@ -1228,6 +1917,7 @@ impl ModuleLoader {
                     })?;
                     self.search_paths.push(git_path.clone());
                     self.search_paths.push(git_path.join("src"));
+                    self.package_roots.push((dep.name.clone(), git_path));
                 }
                 let package_dir = manifest_dir
                     .join(".syntra")
@@ -1235,10 +1925,29 @@ impl ModuleLoader {
                     .join(&dep.name);
                 self.search_paths.push(package_dir.clone());
                 self.search_paths.push(package_dir.join("src"));
+                if package_dir.is_dir() {
+                    self.package_roots.push((dep.name.clone(), package_dir));
+                }
 
                 let local_package_dir = manifest_dir.join("packages").join(&dep.name);
                 self.search_paths.push(local_package_dir.clone());
                 self.search_paths.push(local_package_dir.join("src"));
+                if local_package_dir.is_dir() {
+                    self.package_roots
+                        .push((dep.name.clone(), local_package_dir));
+                }
+            }
+            // Include transitive package roots from resolved dependencies' own manifests.
+            for (pkg_name, pkg_root) in collect_package_roots_readonly(manifest_dir, &manifest) {
+                let already = self
+                    .package_roots
+                    .iter()
+                    .any(|(n, r)| n == &pkg_name && r == &pkg_root);
+                if !already {
+                    self.search_paths.push(pkg_root.clone());
+                    self.search_paths.push(pkg_root.join("src"));
+                    self.package_roots.push((pkg_name, pkg_root));
+                }
             }
         }
         self.refresh_allowed_roots(&canonical_root, manifest_dir_opt.as_deref());
@@ -1262,8 +1971,7 @@ impl ModuleLoader {
 
         for item in root_prog.items {
             if let Item::Import(import_decl) = &item {
-                let imported_items =
-                    self.resolve_import(&import_decl.path, root_path, import_decl.span)?;
+                let imported_items = self.resolve_import(import_decl, root_path)?;
                 final_items.extend(imported_items);
             } else {
                 final_items.push(item);
@@ -1273,12 +1981,178 @@ impl ModuleLoader {
         Ok(Program { items: final_items })
     }
 
+    fn next_priv_id(&mut self) -> u64 {
+        self.priv_counter += 1;
+        self.priv_counter
+    }
+
+    /// Identifies the deepest canonical package root owning `file`, used to enforce
+    /// strict `Visibility::Package` vs `Visibility::Public` boundaries.
+    fn package_root_for_file(&self, file: &Path) -> Option<PathBuf> {
+        let canon = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        let mut best: Option<PathBuf> = None;
+        let mut consider = |root: PathBuf| {
+            if canon.starts_with(&root) {
+                let replace = match &best {
+                    None => true,
+                    Some(prev) => root.as_os_str().len() > prev.as_os_str().len(),
+                };
+                if replace {
+                    best = Some(root);
+                }
+            }
+        };
+        if let Some(ref rm) = self.root_manifest_dir {
+            consider(rm.clone());
+        }
+        for (_, r) in &self.package_roots {
+            if let Ok(cr) = r.canonicalize() {
+                consider(cr);
+            }
+        }
+        for sr in &self.stdlib_roots {
+            consider(sr.clone());
+        }
+        best
+    }
+
+    fn is_cross_package(&self, importer: &Path, imported: &Path) -> bool {
+        let r_from = self.package_root_for_file(importer);
+        let r_to = self.package_root_for_file(imported);
+        match (r_from, r_to) {
+            (Some(a), Some(b)) => a != b,
+            (None, Some(_)) | (Some(_), None) => true,
+            // Loose standalone scripts with no manifest in the same directory share package scope
+            (None, None) => false,
+        }
+    }
+
+    fn import_cache_key(kind: &ImportKind) -> String {
+        match kind {
+            ImportKind::Wildcard => String::new(),
+            ImportKind::Aliased(a) => format!("as:{a}"),
+            ImportKind::Selective(syms) => {
+                let mut parts: Vec<String> = syms
+                    .iter()
+                    .map(|s| match &s.alias {
+                        Some(al) => format!("{}={al}", s.name),
+                        None => s.name.clone(),
+                    })
+                    .collect();
+                parts.sort();
+                format!("sel:{}", parts.join(","))
+            }
+        }
+    }
+
+    /// Loads a module and its intra-package submodules as a cohesive unit, returning:
+    /// `(own_pkg_items, hidden_file_private_names, external_transitive_items)`.
+    #[allow(clippy::type_complexity)]
+    fn load_package_unit(
+        &mut self,
+        file: &Path,
+        unit_pkg_root: Option<&Path>,
+        record_wildcard_loaded: bool,
+        unit_visited: &mut HashSet<PathBuf>,
+        import_span: Span,
+    ) -> Result<(Vec<Item>, HashSet<String>, Vec<Item>), Vec<Diagnostic>> {
+        let canonical = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        if !unit_visited.insert(canonical.clone()) {
+            return Ok((Vec::new(), HashSet::new(), Vec::new()));
+        }
+        if record_wildcard_loaded && !self.loaded_files.insert((canonical.clone(), String::new())) {
+            return Ok((Vec::new(), HashSet::new(), Vec::new()));
+        }
+
+        let source = fs::read_to_string(file).map_err(|err| {
+            vec![Diagnostic::error(
+                "LANG-001",
+                format!("Failed to read imported file '{}': {}", file.display(), err),
+                import_span,
+            )]
+        })?;
+        self.sources.insert(canonical.clone(), source.clone());
+
+        let prog = syntra_syntax::parse(&source)?;
+        let mut own_file_items = Vec::new();
+        let mut file_private_names = HashSet::new();
+        let mut file_private_renames = HashMap::new();
+        let mut sub_own_items = Vec::new();
+        let mut sub_private_names = HashSet::new();
+        let mut external_items = Vec::new();
+
+        for item in prog.items {
+            if let Item::Import(child_import) = &item {
+                let child_file =
+                    self.find_module_file(&child_import.path, file)
+                        .ok_or_else(|| {
+                            vec![Diagnostic::error(
+                                "LANG-021",
+                                format!(
+                                    "Could not resolve import '{}' from '{}'",
+                                    child_import.path,
+                                    file.display()
+                                ),
+                                child_import.span,
+                            )]
+                        })?;
+                let child_pkg_root = self.package_root_for_file(&child_file);
+                let same_unit = matches!(
+                    (unit_pkg_root, child_pkg_root.as_deref()),
+                    (Some(a), Some(b)) if a == b
+                ) || (unit_pkg_root.is_none() && child_pkg_root.is_none());
+
+                if same_unit && matches!(child_import.kind, ImportKind::Wildcard) {
+                    let (so, sp, se) = self.load_package_unit(
+                        &child_file,
+                        unit_pkg_root,
+                        record_wildcard_loaded,
+                        unit_visited,
+                        child_import.span,
+                    )?;
+                    sub_own_items.extend(so);
+                    sub_private_names.extend(sp);
+                    external_items.extend(se);
+                } else {
+                    let ext = self.resolve_import(child_import, file)?;
+                    external_items.extend(ext);
+                }
+            } else {
+                // Always strip top-level `func main()` from imported modules so importing
+                // another package's `src/main.syn` never collides with the consumer's `func main()`.
+                if let Item::Function(ref f) = item {
+                    if f.name == "main" {
+                        continue;
+                    }
+                }
+                if let Some((name, Visibility::Private)) = item_name_and_visibility(&item) {
+                    let pid = self.next_priv_id();
+                    file_private_names.insert(name.to_string());
+                    file_private_renames.insert(name.to_string(), format!("__priv_f{pid}_{name}"));
+                }
+                own_file_items.push(item);
+            }
+        }
+
+        // Isolate file-private (`private`) symbols inside this file's own AST before combining
+        if !file_private_renames.is_empty() {
+            rewrite_items_with_renames(&mut own_file_items, &file_private_renames);
+        }
+
+        let mut combined_own = sub_own_items;
+        combined_own.extend(own_file_items);
+        let mut combined_priv = sub_private_names;
+        combined_priv.extend(file_private_names);
+        Ok((combined_own, combined_priv, external_items))
+    }
+
     fn resolve_import(
         &mut self,
-        import_path: &str,
+        import_decl: &ImportDecl,
         current_file: &Path,
-        import_span: Span,
     ) -> Result<Vec<Item>, Vec<Diagnostic>> {
+        let import_path = import_decl.path.as_str();
+        let import_span = import_decl.span;
         let resolved_file = self
             .find_module_file(import_path, current_file)
             .ok_or_else(|| {
@@ -1296,96 +2170,117 @@ impl ModuleLoader {
         let canonical = resolved_file
             .canonicalize()
             .unwrap_or_else(|_| resolved_file.clone());
-        if self.loaded_files.contains(&canonical) {
-            // Already loaded (prevents duplicate compilation and circular import loops)
+        let is_wildcard = matches!(import_decl.kind, ImportKind::Wildcard);
+        let cache_key = (canonical.clone(), Self::import_cache_key(&import_decl.kind));
+        if self.loaded_files.contains(&cache_key) {
             return Ok(Vec::new());
         }
-        self.loaded_files.insert(canonical.clone());
-
-        let source = fs::read_to_string(&resolved_file).map_err(|err| {
-            vec![Diagnostic::error(
-                "LANG-001",
-                format!(
-                    "Failed to read imported file '{}': {}",
-                    resolved_file.display(),
-                    err
-                ),
-                import_span,
-            )]
-        })?;
-
-        self.sources.insert(canonical, source.clone());
-
-        let prog = syntra_syntax::parse(&source)?;
-
-        let mut child_items = Vec::new();
-        for item in prog.items {
-            if let Item::Import(child_import) = &item {
-                let nested =
-                    self.resolve_import(&child_import.path, &resolved_file, child_import.span)?;
-                child_items.extend(nested);
-            } else {
-                child_items.push(item);
-            }
+        if !is_wildcard {
+            self.loaded_files.insert(cache_key);
         }
 
-        // Determine module name (e.g., from "utils.geometry" -> "geometry", "math.syn" -> "math")
-        let clean_path = import_path.strip_suffix(".syn").unwrap_or(import_path);
-        let mod_part = clean_path.rsplit('/').next().unwrap_or(clean_path);
-        let module_name = mod_part.rsplit('.').next().unwrap_or(mod_part);
+        let is_cross_pkg = self.is_cross_package(current_file, &resolved_file);
+        let imported_pkg_root = self.package_root_for_file(&resolved_file);
+        let mut unit_visited = HashSet::new();
+        let (mut own_items, file_private_names, external_items) = self.load_package_unit(
+            &resolved_file,
+            imported_pkg_root.as_deref(),
+            is_wildcard,
+            &mut unit_visited,
+            import_span,
+        )?;
 
-        let mut module_items = Vec::new();
+        // Classify items inside `own_items` as visible vs hidden according to strict Option 1 rules:
+        // - Cross-package: ONLY `Visibility::Public` is visible; `Visibility::Package` is hidden.
+        // - Same-package: BOTH `Visibility::Public` and `Visibility::Package` are visible.
+        // - `Visibility::Private` was already isolated per-file (`__priv_f*`) and tracked in `file_private_names`.
+        let mut visible_names: HashSet<String> = HashSet::new();
+        let mut pkg_hidden_names: HashSet<String> = HashSet::new();
+        let mut renames: HashMap<String, String> = HashMap::new();
+        let pkg_scope_id = self.next_priv_id();
 
-        // 1. Check if the file already defines a namespace matching this module name
-        let already_has_matching_namespace = child_items.iter().any(|item| {
-            if let Item::Namespace(ns) = item {
-                ns.name.eq_ignore_ascii_case(module_name)
-            } else {
-                false
-            }
-        });
-
-        // 2. Separate top-level items
-        let mut top_level_classes = Vec::new();
-        let mut top_level_funcs = Vec::new();
-        let mut other_items = Vec::new();
-
-        for item in child_items {
-            match item {
-                Item::Class(_) | Item::Interface(_) => {
-                    top_level_classes.push(item);
+        for item in &own_items {
+            if let Some((name, vis)) = item_name_and_visibility(item) {
+                if name.starts_with("__priv_") {
+                    continue;
                 }
-                Item::Function(_) => {
-                    top_level_funcs.push(item);
-                }
-                _ => {
-                    other_items.push(item);
+                if is_cross_pkg && vis != Visibility::Public {
+                    pkg_hidden_names.insert(name.to_string());
+                    renames.insert(name.to_string(), format!("__priv_p{pkg_scope_id}_{name}"));
+                } else {
+                    visible_names.insert(name.to_string());
                 }
             }
         }
 
-        // Always make classes/interfaces and other namespaces available at top-level
-        module_items.extend(top_level_classes.clone());
-        module_items.extend(other_items);
+        let mut output_items = external_items;
 
-        if already_has_matching_namespace {
-            // If already in a namespace, keep functions as-is
-            module_items.extend(top_level_funcs);
-        } else {
-            // Expose functions under module namespace: geometry.calculate_circle_area()
-            if !top_level_funcs.is_empty() {
-                module_items.push(Item::Namespace(NamespaceDecl {
-                    name: module_name.to_string(),
-                    doc: None,
-                    items: top_level_funcs.clone(),
-                    span: import_span,
-                }));
-                // Also expose at top level for convenience
-                module_items.extend(top_level_funcs);
+        match &import_decl.kind {
+            ImportKind::Wildcard => {
+                if !renames.is_empty() {
+                    rewrite_items_with_renames(&mut own_items, &renames);
+                }
+                output_items.extend(wrap_imported_module_items(
+                    import_path,
+                    own_items,
+                    import_span,
+                ));
+            }
+            ImportKind::Aliased(alias) => {
+                for name in &visible_names {
+                    renames.insert(name.clone(), format!("{alias}_{name}"));
+                }
+                rewrite_items_with_renames(&mut own_items, &renames);
+                output_items.extend(own_items);
+            }
+            ImportKind::Selective(symbols) => {
+                let mut selected_originals: HashSet<String> = HashSet::new();
+                for sym in symbols {
+                    if file_private_names.contains(&sym.name) {
+                        return Err(vec![Diagnostic::error(
+                            "LANG-022",
+                            format!(
+                                "Cannot import private symbol '{}' from '{}'",
+                                sym.name, import_path
+                            ),
+                            sym.span,
+                        )]);
+                    }
+                    if pkg_hidden_names.contains(&sym.name) {
+                        return Err(vec![Diagnostic::error(
+                            "LANG-022",
+                            format!(
+                                "Cannot import package-private symbol '{}' from external package '{}' (mark it `public` to export it)",
+                                sym.name, import_path
+                            ),
+                            sym.span,
+                        )]);
+                    }
+                    if !visible_names.contains(&sym.name) {
+                        return Err(vec![Diagnostic::error(
+                            "LANG-024",
+                            format!("Symbol '{}' not found in '{}'", sym.name, import_path),
+                            sym.span,
+                        )]);
+                    }
+                    selected_originals.insert(sym.name.clone());
+                    if let Some(ref local_alias) = sym.alias {
+                        renames.insert(sym.name.clone(), local_alias.clone());
+                    }
+                }
+                // Hide unselected visible symbols under a private prefix so selected items'
+                // method bodies still reference their sibling types cleanly without leaking names.
+                for name in &visible_names {
+                    if !selected_originals.contains(name) {
+                        renames.insert(name.clone(), format!("__priv_s{pkg_scope_id}_{name}"));
+                    }
+                }
+                rewrite_items_with_renames(&mut own_items, &renames);
+                output_items.extend(own_items);
             }
         }
 
-        Ok(module_items)
+        Ok(output_items)
     }
 
     fn find_module_file(&self, import_path: &str, current_file: &Path) -> Option<PathBuf> {
@@ -1393,88 +2288,62 @@ impl ModuleLoader {
 
         // 0. Shorthand standard library imports: `import "std/http.syn"` or `import "std/sqlite"`
         if let Some(std_rel) = import_path.strip_prefix("std/") {
-            let candidates = if std_rel.ends_with(".syn") {
-                vec![std_rel.to_string()]
+            let cand_rel = if std_rel.ends_with(".syn") {
+                std_rel.to_string()
             } else {
-                vec![format!("{std_rel}.syn"), format!("{std_rel}/mod.syn")]
+                format!("{std_rel}.syn")
             };
             for sp in &self.search_paths {
-                for cand_rel in &candidates {
-                    let direct_sp = sp.join(cand_rel);
-                    if direct_sp.is_file() && self.is_within_allowed_roots(&direct_sp) {
-                        return Some(direct_sp);
-                    }
-                }
-            }
-        }
-
-        // 1. If path is a direct file path ending in an extension or containing slashes
-        if import_path.ends_with(".syn")
-            || import_path.ends_with(".sy")
-            || import_path.ends_with(".ae")
-            || import_path.contains('/')
-            || import_path.contains('\\')
-        {
-            let direct = parent_dir.join(import_path);
-            if direct.is_file() && self.is_within_allowed_roots(&direct) {
-                return Some(direct);
-            }
-            for sp in &self.search_paths {
-                let direct_sp = sp.join(import_path);
+                let direct_sp = sp.join(&cand_rel);
                 if direct_sp.is_file() && self.is_within_allowed_roots(&direct_sp) {
                     return Some(direct_sp);
                 }
             }
         }
 
-        let clean_path = if let Some(stripped) = import_path.strip_suffix(".syn") {
-            stripped
-        } else if let Some(stripped) = import_path.strip_suffix(".sy") {
-            stripped
-        } else if let Some(stripped) = import_path.strip_suffix(".ae") {
-            stripped
-        } else {
-            import_path
-        };
-
-        // Convert dot notation to path: e.g. "utils.geometry" -> "utils/geometry"
-        let rel_str = clean_path.replace('.', "/");
-        let syn_name = format!("{rel_str}.syn");
-        let syn_mod = format!("{rel_str}/mod.syn");
-        let sy_name = format!("{rel_str}.sy");
-        let sy_mod = format!("{rel_str}/mod.sy");
-        let ae_name = format!("{rel_str}.ae");
-        let ae_mod = format!("{rel_str}/mod.ae");
-
-        let candidates = [
-            parent_dir.join(&syn_name),
-            parent_dir.join(&syn_mod),
-            parent_dir.join(&sy_name),
-            parent_dir.join(&sy_mod),
-            parent_dir.join(&ae_name),
-            parent_dir.join(&ae_mod),
-        ];
-
-        for c in &candidates {
-            if c.is_file() && self.is_within_allowed_roots(c) {
-                return Some(c.clone());
+        // 0.5. Declared package roots (`import "<pkg>"` -> strictly `src/main.syn`,
+        //      and `import "<pkg>/<subpath>"` -> strictly `src/<subpath>.syn`)
+        for (pkg_name, pkg_root) in &self.package_roots {
+            if let Some(found) = resolve_package_module_file(pkg_name, pkg_root, import_path) {
+                if self.is_within_allowed_roots(&found) {
+                    return Some(found);
+                }
             }
         }
 
-        // 2. Check search paths
-        for sp in &self.search_paths {
-            let sp_candidates = [
-                sp.join(&syn_name),
-                sp.join(&syn_mod),
-                sp.join(&sy_name),
-                sp.join(&sy_mod),
-                sp.join(&ae_name),
-                sp.join(&ae_mod),
-            ];
-            for c in &sp_candidates {
-                if c.is_file() && self.is_within_allowed_roots(c) {
-                    return Some(c.clone());
+        // 1. Direct relative or search-path `.syn` file path
+        if import_path.ends_with(".syn") || import_path.contains('/') || import_path.contains('\\')
+        {
+            let rel_with_ext = if import_path.ends_with(".syn") {
+                import_path.to_string()
+            } else {
+                format!("{import_path}.syn")
+            };
+            let direct = parent_dir.join(&rel_with_ext);
+            if direct.is_file() && self.is_within_allowed_roots(&direct) {
+                return Some(direct);
+            }
+            for sp in &self.search_paths {
+                let direct_sp = sp.join(&rel_with_ext);
+                if direct_sp.is_file() && self.is_within_allowed_roots(&direct_sp) {
+                    return Some(direct_sp);
                 }
+            }
+        }
+
+        let clean_path = import_path.strip_suffix(".syn").unwrap_or(import_path);
+        let rel_str = clean_path.replace('.', "/");
+        let syn_name = format!("{rel_str}.syn");
+
+        let direct_rel = parent_dir.join(&syn_name);
+        if direct_rel.is_file() && self.is_within_allowed_roots(&direct_rel) {
+            return Some(direct_rel);
+        }
+
+        for sp in &self.search_paths {
+            let c = sp.join(&syn_name);
+            if c.is_file() && self.is_within_allowed_roots(&c) {
+                return Some(c);
             }
         }
 
@@ -1810,5 +2679,147 @@ dep = []
             res.is_err(),
             "import escaping project root must be rejected"
         );
+    }
+
+    #[test]
+    fn resolves_git_path_and_transitive_packages_with_lib_and_submodules() {
+        let base = std::env::temp_dir().join(format!(
+            "syntra_loader_pkg_resolution_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+
+        // 1. Pre-populate cached git dependency using exact deterministic cache dir
+        let git_dep = PackageDependency {
+            name: "remote-kit".to_string(),
+            version: None,
+            path: None,
+            git: Some("https://github.com/example/remote-kit.git".to_string()),
+            branch: None,
+            tag: None,
+            rev: None,
+        };
+        let git_cache = git_dependency_cache_dir(&base, &git_dep).unwrap();
+        std::fs::create_dir_all(git_cache.join("src")).unwrap();
+        std::fs::write(
+            git_cache.join("src").join("main.syn"),
+            r#"public class RemoteClient {
+    public string endpoint;
+    new(string endpoint) {
+        this.endpoint = endpoint;
+    }
+    public func greet(string who): string {
+        return this.endpoint + ":" + who;
+    }
+}
+
+public func makeClient(string url): RemoteClient {
+    return new RemoteClient(url);
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            git_cache.join("src").join("extra.syn"),
+            "public func bonus(int x): int { return x + 10; }\n",
+        )
+        .unwrap();
+
+        // 2. Local path package with a transitive nested path package
+        let local_pkg = base.join("packages").join("local_kit");
+        let nested_pkg = local_pkg.join("vendor").join("core_math");
+        std::fs::create_dir_all(local_pkg.join("src")).unwrap();
+        std::fs::create_dir_all(nested_pkg.join("src")).unwrap();
+        std::fs::write(
+            nested_pkg.join("src").join("main.syn"),
+            "public func doubleVal(int n): int { return n * 2; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            local_pkg.join("Package.syn"),
+            r#"package Config {
+    name = "local_kit"
+    version = "0.1.0"
+    dependencies = [
+        Dependency.path("core_math", "vendor/core_math")
+    ]
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            local_pkg.join("src").join("main.syn"),
+            "import \"core_math\";\npublic func quad(int n): int { return doubleVal(doubleVal(n)); }\n",
+        )
+        .unwrap();
+
+        // 3. Root Package.syn + valid src/main.syn
+        std::fs::write(
+            base.join("Package.syn"),
+            r#"package Config {
+    name = "app"
+    version = "0.1.0"
+    dependencies = [
+        Dependency.git("remote-kit", "https://github.com/example/remote-kit.git"),
+        Dependency.path("local_kit", "packages/local_kit")
+    ]
+}
+"#,
+        )
+        .unwrap();
+
+        let main_ok = base.join("src").join("main.syn");
+        std::fs::write(
+            &main_ok,
+            r#"import "remote-kit";
+import "remote-kit/extra";
+import "local_kit";
+
+func main(): int {
+    RemoteClient c = remote_kit.makeClient("https://api.example.com");
+    string msg = c.greet("Ada");
+    int score = extra.bonus(quad(3));
+    return msg.length() + score;
+}
+"#,
+        )
+        .unwrap();
+
+        let mut loader = ModuleLoader::new();
+        let prog = loader
+            .load_program(&main_ok)
+            .expect("git, submodule, path, and transitive package imports must resolve");
+        crate::check(&prog).expect("valid typed usage of git/path packages must typecheck cleanly");
+
+        // 4. Verify invalid type usage against the git package IS rejected by the type checker!
+        let main_bad = base.join("src").join("bad.syn");
+        std::fs::write(
+            &main_bad,
+            r#"import "remote-kit";
+
+func main(): void {
+    RemoteClient c = remote_kit.makeClient("https://api.example.com");
+    int wrong = c.greet("Ada");
+    c.nonExistentMethod();
+}
+"#,
+        )
+        .unwrap();
+        let mut bad_loader = ModuleLoader::new();
+        let bad_prog = bad_loader.load_program(&main_bad).unwrap();
+        let bad_err = crate::check(&bad_prog);
+        assert!(
+            bad_err.is_err(),
+            "type mismatches and unknown methods on git packages must fail typechecking"
+        );
+
+        // 5. Verify path traversal inside package submodule import is rejected
+        assert!(
+            resolve_package_module_file("remote-kit", &git_cache, "remote-kit/../outside")
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
