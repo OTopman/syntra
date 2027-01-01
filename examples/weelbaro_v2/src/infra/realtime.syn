@@ -1,0 +1,68 @@
+// Real-time mobility bridge: RedisSubscriber Pub/Sub -> Async WebSocketHub (`/ws/mobility`).
+// Fans out dispatch offers, ride acceptances, trip status updates, live GPS telematics, and chat messages.
+import "redis";
+import "telemetry";
+import "web";
+import "config";
+
+public class RealtimeModule {
+    public WebSocketHub wsHub;
+    public RedisSubscriber subscriber;
+    public RedisPool redisPool;
+    public string channel;
+    private Task<int> bridgeTask;
+
+    new(WeelbaroConfig cfg, RedisPool pool, Counter wsCounter) {
+        this.redisPool = pool;
+        this.channel = cfg.mobilityEventsChannel;
+        this.wsHub = new WebSocketHub();
+
+        RedisSubscriber sub = pool.subscriber();
+        sub.subscribe([this.channel]);
+        this.subscriber = sub;
+
+        WebSocketHub hubRef = this.wsHub;
+        Counter counterRef = wsCounter;
+        this.bridgeTask = Task.spawn(() => {
+            while (true) {
+                RedisMessage? msgOpt = sub.nextMessage();
+                if (msgOpt == null) {
+                    break;
+                }
+                RedisMessage msg = msgOpt!;
+                if (msg.kind == "message") {
+                    hubRef.broadcastAsync(msg.payload);
+                    counterRef.inc();
+                }
+            }
+            return 0;
+        });
+    }
+
+    public func registerRoutes(App app): void {
+        WebSocketHub hubRef = this.wsHub;
+        app.wsAsync(
+            "/ws/mobility",
+            new WsCallbacks()
+                .onOpen((AsyncWebSocket ws) => {
+                    hubRef.registerAsync(ws);
+                })
+                .onClose((AsyncWebSocket ws, int code, string reason) => {
+                    hubRef.unregisterAsync(ws);
+                })
+        );
+    }
+
+    public func publishEvent(string jsonPayload): void {
+        this.redisPool.publish(this.channel, jsonPayload);
+    }
+
+    public func connectedClients(): int {
+        return this.wsHub.asyncCount();
+    }
+
+    public func shutdown(): void {
+        this.subscriber.close();
+        this.bridgeTask.join();
+    }
+}

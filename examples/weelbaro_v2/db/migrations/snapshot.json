@@ -1,0 +1,529 @@
+{
+  "version": 1,
+  "sourceDialect": "sqlite",
+  "tables": [
+    {
+      "name": "users",
+      "dbName": "users",
+      "modelName": "User",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"email","columnName":"email","kind":"varchar","length":255,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":true,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"phone","columnName":"phone","kind":"varchar","length":50,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":true,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"firstName","columnName":"first_name","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"lastName","columnName":"last_name","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"passwordHash","columnName":"password_hash","kind":"text","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":true,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"mode","columnName":"mode","kind":"enum","length":0,"enumValues":["passenger","driver"],"enumTypeName":"UserMode","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"passenger","hasFk":false},
+        {"fieldName":"role","columnName":"role","kind":"enum","length":0,"enumValues":["passenger","driver","admin"],"enumTypeName":"UserRole","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"passenger","hasFk":false},
+        {"fieldName":"status","columnName":"status","kind":"enum","length":0,"enumValues":["active","suspended","closed"],"enumTypeName":"UserStatus","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"active","hasFk":false},
+        {"fieldName":"balanceKobo","columnName":"balance_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"0","hasFk":false},
+        {"fieldName":"rating","columnName":"rating","kind":"float","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"float","defaultValue":"5.0","hasFk":false},
+        {"fieldName":"ratingCount","columnName":"rating_count","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"0","hasFk":false},
+        {"fieldName":"isOnline","columnName":"is_online","kind":"boolean","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"bool","defaultValue":"false","hasFk":false},
+        {"fieldName":"isAvailable","columnName":"is_available","kind":"boolean","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"bool","defaultValue":"false","hasFk":false},
+        {"fieldName":"isCashEnabled","columnName":"is_cash_enabled","kind":"boolean","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"bool","defaultValue":"true","hasFk":false},
+        {"fieldName":"referralCode","columnName":"referral_code","kind":"varchar","length":32,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":true,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"activeVehicleId","columnName":"active_vehicle_id","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"city","columnName":"city","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"Lagos","hasFk":false},
+        {"fieldName":"state","columnName":"state","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"Lagos","hasFk":false},
+        {"fieldName":"deletedAt","columnName":"deleted_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":true,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false},
+        {"fieldName":"updatedAt","columnName":"updated_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":true,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "emergency_contacts",
+      "dbName": "emergency_contacts",
+      "modelName": "EmergencyContact",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"userId","columnName":"user_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"CASCADE","onUpdate":""}},
+        {"fieldName":"name","columnName":"name","kind":"varchar","length":150,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"phone","columnName":"phone","kind":"varchar","length":50,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"relationship","columnName":"relationship","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"family","hasFk":false},
+        {"fieldName":"isPrimary","columnName":"is_primary","kind":"boolean","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"bool","defaultValue":"false","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+        {"name":"idx_emergency_contacts_user","isUnique":false,"fields":["userId"],"columns":["user_id"],"directions":["ASC"]}
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "vehicles",
+      "dbName": "vehicles",
+      "modelName": "Vehicle",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"ownerId","columnName":"owner_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"driverId","columnName":"driver_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"make","columnName":"make","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"model","columnName":"model","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"year","columnName":"year","kind":"varchar","length":8,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"color","columnName":"color","kind":"varchar","length":50,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"seats","columnName":"seats","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"4","hasFk":false},
+        {"fieldName":"plateNumber","columnName":"plate_number","kind":"varchar","length":64,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":true,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"vehicleType","columnName":"vehicle_type","kind":"enum","length":0,"enumValues":["car","bus","tricycle","motorcycle"],"enumTypeName":"VehicleVehicleType","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"car","hasFk":false},
+        {"fieldName":"category","columnName":"category","kind":"enum","length":0,"enumValues":["internal","external"],"enumTypeName":"VehicleCategory","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"external","hasFk":false},
+        {"fieldName":"status","columnName":"status","kind":"enum","length":0,"enumValues":["reviewing","approved","rejected"],"enumTypeName":"VehicleStatus","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"reviewing","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false},
+        {"fieldName":"updatedAt","columnName":"updated_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":true,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+        {"name":"idx_vehicles_driver_status","isUnique":false,"fields":["driverId","status"],"columns":["driver_id","status"],"directions":["ASC","ASC"]}
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "driver_plans",
+      "dbName": "driver_plans",
+      "modelName": "DriverPlan",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"driverId","columnName":"driver_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"CASCADE","onUpdate":""}},
+        {"fieldName":"planDate","columnName":"plan_date","kind":"varchar","length":16,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"plan","columnName":"plan","kind":"enum","length":0,"enumValues":["daily_flat","percentage"],"enumTypeName":"DriverPlanPlan","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"daily_flat","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+        {"name":"uq_driver_plans_driver_date","isUnique":true,"fields":["driverId","planDate"],"columns":["driver_id","plan_date"],"directions":["ASC","ASC"]}
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "bus_routes",
+      "dbName": "bus_routes",
+      "modelName": "BusRoute",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"code","columnName":"code","kind":"varchar","length":50,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":true,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"originName","columnName":"origin_name","kind":"varchar","length":150,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"destinationName","columnName":"destination_name","kind":"varchar","length":150,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"amountKobo","columnName":"amount_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"isActive","columnName":"is_active","kind":"boolean","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"bool","defaultValue":"true","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "ride_requests",
+      "dbName": "ride_requests",
+      "modelName": "RideRequest",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"riderId","columnName":"rider_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"driverId","columnName":"driver_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"vehicleId","columnName":"vehicle_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"vehicles","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"status","columnName":"status","kind":"enum","length":0,"enumValues":["searching","assigned","cancelled","expired"],"enumTypeName":"RideRequestStatus","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"searching","hasFk":false},
+        {"fieldName":"originAddress","columnName":"origin_address","kind":"varchar","length":255,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"destinationAddress","columnName":"destination_address","kind":"varchar","length":255,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"originLat","columnName":"origin_lat","kind":"float","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"originLng","columnName":"origin_lng","kind":"float","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"destLat","columnName":"dest_lat","kind":"float","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"destLng","columnName":"dest_lng","kind":"float","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"distanceKm","columnName":"distance_km","kind":"float","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"estimatedDurationSec","columnName":"estimated_duration_sec","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"amountKobo","columnName":"amount_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"discountKobo","columnName":"discount_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"0","hasFk":false},
+        {"fieldName":"voucherCode","columnName":"voucher_code","kind":"varchar","length":64,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"paymentMethod","columnName":"payment_method","kind":"enum","length":0,"enumValues":["wallet","cash","reward"],"enumTypeName":"RideRequestPaymentMethod","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"wallet","hasFk":false},
+        {"fieldName":"cancellationReason","columnName":"cancellation_reason","kind":"varchar","length":255,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"expiresAtMs","columnName":"expires_at_ms","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false},
+        {"fieldName":"updatedAt","columnName":"updated_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":true,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+        {"name":"idx_ride_requests_status_created","isUnique":false,"fields":["status","createdAt"],"columns":["status","created_at"],"directions":["ASC","DESC"]}
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "trips",
+      "dbName": "trips",
+      "modelName": "Trip",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"driverId","columnName":"driver_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"vehicleId","columnName":"vehicle_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"vehicles","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"requestId","columnName":"request_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":true,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"ride_requests","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"routeCode","columnName":"route_code","kind":"varchar","length":50,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"category","columnName":"category","kind":"enum","length":0,"enumValues":["solo","shared"],"enumTypeName":"TripCategory","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"solo","hasFk":false},
+        {"fieldName":"originAddress","columnName":"origin_address","kind":"varchar","length":255,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"destinationAddress","columnName":"destination_address","kind":"varchar","length":255,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"seats","columnName":"seats","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"4","hasFk":false},
+        {"fieldName":"seatsBooked","columnName":"seats_booked","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"0","hasFk":false},
+        {"fieldName":"distanceKm","columnName":"distance_km","kind":"float","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"amountPerSeatKobo","columnName":"amount_per_seat_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"status","columnName":"status","kind":"enum","length":0,"enumValues":["pending","at_pickup","in_transit","completed","cancelled"],"enumTypeName":"TripStatus","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"pending","hasFk":false},
+        {"fieldName":"receiptKey","columnName":"receipt_key","kind":"varchar","length":255,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false},
+        {"fieldName":"updatedAt","columnName":"updated_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":true,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+        {"name":"idx_trips_driver_status","isUnique":false,"fields":["driverId","status"],"columns":["driver_id","status"],"directions":["ASC","ASC"]},
+        {"name":"idx_trips_category_status","isUnique":false,"fields":["category","status"],"columns":["category","status"],"directions":["ASC","ASC"]}
+      ],
+      "checks": [
+      ],
+      "triggers": [
+        {"name":"trips_audit_insert","timing":"AFTER INSERT","bodySql":"INSERT INTO audit_events (entity, entity_id, event_type) VALUES ('trip', NEW.id, 'created');"}
+      ]
+    },
+    {
+      "name": "bookings",
+      "dbName": "bookings",
+      "modelName": "Booking",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"tripId","columnName":"trip_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"trips","targetField":"id","targetColumn":"id","onDelete":"CASCADE","onUpdate":""}},
+        {"fieldName":"passengerId","columnName":"passenger_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"seats","columnName":"seats","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"1","hasFk":false},
+        {"fieldName":"amountKobo","columnName":"amount_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"discountKobo","columnName":"discount_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"0","hasFk":false},
+        {"fieldName":"netAmountKobo","columnName":"net_amount_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"paymentMethod","columnName":"payment_method","kind":"enum","length":0,"enumValues":["wallet","cash","reward"],"enumTypeName":"BookingPaymentMethod","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"wallet","hasFk":false},
+        {"fieldName":"status","columnName":"status","kind":"enum","length":0,"enumValues":["pending","onboarded","completed","cancelled"],"enumTypeName":"BookingStatus","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"pending","hasFk":false},
+        {"fieldName":"originAddress","columnName":"origin_address","kind":"varchar","length":255,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"destinationAddress","columnName":"destination_address","kind":"varchar","length":255,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"settlementReference","columnName":"settlement_reference","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false},
+        {"fieldName":"updatedAt","columnName":"updated_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":true,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+        {"name":"idx_bookings_trip_status","isUnique":false,"fields":["tripId","status"],"columns":["trip_id","status"],"directions":["ASC","ASC"]},
+        {"name":"idx_bookings_passenger","isUnique":false,"fields":["passengerId"],"columns":["passenger_id"],"directions":["ASC"]}
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "driver_settlements",
+      "dbName": "driver_settlements",
+      "modelName": "DriverSettlement",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"reference","columnName":"reference","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":true,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"driverId","columnName":"driver_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"tripId","columnName":"trip_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":true,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"trips","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"grossAmountKobo","columnName":"gross_amount_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"commissionKobo","columnName":"commission_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"vatKobo","columnName":"vat_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"netPayoutKobo","columnName":"net_payout_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"planUsed","columnName":"plan_used","kind":"enum","length":0,"enumValues":["daily_flat","percentage"],"enumTypeName":"DriverSettlementPlanUsed","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"daily_flat","hasFk":false},
+        {"fieldName":"settlementDate","columnName":"settlement_date","kind":"varchar","length":16,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"status","columnName":"status","kind":"enum","length":0,"enumValues":["pending","success","failed"],"enumTypeName":"DriverSettlementStatus","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"success","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+        {"name":"idx_settlements_driver_date","isUnique":false,"fields":["driverId","settlementDate"],"columns":["driver_id","settlement_date"],"directions":["ASC","ASC"]}
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "transactions",
+      "dbName": "transactions",
+      "modelName": "Transaction",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"reference","columnName":"reference","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":true,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"userId","columnName":"user_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"tripId","columnName":"trip_id","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"bookingId","columnName":"booking_id","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"settlementReference","columnName":"settlement_reference","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"txType","columnName":"tx_type","kind":"enum","length":0,"enumValues":["credit","debit"],"enumTypeName":"TransactionTxType","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"method","columnName":"method","kind":"enum","length":0,"enumValues":["wallet","reward","cash","transfer","card"],"enumTypeName":"TransactionMethod","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"wallet","hasFk":false},
+        {"fieldName":"category","columnName":"category","kind":"enum","length":0,"enumValues":["booking","settlement","commission","vat","deposit","withdraw","cashback","reward"],"enumTypeName":"TransactionCategory","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"status","columnName":"status","kind":"enum","length":0,"enumValues":["pending","success","failed","refunded"],"enumTypeName":"TransactionStatus","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"success","hasFk":false},
+        {"fieldName":"amountKobo","columnName":"amount_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"balanceBeforeKobo","columnName":"balance_before_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"balanceAfterKobo","columnName":"balance_after_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"narration","columnName":"narration","kind":"varchar","length":255,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+        {"name":"idx_txs_user_created","isUnique":false,"fields":["userId","createdAt"],"columns":["user_id","created_at"],"directions":["ASC","DESC"]},
+        {"name":"idx_txs_trip","isUnique":false,"fields":["tripId"],"columns":["trip_id"],"directions":["ASC"]}
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "driver_breadcrumbs",
+      "dbName": "driver_breadcrumbs",
+      "modelName": "DriverBreadcrumb",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":true,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"tripId","columnName":"trip_id","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"driverId","columnName":"driver_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"latitude","columnName":"latitude","kind":"float","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"longitude","columnName":"longitude","kind":"float","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"speedKph","columnName":"speed_kph","kind":"float","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"float","defaultValue":"0.0","hasFk":false},
+        {"fieldName":"bearingDeg","columnName":"bearing_deg","kind":"float","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"float","defaultValue":"0.0","hasFk":false},
+        {"fieldName":"recordedAtMs","columnName":"recorded_at_ms","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+        {"name":"idx_breadcrumbs_driver_time","isUnique":false,"fields":["driverId","recordedAtMs"],"columns":["driver_id","recorded_at_ms"],"directions":["ASC","DESC"]}
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "reviews",
+      "dbName": "reviews",
+      "modelName": "Review",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"tripId","columnName":"trip_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"trips","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"bookingId","columnName":"booking_id","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"senderId","columnName":"sender_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"receiverId","columnName":"receiver_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"rating","columnName":"rating","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"comment","columnName":"comment","kind":"varchar","length":255,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+        {"name":"idx_reviews_receiver","isUnique":false,"fields":["receiverId"],"columns":["receiver_id"],"directions":["ASC"]}
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "reward_wallets",
+      "dbName": "reward_wallets",
+      "modelName": "RewardWallet",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"userId","columnName":"user_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":true,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"CASCADE","onUpdate":""}},
+        {"fieldName":"balanceKobo","columnName":"balance_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"0","hasFk":false},
+        {"fieldName":"totalEarnedKobo","columnName":"total_earned_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"0","hasFk":false},
+        {"fieldName":"totalSpentKobo","columnName":"total_spent_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"0","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false},
+        {"fieldName":"updatedAt","columnName":"updated_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":true,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "vouchers",
+      "dbName": "vouchers",
+      "modelName": "Voucher",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"code","columnName":"code","kind":"varchar","length":64,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":true,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"description","columnName":"description","kind":"varchar","length":200,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"","hasFk":false},
+        {"fieldName":"category","columnName":"category","kind":"enum","length":0,"enumValues":["flat","percentage","free_ride"],"enumTypeName":"VoucherCategory","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"amountValue","columnName":"amount_value","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"cappedAtKobo","columnName":"capped_at_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"0","hasFk":false},
+        {"fieldName":"maxUse","columnName":"max_use","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"100","hasFk":false},
+        {"fieldName":"usedCount","columnName":"used_count","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"0","hasFk":false},
+        {"fieldName":"isActive","columnName":"is_active","kind":"boolean","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"bool","defaultValue":"true","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "voucher_redemptions",
+      "dbName": "voucher_redemptions",
+      "modelName": "VoucherRedemption",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"userId","columnName":"user_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"voucherId","columnName":"voucher_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"vouchers","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"discountKobo","columnName":"discount_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+        {"name":"idx_redemptions_user_voucher","isUnique":false,"fields":["userId","voucherId"],"columns":["user_id","voucher_id"],"directions":["ASC","ASC"]}
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "chat_messages",
+      "dbName": "chat_messages",
+      "modelName": "ChatMessage",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"tripId","columnName":"trip_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"trips","targetField":"id","targetColumn":"id","onDelete":"CASCADE","onUpdate":""}},
+        {"fieldName":"senderId","columnName":"sender_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"receiverId","columnName":"receiver_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"sentBy","columnName":"sent_by","kind":"enum","length":0,"enumValues":["driver","passenger"],"enumTypeName":"ChatMessageSentBy","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"msgType","columnName":"msg_type","kind":"enum","length":0,"enumValues":["text","preset","location"],"enumTypeName":"ChatMessageMsgType","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"text","hasFk":false},
+        {"fieldName":"content","columnName":"content","kind":"text","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"isRead","columnName":"is_read","kind":"boolean","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"bool","defaultValue":"false","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+        {"name":"idx_chat_trip_created","isUnique":false,"fields":["tripId","createdAt"],"columns":["trip_id","created_at"],"directions":["ASC","ASC"]}
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "companies",
+      "dbName": "companies",
+      "modelName": "Company",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"name","columnName":"name","kind":"varchar","length":225,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"workEmail","columnName":"work_email","kind":"varchar","length":255,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":true,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"address","columnName":"address","kind":"varchar","length":255,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"","hasFk":false},
+        {"fieldName":"balanceKobo","columnName":"balance_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"0","hasFk":false},
+        {"fieldName":"status","columnName":"status","kind":"enum","length":0,"enumValues":["active","pending","closed"],"enumTypeName":"CompanyStatus","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"string","defaultValue":"active","hasFk":false},
+        {"fieldName":"managerId","columnName":"manager_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false},
+        {"fieldName":"updatedAt","columnName":"updated_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":true,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "company_employees",
+      "dbName": "company_employees",
+      "modelName": "CompanyEmployee",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":false,"isDefaultRandom":true,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"random","defaultValue":"","hasFk":false},
+        {"fieldName":"companyId","columnName":"company_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"companies","targetField":"id","targetColumn":"id","onDelete":"CASCADE","onUpdate":""}},
+        {"fieldName":"userId","columnName":"user_id","kind":"uuid","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":false,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":true,"fk":{"targetTable":"users","targetField":"id","targetColumn":"id","onDelete":"","onUpdate":""}},
+        {"fieldName":"email","columnName":"email","kind":"varchar","length":200,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"allowanceKobo","columnName":"allowance_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"0","hasFk":false},
+        {"fieldName":"spentKobo","columnName":"spent_kobo","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"int","defaultValue":"0","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+        {"name":"uq_company_employee_email","isUnique":true,"fields":["companyId","email"],"columns":["company_id","email"],"directions":["ASC","ASC"]}
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    },
+    {
+      "name": "audit_events",
+      "dbName": "audit_events",
+      "modelName": "AuditEvent",
+      "isSyntheticJoinTable": false,
+      "compositePrimaryKeyFields": [],
+      "compositePrimaryKeyCols": [],
+      "columns": [
+        {"fieldName":"id","columnName":"id","kind":"int","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":true,"isAutoIncrement":true,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"entity","columnName":"entity","kind":"varchar","length":64,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"entityId","columnName":"entity_id","kind":"varchar","length":100,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"eventType","columnName":"event_type","kind":"varchar","length":64,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":false,"isOnUpdateNow":false,"hasDefault":false,"defaultKind":"none","defaultValue":"","hasFk":false},
+        {"fieldName":"createdAt","columnName":"created_at","kind":"timestamp","length":0,"enumValues":[],"enumTypeName":"","isPrimaryKey":false,"isAutoIncrement":false,"isDefaultRandom":false,"isNotNull":true,"isUnique":false,"isHidden":false,"isSoftDelete":false,"isDefaultNow":true,"isOnUpdateNow":false,"hasDefault":true,"defaultKind":"now","defaultValue":"","hasFk":false}
+      ],
+      "indexes": [
+      ],
+      "checks": [
+      ],
+      "triggers": [
+      ]
+    }
+  ]
+}

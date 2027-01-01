@@ -1,0 +1,162 @@
+// WeelbaroApp composition root: wires all infrastructure and domain modules together
+// and manages the async non-blocking HTTP + WebSocket server lifecycle.
+import "redis";
+import "storage";
+import "web";
+import "generated/kestrel";
+import "config";
+import "infra/database";
+import "infra/telemetry";
+import "infra/realtime";
+import "modules/health/health_routes";
+import "modules/auth/auth_module";
+import "modules/vehicles/vehicles_module";
+import "modules/pricing/pricing_service";
+import "modules/reward/reward_module";
+import "modules/bus_route/bus_route_module";
+import "modules/ride_request/ride_request_module";
+import "modules/trip/trip_module";
+import "modules/payment/payment_module";
+import "modules/communication/communication_module";
+import "modules/company/company_module";
+
+public class WeelbaroApp {
+    public WeelbaroConfig config;
+    public DatabaseModule database;
+    public TelemetryModule telemetry;
+    public RedisPool redisPool;
+    public RealtimeModule realtime;
+    public S3Client storage;
+    public AuthModule auth;
+    public PricingService pricing;
+    public RewardService rewards;
+    public RideRequestService rideRequests;
+    public TripService trips;
+    public DemoSeed seed;
+    public App webApp;
+    public int boundPort;
+    private Task<int>? serverTask;
+
+    new(WeelbaroConfig cfg, bool resetDb) {
+        this.config = cfg;
+        this.boundPort = 0;
+        this.serverTask = null;
+
+        // 1. Database + migrations + deterministic Weelbaro seed
+        this.database = new DatabaseModule(cfg, resetDb);
+        this.seed = this.database.seedDemoData();
+
+        // 2. Observability (bounded JSON logs, OTLP tracing, Prometheus metrics, SQL query hooks)
+        this.telemetry = new TelemetryModule(cfg);
+        this.telemetry.instrumentDatabase(this.database.db);
+
+        // 3. Redis pool + live Pub/Sub -> Async WebSocketHub (/ws/mobility)
+        RedisConfig rCfg = RedisConfig.tcp(cfg.redisHost, cfg.redisPort).poolSize(cfg.redisPoolSize);
+        this.redisPool = RedisPool.connect(rCfg);
+        this.realtime = new RealtimeModule(cfg, this.redisPool, this.telemetry.wsEventsCounter);
+
+        // 4. S3 / R2 / MinIO SigV4 client for immutable trip receipts
+        this.storage = new S3Client(
+            S3Config.endpoint(cfg.s3Host, cfg.s3Port, cfg.s3UseTls, cfg.s3Region, cfg.s3Bucket)
+                .credentials(cfg.s3AccessKey, cfg.s3SecretKey)
+                .pathStyle(true)
+                .retries(1)
+        );
+
+        // 5. Auth (ES256 JWT + live RFC 7517 JWKS)
+        this.auth = new AuthModule(cfg);
+
+        // 6. Core domain services
+        this.pricing = new PricingService(cfg);
+        this.rewards = new RewardService(this.database.db);
+        this.rideRequests = new RideRequestService(
+            this.database.db,
+            this.redisPool,
+            this.realtime,
+            this.pricing,
+            this.rewards,
+            this.telemetry.tracer
+        );
+        this.trips = new TripService(
+            this.database.db,
+            this.storage,
+            this.realtime,
+            this.pricing,
+            this.rewards,
+            cfg,
+            this.telemetry.ridesSettledCounter,
+            this.telemetry.tracer
+        );
+
+        // 7. Wire HTTP server, OpenAPI 3.0.3 Swagger UI + BearerAuth, middlewares, WS, and all domain modules
+        this.webApp = new App();
+        this.webApp
+            .setApiInfo(
+                "Weelbaro v2 Mobility API",
+                "2.0.0",
+                "Production Syntra backend for Weelbaro: Solo & Shared Carpool Rides, Shuttle Bus Routes, Daily-Flat (₦2,000 cap) & Percentage+VAT Commission Ledger, Rewards & Vouchers, Trip Chat, Corporate Fleets, S3 SigV4 Receipts, and Async WebSockets."
+            )
+            .addBearerAuth("BearerAuth", "JWT")
+            .enableSwagger("/docs");
+
+        this.telemetry.installMiddleware(this.webApp);
+        this.auth.installMiddleware(this.webApp);
+        this.realtime.registerRoutes(this.webApp);
+
+        HealthRoutes.register(this.webApp, this.database.db, this.redisPool, this.telemetry);
+        AuthModule.registerUserRoutes(this.webApp, this.database.db);
+        VehiclesModule.registerRoutes(this.webApp, this.database.db);
+        RewardService.registerRoutes(this.webApp, this.rewards);
+        BusRouteModule.registerRoutes(this.webApp, this.database.db);
+        RideRequestService.registerRoutes(this.webApp, this.rideRequests);
+        TripService.registerRoutes(this.webApp, this.trips);
+        PaymentModule.registerRoutes(this.webApp, this.database.db, this.pricing, cfg);
+        CommunicationModule.registerRoutes(this.webApp, this.database.db, this.realtime);
+        CompanyModule.registerRoutes(this.webApp, this.database.db);
+    }
+
+    public func enableTokenAuth((string, string) => string signTokenFn): void {
+        AuthModule.registerAuthEndpoints(this.webApp, this.database.db, signTokenFn);
+    }
+
+    public func startAsync(): int {
+        App server = this.webApp;
+        string host = this.config.listenHost;
+        int port = this.config.listenPort;
+        int workers = this.config.workerThreads;
+
+        this.serverTask = Task.spawn(() => {
+            server.listenAsyncOn(host, port, workers);
+            return 0;
+        });
+
+        while (this.webApp.boundPort.load() == 0) {
+            Task.sleep(10);
+        }
+        this.boundPort = this.webApp.boundPort.load();
+        return this.boundPort;
+    }
+
+    public func startBlocking(): void {
+        this.telemetry.startBackgroundFlusher(1000);
+        this.boundPort = this.config.listenPort;
+        this.webApp.listenAsyncOn(
+            this.config.listenHost,
+            this.config.listenPort,
+            this.config.workerThreads
+        );
+    }
+
+    public func stop(): void {
+        this.webApp.stop();
+        if (this.serverTask != null) {
+            Task<int> t = this.serverTask!;
+            t.join();
+            this.serverTask = null;
+        }
+        this.realtime.shutdown();
+        this.redisPool.close();
+        this.telemetry.shutdown();
+        this.database.close();
+    }
+}

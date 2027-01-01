@@ -1,0 +1,34 @@
+// Automated full-stack E2E verification entry point for Weelbaro v2:
+//   syn run src/e2e.syn
+//   syn build --release src/e2e.syn -o /tmp/weelbaro_e2e && /tmp/weelbaro_e2e
+import "config";
+import "app";
+import "infra/loopback_infra";
+import "testing/e2e_runner";
+
+func main(): void {
+    LoopbackEnv env = new LoopbackEnv();
+    env.start();
+
+    WeelbaroConfig cfg = env.toE2eConfig();
+    WeelbaroApp app = new WeelbaroApp(cfg, true);
+    app.enableTokenAuth((string userId, string role) => {
+        return env.signUserToken(userId, role, cfg);
+    });
+
+    try {
+        app.startAsync();
+        WeelbaroE2ERunner.runLiveVerification(app, env);
+    } finally {
+        app.stop();
+        env.stop();
+    }
+
+    WeelbaroE2ERunner.verifyOnDiskDurability(cfg.dbPath);
+
+    if (File.exists(cfg.dbPath)) { File.delete(cfg.dbPath); }
+    if (File.exists(cfg.dbPath + "-wal")) { File.delete(cfg.dbPath + "-wal"); }
+    if (File.exists(cfg.dbPath + "-shm")) { File.delete(cfg.dbPath + "-shm"); }
+
+    println("WEELBARO_V2_FULLSTACK_E2E_OK");
+}

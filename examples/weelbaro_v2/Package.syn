@@ -1,0 +1,15 @@
+// Package.syn - Weelbaro v2 Production Mobility API (Syntra)
+// Installs all 5 official ecosystem packages directly from GitHub v0.1.0 tags.
+package Config {
+    name = "weelbaro_v2"
+    version = "2.0.0"
+    edition = "2026"
+
+    dependencies = [
+        Dependency.gitTag("kestrel", "https://github.com/OTopman/kestrel.git", "v0.1.0"),
+        Dependency.gitTag("redis", "https://github.com/OTopman/syntra-redis.git", "v0.1.0"),
+        Dependency.gitTag("jwt", "https://github.com/OTopman/syntra-jwt.git", "v0.1.0"),
+        Dependency.gitTag("storage", "https://github.com/OTopman/syntra-storage.git", "v0.1.0"),
+        Dependency.gitTag("telemetry", "https://github.com/OTopman/syntra-telemetry.git", "v0.1.0")
+    ]
+}

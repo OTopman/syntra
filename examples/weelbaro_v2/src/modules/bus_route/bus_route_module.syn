@@ -1,0 +1,50 @@
+// Bus & Shuttle Corridor Routes module (`GET/POST /api/v1/routes`).
+import "web";
+import "kestrel";
+import "generated/kestrel";
+import "shared/http_utils";
+
+public class BusRouteModule {
+    public static func registerRoutes(App app, Kestrel db): void {
+        app.get("/api/v1/routes", (Context ctx) => {
+            BusRoute[] list = db.busRoutes.all();
+            string[] items = [];
+            int i = 0;
+            while (i < list.length()) {
+                items.push(list[i].toJson());
+                i = i + 1;
+            }
+            ctx.status(200).json("{\"routes\":[" + items.join(",") + "],\"count\":" + list.length() + "}");
+        })
+        .tag("Bus Routes")
+        .summary("List active Lagos shuttle and intercity fixed-fare routes")
+        .publicRoute();
+
+        app.post("/api/v1/routes", (Context ctx) => {
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string code = HttpUtils.strField(body, ctx, "code", "").toUpper();
+            string origin = HttpUtils.strField(body, ctx, "originName", "");
+            string dest = HttpUtils.strField(body, ctx, "destinationName", "");
+            int amountKobo = HttpUtils.intField(body, ctx, "amountKobo", 0);
+            if (code == "" || origin == "" || dest == "" || amountKobo <= 0) {
+                HttpUtils.jsonError(ctx, 400, "invalid_route", "code, originName, destinationName, and positive amountKobo are required");
+                return;
+            }
+            if (db.busRoutes.findByCode(code).hasValue()) {
+                HttpUtils.jsonError(ctx, 409, "route_exists", "Bus route code already exists");
+                return;
+            }
+            BusRoute created = db.busRoutes.create()
+                .code(code)
+                .originName(origin)
+                .destinationName(dest)
+                .amountKobo(amountKobo)
+                .isActive(true)
+                .save();
+            ctx.status(201).json(created.toJson());
+        })
+        .tag("Bus Routes")
+        .summary("Create a fixed-fare shuttle/intercity route")
+        .bearerAuth();
+    }
+}

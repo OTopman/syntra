@@ -1,0 +1,8 @@
+.syntra/
+*.db
+*.db-wal
+*.db-shm
+.env
+vendor/
+server
+weelbaro_server

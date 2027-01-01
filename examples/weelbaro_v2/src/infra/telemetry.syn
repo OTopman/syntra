@@ -1,0 +1,86 @@
+// Telemetry infrastructure: bounded structured JSON logging, OTLP tracing,
+// Prometheus metrics registry, and Kestrel SQL query hooks.
+import "kestrel";
+import "telemetry";
+import "web";
+import "generated/kestrel";
+import "config";
+
+public class TelemetryModule {
+    public Logger logger;
+    public Tracer tracer;
+    public MetricsRegistry metrics;
+    public Counter dbQueryCounter;
+    public Counter wsEventsCounter;
+    public Counter ridesSettledCounter;
+    public string[] capturedLogs;
+    private Mutex logLock;
+
+    new(WeelbaroConfig cfg) {
+        Mutex logMtx = new Mutex();
+        this.capturedLogs = [];
+        this.logLock = logMtx;
+        TelemetryModule selfRef = this;
+
+        this.logger = new Logger(cfg.serviceName)
+            .minLevel(LogLevel.Info)
+            .withField("env", cfg.environment)
+            .withSink((string line) => {
+                logMtx.lock();
+                try {
+                    if (selfRef.capturedLogs.length() >= 256) {
+                        selfRef.capturedLogs = [];
+                    }
+                    selfRef.capturedLogs.push(line);
+                } finally {
+                    logMtx.unlock();
+                }
+            });
+
+        OtlpExporter exporter = new OtlpExporter(cfg.otlpHost, cfg.otlpPort, cfg.otlpUseTls);
+        this.tracer = new Tracer(cfg.serviceName, exporter).batchSize(50);
+
+        this.metrics = new MetricsRegistry();
+        this.dbQueryCounter = this.metrics.counter(
+            "weelbaro_kestrel_queries_total",
+            "Total SQL queries executed by Weelbaro Kestrel ORM"
+        );
+        this.wsEventsCounter = this.metrics.counter(
+            "weelbaro_ws_events_broadcast_total",
+            "Total real-time mobility events pushed to WebSocket clients"
+        );
+        this.ridesSettledCounter = this.metrics.counter(
+            "weelbaro_trips_settled_total",
+            "Total trips settled through Weelbaro ACID commission engine"
+        );
+    }
+
+    public func startBackgroundFlusher(int intervalMs): void {
+        this.tracer.startBackgroundFlusher(intervalMs);
+    }
+
+    public func installMiddleware(App app): void {
+        TelemetryMiddleware.install(app, this.logger, this.tracer, this.metrics);
+    }
+
+    public func instrumentDatabase(Kestrel db): void {
+        Counter counter = this.dbQueryCounter;
+        db.onQuery((QueryEvent ev) => {
+            Map<string, string> lbl = new Map<string, string>();
+            lbl.set("dialect", ev.dialect);
+            counter.incWithLabels(lbl);
+        });
+    }
+
+    public func flushTraces(): int {
+        return this.tracer.flush();
+    }
+
+    public func renderPrometheus(): string {
+        return this.metrics.renderPrometheus();
+    }
+
+    public func shutdown(): void {
+        this.tracer.shutdown();
+    }
+}

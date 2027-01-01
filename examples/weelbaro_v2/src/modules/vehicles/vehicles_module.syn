@@ -1,0 +1,142 @@
+// Vehicles & Driver Status module: vehicle onboarding, approval, active vehicle assignment,
+// online/available driver discovery, and daily commission plan selection (`daily_flat` vs `percentage`).
+import "web";
+import "kestrel";
+import "generated/kestrel";
+import "modules/auth/auth_module";
+import "shared/http_utils";
+
+public class VehiclesModule {
+    public static func registerRoutes(App app, Kestrel db): void {
+        app.post("/api/v1/vehicles", (Context ctx) => {
+            string uid = AuthModule.currentUserId(ctx);
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string make = HttpUtils.strField(body, ctx, "make", "");
+            string model = HttpUtils.strField(body, ctx, "model", "");
+            string year = HttpUtils.strField(body, ctx, "year", "2024");
+            string color = HttpUtils.strField(body, ctx, "color", "Black");
+            string plate = HttpUtils.strField(body, ctx, "plateNumber", "").toUpper();
+            string vtype = HttpUtils.strField(body, ctx, "vehicleType", VehicleVehicleType.CAR);
+            int seats = HttpUtils.intField(body, ctx, "seats", 4);
+            if (make == "" || model == "" || plate == "") {
+                HttpUtils.jsonError(ctx, 400, "invalid_vehicle", "make, model, and plateNumber are required");
+                return;
+            }
+            if (db.vehicles.findByPlateNumber(plate).hasValue()) {
+                HttpUtils.jsonError(ctx, 409, "plate_exists", "Vehicle plate number already registered");
+                return;
+            }
+            Vehicle v = db.vehicles.create()
+                .ownerId(uid)
+                .driverId(uid)
+                .make(make)
+                .model(model)
+                .year(year)
+                .color(color)
+                .seats(seats)
+                .plateNumber(plate)
+                .vehicleType(vtype)
+                .category(VehicleCategory.EXTERNAL)
+                .status(VehicleStatus.REVIEWING)
+                .save();
+            ctx.status(201).json(v.toJson());
+        })
+        .tag("Vehicles")
+        .summary("Register a vehicle for KYC review")
+        .bearerAuth();
+
+        app.get("/api/v1/vehicles", (Context ctx) => {
+            Vehicle[] all = db.vehicles.all();
+            string[] items = [];
+            int i = 0;
+            while (i < all.length()) {
+                items.push(all[i].toJson());
+                i = i + 1;
+            }
+            ctx.status(200).json("{\"vehicles\":[" + items.join(",") + "],\"count\":" + all.length() + "}");
+        })
+        .tag("Vehicles")
+        .summary("List registered vehicles")
+        .bearerAuth();
+
+        app.put("/api/v1/vehicles/:uuid/approve", (Context ctx) => {
+            string vid = ctx.param("uuid");
+            Maybe<Vehicle> found = db.vehicles.find(vid);
+            if (!found.hasValue()) {
+                HttpUtils.jsonError(ctx, 404, "vehicle_not_found", "Vehicle not found");
+                return;
+            }
+            Vehicle v = db.vehicles.update(vid).status(VehicleStatus.APPROVED).save();
+            if (v.hasDriverId && v.driverId != "") {
+                db.users.update(v.driverId).activeVehicleId(v.id).save();
+            }
+            ctx.status(200).json(v.toJson());
+        })
+        .tag("Vehicles")
+        .summary("Approve a vehicle and bind it as the driver's active vehicle")
+        .bearerAuth();
+
+        app.post("/api/v1/driver/status", (Context ctx) => {
+            string uid = AuthModule.currentUserId(ctx);
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            bool isOnline = HttpUtils.boolField(body, ctx, "isOnline", true);
+            bool isAvailable = HttpUtils.boolField(body, ctx, "isAvailable", isOnline);
+            User updated = db.users.update(uid)
+                .isOnline(isOnline)
+                .isAvailable(isAvailable)
+                .save();
+            ctx.status(200).json(
+                "{\"driverId\":" + HttpUtils.escapeJson(updated.id)
+                + ",\"isOnline\":" + updated.isOnline
+                + ",\"isAvailable\":" + updated.isAvailable + "}"
+            );
+        })
+        .tag("Drivers")
+        .summary("Toggle driver online and dispatch availability status")
+        .bearerAuth();
+
+        app.get("/api/v1/drivers/available", (Context ctx) => {
+            int limit = HttpUtils.intField(new Map<string, any>(), ctx, "limit", 20);
+            FindAvailableDriversRow[] drivers = db.findAvailableDrivers(limit);
+            string[] items = [];
+            int i = 0;
+            while (i < drivers.length()) {
+                items.push(drivers[i].toJson());
+                i = i + 1;
+            }
+            ctx.status(200).json("{\"drivers\":[" + items.join(",") + "],\"count\":" + drivers.length() + "}");
+        })
+        .tag("Drivers")
+        .summary("List online, available drivers with approved vehicles (typed Kestrel SQL query)")
+        .bearerAuth();
+
+        app.put("/api/v1/driver/plan", (Context ctx) => {
+            string uid = AuthModule.currentUserId(ctx);
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string plan = HttpUtils.strField(body, ctx, "plan", DriverPlanPlan.DAILY_FLAT);
+            if (plan != DriverPlanPlan.DAILY_FLAT && plan != DriverPlanPlan.PERCENTAGE) {
+                HttpUtils.jsonError(ctx, 400, "invalid_plan", "plan must be 'daily_flat' or 'percentage'");
+                return;
+            }
+            string today = HttpUtils.todayDateUtc();
+            Rows existing = db.raw(
+                "SELECT id FROM driver_plans WHERE driver_id = ? AND plan_date = ? LIMIT 1",
+                [Param.ofStr(uid), Param.ofStr(today)]
+            );
+            DriverPlan? savedOpt = null;
+            if (existing.length() > 0) {
+                savedOpt = db.driverPlans.update(existing.at(0).getString("id")).plan(plan).save();
+            } else {
+                savedOpt = db.driverPlans.create()
+                    .driverId(uid)
+                    .planDate(today)
+                    .plan(plan)
+                    .save();
+            }
+            ctx.status(200).json(savedOpt!.toJson());
+        })
+        .tag("Drivers")
+        .summary("Select driver's daily commission plan ('daily_flat' ₦2,000 cap or 'percentage' 15%)")
+        .bearerAuth();
+    }
+}

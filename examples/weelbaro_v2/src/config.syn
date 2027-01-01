@@ -1,0 +1,154 @@
+// Weelbaro v2 Configuration (environment-driven for production & loopback-friendly for local dev).
+import "system";
+
+public class WeelbaroConfig {
+    public string serviceName;
+    public string environment;
+    public string listenHost;
+    public int listenPort;
+    public int workerThreads;
+
+    // Database (SQLite WAL on disk; schema is portable to PostgreSQL via Kestrel)
+    public string dbPath;
+    public string migrationsDir;
+    public int dbBusyTimeoutMs;
+
+    // Redis (rate limiting, distributed dispatch locks, Pub/Sub fan-out)
+    public string redisHost;
+    public int redisPort;
+    public int redisPoolSize;
+    public string mobilityEventsChannel;
+
+    // Object Storage (S3 / Cloudflare R2 / MinIO SigV4 trip receipts)
+    public string s3Host;
+    public int s3Port;
+    public bool s3UseTls;
+    public string s3Region;
+    public string s3Bucket;
+    public string s3AccessKey;
+    public string s3SecretKey;
+
+    // Auth (ES256 JWT + live RFC 7517 JWKS)
+    public string jwksHost;
+    public int jwksPort;
+    public string jwksPath;
+    public string jwtIssuer;
+    public string jwtAudience;
+
+    // Telemetry (OTLP HTTP)
+    public string otlpHost;
+    public int otlpPort;
+    public bool otlpUseTls;
+
+    // Weelbaro Pricing & Commission Policy (integer kobo: 1 NGN = 100 kobo)
+    public int soloDailyFlatCapKobo;   // Default: 200,000 kobo (₦2,000/day flat cap)
+    public int commissionBps;          // Default: 1500 bps (15.0% percentage plan)
+    public int vatBps;                 // Default: 750 bps (7.5% Nigeria VAT on commission)
+    public int cashbackBps;            // Default: 200 bps (2.0% rider reward cashback)
+
+    // True when no external REDIS_HOST is provided -> auto-boot embedded wire-protocol loopback services
+    public bool useEmbeddedInfra;
+
+    new() {
+        this.serviceName = "weelbaro-v2-api";
+        this.environment = "production";
+        this.listenHost = "127.0.0.1";
+        this.listenPort = 8080;
+        this.workerThreads = 4;
+
+        this.dbPath = "weelbaro_v2.db";
+        this.migrationsDir = "db/migrations";
+        this.dbBusyTimeoutMs = 5000;
+
+        this.redisHost = "127.0.0.1";
+        this.redisPort = 6379;
+        this.redisPoolSize = 8;
+        this.mobilityEventsChannel = "weelbaro:mobility:events";
+
+        this.s3Host = "127.0.0.1";
+        this.s3Port = 9000;
+        this.s3UseTls = false;
+        this.s3Region = "af-west-1";
+        this.s3Bucket = "weelbaro-receipts";
+        this.s3AccessKey = "";
+        this.s3SecretKey = "";
+
+        this.jwksHost = "127.0.0.1";
+        this.jwksPort = 8081;
+        this.jwksPath = "/.well-known/jwks.json";
+        this.jwtIssuer = "https://auth.weelbaro.com";
+        this.jwtAudience = "weelbaro-v2-api";
+
+        this.otlpHost = "127.0.0.1";
+        this.otlpPort = 4318;
+        this.otlpUseTls = false;
+
+        this.soloDailyFlatCapKobo = 200000;
+        this.commissionBps = 1500;
+        this.vatBps = 750;
+        this.cashbackBps = 200;
+
+        this.useEmbeddedInfra = true;
+    }
+
+    private static func envOr(string key, string fallback): string {
+        string v = System.getEnv(key);
+        if (v == "") {
+            return fallback;
+        }
+        return v;
+    }
+
+    private static func envIntOr(string key, int fallback): int {
+        string v = System.getEnv(key);
+        if (v == "") {
+            return fallback;
+        }
+        try {
+            return v.toInt();
+        } catch (e) {
+            return fallback;
+        }
+    }
+
+    public static func fromEnv(): WeelbaroConfig {
+        WeelbaroConfig cfg = new WeelbaroConfig();
+        cfg.serviceName = WeelbaroConfig.envOr("SERVICE_NAME", "weelbaro-v2-api");
+        cfg.environment = WeelbaroConfig.envOr("APP_ENV", "production");
+        cfg.listenHost = WeelbaroConfig.envOr("HOST", "0.0.0.0");
+        cfg.listenPort = WeelbaroConfig.envIntOr("PORT", 8080);
+        cfg.workerThreads = WeelbaroConfig.envIntOr("WORKERS", 4);
+        cfg.dbPath = WeelbaroConfig.envOr("DB_PATH", "weelbaro_v2.db");
+        cfg.migrationsDir = WeelbaroConfig.envOr("MIGRATIONS_DIR", "db/migrations");
+        cfg.dbBusyTimeoutMs = WeelbaroConfig.envIntOr("DB_BUSY_TIMEOUT_MS", 5000);
+
+        cfg.soloDailyFlatCapKobo = WeelbaroConfig.envIntOr("SOLO_DAILY_FLAT_CAP_KOBO", 200000);
+        cfg.commissionBps = WeelbaroConfig.envIntOr("COMMISSION_BPS", 1500);
+        cfg.vatBps = WeelbaroConfig.envIntOr("VAT_BPS", 750);
+        cfg.cashbackBps = WeelbaroConfig.envIntOr("CASHBACK_BPS", 200);
+
+        string extRedis = System.getEnv("REDIS_HOST");
+        if (extRedis != "") {
+            cfg.useEmbeddedInfra = false;
+            cfg.redisHost = extRedis;
+            cfg.redisPort = WeelbaroConfig.envIntOr("REDIS_PORT", 6379);
+            cfg.redisPoolSize = WeelbaroConfig.envIntOr("REDIS_POOL_SIZE", 8);
+            cfg.s3Host = WeelbaroConfig.envOr("S3_HOST", "127.0.0.1");
+            cfg.s3Port = WeelbaroConfig.envIntOr("S3_PORT", 9000);
+            cfg.s3UseTls = System.getEnv("S3_USE_TLS") == "true";
+            cfg.s3Region = WeelbaroConfig.envOr("S3_REGION", "af-west-1");
+            cfg.s3Bucket = WeelbaroConfig.envOr("S3_BUCKET", "weelbaro-receipts");
+            cfg.s3AccessKey = System.getEnv("S3_ACCESS_KEY");
+            cfg.s3SecretKey = System.getEnv("S3_SECRET_KEY");
+            cfg.jwksHost = WeelbaroConfig.envOr("JWKS_HOST", "127.0.0.1");
+            cfg.jwksPort = WeelbaroConfig.envIntOr("JWKS_PORT", 8081);
+            cfg.jwksPath = WeelbaroConfig.envOr("JWKS_PATH", "/.well-known/jwks.json");
+            cfg.otlpHost = WeelbaroConfig.envOr("OTLP_HOST", "127.0.0.1");
+            cfg.otlpPort = WeelbaroConfig.envIntOr("OTLP_PORT", 4318);
+            cfg.otlpUseTls = System.getEnv("OTLP_USE_TLS") == "true";
+        } else {
+            cfg.useEmbeddedInfra = true;
+        }
+        return cfg;
+    }
+}

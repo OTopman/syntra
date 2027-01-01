@@ -1,0 +1,82 @@
+// Corporate Fleet & Employee Mobility Allowance module (`POST/GET /api/v1/companies`).
+import "web";
+import "kestrel";
+import "generated/kestrel";
+import "modules/auth/auth_module";
+import "shared/http_utils";
+
+public class CompanyModule {
+    public static func registerRoutes(App app, Kestrel db): void {
+        app.post("/api/v1/companies", (Context ctx) => {
+            string managerId = AuthModule.currentUserId(ctx);
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string name = HttpUtils.strField(body, ctx, "name", "");
+            string workEmail = HttpUtils.strField(body, ctx, "workEmail", "").toLower();
+            string address = HttpUtils.strField(body, ctx, "address", "");
+            if (name == "" || workEmail == "") {
+                HttpUtils.jsonError(ctx, 400, "invalid_company", "name and workEmail are required");
+                return;
+            }
+            if (db.companies.findByWorkEmail(workEmail).hasValue()) {
+                HttpUtils.jsonError(ctx, 409, "company_exists", "Company with that workEmail already exists");
+                return;
+            }
+            Company co = db.companies.create()
+                .name(name)
+                .workEmail(workEmail)
+                .address(address)
+                .balanceKobo(0)
+                .status(CompanyStatus.ACTIVE)
+                .managerId(managerId)
+                .save();
+            ctx.status(201).json(co.toJson());
+        })
+        .tag("Companies")
+        .summary("Register a corporate mobility account")
+        .bearerAuth();
+
+        app.get("/api/v1/companies", (Context ctx) => {
+            Company[] list = db.companies.all();
+            string[] items = [];
+            int i = 0;
+            while (i < list.length()) {
+                items.push(list[i].toJson());
+                i = i + 1;
+            }
+            ctx.status(200).json("{\"companies\":[" + items.join(",") + "],\"count\":" + list.length() + "}");
+        })
+        .tag("Companies")
+        .summary("List corporate accounts")
+        .bearerAuth();
+
+        app.post("/api/v1/companies/:uuid/employees", (Context ctx) => {
+            string companyId = ctx.param("uuid");
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string email = HttpUtils.strField(body, ctx, "email", "").toLower();
+            int allowanceKobo = HttpUtils.intField(body, ctx, "allowanceKobo", 200000);
+            if (email == "") {
+                HttpUtils.jsonError(ctx, 400, "invalid_employee", "email is required");
+                return;
+            }
+            Maybe<Company> found = db.companies.find(companyId);
+            if (!found.hasValue()) {
+                HttpUtils.jsonError(ctx, 404, "company_not_found", "Company not found");
+                return;
+            }
+            CompanyEmployeeCreateBuilder eb = db.companyEmployees.create()
+                .companyId(companyId)
+                .email(email)
+                .allowanceKobo(allowanceKobo)
+                .spentKobo(0);
+            Maybe<User> existingUser = db.users.findByEmail(email);
+            if (existingUser.hasValue()) {
+                eb = eb.userId(existingUser.unwrap().id);
+            }
+            CompanyEmployee emp = eb.save();
+            ctx.status(201).json(emp.toJson());
+        })
+        .tag("Companies")
+        .summary("Enroll an employee into a corporate mobility allowance program")
+        .bearerAuth();
+    }
+}

@@ -1,0 +1,144 @@
+// Shared HTTP JSON parsing, response formatting, and domain utility helpers for Weelbaro v2.
+import "crypto";
+import "datetime";
+import "web";
+
+public class HttpUtils {
+    /// Safely parses a JSON object request body; returns an empty map if absent or non-JSON.
+    public static func parseJsonBody(Context ctx): Map<string, any> {
+        string raw = ctx.req.body.trim();
+        if (raw.length() >= 2 && raw.startsWith("{")) {
+            try {
+                return Json.parse(raw);
+            } catch (e) {
+                return new Map<string, any>();
+            }
+        }
+        return new Map<string, any>();
+    }
+
+    public static func strField(Map<string, any> body, Context ctx, string key, string fallback): string {
+        if (body.has(key)) {
+            string v = ("" + body.get(key)).trim();
+            if (v.length() > 0 && v != "null") {
+                return v;
+            }
+        }
+        string qv = ctx.query(key).trim();
+        if (qv.length() > 0) {
+            return qv;
+        }
+        return fallback;
+    }
+
+    public static func intField(Map<string, any> body, Context ctx, string key, int fallback): int {
+        string raw = HttpUtils.strField(body, ctx, key, "");
+        if (raw.length() == 0) {
+            return fallback;
+        }
+        try {
+            return raw.toInt();
+        } catch (e) {
+            return fallback;
+        }
+    }
+
+    public static func boolField(Map<string, any> body, Context ctx, string key, bool fallback): bool {
+        string raw = HttpUtils.strField(body, ctx, key, "").toLower();
+        if (raw == "true" || raw == "1" || raw == "yes") {
+            return true;
+        }
+        if (raw == "false" || raw == "0" || raw == "no") {
+            return false;
+        }
+        return fallback;
+    }
+
+    public static func escapeJson(string s): string {
+        return "\"" + OpenApiGenerator.escapeJson(s) + "\"";
+    }
+
+    public static func jsonError(Context ctx, int statusCode, string code, string message): void {
+        ctx.status(statusCode).json(
+            "{\"error\":" + HttpUtils.escapeJson(code)
+            + ",\"message\":" + HttpUtils.escapeJson(message) + "}"
+        );
+    }
+
+    /// Formats integer kobo as Naira string (e.g. `200000` -> `"2000.00"`).
+    public static func formatNgn(int kobo): string {
+        bool neg = kobo < 0;
+        int absK = kobo;
+        if (neg) {
+            absK = 0 - kobo;
+        }
+        int naira = absK / 100;
+        int rem = absK % 100;
+        string remStr = "" + rem;
+        if (rem < 10) {
+            remStr = "0" + remStr;
+        }
+        if (neg) {
+            return "-" + naira + "." + remStr;
+        }
+        return "" + naira + "." + remStr;
+    }
+
+    /// Converts an integer to `float` without mixed-type arithmetic errors.
+    public static func intToFloat(int n): float {
+        bool neg = n < 0;
+        int v = n;
+        if (neg) { v = 0 - n; }
+        float acc = 0.0;
+        float place = 1.0;
+        while (v > 0) {
+            int d = v % 10;
+            float df = 0.0;
+            if (d == 1) { df = 1.0; }
+            else if (d == 2) { df = 2.0; }
+            else if (d == 3) { df = 3.0; }
+            else if (d == 4) { df = 4.0; }
+            else if (d == 5) { df = 5.0; }
+            else if (d == 6) { df = 6.0; }
+            else if (d == 7) { df = 7.0; }
+            else if (d == 8) { df = 8.0; }
+            else if (d == 9) { df = 9.0; }
+            acc = acc + (df * place);
+            place = place * 10.0;
+            v = v / 10;
+        }
+        if (neg) { return 0.0 - acc; }
+        return acc;
+    }
+
+    /// Returns current UTC date formatted as `YYYY-MM-DD` for daily commission plans & settlements.
+    public static func todayDateUtc(): string {
+        DateTime now = DateTime.nowUtc();
+        string iso = now.toIso8601();
+        if (iso.length() >= 10) {
+            return iso.slice(0, 10);
+        }
+        return "2027-01-01";
+    }
+
+    /// Salted SHA-256 password hash (`wb2$<saltHex>$<digestHex>`) for demo/local user auth.
+    public static func hashPassword(string plain): string {
+        string salt = SecureRandom.hex(16);
+        string digest = Sha256.hash("weelbaro_v2:" + salt + ":" + plain);
+        return "wb2$" + salt + "$" + digest;
+    }
+
+    public static func verifyPassword(string plain, string stored): bool {
+        string[] parts = stored.split("$");
+        if (parts.length() != 3 || parts[0] != "wb2") {
+            return false;
+        }
+        string expected = Sha256.hash("weelbaro_v2:" + parts[1] + ":" + plain);
+        return ConstantTime.equals(Sha256.utf8Bytes(expected), Sha256.utf8Bytes(parts[2]));
+    }
+
+    /// Generates a unique uppercase transaction/settlement reference (e.g., `WB-SET-A1B2C3D4`).
+    public static func newRef(string prefix): string {
+        return "WB-" + prefix + "-" + SecureRandom.hex(6).toUpper();
+    }
+}

@@ -1,0 +1,93 @@
+// Weelbaro v2 Production Mobility API — Persistent Server Entry Point
+//
+// Run locally (auto-boots embedded wire-protocol Redis, S3, JWKS, OTLP):
+//   syn run src/main.syn
+//
+// Run full automated E2E verification suite:
+//   syn run src/e2e.syn
+//
+// Environment overrides (production):
+//   HOST=0.0.0.0 PORT=8080 WORKERS=4 DB_PATH=/app/data/weelbaro_v2.db
+//   REDIS_HOST=... S3_HOST=... JWKS_HOST=... OTLP_HOST=...
+import "config";
+import "app";
+import "infra/database";
+import "infra/loopback_infra";
+
+func main(): void {
+    WeelbaroConfig cfg = WeelbaroConfig.fromEnv();
+    LoopbackEnv? embeddedEnv = null;
+
+    if (cfg.useEmbeddedInfra) {
+        LoopbackEnv env = new LoopbackEnv();
+        env.start();
+        env.applyToConfig(cfg);
+        embeddedEnv = env;
+    }
+
+    WeelbaroApp app = new WeelbaroApp(cfg, false);
+    string passengerToken = "";
+    string driverToken = "";
+
+    if (embeddedEnv != null) {
+        LoopbackEnv envRef = embeddedEnv!;
+        WeelbaroConfig cfgRef = cfg;
+        app.enableTokenAuth((string userId, string role) => {
+            return envRef.signUserToken(userId, role, cfgRef);
+        });
+        passengerToken = envRef.signUserToken(app.seed.passenger1.id, app.seed.passenger1.role, cfg);
+        driverToken = envRef.signUserToken(app.seed.driver1.id, app.seed.driver1.role, cfg);
+    }
+
+    string displayHost = cfg.listenHost;
+    if (displayHost == "0.0.0.0") {
+        displayHost = "127.0.0.1";
+    }
+    string baseUrl = "http://" + displayHost + ":" + cfg.listenPort;
+
+    println("");
+    println("================================================================");
+    println("  Weelbaro v2 Mobility API Server (Syntra Native Async Engine)");
+    println("================================================================");
+    println("  API Base    : " + baseUrl);
+    println("  Swagger UI  : " + baseUrl + "/docs");
+    println("  OpenAPI JSON: " + baseUrl + "/openapi.json");
+    println("  Health      : " + baseUrl + "/health");
+    println("  Metrics     : " + baseUrl + "/metrics");
+    println("  WebSocket   : ws://" + displayHost + ":" + cfg.listenPort + "/ws/mobility");
+    println("  SQLite DB   : " + cfg.dbPath + " (WAL persistent)");
+    if (embeddedEnv != null) {
+        LoopbackEnv e = embeddedEnv!;
+        println("  Infra Mode  : Embedded loopback (Redis:" + e.redisSrv.port
+            + ", S3:" + e.s3Srv.port
+            + ", JWKS:" + e.jwksSrv.port
+            + ", OTLP:" + e.otlpSrv.port + ")");
+    } else {
+        println("  Infra Mode  : External (Redis:" + cfg.redisHost + ":" + cfg.redisPort
+            + ", S3:" + cfg.s3Host + ":" + cfg.s3Port + ")");
+    }
+    println("----------------------------------------------------------------");
+    println("  Seeded Accounts (password: weelbaro123):");
+    println("    Passenger : tunde@weelbaro.com  | amaka@weelbaro.com");
+    println("    Driver    : emeka@weelbaro.com  | musa@weelbaro.com");
+    println("    Vouchers  : WELCOME500 (₦500 flat), LAGOS20 (20% max ₦1,000), FREERIDE1");
+    if (passengerToken != "") {
+        println("");
+        println("  Quick Passenger Bearer Token (Tunde Adeyemi):");
+        println("  PASSENGER_TOKEN=\"" + passengerToken + "\"");
+        println("  Quick Driver Bearer Token (Emeka Nwosu):");
+        println("  DRIVER_TOKEN=\"" + driverToken + "\"");
+    }
+    println("================================================================");
+    println("  Press Ctrl+C to stop.");
+    println("");
+
+    try {
+        app.startBlocking();
+    } finally {
+        app.stop();
+        if (embeddedEnv != null) {
+            embeddedEnv!.stop();
+        }
+    }
+}

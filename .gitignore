@@ -33,6 +33,7 @@ opt_test
 *.synlock.bak
 Package.lock
 !examples/syntraride_realtime/Package.lock
+!examples/weelbaro_v2/Package.lock
 syntra.lock
 *.db
 *.db-wal

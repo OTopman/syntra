@@ -1,0 +1,238 @@
+// Database module: manages Kestrel SQLite WAL connection, migrations, and Weelbaro demo seeding.
+import "kestrel";
+import "generated/kestrel";
+import "config";
+import "shared/http_utils";
+
+public class DemoSeed {
+    public User passenger1;
+    public User passenger2;
+    public User driver1;
+    public User driver2;
+    public Vehicle vehicle1;
+    public Vehicle vehicle2;
+    public Company company1;
+
+    new(User p1, User p2, User d1, User d2, Vehicle v1, Vehicle v2, Company c1) {
+        this.passenger1 = p1;
+        this.passenger2 = p2;
+        this.driver1 = d1;
+        this.driver2 = d2;
+        this.vehicle1 = v1;
+        this.vehicle2 = v2;
+        this.company1 = c1;
+    }
+}
+
+public class DatabaseModule {
+    public Kestrel db;
+
+    new(WeelbaroConfig cfg, bool resetDb) {
+        if (resetDb) {
+            if (File.exists(cfg.dbPath)) { File.delete(cfg.dbPath); }
+            if (File.exists(cfg.dbPath + "-wal")) { File.delete(cfg.dbPath + "-wal"); }
+            if (File.exists(cfg.dbPath + "-shm")) { File.delete(cfg.dbPath + "-shm"); }
+        }
+
+        this.db = Kestrel.sqlite(cfg.dbPath)
+            .wal(true)
+            .foreignKeys(true)
+            .busyTimeoutMs(cfg.dbBusyTimeoutMs);
+
+        MigrationFile[] migs = MigrationRunner.loadDirectory(cfg.migrationsDir);
+        MigrationRunner.applyAll(this.db.engine(), migs);
+    }
+
+    private func ensureRewardWallet(string userId, int initialKobo): void {
+        Maybe<RewardWallet> existing = this.db.rewardWallets.findByUserId(userId);
+        if (existing.hasValue()) {
+            return;
+        }
+        this.db.rewardWallets.create()
+            .userId(userId)
+            .balanceKobo(initialKobo)
+            .totalEarnedKobo(initialKobo)
+            .totalSpentKobo(0)
+            .save();
+    }
+
+    private func ensureUser(
+        string email,
+        string phone,
+        string firstName,
+        string lastName,
+        string mode,
+        string role,
+        int balanceKobo,
+        string refCode,
+        bool online,
+        bool available
+    ): User {
+        Maybe<User> existing = this.db.users.findByEmail(email);
+        if (existing.hasValue()) {
+            User u = existing.unwrap();
+            this.ensureRewardWallet(u.id, 50000);
+            return u;
+        }
+        User created = this.db.users.create()
+            .email(email)
+            .phone(phone)
+            .firstName(firstName)
+            .lastName(lastName)
+            .passwordHash(HttpUtils.hashPassword("weelbaro123"))
+            .mode(mode)
+            .role(role)
+            .status(UserStatus.ACTIVE)
+            .balanceKobo(balanceKobo)
+            .rating(4.95)
+            .ratingCount(12)
+            .isOnline(online)
+            .isAvailable(available)
+            .isCashEnabled(true)
+            .referralCode(refCode)
+            .city("Lagos")
+            .state("Lagos")
+            .save();
+        this.ensureRewardWallet(created.id, 50000);
+        return created;
+    }
+
+    private func ensureVehicle(
+        string ownerId,
+        string driverId,
+        string make,
+        string model,
+        string year,
+        string color,
+        int seats,
+        string plateNumber,
+        string vehicleType
+    ): Vehicle {
+        Maybe<Vehicle> existing = this.db.vehicles.findByPlateNumber(plateNumber);
+        if (existing.hasValue()) {
+            return existing.unwrap();
+        }
+        Vehicle v = this.db.vehicles.create()
+            .ownerId(ownerId)
+            .driverId(driverId)
+            .make(make)
+            .model(model)
+            .year(year)
+            .color(color)
+            .seats(seats)
+            .plateNumber(plateNumber)
+            .vehicleType(vehicleType)
+            .category(VehicleCategory.EXTERNAL)
+            .status(VehicleStatus.APPROVED)
+            .save();
+        this.db.users.update(driverId).activeVehicleId(v.id).save();
+        return v;
+    }
+
+    private func ensureBusRoute(string code, string origin, string dest, int amountKobo): void {
+        Maybe<BusRoute> existing = this.db.busRoutes.findByCode(code);
+        if (existing.hasValue()) {
+            return;
+        }
+        this.db.busRoutes.create()
+            .code(code)
+            .originName(origin)
+            .destinationName(dest)
+            .amountKobo(amountKobo)
+            .isActive(true)
+            .save();
+    }
+
+    private func ensureVoucher(string code, string desc, string category, int amountValue, int cappedAtKobo, int maxUse): void {
+        Maybe<Voucher> existing = this.db.vouchers.findByCode(code);
+        if (existing.hasValue()) {
+            return;
+        }
+        this.db.vouchers.create()
+            .code(code)
+            .description(desc)
+            .category(category)
+            .amountValue(amountValue)
+            .cappedAtKobo(cappedAtKobo)
+            .maxUse(maxUse)
+            .usedCount(0)
+            .isActive(true)
+            .save();
+    }
+
+    /// Idempotently seeds realistic Weelbaro accounts, vehicles, Lagos routes, vouchers, and corporate fleet.
+    public func seedDemoData(): DemoSeed {
+        // Passengers funded with ₦50,000 (5,000,000 kobo)
+        User p1 = this.ensureUser(
+            "tunde@weelbaro.com", "+2348010000001", "Tunde", "Adeyemi",
+            UserMode.PASSENGER, UserRole.PASSENGER, 5000000, "WB-TUNDE01", false, false
+        );
+        User p2 = this.ensureUser(
+            "amaka@weelbaro.com", "+2348010000002", "Amaka", "Okafor",
+            UserMode.PASSENGER, UserRole.PASSENGER, 5000000, "WB-AMAKA02", false, false
+        );
+
+        // Drivers online & available with ₦10,000 starting wallet
+        User d1 = this.ensureUser(
+            "emeka@weelbaro.com", "+2348020000001", "Emeka", "Nwosu",
+            UserMode.DRIVER, UserRole.DRIVER, 1000000, "WB-EMEKA01", true, true
+        );
+        User d2 = this.ensureUser(
+            "musa@weelbaro.com", "+2348020000002", "Musa", "Ibrahim",
+            UserMode.DRIVER, UserRole.DRIVER, 1000000, "WB-MUSA02", true, true
+        );
+
+        // Approved vehicles linked as each driver's activeVehicleId
+        Vehicle v1 = this.ensureVehicle(
+            d1.id, d1.id, "Toyota", "Camry Hybrid", "2023", "Silver", 4,
+            "LAG-842-WB", VehicleVehicleType.CAR
+        );
+        Vehicle v2 = this.ensureVehicle(
+            d2.id, d2.id, "Toyota", "HiAce Shuttle", "2024", "White", 14,
+            "LAG-990-SH", VehicleVehicleType.BUS
+        );
+
+        // Reload drivers so activeVehicleId is populated
+        d1 = this.db.users.find(d1.id).unwrap();
+        d2 = this.db.users.find(d2.id).unwrap();
+
+        // Lagos corridor shuttle routes
+        this.ensureBusRoute("LAG-LEKKI-VI", "Lekki Phase 1 Gate", "Victoria Island Adeola Odeku", 150000);
+        this.ensureBusRoute("LAG-IKEJA-VI", "Ikeja City Mall", "Victoria Island Eko Hotel", 250000);
+
+        // Promo vouchers: flat ₦500 off and 20% capped at ₦1,000
+        this.ensureVoucher("WELCOME500", "Welcome flat ₦500 ride discount", VoucherCategory.FLAT, 50000, 50000, 500);
+        this.ensureVoucher("LAGOS20", "20% off Lagos rides (max ₦1,000)", VoucherCategory.PERCENTAGE, 20, 100000, 500);
+        this.ensureVoucher("FREERIDE1", "Complimentary promotional ride", VoucherCategory.FREE_RIDE, 100, 500000, 100);
+
+        // Corporate fleet company
+        Maybe<Company> existingCo = this.db.companies.findByWorkEmail("fleet@deebezt.com");
+        Company? coOpt = null;
+        if (existingCo.hasValue()) {
+            coOpt = existingCo.unwrap();
+        } else {
+            Company createdCo = this.db.companies.create()
+                .name("Deebezt Mobility Ltd")
+                .workEmail("fleet@deebezt.com")
+                .address("14 Adeola Odeku St, Victoria Island, Lagos")
+                .balanceKobo(25000000)
+                .status(CompanyStatus.ACTIVE)
+                .managerId(p1.id)
+                .save();
+            this.db.companyEmployees.create()
+                .companyId(createdCo.id)
+                .userId(p1.id)
+                .email(p1.email)
+                .allowanceKobo(500000)
+                .spentKobo(0)
+                .save();
+            coOpt = createdCo;
+        }
+
+        return new DemoSeed(p1, p2, d1, d2, v1, v2, coOpt!);
+    }
+
+    public func close(): void {
+        this.db.close();
+    }
+}

@@ -1,0 +1,21 @@
+// Test assertion helpers for Weelbaro v2 E2E verification.
+
+public class Assert {
+    public static func isTrue(bool cond, string msg): void {
+        if (!cond) {
+            throw new ValueError("ASSERTION FAILED: " + msg);
+        }
+    }
+
+    public static func eqInt(int actual, int expected, string msg): void {
+        if (actual != expected) {
+            throw new ValueError("ASSERTION FAILED: " + msg + " (expected=" + expected + ", actual=" + actual + ")");
+        }
+    }
+
+    public static func eqStr(string actual, string expected, string msg): void {
+        if (actual != expected) {
+            throw new ValueError("ASSERTION FAILED: " + msg + " (expected='" + expected + "', actual='" + actual + "')");
+        }
+    }
+}

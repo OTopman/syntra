@@ -1,0 +1,43 @@
+{
+    admin off
+    servers {
+        timeouts {
+            read_body 30s
+            read_header 10s
+            write 60s
+            idle 2m
+        }
+        max_header_size 16KB
+    }
+}
+
+{$SITE_ADDRESS::80} {
+    encode zstd gzip
+
+    header {
+        -Server
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+
+    @external_metrics {
+        path /metrics
+        not remote_ip private_ranges
+    }
+    respond @external_metrics "Forbidden" 403
+
+    request_body {
+        max_size 10MB
+    }
+
+    reverse_proxy weelbaro_api:8080 {
+        flush_interval -1
+        health_uri /api/v1/health/ready
+        health_interval 10s
+        health_timeout 3s
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

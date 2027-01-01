@@ -1,5 +1,7 @@
 .git
 .github
+.syntra
+**/.syntra
 target
 **/target
 node_modules

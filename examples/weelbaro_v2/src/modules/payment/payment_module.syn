@@ -1,0 +1,99 @@
+// Payments, Wallet Funding, Immutable Ledger, and Driver Daily Commission Settlement module.
+import "web";
+import "kestrel";
+import "generated/kestrel";
+import "config";
+import "modules/auth/auth_module";
+import "modules/pricing/pricing_service";
+import "shared/http_utils";
+
+public class PaymentModule {
+    public static func registerRoutes(App app, Kestrel db, PricingService pricing, WeelbaroConfig cfg): void {
+        app.post("/api/v1/payments/fund-wallet", (Context ctx) => {
+            string uid = AuthModule.currentUserId(ctx);
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            int amountKobo = HttpUtils.intField(body, ctx, "amountKobo", 0);
+            if (amountKobo <= 0) {
+                HttpUtils.jsonError(ctx, 400, "invalid_amount", "amountKobo must be > 0");
+                return;
+            }
+            string txRef = HttpUtils.newRef("DEP");
+            int newBal = 0;
+            db.transaction((Kestrel tx) => {
+                User u = tx.users.find(uid).unwrap();
+                int before = u.balanceKobo;
+                newBal = before + amountKobo;
+                tx.users.update(uid).balanceKobo(newBal).save();
+                tx.transactions.create()
+                    .reference(txRef)
+                    .userId(uid)
+                    .txType(TransactionTxType.CREDIT)
+                    .method(TransactionMethod.TRANSFER)
+                    .category(TransactionCategory.DEPOSIT)
+                    .status(TransactionStatus.SUCCESS)
+                    .amountKobo(amountKobo)
+                    .balanceBeforeKobo(before)
+                    .balanceAfterKobo(newBal)
+                    .narration("Wallet funding")
+                    .save();
+            });
+            ctx.status(200).json(
+                "{\"reference\":" + HttpUtils.escapeJson(txRef)
+                + ",\"amountKobo\":" + amountKobo
+                + ",\"balanceKobo\":" + newBal
+                + ",\"balanceNgn\":" + HttpUtils.escapeJson(HttpUtils.formatNgn(newBal)) + "}"
+            );
+        })
+        .tag("Payments")
+        .summary("Atomically fund authenticated user's wallet and append a ledger entry")
+        .bearerAuth();
+
+        app.get("/api/v1/payments/txs", (Context ctx) => {
+            string uid = AuthModule.currentUserId(ctx);
+            Rows rows = db.raw(
+                "SELECT id, reference, tx_type, method, category, status, amount_kobo, balance_before_kobo, balance_after_kobo, narration, created_at "
+                + "FROM transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 50",
+                [Param.ofStr(uid)]
+            );
+            string[] items = [];
+            int i = 0;
+            while (i < rows.length()) {
+                Row r = rows.at(i);
+                items.push(
+                    "{\"reference\":" + HttpUtils.escapeJson(r.getString("reference"))
+                    + ",\"txType\":" + HttpUtils.escapeJson(r.getString("tx_type"))
+                    + ",\"category\":" + HttpUtils.escapeJson(r.getString("category"))
+                    + ",\"status\":" + HttpUtils.escapeJson(r.getString("status"))
+                    + ",\"amountKobo\":" + r.getInt("amount_kobo")
+                    + ",\"balanceBeforeKobo\":" + r.getInt("balance_before_kobo")
+                    + ",\"balanceAfterKobo\":" + r.getInt("balance_after_kobo")
+                    + ",\"narration\":" + HttpUtils.escapeJson(r.getString("narration")) + "}"
+                );
+                i = i + 1;
+            }
+            ctx.status(200).json("{\"transactions\":[" + items.join(",") + "],\"count\":" + rows.length() + "}");
+        })
+        .tag("Payments")
+        .summary("List immutable wallet transaction ledger for authenticated user")
+        .bearerAuth();
+
+        app.get("/api/v1/payments/settlements/today", (Context ctx) => {
+            string driverId = AuthModule.currentUserId(ctx);
+            string today = HttpUtils.todayDateUtc();
+            string plan = pricing.resolveDriverPlan(db, driverId, today);
+            GetDailyDriverCommissionRow daily = db.getDailyDriverCommission(driverId, today);
+            int remainingCap = cfg.soloDailyFlatCapKobo - daily.totalCommissionKobo;
+            if (remainingCap < 0) { remainingCap = 0; }
+            ctx.status(200).json(
+                "{\"date\":" + HttpUtils.escapeJson(today)
+                + ",\"plan\":" + HttpUtils.escapeJson(plan)
+                + ",\"dailyFlatCapKobo\":" + cfg.soloDailyFlatCapKobo
+                + ",\"remainingDailyCapKobo\":" + remainingCap
+                + ",\"summary\":" + daily.toJson() + "}"
+            );
+        })
+        .tag("Payments")
+        .summary("Inspect driver's daily commission cap progress and settled trip totals")
+        .bearerAuth();
+    }
+}

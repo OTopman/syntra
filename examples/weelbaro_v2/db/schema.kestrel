@@ -1,0 +1,324 @@
+// Weelbaro v2 Mobility Platform Schema (Kestrel ORM)
+// All monetary values are stored in integer kobo (1 NGN = 100 kobo) for exact ACID ledger arithmetic.
+source('sqlite');
+
+defineTable('users', {
+    id:              col.uuid().primaryKey().defaultRandom(),
+    email:           col.varchar(255).notNull().unique(),
+    phone:           col.varchar(50).notNull().unique(),
+    firstName:       col.varchar(100).notNull(),
+    lastName:        col.varchar(100).notNull(),
+    passwordHash:    col.text().notNull().hidden(),
+    mode:            col.enum(['passenger', 'driver']).notNull().default('passenger'),
+    role:            col.enum(['passenger', 'driver', 'admin']).notNull().default('passenger'),
+    status:          col.enum(['active', 'suspended', 'closed']).notNull().default('active'),
+    balanceKobo:     col.int().notNull().default(0),
+    rating:          col.float().notNull().default(5.0),
+    ratingCount:     col.int().notNull().default(0),
+    isOnline:        col.boolean().notNull().default(false),
+    isAvailable:     col.boolean().notNull().default(false),
+    isCashEnabled:   col.boolean().notNull().default(true),
+    referralCode:    col.varchar(32).notNull().unique(),
+    activeVehicleId: col.varchar(100),
+    city:            col.varchar(100).notNull().default('Lagos'),
+    state:           col.varchar(100).notNull().default('Lagos'),
+    deletedAt:       col.timestamp().softDelete(),
+    createdAt:       col.timestamp().notNull().defaultNow(),
+    updatedAt:       col.timestamp().notNull().defaultNow().onUpdateNow(),
+
+    emergencyContacts: rel.hasMany(() => emergency_contacts.userId),
+    vehicles:          rel.hasMany(() => vehicles.ownerId),
+    rewardWallet:      rel.hasOne(() => reward_wallets.userId),
+});
+
+defineTable('emergency_contacts', {
+    id:           col.uuid().primaryKey().defaultRandom(),
+    userId:       col.uuid().notNull().references(() => users.id, { onDelete: 'cascade' }),
+    name:         col.varchar(150).notNull(),
+    phone:        col.varchar(50).notNull(),
+    relationship: col.varchar(100).notNull().default('family'),
+    isPrimary:    col.boolean().notNull().default(false),
+    createdAt:    col.timestamp().notNull().defaultNow(),
+
+    user:         rel.belongsTo(() => users),
+}, (t) => [
+    t.index('idx_emergency_contacts_user').on(t.userId),
+]);
+
+defineTable('vehicles', {
+    id:          col.uuid().primaryKey().defaultRandom(),
+    ownerId:     col.uuid().notNull().references(() => users.id),
+    driverId:    col.uuid().references(() => users.id),
+    make:        col.varchar(100).notNull(),
+    model:       col.varchar(100).notNull(),
+    year:        col.varchar(8).notNull(),
+    color:       col.varchar(50).notNull(),
+    seats:       col.int().notNull().default(4),
+    plateNumber: col.varchar(64).notNull().unique(),
+    vehicleType: col.enum(['car', 'bus', 'tricycle', 'motorcycle']).notNull().default('car'),
+    category:    col.enum(['internal', 'external']).notNull().default('external'),
+    status:      col.enum(['reviewing', 'approved', 'rejected']).notNull().default('reviewing'),
+    createdAt:   col.timestamp().notNull().defaultNow(),
+    updatedAt:   col.timestamp().notNull().defaultNow().onUpdateNow(),
+
+    owner:       rel.belongsTo(() => users, { foreignKey: 'ownerId' }),
+    driver:      rel.belongsTo(() => users, { foreignKey: 'driverId' }),
+}, (t) => [
+    t.index('idx_vehicles_driver_status').on(t.driverId, t.status),
+]);
+
+defineTable('driver_plans', {
+    id:        col.uuid().primaryKey().defaultRandom(),
+    driverId:  col.uuid().notNull().references(() => users.id, { onDelete: 'cascade' }),
+    planDate:  col.varchar(16).notNull(),
+    plan:      col.enum(['daily_flat', 'percentage']).notNull().default('daily_flat'),
+    createdAt: col.timestamp().notNull().defaultNow(),
+
+    driver:    rel.belongsTo(() => users),
+}, (t) => [
+    t.unique('uq_driver_plans_driver_date').on(t.driverId, t.planDate),
+]);
+
+defineTable('bus_routes', {
+    id:              col.uuid().primaryKey().defaultRandom(),
+    code:            col.varchar(50).notNull().unique(),
+    originName:      col.varchar(150).notNull(),
+    destinationName: col.varchar(150).notNull(),
+    amountKobo:      col.int().notNull(),
+    isActive:        col.boolean().notNull().default(true),
+    createdAt:       col.timestamp().notNull().defaultNow(),
+});
+
+defineTable('ride_requests', {
+    id:                   col.uuid().primaryKey().defaultRandom(),
+    riderId:              col.uuid().notNull().references(() => users.id),
+    driverId:             col.uuid().references(() => users.id),
+    vehicleId:            col.uuid().references(() => vehicles.id),
+    status:               col.enum(['searching', 'assigned', 'cancelled', 'expired']).notNull().default('searching'),
+    originAddress:        col.varchar(255).notNull(),
+    destinationAddress:   col.varchar(255).notNull(),
+    originLat:            col.float().notNull(),
+    originLng:            col.float().notNull(),
+    destLat:              col.float().notNull(),
+    destLng:              col.float().notNull(),
+    distanceKm:           col.float().notNull(),
+    estimatedDurationSec: col.int().notNull(),
+    amountKobo:           col.int().notNull(),
+    discountKobo:         col.int().notNull().default(0),
+    voucherCode:          col.varchar(64),
+    paymentMethod:        col.enum(['wallet', 'cash', 'reward']).notNull().default('wallet'),
+    cancellationReason:   col.varchar(255),
+    expiresAtMs:          col.int().notNull(),
+    createdAt:            col.timestamp().notNull().defaultNow(),
+    updatedAt:            col.timestamp().notNull().defaultNow().onUpdateNow(),
+
+    rider:                rel.belongsTo(() => users, { foreignKey: 'riderId' }),
+    driver:               rel.belongsTo(() => users, { foreignKey: 'driverId' }),
+}, (t) => [
+    t.index('idx_ride_requests_status_created').on(t.status, t.createdAt.desc()),
+]);
+
+defineTable('trips', {
+    id:                 col.uuid().primaryKey().defaultRandom(),
+    driverId:           col.uuid().notNull().references(() => users.id),
+    vehicleId:          col.uuid().notNull().references(() => vehicles.id),
+    requestId:          col.uuid().unique().references(() => ride_requests.id),
+    routeCode:          col.varchar(50),
+    category:           col.enum(['solo', 'shared']).notNull().default('solo'),
+    originAddress:      col.varchar(255).notNull(),
+    destinationAddress: col.varchar(255).notNull(),
+    seats:              col.int().notNull().default(4),
+    seatsBooked:        col.int().notNull().default(0),
+    distanceKm:         col.float().notNull(),
+    amountPerSeatKobo:  col.int().notNull(),
+    status:             col.enum(['pending', 'at_pickup', 'in_transit', 'completed', 'cancelled']).notNull().default('pending'),
+    receiptKey:         col.varchar(255),
+    createdAt:          col.timestamp().notNull().defaultNow(),
+    updatedAt:          col.timestamp().notNull().defaultNow().onUpdateNow(),
+
+    driver:             rel.belongsTo(() => users, { foreignKey: 'driverId' }),
+    vehicle:            rel.belongsTo(() => vehicles, { foreignKey: 'vehicleId' }),
+    bookings:           rel.hasMany(() => bookings.tripId),
+}, (t) => [
+    t.index('idx_trips_driver_status').on(t.driverId, t.status),
+    t.index('idx_trips_category_status').on(t.category, t.status),
+    t.trigger('trips_audit_insert').afterInsert("INSERT INTO audit_events (entity, entity_id, event_type) VALUES ('trip', NEW.id, 'created');"),
+]);
+
+defineTable('bookings', {
+    id:                  col.uuid().primaryKey().defaultRandom(),
+    tripId:              col.uuid().notNull().references(() => trips.id, { onDelete: 'cascade' }),
+    passengerId:         col.uuid().notNull().references(() => users.id),
+    seats:               col.int().notNull().default(1),
+    amountKobo:          col.int().notNull(),
+    discountKobo:        col.int().notNull().default(0),
+    netAmountKobo:       col.int().notNull(),
+    paymentMethod:       col.enum(['wallet', 'cash', 'reward']).notNull().default('wallet'),
+    status:              col.enum(['pending', 'onboarded', 'completed', 'cancelled']).notNull().default('pending'),
+    originAddress:       col.varchar(255).notNull(),
+    destinationAddress:  col.varchar(255).notNull(),
+    settlementReference: col.varchar(100),
+    createdAt:           col.timestamp().notNull().defaultNow(),
+    updatedAt:           col.timestamp().notNull().defaultNow().onUpdateNow(),
+
+    trip:                rel.belongsTo(() => trips),
+    passenger:           rel.belongsTo(() => users, { foreignKey: 'passengerId' }),
+}, (t) => [
+    t.index('idx_bookings_trip_status').on(t.tripId, t.status),
+    t.index('idx_bookings_passenger').on(t.passengerId),
+]);
+
+defineTable('driver_settlements', {
+    id:              col.uuid().primaryKey().defaultRandom(),
+    reference:       col.varchar(100).notNull().unique(),
+    driverId:        col.uuid().notNull().references(() => users.id),
+    tripId:          col.uuid().notNull().unique().references(() => trips.id),
+    grossAmountKobo: col.int().notNull(),
+    commissionKobo:  col.int().notNull(),
+    vatKobo:         col.int().notNull(),
+    netPayoutKobo:   col.int().notNull(),
+    planUsed:        col.enum(['daily_flat', 'percentage']).notNull().default('daily_flat'),
+    settlementDate:  col.varchar(16).notNull(),
+    status:          col.enum(['pending', 'success', 'failed']).notNull().default('success'),
+    createdAt:       col.timestamp().notNull().defaultNow(),
+
+    driver:          rel.belongsTo(() => users),
+    trip:            rel.belongsTo(() => trips),
+}, (t) => [
+    t.index('idx_settlements_driver_date').on(t.driverId, t.settlementDate),
+]);
+
+defineTable('transactions', {
+    id:                  col.uuid().primaryKey().defaultRandom(),
+    reference:           col.varchar(100).notNull().unique(),
+    userId:              col.uuid().notNull().references(() => users.id),
+    tripId:              col.varchar(100),
+    bookingId:           col.varchar(100),
+    settlementReference: col.varchar(100),
+    txType:              col.enum(['credit', 'debit']).notNull(),
+    method:              col.enum(['wallet', 'reward', 'cash', 'transfer', 'card']).notNull().default('wallet'),
+    category:            col.enum(['booking', 'settlement', 'commission', 'vat', 'deposit', 'withdraw', 'cashback', 'reward']).notNull(),
+    status:              col.enum(['pending', 'success', 'failed', 'refunded']).notNull().default('success'),
+    amountKobo:          col.int().notNull(),
+    balanceBeforeKobo:   col.int().notNull(),
+    balanceAfterKobo:    col.int().notNull(),
+    narration:           col.varchar(255).notNull().default(''),
+    createdAt:           col.timestamp().notNull().defaultNow(),
+
+    user:                rel.belongsTo(() => users),
+}, (t) => [
+    t.index('idx_txs_user_created').on(t.userId, t.createdAt.desc()),
+    t.index('idx_txs_trip').on(t.tripId),
+]);
+
+defineTable('driver_breadcrumbs', {
+    id:           col.int().primaryKey().autoIncrement(),
+    tripId:       col.varchar(100),
+    driverId:     col.uuid().notNull().references(() => users.id),
+    latitude:     col.float().notNull(),
+    longitude:    col.float().notNull(),
+    speedKph:     col.float().notNull().default(0.0),
+    bearingDeg:   col.float().notNull().default(0.0),
+    recordedAtMs: col.int().notNull(),
+    createdAt:    col.timestamp().notNull().defaultNow(),
+}, (t) => [
+    t.index('idx_breadcrumbs_driver_time').on(t.driverId, t.recordedAtMs.desc()),
+]);
+
+defineTable('reviews', {
+    id:         col.uuid().primaryKey().defaultRandom(),
+    tripId:     col.uuid().notNull().references(() => trips.id),
+    bookingId:  col.varchar(100),
+    senderId:   col.uuid().notNull().references(() => users.id),
+    receiverId: col.uuid().notNull().references(() => users.id),
+    rating:     col.int().notNull(),
+    comment:    col.varchar(255).notNull().default(''),
+    createdAt:  col.timestamp().notNull().defaultNow(),
+}, (t) => [
+    t.index('idx_reviews_receiver').on(t.receiverId),
+]);
+
+defineTable('reward_wallets', {
+    id:              col.uuid().primaryKey().defaultRandom(),
+    userId:          col.uuid().notNull().unique().references(() => users.id, { onDelete: 'cascade' }),
+    balanceKobo:     col.int().notNull().default(0),
+    totalEarnedKobo: col.int().notNull().default(0),
+    totalSpentKobo:  col.int().notNull().default(0),
+    createdAt:       col.timestamp().notNull().defaultNow(),
+    updatedAt:       col.timestamp().notNull().defaultNow().onUpdateNow(),
+
+    user:            rel.belongsTo(() => users),
+});
+
+defineTable('vouchers', {
+    id:           col.uuid().primaryKey().defaultRandom(),
+    code:         col.varchar(64).notNull().unique(),
+    description:  col.varchar(200).notNull().default(''),
+    category:     col.enum(['flat', 'percentage', 'free_ride']).notNull(),
+    amountValue:  col.int().notNull(),
+    cappedAtKobo: col.int().notNull().default(0),
+    maxUse:       col.int().notNull().default(100),
+    usedCount:    col.int().notNull().default(0),
+    isActive:     col.boolean().notNull().default(true),
+    createdAt:    col.timestamp().notNull().defaultNow(),
+});
+
+defineTable('voucher_redemptions', {
+    id:           col.uuid().primaryKey().defaultRandom(),
+    userId:       col.uuid().notNull().references(() => users.id),
+    voucherId:    col.uuid().notNull().references(() => vouchers.id),
+    discountKobo: col.int().notNull(),
+    createdAt:    col.timestamp().notNull().defaultNow(),
+}, (t) => [
+    t.index('idx_redemptions_user_voucher').on(t.userId, t.voucherId),
+]);
+
+defineTable('chat_messages', {
+    id:         col.uuid().primaryKey().defaultRandom(),
+    tripId:     col.uuid().notNull().references(() => trips.id, { onDelete: 'cascade' }),
+    senderId:   col.uuid().notNull().references(() => users.id),
+    receiverId: col.uuid().notNull().references(() => users.id),
+    sentBy:     col.enum(['driver', 'passenger']).notNull(),
+    msgType:    col.enum(['text', 'preset', 'location']).notNull().default('text'),
+    content:    col.text().notNull(),
+    isRead:     col.boolean().notNull().default(false),
+    createdAt:  col.timestamp().notNull().defaultNow(),
+}, (t) => [
+    t.index('idx_chat_trip_created').on(t.tripId, t.createdAt.asc()),
+]);
+
+defineTable('companies', {
+    id:          col.uuid().primaryKey().defaultRandom(),
+    name:        col.varchar(225).notNull(),
+    workEmail:   col.varchar(255).notNull().unique(),
+    address:     col.varchar(255).notNull().default(''),
+    balanceKobo: col.int().notNull().default(0),
+    status:      col.enum(['active', 'pending', 'closed']).notNull().default('active'),
+    managerId:   col.uuid().notNull().references(() => users.id),
+    createdAt:   col.timestamp().notNull().defaultNow(),
+    updatedAt:   col.timestamp().notNull().defaultNow().onUpdateNow(),
+
+    employees:   rel.hasMany(() => company_employees.companyId),
+});
+
+defineTable('company_employees', {
+    id:            col.uuid().primaryKey().defaultRandom(),
+    companyId:     col.uuid().notNull().references(() => companies.id, { onDelete: 'cascade' }),
+    userId:        col.uuid().references(() => users.id),
+    email:         col.varchar(200).notNull(),
+    allowanceKobo: col.int().notNull().default(0),
+    spentKobo:     col.int().notNull().default(0),
+    createdAt:     col.timestamp().notNull().defaultNow(),
+
+    company:       rel.belongsTo(() => companies),
+}, (t) => [
+    t.unique('uq_company_employee_email').on(t.companyId, t.email),
+]);
+
+defineTable('audit_events', {
+    id:        col.int().primaryKey().autoIncrement(),
+    entity:    col.varchar(64).notNull(),
+    entityId:  col.varchar(100).notNull(),
+    eventType: col.varchar(64).notNull(),
+    createdAt: col.timestamp().notNull().defaultNow(),
+});

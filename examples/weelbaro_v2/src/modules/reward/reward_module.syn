@@ -1,0 +1,184 @@
+// Rewards & Vouchers module: reward wallet balance, promo voucher preview, and atomic voucher redemption.
+import "web";
+import "kestrel";
+import "generated/kestrel";
+import "modules/auth/auth_module";
+import "shared/http_utils";
+
+public class VoucherQuote {
+    public bool valid;
+    public string reason;
+    public string voucherId;
+    public string code;
+    public int discountKobo;
+    public int finalAmountKobo;
+
+    new(bool valid, string reason, string voucherId, string code, int discountKobo, int finalAmountKobo) {
+        this.valid = valid;
+        this.reason = reason;
+        this.voucherId = voucherId;
+        this.code = code;
+        this.discountKobo = discountKobo;
+        this.finalAmountKobo = finalAmountKobo;
+    }
+
+    public func toJson(): string {
+        return "{\"valid\":" + this.valid
+            + ",\"reason\":" + HttpUtils.escapeJson(this.reason)
+            + ",\"code\":" + HttpUtils.escapeJson(this.code)
+            + ",\"discountKobo\":" + this.discountKobo
+            + ",\"finalAmountKobo\":" + this.finalAmountKobo + "}";
+    }
+}
+
+public class RewardService {
+    public Kestrel db;
+
+    new(Kestrel db) {
+        this.db = db;
+    }
+
+    public func previewVoucher(string codeRaw, int fareKobo): VoucherQuote {
+        string code = codeRaw.trim().toUpper();
+        if (code == "") {
+            return new VoucherQuote(false, "empty_code", "", "", 0, fareKobo);
+        }
+        Maybe<Voucher> found = this.db.vouchers.findByCode(code);
+        if (!found.hasValue()) {
+            return new VoucherQuote(false, "voucher_not_found", "", code, 0, fareKobo);
+        }
+        Voucher v = found.unwrap();
+        if (!v.isActive) {
+            return new VoucherQuote(false, "voucher_inactive", v.id, v.code, 0, fareKobo);
+        }
+        if (v.usedCount >= v.maxUse) {
+            return new VoucherQuote(false, "voucher_exhausted", v.id, v.code, 0, fareKobo);
+        }
+        int discount = 0;
+        if (v.category == VoucherCategory.FLAT) {
+            discount = v.amountValue;
+        } else if (v.category == VoucherCategory.PERCENTAGE) {
+            discount = (fareKobo * v.amountValue) / 100;
+            if (v.cappedAtKobo > 0 && discount > v.cappedAtKobo) {
+                discount = v.cappedAtKobo;
+            }
+        } else if (v.category == VoucherCategory.FREE_RIDE) {
+            discount = fareKobo;
+            if (v.cappedAtKobo > 0 && discount > v.cappedAtKobo) {
+                discount = v.cappedAtKobo;
+            }
+        }
+        if (discount > fareKobo) {
+            discount = fareKobo;
+        }
+        if (discount < 0) {
+            discount = 0;
+        }
+        return new VoucherQuote(true, "ok", v.id, v.code, discount, fareKobo - discount);
+    }
+
+    public func redeemVoucher(string userId, string codeRaw, int fareKobo): VoucherQuote {
+        VoucherQuote quote = this.previewVoucher(codeRaw, fareKobo);
+        if (!quote.valid) {
+            return quote;
+        }
+        Kestrel dbRef = this.db;
+        bool redeemed = false;
+        dbRef.transaction((Kestrel tx) => {
+            Maybe<Voucher> fresh = tx.vouchers.find(quote.voucherId);
+            if (!fresh.hasValue()) {
+                return;
+            }
+            Voucher v = fresh.unwrap();
+            if (!v.isActive || v.usedCount >= v.maxUse) {
+                return;
+            }
+            tx.vouchers.update(v.id).usedCount(v.usedCount + 1).save();
+            tx.voucherRedemptions.create()
+                .userId(userId)
+                .voucherId(v.id)
+                .discountKobo(quote.discountKobo)
+                .save();
+            redeemed = true;
+        });
+        if (!redeemed) {
+            return new VoucherQuote(false, "voucher_exhausted", quote.voucherId, quote.code, 0, fareKobo);
+        }
+        return quote;
+    }
+
+    public func creditCashback(Kestrel tx, string userId, int cashbackKobo): void {
+        if (cashbackKobo <= 0) {
+            return;
+        }
+        Maybe<RewardWallet> found = tx.rewardWallets.findByUserId(userId);
+        if (found.hasValue()) {
+            RewardWallet rw = found.unwrap();
+            tx.rewardWallets.update(rw.id)
+                .balanceKobo(rw.balanceKobo + cashbackKobo)
+                .totalEarnedKobo(rw.totalEarnedKobo + cashbackKobo)
+                .save();
+        } else {
+            tx.rewardWallets.create()
+                .userId(userId)
+                .balanceKobo(cashbackKobo)
+                .totalEarnedKobo(cashbackKobo)
+                .totalSpentKobo(0)
+                .save();
+        }
+    }
+
+    public static func registerRoutes(App app, RewardService svc): void {
+        app.get("/api/v1/rewards/wallet", (Context ctx) => {
+            string uid = AuthModule.currentUserId(ctx);
+            Maybe<RewardWallet> found = svc.db.rewardWallets.findByUserId(uid);
+            if (!found.hasValue()) {
+                ctx.status(200).json("{\"balanceKobo\":0,\"totalEarnedKobo\":0,\"totalSpentKobo\":0}");
+                return;
+            }
+            ctx.status(200).json(found.unwrap().toJson());
+        })
+        .tag("Rewards")
+        .summary("Get authenticated user's reward cashback wallet")
+        .bearerAuth();
+
+        app.post("/api/v1/rewards/apply-voucher", (Context ctx) => {
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string code = HttpUtils.strField(body, ctx, "code", "");
+            int fareKobo = HttpUtils.intField(body, ctx, "fareKobo", 0);
+            if (code == "" || fareKobo <= 0) {
+                HttpUtils.jsonError(ctx, 400, "invalid_request", "code and positive fareKobo are required");
+                return;
+            }
+            VoucherQuote q = svc.previewVoucher(code, fareKobo);
+            if (!q.valid) {
+                ctx.status(400).json(q.toJson());
+                return;
+            }
+            ctx.status(200).json(q.toJson());
+        })
+        .tag("Rewards")
+        .summary("Preview discount for a promo voucher without consuming a use")
+        .bearerAuth();
+
+        app.post("/api/v1/rewards/redeem-voucher", (Context ctx) => {
+            string uid = AuthModule.currentUserId(ctx);
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string code = HttpUtils.strField(body, ctx, "code", "");
+            int fareKobo = HttpUtils.intField(body, ctx, "fareKobo", 0);
+            if (code == "" || fareKobo <= 0) {
+                HttpUtils.jsonError(ctx, 400, "invalid_request", "code and positive fareKobo are required");
+                return;
+            }
+            VoucherQuote q = svc.redeemVoucher(uid, code, fareKobo);
+            if (!q.valid) {
+                ctx.status(400).json(q.toJson());
+                return;
+            }
+            ctx.status(200).json(q.toJson());
+        })
+        .tag("Rewards")
+        .summary("Atomically redeem a promo voucher against a fare")
+        .bearerAuth();
+    }
+}

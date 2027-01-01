@@ -1,0 +1,340 @@
+// Ride Request & Real-Time Dispatch module:
+// Solo ride creation (Redis Lua rate limit + fare estimation + voucher redemption),
+// nearby request discovery, and race-proof Redis distributed lock driver acceptance -> Trip promotion.
+import "redis";
+import "telemetry";
+import "web";
+import "kestrel";
+import "generated/kestrel";
+import "config";
+import "infra/realtime";
+import "modules/auth/auth_module";
+import "modules/pricing/pricing_service";
+import "modules/reward/reward_module";
+import "shared/http_utils";
+
+public class RideRequestOutcome {
+    public bool ok;
+    public int statusCode;
+    public string errorCode;
+    public string errorMessage;
+    public string responseJson;
+
+    new(bool ok, int statusCode, string errorCode, string errorMessage, string responseJson) {
+        this.ok = ok;
+        this.statusCode = statusCode;
+        this.errorCode = errorCode;
+        this.errorMessage = errorMessage;
+        this.responseJson = responseJson;
+    }
+}
+
+public class RideRequestService {
+    public Kestrel db;
+    public RedisPool redisPool;
+    public RealtimeModule realtime;
+    public PricingService pricing;
+    public RewardService rewards;
+    public Tracer tracer;
+
+    new(
+        Kestrel db,
+        RedisPool redisPool,
+        RealtimeModule realtime,
+        PricingService pricing,
+        RewardService rewards,
+        Tracer tracer
+    ) {
+        this.db = db;
+        this.redisPool = redisPool;
+        this.realtime = realtime;
+        this.pricing = pricing;
+        this.rewards = rewards;
+        this.tracer = tracer;
+    }
+
+    public func createSoloRequest(
+        string riderId,
+        string originAddress,
+        string destinationAddress,
+        float originLat,
+        float originLng,
+        float destLat,
+        float destLng,
+        int distanceKm,
+        int durationSec,
+        int overrideAmountKobo,
+        string paymentMethod,
+        string voucherCode
+    ): RideRequestOutcome {
+        // 1. Atomic Redis Lua sliding-window rate limit (max 10 solo ride requests per 60s per rider)
+        RateLimitResult rl = this.redisPool.checkRateLimit("rl:solo:" + riderId, 10, 60);
+        if (!rl.allowed) {
+            return new RideRequestOutcome(
+                false, 429, "rate_limited",
+                "Too many ride requests; retry in " + rl.retryAfterSec + "s", ""
+            );
+        }
+
+        int fareKobo = overrideAmountKobo;
+        if (fareKobo <= 0) {
+            fareKobo = this.pricing.estimateSoloFareKobo(distanceKm, durationSec);
+        }
+
+        int discountKobo = 0;
+        string appliedCode = "";
+        if (voucherCode != "") {
+            VoucherQuote vq = this.rewards.redeemVoucher(riderId, voucherCode, fareKobo);
+            if (!vq.valid) {
+                return new RideRequestOutcome(false, 400, vq.reason, "Voucher could not be applied", "");
+            }
+            discountKobo = vq.discountKobo;
+            appliedCode = vq.code;
+        }
+
+        int expiresAtMs = System.timeMs() + 300000;
+        RideRequestCreateBuilder cb = this.db.rideRequests.create()
+            .riderId(riderId)
+            .status(RideRequestStatus.SEARCHING)
+            .originAddress(originAddress)
+            .destinationAddress(destinationAddress)
+            .originLat(originLat)
+            .originLng(originLng)
+            .destLat(destLat)
+            .destLng(destLng)
+            .distanceKm(HttpUtils.intToFloat(distanceKm))
+            .estimatedDurationSec(durationSec)
+            .amountKobo(fareKobo)
+            .discountKobo(discountKobo)
+            .paymentMethod(paymentMethod)
+            .expiresAtMs(expiresAtMs);
+        if (appliedCode != "") {
+            cb = cb.voucherCode(appliedCode);
+        }
+        RideRequest created = cb.save();
+
+        // Broadcast live dispatch offer over Redis Pub/Sub -> /ws/mobility
+        this.realtime.publishEvent(
+            "{\"event\":\"dispatch.offer\",\"requestId\":" + HttpUtils.escapeJson(created.id)
+            + ",\"riderId\":" + HttpUtils.escapeJson(riderId)
+            + ",\"origin\":" + HttpUtils.escapeJson(originAddress)
+            + ",\"destination\":" + HttpUtils.escapeJson(destinationAddress)
+            + ",\"amountKobo\":" + created.amountKobo
+            + ",\"discountKobo\":" + created.discountKobo + "}"
+        );
+
+        return new RideRequestOutcome(true, 201, "", "", created.toJson());
+    }
+
+    /// Race-proof driver acceptance guarded by Redis Lua distributed locks; promotes RideRequest -> Trip + Booking.
+    public func acceptRequest(string requestId, string driverId): RideRequestOutcome {
+        Span span = this.tracer.startSpanWithKind("dispatch.accept", SpanKind.Internal);
+        span.setAttr("request.id", requestId);
+        span.setAttr("driver.id", driverId);
+
+        RedisLock? reqLock = this.redisPool.acquireLock("lock:request:" + requestId, 5000);
+        if (reqLock == null) {
+            span.setError("request_lock_busy");
+            this.tracer.finishSpan(span);
+            return new RideRequestOutcome(false, 409, "request_busy", "Another driver is accepting this request", "");
+        }
+
+        RedisLock? drvLock = this.redisPool.acquireLock("lock:driver:" + driverId, 5000);
+        if (drvLock == null) {
+            this.redisPool.releaseLock(reqLock!);
+            span.setError("driver_lock_busy");
+            this.tracer.finishSpan(span);
+            return new RideRequestOutcome(false, 409, "driver_busy", "Driver is currently in another dispatch", "");
+        }
+
+        try {
+            Maybe<User> drvOpt = this.db.users.find(driverId);
+            if (!drvOpt.hasValue()) {
+                return new RideRequestOutcome(false, 404, "driver_not_found", "Driver account not found", "");
+            }
+            User drv = drvOpt.unwrap();
+            if (!drv.hasActiveVehicleId || drv.activeVehicleId == "") {
+                return new RideRequestOutcome(false, 400, "no_active_vehicle", "Driver must have an approved active vehicle", "");
+            }
+            string vehicleId = drv.activeVehicleId;
+
+            string tripIdOut = "";
+            string bookingIdOut = "";
+            string errCode = "";
+            string errMsg = "";
+            int errStatus = 0;
+
+            Kestrel dbRef = this.db;
+            dbRef.transaction((Kestrel tx) => {
+                Maybe<RideRequest> reqOpt = tx.rideRequests.find(requestId);
+                if (!reqOpt.hasValue()) {
+                    errStatus = 404;
+                    errCode = "request_not_found";
+                    errMsg = "Ride request not found";
+                    return;
+                }
+                RideRequest rr = reqOpt.unwrap();
+                if (rr.status != RideRequestStatus.SEARCHING) {
+                    errStatus = 409;
+                    errCode = "already_assigned";
+                    errMsg = "Ride request is no longer searching (status=" + rr.status + ")";
+                    return;
+                }
+
+                // 1. Mark request assigned
+                tx.rideRequests.update(rr.id)
+                    .driverId(driverId)
+                    .vehicleId(vehicleId)
+                    .status(RideRequestStatus.ASSIGNED)
+                    .save();
+
+                // 2. Mark driver busy
+                tx.users.update(driverId).isAvailable(false).save();
+
+                // 3. Promote to active Solo Trip
+                Trip trip = tx.trips.create()
+                    .driverId(driverId)
+                    .vehicleId(vehicleId)
+                    .requestId(rr.id)
+                    .category(TripCategory.SOLO)
+                    .originAddress(rr.originAddress)
+                    .destinationAddress(rr.destinationAddress)
+                    .seats(1)
+                    .seatsBooked(1)
+                    .distanceKm(rr.distanceKm)
+                    .amountPerSeatKobo(rr.amountKobo)
+                    .status(TripStatus.PENDING)
+                    .save();
+                tripIdOut = trip.id;
+
+                // 4. Create Passenger Booking linked to the promoted Trip
+                int netAmt = rr.amountKobo - rr.discountKobo;
+                if (netAmt < 0) { netAmt = 0; }
+                Booking bk = tx.bookings.create()
+                    .tripId(trip.id)
+                    .passengerId(rr.riderId)
+                    .seats(1)
+                    .amountKobo(rr.amountKobo)
+                    .discountKobo(rr.discountKobo)
+                    .netAmountKobo(netAmt)
+                    .paymentMethod(rr.paymentMethod)
+                    .status(BookingStatus.PENDING)
+                    .originAddress(rr.originAddress)
+                    .destinationAddress(rr.destinationAddress)
+                    .save();
+                bookingIdOut = bk.id;
+            });
+
+            if (errStatus != 0) {
+                span.setError(errCode);
+                return new RideRequestOutcome(false, errStatus, errCode, errMsg, "");
+            }
+
+            string payload = "{\"event\":\"dispatch.accepted\",\"requestId\":" + HttpUtils.escapeJson(requestId)
+                + ",\"tripId\":" + HttpUtils.escapeJson(tripIdOut)
+                + ",\"bookingId\":" + HttpUtils.escapeJson(bookingIdOut)
+                + ",\"driverId\":" + HttpUtils.escapeJson(driverId)
+                + ",\"vehicleId\":" + HttpUtils.escapeJson(vehicleId) + "}";
+            this.realtime.publishEvent(payload);
+            return new RideRequestOutcome(true, 200, "", "", payload);
+        } finally {
+            this.redisPool.releaseLock(drvLock!);
+            this.redisPool.releaseLock(reqLock!);
+            this.tracer.finishSpan(span);
+        }
+    }
+
+    public static func registerRoutes(App app, RideRequestService svc): void {
+        app.post("/api/v1/ride-requests/solo", (Context ctx) => {
+            string riderId = AuthModule.currentUserId(ctx);
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string origin = HttpUtils.strField(body, ctx, "originAddress", "");
+            string dest = HttpUtils.strField(body, ctx, "destinationAddress", "");
+            if (origin == "" || dest == "") {
+                HttpUtils.jsonError(ctx, 400, "invalid_request", "originAddress and destinationAddress are required");
+                return;
+            }
+            int distInt = HttpUtils.intField(body, ctx, "distanceKm", 8);
+            int durSec = HttpUtils.intField(body, ctx, "estimatedDurationSec", 1200);
+            int amtKobo = HttpUtils.intField(body, ctx, "amountKobo", 0);
+            string payMethod = HttpUtils.strField(body, ctx, "paymentMethod", RideRequestPaymentMethod.WALLET);
+            string voucher = HttpUtils.strField(body, ctx, "voucherCode", "");
+
+            RideRequestOutcome out = svc.createSoloRequest(
+                riderId, origin, dest,
+                6.4281, 3.4219, 6.4474, 3.4723,
+                distInt, durSec, amtKobo, payMethod, voucher
+            );
+            if (!out.ok) {
+                HttpUtils.jsonError(ctx, out.statusCode, out.errorCode, out.errorMessage);
+                return;
+            }
+            ctx.status(out.statusCode).json(out.responseJson);
+        })
+        .tag("Ride Request")
+        .summary("Create a solo on-demand ride request (rate-limited, optional promo voucher)")
+        .bearerAuth();
+
+        app.get("/api/v1/driver/requests/nearby", (Context ctx) => {
+            int limit = HttpUtils.intField(new Map<string, any>(), ctx, "limit", 20);
+            ListSearchingRideRequestsRow[] list = svc.db.listSearchingRideRequests(limit);
+            string[] items = [];
+            int i = 0;
+            while (i < list.length()) {
+                items.push(list[i].toJson());
+                i = i + 1;
+            }
+            ctx.status(200).json("{\"requests\":[" + items.join(",") + "],\"count\":" + list.length() + "}");
+        })
+        .tag("Ride Request")
+        .summary("List open searching ride requests available for nearby drivers")
+        .bearerAuth();
+
+        app.post("/api/v1/ride-requests/:uuid/accept", (Context ctx) => {
+            string reqId = ctx.param("uuid");
+            string driverId = AuthModule.currentUserId(ctx);
+            RideRequestOutcome out = svc.acceptRequest(reqId, driverId);
+            if (!out.ok) {
+                HttpUtils.jsonError(ctx, out.statusCode, out.errorCode, out.errorMessage);
+                return;
+            }
+            ctx.status(200).json(out.responseJson);
+        })
+        .tag("Ride Request")
+        .summary("Atomically accept a ride request (Redis distributed lock) and promote it to a Trip")
+        .bearerAuth();
+
+        app.post("/api/v1/ride-requests/:uuid/cancel", (Context ctx) => {
+            string reqId = ctx.param("uuid");
+            string uid = AuthModule.currentUserId(ctx);
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string reason = HttpUtils.strField(body, ctx, "reason", "rider_cancelled");
+            Maybe<RideRequest> found = svc.db.rideRequests.find(reqId);
+            if (!found.hasValue()) {
+                HttpUtils.jsonError(ctx, 404, "request_not_found", "Ride request not found");
+                return;
+            }
+            RideRequest rr = found.unwrap();
+            if (rr.riderId != uid) {
+                HttpUtils.jsonError(ctx, 403, "forbidden", "Only the requesting rider may cancel this request");
+                return;
+            }
+            if (rr.status != RideRequestStatus.SEARCHING) {
+                HttpUtils.jsonError(ctx, 409, "cannot_cancel", "Request is already " + rr.status);
+                return;
+            }
+            RideRequest updated = svc.db.rideRequests.update(reqId)
+                .status(RideRequestStatus.CANCELLED)
+                .cancellationReason(reason)
+                .save();
+            svc.realtime.publishEvent(
+                "{\"event\":\"dispatch.cancelled\",\"requestId\":" + HttpUtils.escapeJson(reqId)
+                + ",\"reason\":" + HttpUtils.escapeJson(reason) + "}"
+            );
+            ctx.status(200).json(updated.toJson());
+        })
+        .tag("Ride Request")
+        .summary("Cancel an open searching ride request")
+        .bearerAuth();
+    }
+}

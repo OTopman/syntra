@@ -1,0 +1,99 @@
+// Minimal RFC 6455 masked WebSocket test client for verifying live `/ws/mobility` pushes.
+import "crypto";
+import "net";
+import "kestrel";
+import "testing/assert";
+
+public class TestWsClient {
+    private TcpStream sock;
+    private int[] buf;
+    private int pos;
+
+    new(TcpStream s, int[] initial) {
+        this.sock = s;
+        this.buf = initial;
+        this.pos = 0;
+    }
+
+    public static func connect(int port, string path): TestWsClient {
+        TcpStream sock = TcpStream.connect("127.0.0.1", port);
+        sock.setReadTimeout(30000);
+        string wsKey = Base64.encode(SecureRandom.bytes(16));
+        string req = "GET " + path + " HTTP/1.1\r\n"
+            + "Host: 127.0.0.1:" + port + "\r\n"
+            + "Upgrade: websocket\r\n"
+            + "Connection: Upgrade\r\n"
+            + "Sec-WebSocket-Key: " + wsKey + "\r\n"
+            + "Sec-WebSocket-Version: 13\r\n\r\n";
+        sock.writeBytes(Sha256.utf8Bytes(req));
+
+        int[] raw = [];
+        int headerEnd = -1;
+        while (headerEnd < 0) {
+            int[] chunk = sock.readBytes(4096);
+            if (chunk.length() == 0) {
+                if (sock.lastReadTimedOut()) { continue; }
+                throw new ValueError("WS handshake EOF");
+            }
+            int i = 0;
+            while (i < chunk.length()) { raw.push(chunk[i] & 255); i = i + 1; }
+            int s = 0;
+            while (s + 3 < raw.length()) {
+                if (raw[s] == 13 && raw[s + 1] == 10 && raw[s + 2] == 13 && raw[s + 3] == 10) {
+                    headerEnd = s + 4;
+                    break;
+                }
+                s = s + 1;
+            }
+        }
+
+        int[] hdrBytes = [];
+        int hi = 0;
+        while (hi < headerEnd) { hdrBytes.push(raw[hi]); hi = hi + 1; }
+        string hdrStr = KestrelCodec.utf8BytesToString(hdrBytes);
+        Assert.isTrue(hdrStr.contains("101 Switching Protocols"), "WS upgrade returned 101");
+
+        int[] leftover = [];
+        int li = headerEnd;
+        while (li < raw.length()) { leftover.push(raw[li]); li = li + 1; }
+        return new TestWsClient(sock, leftover);
+    }
+
+    private func readExact(int count): int[] {
+        while (this.buf.length() - this.pos < count) {
+            int[] chunk = this.sock.readBytes(4096);
+            if (chunk.length() == 0) {
+                if (this.sock.lastReadTimedOut()) { continue; }
+                throw new ValueError("WS frame EOF");
+            }
+            int i = 0;
+            while (i < chunk.length()) { this.buf.push(chunk[i] & 255); i = i + 1; }
+        }
+        int[] out = [];
+        int k = 0;
+        while (k < count) { out.push(this.buf[this.pos + k]); k = k + 1; }
+        this.pos = this.pos + count;
+        return out;
+    }
+
+    public func readTextFrame(): string {
+        int[] hdr = this.readExact(2);
+        int b1 = hdr[1];
+        int plen = b1 & 127;
+        if (plen == 126) {
+            int[] ext = this.readExact(2);
+            plen = ((ext[0] & 255) << 8) | (ext[1] & 255);
+        } else if (plen == 127) {
+            int[] ext = this.readExact(8);
+            plen = 0;
+            int ei = 0;
+            while (ei < 8) { plen = (plen * 256) + (ext[ei] & 255); ei = ei + 1; }
+        }
+        int[] payload = this.readExact(plen);
+        return KestrelCodec.utf8BytesToString(payload);
+    }
+
+    public func close(): void {
+        try { this.sock.close(); } catch (e) {}
+    }
+}

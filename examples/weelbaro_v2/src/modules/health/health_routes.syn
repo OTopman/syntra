@@ -1,0 +1,67 @@
+// Health, readiness, liveness, platform financial summary, and Prometheus /metrics routes.
+import "redis";
+import "web";
+import "generated/kestrel";
+import "infra/telemetry";
+
+public class HealthRoutes {
+    public static func register(App app, Kestrel db, RedisPool redisPool, TelemetryModule telemetry): void {
+        app.get("/health", (Context ctx) => {
+            bool dbOk = db.ping();
+            bool rOk = redisPool.ping() == "PONG";
+            if (dbOk && rOk) {
+                ctx.status(200).json("{\"status\":\"ok\",\"service\":\"weelbaro-v2\",\"db\":\"sqlite\",\"redis\":\"pong\"}");
+            } else {
+                ctx.status(503).json("{\"status\":\"degraded\"}");
+            }
+        })
+        .tag("Health")
+        .summary("Combined service health check (DB + Redis)")
+        .publicRoute();
+
+        app.get("/api/v1/health/live", (Context ctx) => {
+            ctx.status(200).json("{\"status\":\"live\"}");
+        })
+        .tag("Health")
+        .summary("Kubernetes / container liveness probe")
+        .publicRoute();
+
+        app.get("/api/v1/health/ready", (Context ctx) => {
+            bool dbOk = db.ping();
+            bool rOk = redisPool.ping() == "PONG";
+            if (dbOk && rOk) {
+                ctx.status(200).json("{\"status\":\"ready\",\"db\":true,\"redis\":true}");
+            } else {
+                ctx.status(503).json("{\"status\":\"not_ready\"}");
+            }
+        })
+        .tag("Health")
+        .summary("Readiness probe (SQLite WAL + Redis)")
+        .publicRoute();
+
+        app.get("/metrics", (Context ctx) => {
+            ctx.status(200);
+            ctx.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+            ctx.text(telemetry.renderPrometheus());
+        })
+        .tag("Health")
+        .summary("Prometheus metrics exposition")
+        .publicRoute();
+
+        app.get("/api/v1/misc/platform-stats", (Context ctx) => {
+            GetPlatformFinancialSummaryRow fin = db.getPlatformFinancialSummary();
+            int totalUsers = db.users.count();
+            int totalVehicles = db.vehicles.count();
+            int totalTrips = db.trips.count();
+            ctx.status(200).json(
+                "{\"users\":" + totalUsers
+                + ",\"vehicles\":" + totalVehicles
+                + ",\"trips\":" + totalTrips
+                + ",\"financials\":" + fin.toJson() + "}"
+            );
+        })
+        .tag("Misc")
+        .summary("Platform mobility and settlement ledger summary")
+        .bearerAuth();
+    }
+}

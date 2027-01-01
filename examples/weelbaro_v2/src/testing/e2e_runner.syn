@@ -1,0 +1,346 @@
+// Full-stack E2E verification suite for Weelbaro v2:
+// Verifies Auth/JWT/JWKS, hidden passwordHash, emergency contacts, vehicles, Lagos shuttle routes,
+// Solo Daily Flat Commission Cap (2,000 NGN/day -> 0 NGN on ride #2), concurrent Redis lock dispatch race,
+// Shared Carpool Percentage + 7.5% VAT settlement, promo vouchers, cashback rewards, S3 SigV4 receipts,
+// live GPS telematics + trip chat -> WebSocket push, corporate fleet, OTLP traces, Prometheus metrics,
+// and on-disk SQLite WAL ACID durability.
+import "http";
+import "kestrel";
+import "generated/kestrel";
+import "app";
+import "config";
+import "infra/database";
+import "infra/loopback_infra";
+import "testing/assert";
+import "testing/ws_client";
+
+public class WeelbaroE2ERunner {
+    private static func authHeaders(string token): Map<string, string> {
+        Map<string, string> h = new Map<string, string>();
+        h.set("Authorization", "Bearer " + token);
+        return h;
+    }
+
+    private static func emptyHeaders(): Map<string, string> {
+        return new Map<string, string>();
+    }
+
+    private static func jsonStr(string body, string key): string {
+        Map<string, any> m = Json.parse(body);
+        return "" + m.get(key);
+    }
+
+    public static func runLiveVerification(WeelbaroApp app, LoopbackEnv env): void {
+        int port = app.boundPort;
+        DemoSeed seed = app.seed;
+
+        // 1. Live RFC 6455 WebSocket subscriber on /ws/mobility
+        TestWsClient wsClient = TestWsClient.connect(port, "/ws/mobility");
+        string[] wsEvents = [];
+        Mutex wsLock = new Mutex();
+        Task<int> wsReader = Task.spawn(() => {
+            int expected = 0;
+            while (expected < 8) {
+                string frame = wsClient.readTextFrame();
+                wsLock.lock();
+                try { wsEvents.push(frame); } finally { wsLock.unlock(); }
+                expected = expected + 1;
+            }
+            return expected;
+        });
+        while (app.realtime.connectedClients() < 1) { Task.sleep(10); }
+
+        // 2. Public health, readiness, bus routes, and Swagger/OpenAPI checks
+        HttpResponse hRes = HttpClient.get("127.0.0.1", port, "/health");
+        Assert.eqInt(hRes.statusCode, 200, "GET /health -> 200");
+        Assert.isTrue(hRes.body.contains("\"weelbaro-v2\""), "/health identifies weelbaro-v2");
+
+        HttpResponse oaRes = HttpClient.get("127.0.0.1", port, "/openapi.json");
+        Assert.eqInt(oaRes.statusCode, 200, "GET /openapi.json -> 200");
+        Assert.isTrue(oaRes.body.contains("\"BearerAuth\""), "OpenAPI advertises BearerAuth");
+
+        HttpResponse routesRes = HttpClient.get("127.0.0.1", port, "/api/v1/routes");
+        Assert.eqInt(routesRes.statusCode, 200, "GET /api/v1/routes -> 200");
+        Assert.isTrue(routesRes.body.contains("LAG-LEKKI-VI"), "Lagos shuttle route seeded");
+
+        // 3. Auth login with seeded password + JWT security enforcement + hidden passwordHash
+        HttpResponse unauth = HttpClient.get("127.0.0.1", port, "/api/v1/users/me");
+        Assert.eqInt(unauth.statusCode, 401, "missing JWT -> 401");
+
+        HttpResponse loginP1 = HttpClient.post(
+            "127.0.0.1", port, "/api/v1/users/login",
+            "{\"email\":\"tunde@weelbaro.com\",\"password\":\"weelbaro123\"}",
+            "application/json"
+        );
+        Assert.eqInt(loginP1.statusCode, 200, "passenger1 login -> 200");
+        Assert.isTrue(!loginP1.body.contains("passwordHash"), "hidden passwordHash never leaked");
+        string p1Tok = WeelbaroE2ERunner.jsonStr(loginP1.body, "token");
+
+        HttpResponse loginD1 = HttpClient.post(
+            "127.0.0.1", port, "/api/v1/users/login",
+            "{\"email\":\"emeka@weelbaro.com\",\"password\":\"weelbaro123\"}",
+            "application/json"
+        );
+        Assert.eqInt(loginD1.statusCode, 200, "driver1 login -> 200");
+        string d1Tok = WeelbaroE2ERunner.jsonStr(loginD1.body, "token");
+
+        HttpResponse loginD2 = HttpClient.post(
+            "127.0.0.1", port, "/api/v1/users/login",
+            "{\"email\":\"musa@weelbaro.com\",\"password\":\"weelbaro123\"}",
+            "application/json"
+        );
+        Assert.eqInt(loginD2.statusCode, 200, "driver2 login -> 200");
+        string d2Tok = WeelbaroE2ERunner.jsonStr(loginD2.body, "token");
+
+        // Register a brand-new user via POST /api/v1/users/register
+        HttpResponse regRes = HttpClient.post(
+            "127.0.0.1", port, "/api/v1/users/register",
+            "{\"email\":\"chidi@weelbaro.com\",\"phone\":\"+2348099990001\",\"firstName\":\"Chidi\",\"lastName\":\"Eze\",\"password\":\"secret123\"}",
+            "application/json"
+        );
+        Assert.eqInt(regRes.statusCode, 201, "POST /api/v1/users/register -> 201");
+
+        // Tampered ES256 token rejected
+        HttpResponse badTok = HttpClient.requestWithHeaders(
+            "GET", "127.0.0.1", port, "/api/v1/users/me", "", "application/json",
+            WeelbaroE2ERunner.authHeaders(p1Tok + "tampered")
+        );
+        Assert.eqInt(badTok.statusCode, 401, "tampered ES256 JWT -> 401");
+
+        // Emergency contact + profile
+        HttpResponse ecRes = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/users/emergency-contacts",
+            "{\"name\":\"Ngozi Adeyemi\",\"phone\":\"+2348011112222\",\"relationship\":\"spouse\",\"isPrimary\":true}",
+            "application/json",
+            WeelbaroE2ERunner.authHeaders(p1Tok)
+        );
+        Assert.eqInt(ecRes.statusCode, 201, "emergency contact created");
+
+        HttpResponse meRes = HttpClient.requestWithHeaders(
+            "GET", "127.0.0.1", port, "/api/v1/users/me", "", "application/json",
+            WeelbaroE2ERunner.authHeaders(p1Tok)
+        );
+        Assert.eqInt(meRes.statusCode, 200, "GET /api/v1/users/me -> 200");
+        Assert.isTrue(meRes.body.contains("Ngozi Adeyemi"), "profile includes emergency contacts");
+
+        // 4. Promo Voucher preview (`LAGOS20` -> 20% capped at 100,000 kobo)
+        HttpResponse vqRes = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/rewards/apply-voucher",
+            "{\"code\":\"LAGOS20\",\"fareKobo\":800000}",
+            "application/json",
+            WeelbaroE2ERunner.authHeaders(p1Tok)
+        );
+        Assert.eqInt(vqRes.statusCode, 200, "voucher preview -> 200");
+        Assert.isTrue(vqRes.body.contains("\"discountKobo\":100000"), "LAGOS20 capped at 100,000 kobo");
+
+        // 5. SOLO RIDE #1 (500,000 kobo + WELCOME500 50,000 kobo voucher -> passenger pays 450,000 kobo)
+        //    Tests concurrent driver accept race (Redis distributed lock -> 1 wins, 1 loses!)
+        //    AND Weelbaro's Solo Daily Flat Commission Cap (200,000 kobo charged on ride #1, driver nets 300,000!)
+        HttpResponse req1Res = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/ride-requests/solo",
+            "{\"originAddress\":\"Lekki Phase 1\",\"destinationAddress\":\"Victoria Island\",\"distanceKm\":10,\"estimatedDurationSec\":1200,\"amountKobo\":500000,\"voucherCode\":\"WELCOME500\"}",
+            "application/json",
+            WeelbaroE2ERunner.authHeaders(p1Tok)
+        );
+        Assert.eqInt(req1Res.statusCode, 201, "Solo Ride #1 created -> 201");
+        string req1Id = WeelbaroE2ERunner.jsonStr(req1Res.body, "id");
+
+        // Concurrent accept race between Driver 1 and Driver 2 on the SAME RideRequest!
+        string accPath = "/api/v1/ride-requests/" + req1Id + "/accept";
+        Map<string, string> hD1 = WeelbaroE2ERunner.authHeaders(d1Tok);
+        Map<string, string> hD2 = WeelbaroE2ERunner.authHeaders(d2Tok);
+        Task<int> raceD1 = Task.spawn(() => {
+            HttpResponse r = HttpClient.requestWithHeaders("POST", "127.0.0.1", port, accPath, "{}", "application/json", hD1);
+            return r.statusCode;
+        });
+        Task<int> raceD2 = Task.spawn(() => {
+            HttpResponse r = HttpClient.requestWithHeaders("POST", "127.0.0.1", port, accPath, "{}", "application/json", hD2);
+            return r.statusCode;
+        });
+        int c1 = raceD1.join();
+        int c2 = raceD2.join();
+        Assert.isTrue((c1 == 200 && c2 == 409) || (c1 == 409 && c2 == 200), "Exactly 1 driver won concurrent Redis-locked accept race");
+
+        string winTok = d1Tok;
+        string winDriverId = seed.driver1.id;
+        if (c2 == 200) {
+            winTok = d2Tok;
+            winDriverId = seed.driver2.id;
+        }
+        Trip trip1 = app.database.db.trips.findByRequestId(req1Id).unwrap();
+
+        // Live telematics breadcrumb + Trip-scoped chat + lifecycle advance
+        HttpResponse telRes = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/mobility/drivers/telemetry",
+            "{\"tripId\":\"" + trip1.id + "\",\"speedKph\":42,\"bearingDeg\":135}",
+            "application/json",
+            WeelbaroE2ERunner.authHeaders(winTok)
+        );
+        Assert.eqInt(telRes.statusCode, 201, "driver GPS telemetry -> 201");
+
+        HttpResponse chatRes = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/communication/trips/" + trip1.id + "/messages",
+            "{\"receiverId\":\"" + seed.passenger1.id + "\",\"content\":\"Arriving at Admiralty Way gate\",\"msgType\":\"preset\"}",
+            "application/json",
+            WeelbaroE2ERunner.authHeaders(winTok)
+        );
+        Assert.eqInt(chatRes.statusCode, 201, "trip chat message -> 201");
+
+        HttpResponse stTransit = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/trips/" + trip1.id + "/status",
+            "{\"status\":\"in_transit\"}",
+            "application/json",
+            WeelbaroE2ERunner.authHeaders(winTok)
+        );
+        Assert.eqInt(stTransit.statusCode, 200, "trip1 -> in_transit");
+
+        // Complete Ride #1 -> Daily Flat Commission = 200,000 kobo, Net Payout = 300,000 kobo
+        HttpResponse comp1 = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/trips/" + trip1.id + "/status",
+            "{\"status\":\"completed\"}",
+            "application/json",
+            WeelbaroE2ERunner.authHeaders(winTok)
+        );
+        Assert.eqInt(comp1.statusCode, 200, "Solo Ride #1 completed -> 200");
+        Assert.isTrue(comp1.body.contains("\"commissionKobo\":200000"), "Ride #1 charged exact 200,000 kobo daily flat cap");
+        Assert.isTrue(comp1.body.contains("\"netPayoutKobo\":300000"), "Ride #1 settled 300,000 kobo net to driver");
+        Assert.isTrue(comp1.body.contains("\"remainingDailyCapKobo\":0"), "Daily cap exhausted after Ride #1");
+
+        // 6. SOLO RIDE #2 ON SAME DRIVER (450,000 kobo)
+        //    Proves authentic Weelbaro 0% commission after daily cap -> driver keeps 100% (450,000 kobo)!
+        HttpResponse req2Res = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/ride-requests/solo",
+            "{\"originAddress\":\"Victoria Island\",\"destinationAddress\":\"Ikoyi Banana Island\",\"distanceKm\":6,\"estimatedDurationSec\":900,\"amountKobo\":450000}",
+            "application/json",
+            WeelbaroE2ERunner.authHeaders(p1Tok)
+        );
+        Assert.eqInt(req2Res.statusCode, 201, "Solo Ride #2 created -> 201");
+        string req2Id = WeelbaroE2ERunner.jsonStr(req2Res.body, "id");
+        HttpResponse acc2Res = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/ride-requests/" + req2Id + "/accept",
+            "{}", "application/json",
+            WeelbaroE2ERunner.authHeaders(winTok)
+        );
+        Assert.eqInt(acc2Res.statusCode, 200, "Same driver accepted Ride #2 -> 200");
+        Trip trip2 = app.database.db.trips.findByRequestId(req2Id).unwrap();
+
+        HttpResponse comp2 = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/trips/" + trip2.id + "/status",
+            "{\"status\":\"completed\"}",
+            "application/json",
+            WeelbaroE2ERunner.authHeaders(winTok)
+        );
+        Assert.eqInt(comp2.statusCode, 200, "Solo Ride #2 completed -> 200");
+        Assert.isTrue(comp2.body.contains("\"commissionKobo\":0"), "Ride #2 charged 0 commission (100% driver payout!)");
+        Assert.isTrue(comp2.body.contains("\"netPayoutKobo\":450000"), "Ride #2 settled full 450,000 kobo to driver");
+
+        // 7. Verify S3 SigV4 presigned receipt download for Trip #1
+        HttpResponse rcptMeta = HttpClient.requestWithHeaders(
+            "GET", "127.0.0.1", port, "/api/v1/trips/" + trip1.id + "/receipt",
+            "", "application/json",
+            WeelbaroE2ERunner.authHeaders(p1Tok)
+        );
+        Assert.eqInt(rcptMeta.statusCode, 200, "GET trip1 receipt metadata -> 200");
+        string dlUrl = WeelbaroE2ERunner.jsonStr(rcptMeta.body, "downloadUrl");
+        Assert.isTrue(dlUrl.contains("X-Amz-Signature="), "Presigned S3 URL contains SigV4 signature");
+        int pathStart = dlUrl.indexOf("/" + app.config.s3Bucket + "/");
+        Assert.isTrue(pathStart > 0, "Presigned URL contains bucket path");
+        string s3Path = dlUrl.slice(pathStart, dlUrl.length());
+        HttpResponse rcptDoc = HttpClient.get("127.0.0.1", app.config.s3Port, s3Path);
+        Assert.eqInt(rcptDoc.statusCode, 200, "Presigned S3 receipt downloaded live -> 200");
+        Assert.isTrue(rcptDoc.body.contains("\"currency\":\"NGN\""), "Receipt contains NGN settlement breakdown");
+
+        // 8. SHARED SHUTTLE TRIP + PERCENTAGE PLAN (15% commission + 7.5% VAT) on the OTHER driver
+        string otherTok = d2Tok;
+        if (winDriverId == seed.driver2.id) { otherTok = d1Tok; }
+        HttpResponse planRes = HttpClient.requestWithHeaders(
+            "PUT", "127.0.0.1", port, "/api/v1/driver/plan",
+            "{\"plan\":\"percentage\"}", "application/json",
+            WeelbaroE2ERunner.authHeaders(otherTok)
+        );
+        Assert.eqInt(planRes.statusCode, 200, "Other driver switched to percentage plan -> 200");
+
+        HttpResponse shRes = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/trips/shared",
+            "{\"originAddress\":\"Lekki Phase 1 Gate\",\"destinationAddress\":\"Victoria Island Adeola Odeku\",\"routeCode\":\"LAG-LEKKI-VI\",\"seats\":4,\"amountPerSeatKobo\":200000,\"distanceKm\":12}",
+            "application/json",
+            WeelbaroE2ERunner.authHeaders(otherTok)
+        );
+        Assert.eqInt(shRes.statusCode, 201, "Shared shuttle trip created -> 201");
+        string sharedTripId = WeelbaroE2ERunner.jsonStr(shRes.body, "id");
+
+        HttpResponse bkRes = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/bookings",
+            "{\"tripId\":\"" + sharedTripId + "\",\"seats\":2}",
+            "application/json",
+            WeelbaroE2ERunner.authHeaders(p1Tok)
+        );
+        Assert.eqInt(bkRes.statusCode, 201, "Booked 2 seats on shared trip (400,000 kobo) -> 201");
+
+        // 15% of 400,000 = 60,000 commission; 7.5% VAT on 60,000 = 4,500; net payout = 335,500 kobo!
+        HttpResponse shComp = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/trips/" + sharedTripId + "/status",
+            "{\"status\":\"completed\"}",
+            "application/json",
+            WeelbaroE2ERunner.authHeaders(otherTok)
+        );
+        Assert.eqInt(shComp.statusCode, 200, "Shared trip completed -> 200");
+        Assert.isTrue(shComp.body.contains("\"commissionKobo\":60000"), "Percentage plan charged exact 15% (60,000 kobo)");
+        Assert.isTrue(shComp.body.contains("\"vatKobo\":4500"), "Percentage plan charged exact 7.5% VAT (4,500 kobo)");
+        Assert.isTrue(shComp.body.contains("\"netPayoutKobo\":335500"), "Driver received exact net 335,500 kobo");
+
+        // 9. Review + Reward Cashback + Platform Financials
+        HttpResponse revRes = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", port, "/api/v1/reviews/send",
+            "{\"tripId\":\"" + trip1.id + "\",\"receiverId\":\"" + winDriverId + "\",\"rating\":5,\"comment\":\"Smooth Lagos ride!\"}",
+            "application/json",
+            WeelbaroE2ERunner.authHeaders(p1Tok)
+        );
+        Assert.eqInt(revRes.statusCode, 201, "Review submitted -> 201");
+
+        HttpResponse rwRes = HttpClient.requestWithHeaders(
+            "GET", "127.0.0.1", port, "/api/v1/rewards/wallet",
+            "", "application/json",
+            WeelbaroE2ERunner.authHeaders(p1Tok)
+        );
+        Assert.eqInt(rwRes.statusCode, 200, "Reward wallet fetched -> 200");
+        int rwBal = WeelbaroE2ERunner.jsonStr(rwRes.body, "balanceKobo").toInt();
+        // Started at 50,000 kobo + 2% cashback on (450,000 + 450,000 + 400,000 = 1,300,000) = +26,000 -> 76,000 kobo!
+        Assert.eqInt(rwBal, 76000, "Passenger reward wallet accrued exact 2% cashback (+26,000 kobo)");
+
+        HttpResponse statsRes = HttpClient.requestWithHeaders(
+            "GET", "127.0.0.1", port, "/api/v1/misc/platform-stats",
+            "", "application/json",
+            WeelbaroE2ERunner.authHeaders(p1Tok)
+        );
+        Assert.eqInt(statsRes.statusCode, 200, "Platform financial stats -> 200");
+        Assert.isTrue(statsRes.body.contains("\"settlementCount\":3"), "3 settlements recorded in ledger");
+
+        // 10. Wait for all 8 real-time WebSocket push events (dispatch, telemetry, chat, completions)
+        int receivedWs = wsReader.join();
+        Assert.eqInt(receivedWs, 8, "WebSocket client received all 8 real-time Weelbaro mobility events");
+        wsClient.close();
+
+        // 11. Flush OTLP traces & verify Prometheus /metrics
+        int flushed = app.telemetry.flushTraces();
+        Assert.isTrue(flushed > 0 && env.otlpSrv.batchCount() > 0, "OTLP traces exported to collector");
+        HttpResponse metRes = HttpClient.get("127.0.0.1", port, "/metrics");
+        Assert.eqInt(metRes.statusCode, 200, "GET /metrics -> 200");
+        Assert.isTrue(metRes.body.contains("weelbaro_trips_settled_total 3"), "Prometheus tracks 3 settled trips");
+    }
+
+    public static func verifyOnDiskDurability(string dbPath): void {
+        Kestrel fresh = Kestrel.sqlite(dbPath).wal(true).foreignKeys(true);
+        try {
+            GetPlatformFinancialSummaryRow fin = fresh.getPlatformFinancialSummary();
+            Assert.eqInt(fin.settlementCount, 3, "Durable SQLite WAL holds 3 settlements");
+            Assert.eqInt(fin.grossVolumeKobo, 1350000, "Gross volume = 500k + 450k + 400k = 1,350,000 kobo");
+            Assert.eqInt(fin.totalCommissionKobo, 260000, "Total commission = 200k flat + 0 + 60k pct = 260,000 kobo");
+            Assert.eqInt(fin.totalVatKobo, 4500, "Total VAT = 4,500 kobo");
+            Assert.eqInt(fin.totalDriverPayoutKobo, 1085500, "Total driver payouts = 300k + 450k + 335.5k = 1,085,500 kobo");
+            Assert.isTrue(fresh.auditEvents.count() >= 3, "SQLite AFTER INSERT trigger logged audit_events");
+        } finally {
+            fresh.close();
+        }
+    }
+}

@@ -1,0 +1,67 @@
+services:
+  weelbaro_api:
+    build:
+      context: ../..
+      dockerfile: examples/weelbaro_v2/Dockerfile
+    restart: unless-stopped
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      WORKERS: "${WORKERS:-4}"
+      DB_PATH: "/app/data/weelbaro_v2.db"
+      MIGRATIONS_DIR: "/app/db/migrations"
+      SERVICE_NAME: "${SERVICE_NAME:-weelbaro-v2-api}"
+      APP_ENV: "${APP_ENV:-production}"
+      SOLO_DAILY_FLAT_CAP_KOBO: "${SOLO_DAILY_FLAT_CAP_KOBO:-200000}"
+      COMMISSION_BPS: "${COMMISSION_BPS:-1500}"
+      VAT_BPS: "${VAT_BPS:-750}"
+      CASHBACK_BPS: "${CASHBACK_BPS:-200}"
+    volumes:
+      - weelbaro_v2_data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "2.0"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/api/v1/health/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    networks:
+      - weelbaro_internal
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    depends_on:
+      weelbaro_api:
+        condition: service_healthy
+    environment:
+      SITE_ADDRESS: "${SITE_ADDRESS:-:80}"
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+      - "${HTTPS_PORT:-8443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - weelbaro_caddy_data:/data
+      - weelbaro_caddy_config:/config
+    networks:
+      - weelbaro_internal
+
+volumes:
+  weelbaro_v2_data:
+  weelbaro_caddy_data:
+  weelbaro_caddy_config:
+
+networks:
+  weelbaro_internal:
+    driver: bridge

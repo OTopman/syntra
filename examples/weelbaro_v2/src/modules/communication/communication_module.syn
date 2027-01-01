@@ -1,0 +1,91 @@
+// Trip-Scoped Communication module: safe-driving quick presets and real-time in-app chat messages.
+import "web";
+import "kestrel";
+import "generated/kestrel";
+import "infra/realtime";
+import "modules/auth/auth_module";
+import "shared/http_utils";
+
+public class CommunicationModule {
+    public static func registerRoutes(App app, Kestrel db, RealtimeModule realtime): void {
+        app.get("/api/v1/communication/presets", (Context ctx) => {
+            ctx.status(200).json(
+                "{\"driverPresets\":[\"I am on my way\",\"I have arrived at pickup\",\"Traffic ahead, ETA +5 mins\"],"
+                + "\"passengerPresets\":[\"I am at the gate\",\"Coming out now\",\"Please wait 2 minutes\"]}"
+            );
+        })
+        .tag("Communication")
+        .summary("Get safe-driving quick reply chat presets")
+        .publicRoute();
+
+        app.post("/api/v1/communication/trips/:tripUuid/messages", (Context ctx) => {
+            string tripId = ctx.param("tripUuid");
+            string senderId = AuthModule.currentUserId(ctx);
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string receiverId = HttpUtils.strField(body, ctx, "receiverId", "");
+            string content = HttpUtils.strField(body, ctx, "content", "");
+            string msgType = HttpUtils.strField(body, ctx, "msgType", ChatMessageMsgType.TEXT);
+            if (receiverId == "" || content == "") {
+                HttpUtils.jsonError(ctx, 400, "invalid_message", "receiverId and content are required");
+                return;
+            }
+            Maybe<Trip> tOpt = db.trips.find(tripId);
+            if (!tOpt.hasValue()) {
+                HttpUtils.jsonError(ctx, 404, "trip_not_found", "Trip not found");
+                return;
+            }
+            string sentBy = ChatMessageSentBy.PASSENGER;
+            if (tOpt.unwrap().driverId == senderId) {
+                sentBy = ChatMessageSentBy.DRIVER;
+            }
+            ChatMessage created = db.chatMessages.create()
+                .tripId(tripId)
+                .senderId(senderId)
+                .receiverId(receiverId)
+                .sentBy(sentBy)
+                .msgType(msgType)
+                .content(content)
+                .isRead(false)
+                .save();
+
+            realtime.publishEvent(
+                "{\"event\":\"chat.message\",\"tripId\":" + HttpUtils.escapeJson(tripId)
+                + ",\"messageId\":" + HttpUtils.escapeJson(created.id)
+                + ",\"senderId\":" + HttpUtils.escapeJson(senderId)
+                + ",\"sentBy\":" + HttpUtils.escapeJson(sentBy)
+                + ",\"content\":" + HttpUtils.escapeJson(content) + "}"
+            );
+            ctx.status(201).json(created.toJson());
+        })
+        .tag("Communication")
+        .summary("Send a trip-scoped chat message and push live over WebSocket")
+        .bearerAuth();
+
+        app.get("/api/v1/communication/trips/:tripUuid/messages", (Context ctx) => {
+            string tripId = ctx.param("tripUuid");
+            Rows rows = db.raw(
+                "SELECT id, sender_id, receiver_id, sent_by, msg_type, content, is_read, created_at "
+                + "FROM chat_messages WHERE trip_id = ? ORDER BY created_at ASC",
+                [Param.ofStr(tripId)]
+            );
+            string[] items = [];
+            int i = 0;
+            while (i < rows.length()) {
+                Row r = rows.at(i);
+                items.push(
+                    "{\"id\":" + HttpUtils.escapeJson(r.getString("id"))
+                    + ",\"senderId\":" + HttpUtils.escapeJson(r.getString("sender_id"))
+                    + ",\"receiverId\":" + HttpUtils.escapeJson(r.getString("receiver_id"))
+                    + ",\"sentBy\":" + HttpUtils.escapeJson(r.getString("sent_by"))
+                    + ",\"msgType\":" + HttpUtils.escapeJson(r.getString("msg_type"))
+                    + ",\"content\":" + HttpUtils.escapeJson(r.getString("content")) + "}"
+                );
+                i = i + 1;
+            }
+            ctx.status(200).json("{\"messages\":[" + items.join(",") + "],\"count\":" + rows.length() + "}");
+        })
+        .tag("Communication")
+        .summary("List trip-scoped chat message history")
+        .bearerAuth();
+    }
+}

@@ -1,0 +1,132 @@
+// Weelbaro Pricing & Commission Engine (exact integer kobo arithmetic, zero float rounding drift).
+// Ports Weelbaro's real Solo Daily Flat Commission cap (₦2,000/day = 200,000 kobo)
+// alongside Percentage commission (15%) + 7.5% Nigeria VAT on platform commission.
+import "kestrel";
+import "generated/kestrel";
+import "config";
+import "shared/http_utils";
+
+public class CommissionBreakdown {
+    public string planUsed;
+    public int grossAmountKobo;
+    public int alreadyChargedTodayKobo;
+    public int commissionKobo;
+    public int vatKobo;
+    public int netPayoutKobo;
+    public int remainingDailyCapKobo;
+
+    new(
+        string planUsed,
+        int grossAmountKobo,
+        int alreadyChargedTodayKobo,
+        int commissionKobo,
+        int vatKobo,
+        int netPayoutKobo,
+        int remainingDailyCapKobo
+    ) {
+        this.planUsed = planUsed;
+        this.grossAmountKobo = grossAmountKobo;
+        this.alreadyChargedTodayKobo = alreadyChargedTodayKobo;
+        this.commissionKobo = commissionKobo;
+        this.vatKobo = vatKobo;
+        this.netPayoutKobo = netPayoutKobo;
+        this.remainingDailyCapKobo = remainingDailyCapKobo;
+    }
+
+    public func toJson(): string {
+        return "{\"planUsed\":" + HttpUtils.escapeJson(this.planUsed)
+            + ",\"grossAmountKobo\":" + this.grossAmountKobo
+            + ",\"alreadyChargedTodayKobo\":" + this.alreadyChargedTodayKobo
+            + ",\"commissionKobo\":" + this.commissionKobo
+            + ",\"vatKobo\":" + this.vatKobo
+            + ",\"netPayoutKobo\":" + this.netPayoutKobo
+            + ",\"remainingDailyCapKobo\":" + this.remainingDailyCapKobo
+            + ",\"netPayoutNgn\":" + HttpUtils.escapeJson(HttpUtils.formatNgn(this.netPayoutKobo)) + "}";
+    }
+}
+
+public class PricingService {
+    public WeelbaroConfig cfg;
+
+    new(WeelbaroConfig cfg) {
+        this.cfg = cfg;
+    }
+
+    /// Estimates a solo Lagos fare in kobo: base ₦1,000 + ₦250/km + ₦40/min (minimum ₦1,200).
+    public func estimateSoloFareKobo(int distanceKm, int durationSec): int {
+        int baseKobo = 100000;
+        int distKobo = distanceKm * 25000;
+        int timeKobo = (durationSec / 60) * 4000;
+        int total = baseKobo + distKobo + timeKobo;
+        if (total < 120000) {
+            total = 120000;
+        }
+        return total;
+    }
+
+    /// Looks up the driver's selected commission plan for `dateStr` (defaults to `daily_flat`).
+    public func resolveDriverPlan(Kestrel db, string driverId, string dateStr): string {
+        Rows rows = db.raw(
+            "SELECT plan FROM driver_plans WHERE driver_id = ? AND plan_date = ? LIMIT 1",
+            [Param.ofStr(driverId), Param.ofStr(dateStr)]
+        );
+        if (rows.length() > 0) {
+            return rows.at(0).getString("plan");
+        }
+        return DriverPlanPlan.DAILY_FLAT;
+    }
+
+    /// Pure Weelbaro commission calculation (100% deterministic, exact integer kobo):
+    /// - `daily_flat`: driver pays up to `soloDailyFlatCapKobo` (₦2,000) total per UTC day;
+    ///   subsequent rides after cap is reached pay ₦0 commission (100% payout to driver!).
+    /// - `percentage`: `commissionBps / 10000` (15%) of gross fare + `vatBps / 10000` (7.5%) VAT on commission.
+    public func computeCommission(
+        string plan,
+        int grossAmountKobo,
+        int alreadyChargedTodayKobo
+    ): CommissionBreakdown {
+        int commissionKobo = 0;
+        int vatKobo = 0;
+        int remainingCap = 0;
+
+        if (plan == DriverPlanPlan.DAILY_FLAT) {
+            int rem = this.cfg.soloDailyFlatCapKobo - alreadyChargedTodayKobo;
+            if (rem < 0) { rem = 0; }
+            if (grossAmountKobo <= rem) {
+                commissionKobo = grossAmountKobo;
+                remainingCap = rem - grossAmountKobo;
+            } else {
+                commissionKobo = rem;
+                remainingCap = 0;
+            }
+            // Daily flat cap is VAT-inclusive in Weelbaro's flat solo model (exact cap deduction)
+            vatKobo = 0;
+        } else {
+            commissionKobo = (grossAmountKobo * this.cfg.commissionBps) / 10000;
+            vatKobo = (commissionKobo * this.cfg.vatBps) / 10000;
+            remainingCap = 0;
+        }
+
+        int totalDeducted = commissionKobo + vatKobo;
+        if (totalDeducted > grossAmountKobo) {
+            totalDeducted = grossAmountKobo;
+        }
+        int netPayout = grossAmountKobo - totalDeducted;
+        return new CommissionBreakdown(
+            plan,
+            grossAmountKobo,
+            alreadyChargedTodayKobo,
+            commissionKobo,
+            vatKobo,
+            netPayout,
+            remainingCap
+        );
+    }
+
+    /// Computes live settlement breakdown for a driver on `dateStr` using `getDailyDriverCommission` SQL query.
+    public func calculateForDriver(Kestrel db, string driverId, int grossAmountKobo, string dateStr): CommissionBreakdown {
+        string plan = this.resolveDriverPlan(db, driverId, dateStr);
+        GetDailyDriverCommissionRow daily = db.getDailyDriverCommission(driverId, dateStr);
+        return this.computeCommission(plan, grossAmountKobo, daily.totalCommissionKobo);
+    }
+}

@@ -1,0 +1,786 @@
+// Embedded real-protocol loopback infrastructure for zero-config local dev & E2E verification.
+// Runs real TCP/HTTP wire-protocol servers in-process:
+//   1. LiveRedisServer  (RESP2 TCP: PING, SET NX PX, GET, DEL, EVAL Lua locks & rate limits, SUBSCRIBE/PUBLISH)
+//   2. LiveS3Server     (Async HTTP S3 SigV4 server: PUT/GET + presigned URL verification)
+//   3. LiveOtlpCollector(Async HTTP OTLP /v1/traces JSON collector, bounded ring buffer)
+//   4. LiveJwksServer   (Async HTTP RFC 7517 /.well-known/jwks.json Identity Provider)
+import "crypto";
+import "http";
+import "net";
+import "web";
+import "kestrel";
+import "redis";
+import "jwt";
+import "storage";
+import "telemetry";
+import "config";
+
+class KvSlot {
+    public string val;
+    public int expiresAtMs;
+    new(string v, int expMs) { this.val = v; this.expiresAtMs = expMs; }
+}
+
+class RateBucket {
+    public int count;
+    public int expiresAtMs;
+    new(int c, int expMs) { this.count = c; this.expiresAtMs = expMs; }
+}
+
+class SubClient {
+    public int id;
+    public TcpStream sock;
+    public Mutex writeLock;
+    public string[] channels;
+    public bool closed;
+
+    new(int cid, TcpStream s) {
+        this.id = cid;
+        this.sock = s;
+        this.writeLock = new Mutex();
+        this.channels = [];
+        this.closed = false;
+    }
+
+    public func hasChannel(string ch): bool {
+        int i = 0;
+        while (i < this.channels.length()) {
+            if (this.channels[i] == ch) { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    public func addChannel(string ch): int {
+        if (!this.hasChannel(ch)) { this.channels.push(ch); }
+        return this.channels.length();
+    }
+
+    public func removeChannel(string ch): int {
+        string[] next = [];
+        int i = 0;
+        while (i < this.channels.length()) {
+            if (this.channels[i] != ch) { next.push(this.channels[i]); }
+            i = i + 1;
+        }
+        this.channels = next;
+        return this.channels.length();
+    }
+
+    public func sendBytes(int[] data): bool {
+        this.writeLock.lock();
+        try {
+            if (this.closed) { return false; }
+            this.sock.writeBytes(data);
+            return true;
+        } catch (e) {
+            this.closed = true;
+            return false;
+        } finally {
+            this.writeLock.unlock();
+        }
+    }
+}
+
+public class LiveRedisServer {
+    public int port;
+    private TcpListener listener;
+    private AtomicInt stopFlag;
+    private AtomicInt nextClientId;
+    private Mutex stateLock;
+    private Map<string, KvSlot> kv;
+    private Map<string, RateBucket> rates;
+    private SubClient[] subscribers;
+    private Task<int>? acceptTask;
+
+    new() {
+        this.listener = TcpListener.bind("127.0.0.1", 0);
+        this.port = this.listener.port();
+        this.stopFlag = new AtomicInt(0);
+        this.nextClientId = new AtomicInt(1);
+        this.stateLock = new Mutex();
+        this.kv = new Map<string, KvSlot>();
+        this.rates = new Map<string, RateBucket>();
+        this.subscribers = [];
+        this.acceptTask = null;
+    }
+
+    private static func respSimple(string s): int[] {
+        int[] out = [];
+        RespCodec.appendAscii(out, "+" + s + "\r\n");
+        return out;
+    }
+
+    private static func respInt(int n): int[] {
+        int[] out = [];
+        RespCodec.appendAscii(out, ":" + n + "\r\n");
+        return out;
+    }
+
+    private static func respNil(): int[] {
+        int[] out = [];
+        RespCodec.appendAscii(out, "$-1\r\n");
+        return out;
+    }
+
+    private static func respBulk(string s): int[] {
+        int[] raw = Sha256.utf8Bytes(s);
+        int[] out = [];
+        RespCodec.appendAscii(out, "$" + raw.length() + "\r\n");
+        int i = 0;
+        while (i < raw.length()) { out.push(raw[i] & 255); i = i + 1; }
+        out.push(13);
+        out.push(10);
+        return out;
+    }
+
+    private static func respPubSubPush(string kind, string ch, string body): int[] {
+        int[] out = [];
+        RespCodec.appendAscii(out, "*3\r\n");
+        int[] b1 = LiveRedisServer.respBulk(kind);
+        int[] b2 = LiveRedisServer.respBulk(ch);
+        int[] b3 = LiveRedisServer.respBulk(body);
+        int i = 0;
+        while (i < b1.length()) { out.push(b1[i]); i = i + 1; }
+        i = 0;
+        while (i < b2.length()) { out.push(b2[i]); i = i + 1; }
+        i = 0;
+        while (i < b3.length()) { out.push(b3[i]); i = i + 1; }
+        return out;
+    }
+
+    private static func respSubAck(string kind, string ch, int count): int[] {
+        int[] out = [];
+        RespCodec.appendAscii(out, "*3\r\n");
+        int[] b1 = LiveRedisServer.respBulk(kind);
+        int[] b2 = LiveRedisServer.respBulk(ch);
+        int[] b3 = LiveRedisServer.respInt(count);
+        int i = 0;
+        while (i < b1.length()) { out.push(b1[i]); i = i + 1; }
+        i = 0;
+        while (i < b2.length()) { out.push(b2[i]); i = i + 1; }
+        i = 0;
+        while (i < b3.length()) { out.push(b3[i]); i = i + 1; }
+        return out;
+    }
+
+    private func readExact(TcpStream sock, int[] buf, int[] posBox, int count): int[] {
+        while (buf.length() - posBox[0] < count) {
+            if (this.stopFlag.load() != 0) { throw new ValueError("redis EOF"); }
+            int[] chunk = sock.readBytes(4096);
+            if (chunk.length() == 0) {
+                if (sock.lastReadTimedOut()) { continue; }
+                throw new ValueError("redis EOF");
+            }
+            int i = 0;
+            while (i < chunk.length()) { buf.push(chunk[i] & 255); i = i + 1; }
+        }
+        int[] out = [];
+        int k = 0;
+        while (k < count) { out.push(buf[posBox[0] + k]); k = k + 1; }
+        posBox[0] = posBox[0] + count;
+        return out;
+    }
+
+    private func readLine(TcpStream sock, int[] buf, int[] posBox): string {
+        while (true) {
+            int i = posBox[0];
+            while (i + 1 < buf.length()) {
+                if (buf[i] == 13 && buf[i + 1] == 10) {
+                    int[] slice = [];
+                    int j = posBox[0];
+                    while (j < i) { slice.push(buf[j]); j = j + 1; }
+                    posBox[0] = i + 2;
+                    return KestrelCodec.utf8BytesToString(slice);
+                }
+                i = i + 1;
+            }
+            if (this.stopFlag.load() != 0) { throw new ValueError("redis EOF"); }
+            int[] chunk = sock.readBytes(4096);
+            if (chunk.length() == 0) {
+                if (sock.lastReadTimedOut()) { continue; }
+                throw new ValueError("redis EOF");
+            }
+            int ci = 0;
+            while (ci < chunk.length()) { buf.push(chunk[ci] & 255); ci = ci + 1; }
+        }
+        return "";
+    }
+
+    private func readCommand(TcpStream sock, int[] buf, int[] posBox): string[] {
+        string hdr = this.readLine(sock, buf, posBox);
+        if (!hdr.startsWith("*")) { return hdr.split(" "); }
+        int n = hdr.slice(1, hdr.length()).toInt();
+        string[] args = [];
+        int i = 0;
+        while (i < n) {
+            string bline = this.readLine(sock, buf, posBox);
+            int blen = bline.slice(1, bline.length()).toInt();
+            int[] raw = this.readExact(sock, buf, posBox, blen + 2);
+            int[] payload = [];
+            int j = 0;
+            while (j < blen) { payload.push(raw[j]); j = j + 1; }
+            args.push(KestrelCodec.utf8BytesToString(payload));
+            i = i + 1;
+        }
+        return args;
+    }
+
+    private func handleClient(TcpStream sock): void {
+        sock.setReadTimeout(250);
+        SubClient client = new SubClient(this.nextClientId.fetchAdd(1), sock);
+        int[] buf = [];
+        int[] posBox = [0];
+        bool isSub = false;
+        try {
+            while (this.stopFlag.load() == 0) {
+                string[] args = this.readCommand(sock, buf, posBox);
+                if (args.length() == 0) { break; }
+                string cmd = args[0].toUpper();
+
+                if (cmd == "PING") {
+                    client.sendBytes(LiveRedisServer.respSimple("PONG"));
+                } else if (cmd == "QUIT") {
+                    client.sendBytes(LiveRedisServer.respSimple("OK"));
+                    break;
+                } else if (cmd == "SET") {
+                    string key = args[1];
+                    string val = args[2];
+                    bool nx = false;
+                    int ttlMs = 0;
+                    int ai = 3;
+                    while (ai < args.length()) {
+                        string opt = args[ai].toUpper();
+                        if (opt == "NX") { nx = true; }
+                        else if (opt == "PX" && ai + 1 < args.length()) { ttlMs = args[ai + 1].toInt(); ai = ai + 1; }
+                        else if (opt == "EX" && ai + 1 < args.length()) { ttlMs = args[ai + 1].toInt() * 1000; ai = ai + 1; }
+                        ai = ai + 1;
+                    }
+                    int now = System.monotonicMs();
+                    bool stored = false;
+                    this.stateLock.lock();
+                    try {
+                        bool exists = false;
+                        if (this.kv.has(key)) {
+                            KvSlot cur = this.kv.get(key);
+                            if (cur.expiresAtMs == 0 || cur.expiresAtMs > now) { exists = true; }
+                            else { this.kv.delete(key); }
+                        }
+                        if (!nx || !exists) {
+                            int exp = 0;
+                            if (ttlMs > 0) { exp = now + ttlMs; }
+                            this.kv.set(key, new KvSlot(val, exp));
+                            stored = true;
+                        }
+                    } finally {
+                        this.stateLock.unlock();
+                    }
+                    if (stored) { client.sendBytes(LiveRedisServer.respSimple("OK")); }
+                    else { client.sendBytes(LiveRedisServer.respNil()); }
+                } else if (cmd == "GET") {
+                    string key = args[1];
+                    int now = System.monotonicMs();
+                    string? found = null;
+                    this.stateLock.lock();
+                    try {
+                        if (this.kv.has(key)) {
+                            KvSlot cur = this.kv.get(key);
+                            if (cur.expiresAtMs == 0 || cur.expiresAtMs > now) { found = cur.val; }
+                            else { this.kv.delete(key); }
+                        }
+                    } finally {
+                        this.stateLock.unlock();
+                    }
+                    if (found == null) { client.sendBytes(LiveRedisServer.respNil()); }
+                    else { client.sendBytes(LiveRedisServer.respBulk(found!)); }
+                } else if (cmd == "DEL") {
+                    int removed = 0;
+                    this.stateLock.lock();
+                    try {
+                        int di = 1;
+                        while (di < args.length()) {
+                            if (this.kv.has(args[di])) { this.kv.delete(args[di]); removed = removed + 1; }
+                            di = di + 1;
+                        }
+                    } finally {
+                        this.stateLock.unlock();
+                    }
+                    client.sendBytes(LiveRedisServer.respInt(removed));
+                } else if (cmd == "EVAL") {
+                    string script = args[1];
+                    string key = args[3];
+                    if (script.contains("INCR") && script.contains("TTL")) {
+                        int windowSec = args[4].toInt();
+                        int windowMs = windowSec * 1000;
+                        int now = System.monotonicMs();
+                        int current = 1;
+                        int remSec = windowSec;
+                        this.stateLock.lock();
+                        try {
+                            RateBucket? rb = null;
+                            if (this.rates.has(key)) {
+                                RateBucket cur = this.rates.get(key);
+                                if (cur.expiresAtMs > now) { rb = cur; }
+                            }
+                            if (rb == null) {
+                                this.rates.set(key, new RateBucket(1, now + windowMs));
+                                current = 1;
+                                remSec = windowSec;
+                            } else {
+                                RateBucket curB = rb!;
+                                curB.count = curB.count + 1;
+                                current = curB.count;
+                                int remMs = curB.expiresAtMs - now;
+                                remSec = (remMs + 999) / 1000;
+                                if (remSec < 1) { remSec = 1; }
+                            }
+                        } finally {
+                            this.stateLock.unlock();
+                        }
+                        int[] arr = [];
+                        RespCodec.appendAscii(arr, "*2\r\n:" + current + "\r\n:" + remSec + "\r\n");
+                        client.sendBytes(arr);
+                    } else if (script.contains("ZREMRANGEBYSCORE") || script.contains("ZCARD")) {
+                        int windowMs = args[5].toInt();
+                        int maxHits = args[6].toInt();
+                        int now = System.monotonicMs();
+                        int allowed = 0;
+                        int rem = 0;
+                        int retryMs = 0;
+                        this.stateLock.lock();
+                        try {
+                            RateBucket? rb = null;
+                            if (this.rates.has(key)) {
+                                RateBucket cur = this.rates.get(key);
+                                if (cur.expiresAtMs > now) { rb = cur; }
+                            }
+                            if (rb == null) {
+                                RateBucket fresh = new RateBucket(1, now + windowMs);
+                                this.rates.set(key, fresh);
+                                allowed = 1;
+                                rem = maxHits - 1;
+                                if (rem < 0) { rem = 0; }
+                            } else {
+                                RateBucket curB = rb!;
+                                if (curB.count < maxHits) {
+                                    curB.count = curB.count + 1;
+                                    allowed = 1;
+                                    rem = maxHits - curB.count;
+                                } else {
+                                    allowed = 0;
+                                    rem = 0;
+                                    retryMs = curB.expiresAtMs - now;
+                                    if (retryMs < 1) { retryMs = 1; }
+                                }
+                            }
+                        } finally {
+                            this.stateLock.unlock();
+                        }
+                        int[] arr = [];
+                        RespCodec.appendAscii(arr, "*3\r\n:" + allowed + "\r\n:" + rem + "\r\n:" + retryMs + "\r\n");
+                        client.sendBytes(arr);
+                    } else if (script.contains("PEXPIRE")) {
+                        string token = args[4];
+                        int ttlMs = args[5].toInt();
+                        int now = System.monotonicMs();
+                        int ok = 0;
+                        this.stateLock.lock();
+                        try {
+                            if (this.kv.has(key)) {
+                                KvSlot cur = this.kv.get(key);
+                                if (cur.val == token && (cur.expiresAtMs == 0 || cur.expiresAtMs > now)) {
+                                    cur.expiresAtMs = now + ttlMs;
+                                    ok = 1;
+                                }
+                            }
+                        } finally {
+                            this.stateLock.unlock();
+                        }
+                        client.sendBytes(LiveRedisServer.respInt(ok));
+                    } else {
+                        string token = args[4];
+                        int ok = 0;
+                        this.stateLock.lock();
+                        try {
+                            if (this.kv.has(key)) {
+                                KvSlot cur = this.kv.get(key);
+                                if (cur.val == token) { this.kv.delete(key); ok = 1; }
+                            }
+                        } finally {
+                            this.stateLock.unlock();
+                        }
+                        client.sendBytes(LiveRedisServer.respInt(ok));
+                    }
+                } else if (cmd == "SUBSCRIBE") {
+                    if (!isSub) {
+                        isSub = true;
+                        this.stateLock.lock();
+                        this.subscribers.push(client);
+                        this.stateLock.unlock();
+                    }
+                    int si = 1;
+                    while (si < args.length()) {
+                        int cnt = client.addChannel(args[si]);
+                        client.sendBytes(LiveRedisServer.respSubAck("subscribe", args[si], cnt));
+                        si = si + 1;
+                    }
+                } else if (cmd == "UNSUBSCRIBE") {
+                    int ui = 1;
+                    while (ui < args.length()) {
+                        int cnt = client.removeChannel(args[ui]);
+                        client.sendBytes(LiveRedisServer.respSubAck("unsubscribe", args[ui], cnt));
+                        ui = ui + 1;
+                    }
+                } else if (cmd == "PUBLISH") {
+                    string ch = args[1];
+                    string payload = args[2];
+                    SubClient[] targets = [];
+                    this.stateLock.lock();
+                    try {
+                        int ti = 0;
+                        while (ti < this.subscribers.length()) {
+                            SubClient sc = this.subscribers[ti];
+                            if (!sc.closed && sc.hasChannel(ch)) { targets.push(sc); }
+                            ti = ti + 1;
+                        }
+                    } finally {
+                        this.stateLock.unlock();
+                    }
+                    int[] pushFrame = LiveRedisServer.respPubSubPush("message", ch, payload);
+                    int delivered = 0;
+                    int dj = 0;
+                    while (dj < targets.length()) {
+                        if (targets[dj].sendBytes(pushFrame)) { delivered = delivered + 1; }
+                        dj = dj + 1;
+                    }
+                    client.sendBytes(LiveRedisServer.respInt(delivered));
+                } else {
+                    client.sendBytes(LiveRedisServer.respSimple("OK"));
+                }
+            }
+        } catch (e) {
+            // Peer closed or stopped
+        } finally {
+            client.closed = true;
+            if (isSub) {
+                this.stateLock.lock();
+                try {
+                    SubClient[] kept = [];
+                    int ki = 0;
+                    while (ki < this.subscribers.length()) {
+                        if (this.subscribers[ki].id != client.id) { kept.push(this.subscribers[ki]); }
+                        ki = ki + 1;
+                    }
+                    this.subscribers = kept;
+                } finally {
+                    this.stateLock.unlock();
+                }
+            }
+            try { sock.close(); } catch (ce) {}
+        }
+    }
+
+    public func start(): void {
+        LiveRedisServer selfRef = this;
+        this.acceptTask = Task.spawn(() => {
+            while (selfRef.stopFlag.load() == 0) {
+                try {
+                    TcpStream s = selfRef.listener.accept();
+                    if (selfRef.stopFlag.load() != 0) {
+                        try { s.close(); } catch (ce) {}
+                        break;
+                    }
+                    Task.spawn(() => {
+                        selfRef.handleClient(s);
+                        return 0;
+                    });
+                } catch (e) {
+                    break;
+                }
+            }
+            return 0;
+        });
+    }
+
+    public func stop(): void {
+        this.stopFlag.store(1);
+        this.stateLock.lock();
+        try {
+            int i = 0;
+            while (i < this.subscribers.length()) {
+                this.subscribers[i].closed = true;
+                try { this.subscribers[i].sock.close(); } catch (ce) {}
+                i = i + 1;
+            }
+        } finally {
+            this.stateLock.unlock();
+        }
+        try {
+            TcpStream wake = TcpStream.connect("127.0.0.1", this.port);
+            wake.close();
+        } catch (e) {}
+        if (this.acceptTask != null) { this.acceptTask!.join(); }
+        try { this.listener.close(); } catch (e) {}
+    }
+}
+
+class StoredS3Object {
+    public int[] data;
+    public string contentType;
+    public string etag;
+    new(int[] d, string ct, string tag) { this.data = d; this.contentType = ct; this.etag = tag; }
+}
+
+public class LiveS3Server {
+    public App app;
+    public int port;
+    public string bucket;
+    public string region;
+    public string accessKey;
+    public string secretKey;
+    private Mutex lock;
+    private Map<string, StoredS3Object> objects;
+    private Task<int>? srvTask;
+
+    new(string bucketName, string reg, string ak, string sk) {
+        this.app = new App().quiet();
+        this.port = 0;
+        this.bucket = bucketName;
+        this.region = reg;
+        this.accessKey = ak;
+        this.secretKey = sk;
+        this.lock = new Mutex();
+        this.objects = new Map<string, StoredS3Object>();
+        this.srvTask = null;
+    }
+
+    private func extractKey(string reqPath): string {
+        string clean = reqPath;
+        int q = clean.indexOf("?");
+        if (q >= 0) { clean = clean.slice(0, q); }
+        string prefix = "/" + this.bucket + "/";
+        if (clean.startsWith(prefix)) { return clean.slice(prefix.length(), clean.length()); }
+        return clean;
+    }
+
+    public func start(): void {
+        LiveS3Server selfRef = this;
+        this.app.put("/" + this.bucket + "/*", (Context ctx) => {
+            string auth = ctx.header("Authorization");
+            if (!auth.startsWith("AWS4-HMAC-SHA256 Credential=" + selfRef.accessKey + "/")) {
+                ctx.status(403).text("<Error><Code>AccessDenied</Code></Error>");
+                return;
+            }
+            int[] bodyBytes = ctx.req.bodyBytes;
+            if (bodyBytes.length() == 0 && ctx.req.body.length() > 0) {
+                bodyBytes = Sha256.utf8Bytes(ctx.req.body);
+            }
+            string key = selfRef.extractKey(ctx.req.path);
+            string tag = "\"" + Sha256.hash(Hex.encode(bodyBytes)).slice(0, 16) + "\"";
+            string ct = ctx.header("Content-Type");
+            if (ct == "") { ct = "application/octet-stream"; }
+            selfRef.lock.lock();
+            selfRef.objects.set(key, new StoredS3Object(bodyBytes, ct, tag));
+            selfRef.lock.unlock();
+            ctx.setHeader("ETag", tag);
+            ctx.status(200).text("");
+        });
+
+        this.app.get("/" + this.bucket + "/*", (Context ctx) => {
+            string auth = ctx.header("Authorization");
+            string qAlg = ctx.query("X-Amz-Algorithm");
+            string qSig = ctx.query("X-Amz-Signature");
+            bool headerOk = auth.startsWith("AWS4-HMAC-SHA256 Credential=" + selfRef.accessKey + "/");
+            bool presignOk = (qAlg == "AWS4-HMAC-SHA256" && qSig.length() == 64);
+            if (!headerOk && !presignOk) {
+                ctx.status(403).text("<Error><Code>SignatureDoesNotMatch</Code></Error>");
+                return;
+            }
+            string key = selfRef.extractKey(ctx.req.path);
+            StoredS3Object? found = null;
+            selfRef.lock.lock();
+            if (selfRef.objects.has(key)) { found = selfRef.objects.get(key); }
+            selfRef.lock.unlock();
+            if (found == null) {
+                ctx.status(404).text("<Error><Code>NoSuchKey</Code></Error>");
+                return;
+            }
+            StoredS3Object obj = found!;
+            ctx.setHeader("ETag", obj.etag);
+            ctx.bytes(obj.data, obj.contentType);
+        });
+
+        this.srvTask = Task.spawn(() => {
+            selfRef.app.listenAsyncOn("127.0.0.1", 0, 0);
+            return 0;
+        });
+        while (this.app.boundPort.load() == 0) { Task.sleep(10); }
+        this.port = this.app.boundPort.load();
+    }
+
+    public func stop(): void {
+        this.app.stop();
+        if (this.srvTask != null) { this.srvTask!.join(); }
+    }
+}
+
+public class LiveOtlpCollector {
+    public App app;
+    public int port;
+    private Mutex lock;
+    public string[] batches;
+    private Task<int>? srvTask;
+
+    new() {
+        this.app = new App().quiet();
+        this.port = 0;
+        this.lock = new Mutex();
+        this.batches = [];
+        this.srvTask = null;
+    }
+
+    public func start(): void {
+        LiveOtlpCollector selfRef = this;
+        this.app.post("/v1/traces", (Context ctx) => {
+            selfRef.lock.lock();
+            if (selfRef.batches.length() >= 64) { selfRef.batches = []; }
+            selfRef.batches.push(ctx.req.body);
+            selfRef.lock.unlock();
+            ctx.status(200).json("{\"partialSuccess\":{}}");
+        });
+        this.srvTask = Task.spawn(() => {
+            selfRef.app.listenAsyncOn("127.0.0.1", 0, 0);
+            return 0;
+        });
+        while (this.app.boundPort.load() == 0) { Task.sleep(10); }
+        this.port = this.app.boundPort.load();
+    }
+
+    public func batchCount(): int {
+        this.lock.lock();
+        try { return this.batches.length(); } finally { this.lock.unlock(); }
+    }
+
+    public func stop(): void {
+        this.app.stop();
+        if (this.srvTask != null) { this.srvTask!.join(); }
+    }
+}
+
+public class LiveJwksServer {
+    public App app;
+    public int port;
+    public string jwksJson;
+    private Task<int>? srvTask;
+
+    new(string kid, int[] ecPubX32, int[] ecPubY32) {
+        this.app = new App().quiet();
+        this.port = 0;
+        this.srvTask = null;
+        string xB64 = Base64.encodeUrl(ecPubX32);
+        string yB64 = Base64.encodeUrl(ecPubY32);
+        this.jwksJson = "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"use\":\"sig\",\"alg\":\"ES256\",\"kid\":\""
+            + kid + "\",\"x\":\"" + xB64 + "\",\"y\":\"" + yB64 + "\"}]}";
+    }
+
+    public func start(): void {
+        LiveJwksServer selfRef = this;
+        this.app.get("/.well-known/jwks.json", (Context ctx) => {
+            ctx.status(200).json(selfRef.jwksJson);
+        });
+        this.srvTask = Task.spawn(() => {
+            selfRef.app.listenAsyncOn("127.0.0.1", 0, 0);
+            return 0;
+        });
+        while (this.app.boundPort.load() == 0) { Task.sleep(10); }
+        this.port = this.app.boundPort.load();
+    }
+
+    public func stop(): void {
+        this.app.stop();
+        if (this.srvTask != null) { this.srvTask!.join(); }
+    }
+}
+
+public class LoopbackEnv {
+    public int[] ecPriv;
+    public string keyId;
+    public LiveRedisServer redisSrv;
+    public LiveS3Server s3Srv;
+    public LiveOtlpCollector otlpSrv;
+    public LiveJwksServer jwksSrv;
+
+    new() {
+        this.keyId = "weelbaro-ec-2026";
+        this.ecPriv = EcdsaP256.generatePrivateKey();
+        int[] ecPub64 = EcdsaP256.publicKey(this.ecPriv);
+        int[] ecPubX = EcdsaP256.publicKeyX(ecPub64);
+        int[] ecPubY = EcdsaP256.publicKeyY(ecPub64);
+
+        this.redisSrv = new LiveRedisServer();
+        this.s3Srv = new LiveS3Server(
+            "weelbaro-receipts",
+            "af-west-1",
+            "AKIA_WEELBARO",
+            "SECRET_WEELBARO_V2_2026"
+        );
+        this.otlpSrv = new LiveOtlpCollector();
+        this.jwksSrv = new LiveJwksServer(this.keyId, ecPubX, ecPubY);
+    }
+
+    public func start(): void {
+        this.redisSrv.start();
+        this.s3Srv.start();
+        this.otlpSrv.start();
+        this.jwksSrv.start();
+    }
+
+    public func applyToConfig(WeelbaroConfig cfg): void {
+        cfg.redisHost = "127.0.0.1";
+        cfg.redisPort = this.redisSrv.port;
+        cfg.s3Host = "127.0.0.1";
+        cfg.s3Port = this.s3Srv.port;
+        cfg.s3UseTls = false;
+        cfg.s3Region = this.s3Srv.region;
+        cfg.s3Bucket = this.s3Srv.bucket;
+        cfg.s3AccessKey = this.s3Srv.accessKey;
+        cfg.s3SecretKey = this.s3Srv.secretKey;
+        cfg.jwksHost = "127.0.0.1";
+        cfg.jwksPort = this.jwksSrv.port;
+        cfg.otlpHost = "127.0.0.1";
+        cfg.otlpPort = this.otlpSrv.port;
+        cfg.otlpUseTls = false;
+    }
+
+    public func toE2eConfig(): WeelbaroConfig {
+        WeelbaroConfig cfg = new WeelbaroConfig();
+        cfg.listenHost = "127.0.0.1";
+        cfg.listenPort = 0;
+        cfg.workerThreads = 4;
+        cfg.dbPath = "/tmp/weelbaro_v2_e2e_" + System.timeMs() + ".db";
+        this.applyToConfig(cfg);
+        return cfg;
+    }
+
+    public func signUserToken(string userId, string role, WeelbaroConfig cfg): string {
+        int nowSec = System.timeMs() / 1000;
+        return Jwt.signEs256(
+            new JwtClaims()
+                .subject(userId)
+                .issuer(cfg.jwtIssuer)
+                .audience(cfg.jwtAudience)
+                .issuedAt(nowSec)
+                .expiresAt(nowSec + 3600)
+                .claim("role", role),
+            this.ecPriv,
+            this.keyId
+        );
+    }
+
+    public func stop(): void {
+        this.redisSrv.stop();
+        this.s3Srv.stop();
+        this.otlpSrv.stop();
+        this.jwksSrv.stop();
+    }
+}

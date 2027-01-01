@@ -1,0 +1,253 @@
+// Auth module: RFC 7517 JWKS ES256 Bearer middleware + User registration, login, mode switch & emergency contacts.
+import "crypto";
+import "jwt";
+import "web";
+import "kestrel";
+import "generated/kestrel";
+import "config";
+import "shared/http_utils";
+
+public class AuthModule {
+    public JwtKeyRing keyRing;
+    public JwtVerifyOptions verifyOptions;
+    public JwtMiddlewareOptions middlewareOptions;
+    public int loadedKeyCount;
+
+    new(WeelbaroConfig cfg) {
+        this.keyRing = new JwtKeyRing();
+        this.loadedKeyCount = this.keyRing.fetchJwks(
+            cfg.jwksHost,
+            cfg.jwksPort,
+            cfg.jwksPath,
+            false,
+            ""
+        );
+
+        this.verifyOptions = new JwtVerifyOptions()
+            .requireAlgorithm(JwtAlg.ES256)
+            .requireIssuer(cfg.jwtIssuer)
+            .requireAudience(cfg.jwtAudience)
+            .requireExpiration();
+
+        this.middlewareOptions = new JwtMiddlewareOptions()
+            .excludePath("/health")
+            .excludePath("/api/v1/health/live")
+            .excludePath("/api/v1/health/ready")
+            .excludePath("/metrics")
+            .excludePath("/docs")
+            .excludePath("/openapi.json")
+            .excludePath("/ws/mobility")
+            .excludePath("/api/v1/users/register")
+            .excludePath("/api/v1/users/login")
+            .excludePath("/api/v1/routes")
+            .excludePath("/api/v1/communication/presets");
+    }
+
+    public func installMiddleware(App app): void {
+        app.use(JwtMiddleware.bearerWithOptions(
+            this.keyRing,
+            this.verifyOptions,
+            this.middlewareOptions
+        ));
+    }
+
+    public static func currentUserId(Context ctx): string {
+        return JwtMiddleware.subject(ctx);
+    }
+
+    /// Registers authenticated user profile, mode switch, and emergency contact routes.
+    public static func registerUserRoutes(App app, Kestrel db): void {
+        app.get("/api/v1/users/me", (Context ctx) => {
+            string uid = AuthModule.currentUserId(ctx);
+            Maybe<User> found = db.users.find(uid);
+            if (!found.hasValue()) {
+                HttpUtils.jsonError(ctx, 404, "user_not_found", "User account not found");
+                return;
+            }
+            User u = found.unwrap();
+            EmergencyContact[] contacts = db.users.emergencyContactsOf(u);
+            string[] cJsons = [];
+            int i = 0;
+            while (i < contacts.length()) {
+                cJsons.push(contacts[i].toJson());
+                i = i + 1;
+            }
+            // Note: `passwordHash` is `.hidden()` in schema.kestrel and never exposed by u.toJson()
+            ctx.status(200).json(
+                "{\"user\":" + u.toJson()
+                + ",\"balanceNgn\":" + HttpUtils.escapeJson(HttpUtils.formatNgn(u.balanceKobo))
+                + ",\"emergencyContacts\":[" + cJsons.join(",") + "]}"
+            );
+        })
+        .tag("Users")
+        .summary("Get authenticated user profile, wallet balance, and emergency contacts")
+        .bearerAuth();
+
+        app.put("/api/v1/users/switch", (Context ctx) => {
+            string uid = AuthModule.currentUserId(ctx);
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string targetMode = HttpUtils.strField(body, ctx, "mode", "");
+            if (targetMode != UserMode.PASSENGER && targetMode != UserMode.DRIVER) {
+                HttpUtils.jsonError(ctx, 400, "invalid_mode", "mode must be 'passenger' or 'driver'");
+                return;
+            }
+            Maybe<User> found = db.users.find(uid);
+            if (!found.hasValue()) {
+                HttpUtils.jsonError(ctx, 404, "user_not_found", "User not found");
+                return;
+            }
+            User updated = db.users.update(uid).mode(targetMode).save();
+            ctx.status(200).json("{\"mode\":" + HttpUtils.escapeJson(updated.mode) + ",\"user\":" + updated.toJson() + "}");
+        })
+        .tag("Users")
+        .summary("Switch active user mode between passenger and driver")
+        .bearerAuth();
+
+        app.post("/api/v1/users/emergency-contacts", (Context ctx) => {
+            string uid = AuthModule.currentUserId(ctx);
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string name = HttpUtils.strField(body, ctx, "name", "");
+            string phone = HttpUtils.strField(body, ctx, "phone", "");
+            string rel = HttpUtils.strField(body, ctx, "relationship", "family");
+            bool primary = HttpUtils.boolField(body, ctx, "isPrimary", false);
+            if (name == "" || phone == "") {
+                HttpUtils.jsonError(ctx, 400, "invalid_contact", "name and phone are required");
+                return;
+            }
+            EmergencyContact created = db.emergencyContacts.create()
+                .userId(uid)
+                .name(name)
+                .phone(phone)
+                .relationship(rel)
+                .isPrimary(primary)
+                .save();
+            ctx.status(201).json(created.toJson());
+        })
+        .tag("Users")
+        .summary("Add a safety emergency contact")
+        .bearerAuth();
+
+        app.get("/api/v1/users/emergency-contacts", (Context ctx) => {
+            string uid = AuthModule.currentUserId(ctx);
+            Maybe<User> found = db.users.find(uid);
+            if (!found.hasValue()) {
+                HttpUtils.jsonError(ctx, 404, "user_not_found", "User not found");
+                return;
+            }
+            EmergencyContact[] list = db.users.emergencyContactsOf(found.unwrap());
+            string[] items = [];
+            int i = 0;
+            while (i < list.length()) {
+                items.push(list[i].toJson());
+                i = i + 1;
+            }
+            ctx.status(200).json("{\"contacts\":[" + items.join(",") + "],\"count\":" + list.length() + "}");
+        })
+        .tag("Users")
+        .summary("List user emergency contacts")
+        .bearerAuth();
+
+        app.delete("/api/v1/users/emergency-contacts/:uuid", (Context ctx) => {
+            string uid = AuthModule.currentUserId(ctx);
+            string cid = ctx.param("uuid");
+            Maybe<EmergencyContact> existing = db.emergencyContacts.find(cid);
+            if (!existing.hasValue() || existing.unwrap().userId != uid) {
+                HttpUtils.jsonError(ctx, 404, "contact_not_found", "Emergency contact not found");
+                return;
+            }
+            db.emergencyContacts.delete(cid);
+            ctx.status(200).json("{\"deleted\":true,\"id\":" + HttpUtils.escapeJson(cid) + "}");
+        })
+        .tag("Users")
+        .summary("Remove an emergency contact")
+        .bearerAuth();
+    }
+
+    /// Registers `POST /api/v1/users/register` and `POST /api/v1/users/login` using the live ES256 token signer.
+    public static func registerAuthEndpoints(App app, Kestrel db, (string, string) => string signTokenFn): void {
+        app.post("/api/v1/users/register", (Context ctx) => {
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string email = HttpUtils.strField(body, ctx, "email", "").toLower();
+            string phone = HttpUtils.strField(body, ctx, "phone", "");
+            string firstName = HttpUtils.strField(body, ctx, "firstName", "");
+            string lastName = HttpUtils.strField(body, ctx, "lastName", "");
+            string password = HttpUtils.strField(body, ctx, "password", "");
+            string role = HttpUtils.strField(body, ctx, "role", UserRole.PASSENGER);
+            if (email == "" || phone == "" || firstName == "" || password.length() < 6) {
+                HttpUtils.jsonError(ctx, 400, "validation_error", "email, phone, firstName, and password (>=6 chars) are required");
+                return;
+            }
+            if (db.users.findByEmail(email).hasValue()) {
+                HttpUtils.jsonError(ctx, 409, "email_exists", "An account with that email already exists");
+                return;
+            }
+            string mode = UserMode.PASSENGER;
+            if (role == UserRole.DRIVER) { mode = UserMode.DRIVER; }
+            string refCode = "WB-" + SecureRandom.hex(4).toUpper();
+            User u = db.users.create()
+                .email(email)
+                .phone(phone)
+                .firstName(firstName)
+                .lastName(lastName)
+                .passwordHash(HttpUtils.hashPassword(password))
+                .mode(mode)
+                .role(role)
+                .status(UserStatus.ACTIVE)
+                .balanceKobo(1000000)
+                .rating(5.0)
+                .ratingCount(0)
+                .isOnline(false)
+                .isAvailable(false)
+                .isCashEnabled(true)
+                .referralCode(refCode)
+                .city(HttpUtils.strField(body, ctx, "city", "Lagos"))
+                .state(HttpUtils.strField(body, ctx, "state", "Lagos"))
+                .save();
+            db.rewardWallets.create()
+                .userId(u.id)
+                .balanceKobo(25000)
+                .totalEarnedKobo(25000)
+                .totalSpentKobo(0)
+                .save();
+
+            string token = signTokenFn(u.id, u.role);
+            ctx.status(201).json(
+                "{\"token\":" + HttpUtils.escapeJson(token)
+                + ",\"tokenType\":\"Bearer\",\"user\":" + u.toJson() + "}"
+            );
+        })
+        .tag("Auth")
+        .summary("Register a new passenger or driver account and issue an ES256 JWT")
+        .publicRoute();
+
+        app.post("/api/v1/users/login", (Context ctx) => {
+            Map<string, any> body = HttpUtils.parseJsonBody(ctx);
+            string email = HttpUtils.strField(body, ctx, "email", "").toLower();
+            string password = HttpUtils.strField(body, ctx, "password", "");
+            if (email == "" || password == "") {
+                HttpUtils.jsonError(ctx, 400, "missing_credentials", "email and password are required");
+                return;
+            }
+            // Explicit `.withHidden()` fetches password_hash ONLY for constant-time auth verification
+            Maybe<User> found = db.users.withHidden().findByEmail(email);
+            if (!found.hasValue()) {
+                HttpUtils.jsonError(ctx, 401, "invalid_credentials", "Invalid email or password");
+                return;
+            }
+            User u = found.unwrap();
+            if (!HttpUtils.verifyPassword(password, u.passwordHash)) {
+                HttpUtils.jsonError(ctx, 401, "invalid_credentials", "Invalid email or password");
+                return;
+            }
+            User safeUser = db.users.find(u.id).unwrap();
+            string token = signTokenFn(safeUser.id, safeUser.role);
+            ctx.status(200).json(
+                "{\"token\":" + HttpUtils.escapeJson(token)
+                + ",\"tokenType\":\"Bearer\",\"user\":" + safeUser.toJson() + "}"
+            );
+        })
+        .tag("Auth")
+        .summary("Authenticate with email + password and receive an ES256 Bearer JWT")
+        .publicRoute();
+    }
+}
