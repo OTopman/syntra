@@ -3,6 +3,21 @@
 All notable changes to the Syntra Programming Language are documented in this file.
 Syntra follows [Semantic Versioning 2.0.0](https://semver.org/) starting with `v1.0.0` (see [docs/STABILITY.md](docs/STABILITY.md)).
 
+## [1.1.0] - 2027-01-01
+
+### Language & Compiler
+- **Module Visibility & Imports:** Strict visibility modifiers (`public`, `private`, package-private default), universal `src/main.syn` entry point, `--bin` selection, and aliased/selective imports across parser, type checker, SIR, interpreter, Cranelift, LLVM, self-hosting compiler, and LSP.
+- **Structured Exceptions, Null Safety, Enums & Pattern Matching:** Typed exception hierarchies (`extends Error`, `try`/`catch`/`finally`/`throw`), nullable types (`T?`, null-safe access/coalescing, non-null assertion `!`), algebraic `enum` declarations, and exhaustive `match` expressions with full 3-way execution parity.
+- **Async I/O Reactor & Native Runtime Fixes:** Native epoll/kqueue async I/O event loop integration along with GC and native backend stability fixes.
+
+### Package Manager, Trust & Registry
+- **Scoped Packages & Lockfile v2:** `@org/pkg` support, deterministic backtracking SemVer solver, `Package.lock` v2, global verified cache, `syn install --locked`/`--offline`, `syn update`, `syn tree`, `syn audit`, and `syn init --lib` / `syn new --lib`.
+- **Multi-Author Layered Trust & Hardened S3 Registry:** `trust.toml`, TUF-lite root-signed `index.json.sig`, key rotation/revocation, `syn trust`, `--strict-trust`, multi-tenant RBAC, pure-Rust AWS SigV4 S3 storage, mirror failover, and turnkey `deploy/registry` deployment configs.
+
+### Tooling, IDE & Ecosystem Examples
+- **Tier-1 VS Code & Cursor Extension (`v1.1.0`):** Full-workspace indexing, semantic tokens, inlay hints, CodeLens, call/type hierarchy, auto-imports, code actions, and Kestrel `.kestrel` schema language support.
+- **Production Deployment Templates & Examples:** Linux Docker/Caddy production deployment template, soak test harness, modular SyntraRide app, and modular Weelbaro v2 mobility API built on the official Syntra packages (`kestrel`, `redis`, `jwt`, `storage`, `telemetry`).
+
 ## [1.0.0] - 2026-12-14
 
 ### Compiler, Backends & Performance

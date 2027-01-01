@@ -1,6 +1,6 @@
-# The Syntra Programming Language (`v1.0.0`)
+# The Syntra Programming Language (`v1.1.0`)
 
-[![Release](https://img.shields.io/badge/version-1.0.0-brightgreen.svg)](docs/STABILITY.md)
+[![Release](https://img.shields.io/badge/version-1.1.0-brightgreen.svg)](docs/STABILITY.md)
 [![Language Edition](https://img.shields.io/badge/edition-2026-blue.svg)](specifications/01-master-language-specification.md)
 [![License](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-purple.svg)](LICENSE-MIT)
 [![Security Policy](https://img.shields.io/badge/security-SECURITY.md-teal.svg)](SECURITY.md)
@@ -10,7 +10,7 @@
 
 ---
 
-## 🌟 v1.0.0 Production Highlights
+## 🌟 v1.1.0 Production Highlights
 
 * **⚡ Native Dual-Backend Compilation:** Fast Cranelift builds (`syn build`) plus UB-free LLVM `-O3` + cross-module ThinLTO release builds (`syn build --release`, with opt-in `--cpu=native` host SIMD tuning). Escape-analysis stack promotion and constructor stack-inlining eliminate short-lived heap allocations automatically without sacrificing bounds or null safety.
 * **♻️ Unified Automatic Memory Management:** Thread-safe Stop-The-World (STW) garbage collection across objects, arrays, strings, and maps with zero-lock single-threaded fast paths, thread-local small-object pooling, and optional strict `Arena` memory domains (`MEM-001..023`). Verified under ASan, UBSan (250,000+ mutated fuzz inputs), TSan, and sustained zero-leak soak tests.
@@ -19,7 +19,7 @@
 * **🗄️ Production Databases (`std/sqlite.syn` & `std/postgres.syn`):** Zero-dependency dynamic SQLite3 driver (parameterized prepared statements, WAL mode, ACID transactions, safe opaque handles) and a pure-Syntra PostgreSQL Wire Protocol v3.0 driver (`SSLRequest` + TLS, RFC 5802 `SCRAM-SHA-256`, Extended Query `$1..$N` binding, transactions, and `PgPool`).
 * **🔌 Safe Bounded C FFI (`extern "C"`):** Statically enforced FFI-safe ABI type boundary (`[FFI-001]`/`[FFI-002]`), fail-closed capability opt-in (`--allow-ffi` or `[security] allow_ffi = true`) enforced across all CLI subcommands, STW GC safe-region wrapping, NULL-safe string copying, and cryptographic `BuildIdentity` FFI import hashing.
 * **🧵 Concurrency & Signals:** Typed `async func`, `Task.spawn`, capturing closures, bounded `Channel` with `Channel.select`, `ThreadPool`, `Mutex`, `AtomicInt`, and async-signal-safe `Signal.trapShutdown()` / `Signal.shouldShutdown()`.
-* **🧰 Complete Developer Tooling:** Workspace-trust-gated VS Code/Cursor extension (`v1.0.0`), scope-aware LSP (`syn lsp`), interactive CLI & DAP debugger (`syn debug --dap`), lexer-aware formatter (`syn fmt`), standalone HTML/Markdown doc generator (`syn doc`), per-function `syn test --filter`, and pure-Rust safe package extraction with SHA-256 lockfiles and fail-closed Ed25519 signing (`syn install`, `syn publish`, `syn manifest`).
+* **🧰 Complete Developer Tooling:** Workspace-trust-gated VS Code/Cursor extension (`v1.1.0`), scope-aware LSP (`syn lsp`), interactive CLI & DAP debugger (`syn debug --dap`), lexer-aware formatter (`syn fmt`), standalone HTML/Markdown doc generator (`syn doc`), per-function `syn test --filter`, and pure-Rust safe package extraction with SHA-256 lockfiles and fail-closed Ed25519 signing (`syn install`, `syn publish`, `syn manifest`).
 
 See [docs/STABILITY.md](docs/STABILITY.md), [docs/PRODUCTION_GUIDE.md](docs/PRODUCTION_GUIDE.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md) for SemVer guarantees, security boundaries, and production recipes.
 
@@ -50,7 +50,7 @@ cargo build --release --bin syn
 
 ```bash
 syn --version
-# Output: syn 1.0.0
+# Output: syn 1.1.0
 ```
 
 ### 3. Create, Build & Run Your First Project
@@ -237,7 +237,7 @@ syn [FILE] [ARGS]... [COMMAND]
 
 ## 🧩 VS Code & Cursor Extension (`editors/vscode/syntra-lang/`)
 
-Syntra ships a workspace-trust-gated TypeScript editor extension (`v1.0.0`):
+Syntra ships a workspace-trust-gated TypeScript editor extension (`v1.1.0`):
 
 * **Syntax Highlighting & Grammar:** TextMate grammar covering keywords, interpolated strings (`$"...{expr}..."`), nested comments, `0o` octal literals, compound/bitwise operators, and Phase 3/4 standard types.
 * **Context-Aware IntelliSense:** Completions, hover docs, and signature help for `System`, `Math`, `File`, `Dir`, `Json`, `Crypto`, `Sqlite`, `TcpListener`, `TcpStream`, `WebSocket`, `Task`, `Channel`, `ThreadPool`, `Mutex`, `AtomicInt`, `Signal`, and local/class members via live `syn lsp`.

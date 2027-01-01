@@ -5,10 +5,10 @@ set -eu
 # Compatible with POSIX /bin/sh (dash), bash, and zsh.
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/OTopman/syntra/main/scripts/install.sh | sh
-#   SYNTRA_VERSION=v1.0.0 SYNTRA_INSTALL_DIR="$HOME/.syntra" ./scripts/install.sh
+#   SYNTRA_VERSION=v1.1.0 SYNTRA_INSTALL_DIR="$HOME/.syntra" ./scripts/install.sh
 
 REPO="${SYNTRA_REPO:-OTopman/syntra}"
-VERSION="${SYNTRA_VERSION:-v1.0.0}"
+VERSION="${SYNTRA_VERSION:-v1.1.0}"
 INSTALL_DIR="${SYNTRA_INSTALL_DIR:-$HOME/.syntra}"
 
 if ! printf '%s\n' "$REPO" | awk '

@@ -1,6 +1,6 @@
 # Installation Guide
 
-This guide covers installing the Syntra `v1.0.0` compiler and runtime toolchain (`syn`) via prebuilt SHA-256 verified installers or from source.
+This guide covers installing the Syntra `v1.1.0` compiler and runtime toolchain (`syn`) via prebuilt SHA-256 verified installers or from source.
 
 ---
 
@@ -55,7 +55,7 @@ irm https://raw.githubusercontent.com/OTopman/syntra/main/scripts/install.ps1 | 
 3. Verify the CLI:
    ```bash
    ./target/release/syn --version
-   # Output: syn 1.0.0
+   # Output: syn 1.1.0
    ```
 
 ---

@@ -1,6 +1,6 @@
 # Editor Setup (VS Code & Cursor)
 
-Syntra ships a workspace-trust-gated TypeScript editor extension (`v1.0.0`) with full IntelliSense, live LSP diagnostics, interactive DAP debugging, Test Explorer, document formatting, and manifest validation for both `syntra.toml` and `Package.syn`.
+Syntra ships a workspace-trust-gated TypeScript editor extension (`v1.1.0`) with full IntelliSense, live LSP diagnostics, interactive DAP debugging, Test Explorer, document formatting, and manifest validation for both `syntra.toml` and `Package.syn`.
 
 ---
 

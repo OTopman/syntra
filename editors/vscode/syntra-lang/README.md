@@ -1,6 +1,6 @@
 # Syntra Language Support for VS Code (`syntra-lang`)
 
-Official VS Code and Cursor extension for the **Syntra** programming language (`v1.0.0`).
+Official VS Code and Cursor extension for the **Syntra** programming language (`v1.1.0`).
 
 ## Features
 
@@ -24,10 +24,10 @@ Official VS Code and Cursor extension for the **Syntra** programming language (`
 ## Installation
 
 ### Method 1: Install `.vsix` from GitHub Releases (Recommended)
-Download `syntra-lang-1.0.0.vsix` from the Syntra GitHub Release page, then run:
+Download `syntra-lang-1.1.0.vsix` from the Syntra GitHub Release page, then run:
 
 ```bash
-code --install-extension syntra-lang-1.0.0.vsix
+code --install-extension syntra-lang-1.1.0.vsix
 ```
 
 ### Method 2: Automated Script from Source (macOS / Linux)

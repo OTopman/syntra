@@ -14,7 +14,7 @@ $Repo = if ($env:SYNTRA_REPO) { $env:SYNTRA_REPO } else { 'OTopman/syntra' }
 if (($Repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') -or ($Repo.Contains('..'))) {
     throw "Invalid SYNTRA_REPO '$Repo' (expected owner/repo)"
 }
-$Version = if ($env:SYNTRA_VERSION) { $env:SYNTRA_VERSION } else { 'v1.0.0' }
+$Version = if ($env:SYNTRA_VERSION) { $env:SYNTRA_VERSION } else { 'v1.1.0' }
 if (($Version -notmatch '^v\d+\.\d+\.\d+([-.][A-Za-z0-9.]+)?$') -or ($Version.Contains('..'))) {
     throw "Invalid SYNTRA_VERSION '$Version' (expected vMAJOR.MINOR.PATCH)"
 }
