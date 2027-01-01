@@ -6,13 +6,17 @@ const extensionRoot = path.resolve(__dirname, '..');
 const manifest = JSON.parse(fs.readFileSync(path.join(extensionRoot, 'package.json'), 'utf8'));
 const syntraLanguage = manifest.contributes.languages.find((language) => language.id === 'syntra');
 const syntraTomlLanguage = manifest.contributes.languages.find((language) => language.id === 'syntra-toml');
+const kestrelSchemaLanguage = manifest.contributes.languages.find((language) => language.id === 'kestrel-schema');
 
 assert.ok(syntraLanguage, 'Syntra language contribution must exist');
 assert.ok(syntraTomlLanguage, 'Dedicated syntra-toml language contribution must exist');
+assert.ok(kestrelSchemaLanguage, 'Dedicated kestrel-schema language contribution must exist');
+assert.ok(kestrelSchemaLanguage.extensions.includes('.kestrel') && kestrelSchemaLanguage.filenames.includes('schema.kestrel'), 'kestrel-schema must own .kestrel and schema.kestrel');
 assert.ok(syntraTomlLanguage.filenames.includes('syntra.toml'), 'syntra.toml must be owned by syntra-toml');
 assert.ok(!syntraLanguage.filenames.includes('syntra.toml'), 'syntra.toml must not collide with .syn language ID');
 assert.ok(manifest.activationEvents.includes('onLanguage:syntra'), 'opening a Syntra-language document must activate the extension');
 assert.ok(manifest.activationEvents.includes('onLanguage:syntra-toml'), 'opening syntra.toml must activate the extension');
+assert.ok(manifest.activationEvents.includes('onLanguage:kestrel-schema'), 'opening schema.kestrel must activate the extension');
 assert.ok(!manifest.activationEvents.includes('onStartupFinished'), 'extension must not activate in non-Syntra workspaces via onStartupFinished');
 
 assert.ok(Array.isArray(manifest.contributes.debuggers) && manifest.contributes.debuggers.some((d) => d.type === 'syntra'), 'Syntra debugger must be contributed');

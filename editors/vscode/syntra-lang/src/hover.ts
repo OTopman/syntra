@@ -33,7 +33,7 @@ function extractHoverMarkdown(contents: any): string | null {
  * is directly on either `Receiver` or `Member` of that expression.
  */
 export function extractQualifiedSymbolAt(lineText: string, character: number): string | null {
-    const regex = /([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)/g;
+    const regex = /([A-Za-z_][A-Za-z0-9_]*)[!?]?\.([A-Za-z_][A-Za-z0-9_]*)/g;
     let match: RegExpExecArray | null;
     while ((match = regex.exec(lineText)) !== null) {
         const start = match.index;
@@ -198,8 +198,12 @@ const HOVER_DICTIONARY: Record<string, string> = {
     'Crypto.ed25519Sign': '```syntra\nCrypto.ed25519Sign(int[] seed, int[] msg): int[]\n```\nSigns message bytes using RFC 8032 Ed25519.',
     'Crypto.ed25519Verify': '```syntra\nCrypto.ed25519Verify(int[] pubKey, int[] msg, int[] sig): bool\n```\nVerifies an RFC 8032 Ed25519 signature.',
     'Sqlite': '```syntra\nnamespace Sqlite\n```\nNative SQLite3 prepared-statement driver (`open`, `close`, `exec`, `prepare`, `bindInt`/`Float`/`Text`/`Blob`/`Null`, `step`, `columnInt`/`Float`/`Text`/`Blob`/`IsNull`, `reset`, `finalize`, `changes`, `lastInsertRowId`).',
-    'TcpListener': '```syntra\nclass TcpListener\n```\nIPv4/IPv6 TCP & TLS server listener (`bind`, `bindTls`, `listen`, `listenTls`, `accept`, `acceptRaw`, `close`).',
-    'TcpStream': '```syntra\nclass TcpStream\n```\nTCP/TLS/WebSocket network stream (`connect`, `connectTls`, `startTls`, `startTlsWithCa`, `acceptTls`, `setReadTimeout`, `setWriteTimeout`, `peerAddr`, `localAddr`, `lastReadTimedOut`, `read`, `readBytes`, `write`, `writeBytes`, `readWsFrame`, `writeWsFrame`, `close`).',
+    'TcpListener': '```syntra\nclass TcpListener\n```\nIPv4/IPv6 TCP & TLS server listener (`bind`, `bindTls`, `listen`, `listenTls`, `accept`, `acceptRaw`, `setNonBlocking`, `tryAccept`, `port`, `close`).',
+    'TcpStream': '```syntra\nclass TcpStream\n```\nTCP/TLS/WebSocket network stream (`connect`, `connectTls`, `startTls`, `startTlsWithCa`, `acceptTls`, `setNonBlocking`, `tryReadBytes`, `tryWriteBytes`, `tryWrite`, `startAcceptTls`, `stepTlsHandshake`, `tlsPendingInterest`, `setReadTimeout`, `setWriteTimeout`, `peerAddr`, `localAddr`, `lastReadTimedOut`, `read`, `readBytes`, `write`, `writeBytes`, `readWsFrame`, `writeWsFrame`, `close`).',
+    'IoPoller': '```syntra\nclass IoPoller\n```\nCross-platform OS non-blocking I/O multiplexer (`kqueue` on macOS, `epoll` on Linux, `iocp` on Windows): `new IoPoller()`, `backend()`, `registerListener`, `registerStream`, `modifyStream`, `deregisterListener`, `deregisterStream`, `poll(maxEvents, timeoutMs)`, `wake()`, `close()`.',
+    'EventLoop': '```syntra\nclass EventLoop (import "event_loop")\n```\nNon-blocking event loop built on `IoPoller` with `onAccept`, `onReadable`, `onWritable`, `writeAsync`, `setTimeout`, `setInterval`, `clearTimer`, thread-safe `post`, `runOnce`, `run`, and `stop`.',
+    'AsyncWebSocket': '```syntra\nclass AsyncWebSocket (import "web")\n```\nNon-blocking RFC 6455 WebSocket connection managed by `App.listenAsync`/`App.listenTlsAsync` with thread-safe `send`, `sendBytes`, `ping`, `pong`, `close`, `header`, `query`, and `queuedBytes`.',
+    'WsCallbacks': '```syntra\nclass WsCallbacks (import "web")\n```\nFluent callback builder (`onOpen`, `onMessage`, `onBinary`, `onClose`, `onError`) for `App.wsAsync(path, callbacks)`.',
     'Json.parseArray': '```syntra\nJson.parseArray(string jsonStr): any[]\n```\nParses an RFC 8259 JSON array.',
     'Json.parseValue': '```syntra\nJson.parseValue(string jsonStr): any\n```\nParses any valid RFC 8259 JSON root value.',
     'System.secureRandomBytes': '```syntra\nSystem.secureRandomBytes(int len): int[]\n```\nGenerates `len` cryptographically secure random bytes from the OS CSPRNG.',

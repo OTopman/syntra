@@ -43,8 +43,10 @@
   "activationEvents": [
     "onLanguage:syntra",
     "onLanguage:syntra-toml",
+    "onLanguage:kestrel-schema",
     "workspaceContains:**/*.syn",
     "workspaceContains:**/*.sy",
+    "workspaceContains:**/*.kestrel",
     "workspaceContains:**/syntra.toml",
     "onDebugResolve:syntra",
     "onDebugInitialConfigurations"
@@ -56,8 +58,9 @@
     "test:manifest-activation": "node tests/manifest_activation.test.cjs",
     "test:api-catalog": "node tests/api_catalog.test.cjs",
     "test:providers": "npm run compile && node tests/providers.test.cjs",
+    "test:kestrel-schema": "npm run compile && node tests/kestrel_schema.test.cjs",
     "test:lsp-dap": "npm run compile && node tests/lsp_dap_integration.test.cjs",
-    "test": "npm run compile && node tests/offline_symbols.test.cjs && node tests/manifest_activation.test.cjs && node tests/api_catalog.test.cjs && node tests/providers.test.cjs && node tests/lsp_dap_integration.test.cjs",
+    "test": "npm run compile && node tests/offline_symbols.test.cjs && node tests/manifest_activation.test.cjs && node tests/api_catalog.test.cjs && node tests/providers.test.cjs && node tests/kestrel_schema.test.cjs && node tests/lsp_dap_integration.test.cjs",
     "watch": "tsc -watch -p ./",
     "build": "tsc -p ./"
   },
@@ -101,6 +104,24 @@
           "light": "./icons/syntra-manifest.svg",
           "dark": "./icons/syntra-manifest.svg"
         }
+      },
+      {
+        "id": "kestrel-schema",
+        "aliases": [
+          "Kestrel Schema",
+          "kestrel"
+        ],
+        "extensions": [
+          ".kestrel"
+        ],
+        "filenames": [
+          "schema.kestrel"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/syntra-manifest.svg",
+          "dark": "./icons/syntra-manifest.svg"
+        }
       }
     ],
     "iconThemes": [
@@ -120,12 +141,21 @@
         "language": "syntra-toml",
         "scopeName": "source.syntra-toml",
         "path": "./syntaxes/syntra-toml.tmLanguage.json"
+      },
+      {
+        "language": "kestrel-schema",
+        "scopeName": "source.kestrel",
+        "path": "./syntaxes/kestrel-schema.tmLanguage.json"
       }
     ],
     "snippets": [
       {
         "language": "syntra",
         "path": "./snippets/syntra.json"
+      },
+      {
+        "language": "kestrel-schema",
+        "path": "./snippets/kestrel-schema.json"
       }
     ],
     "breakpoints": [
@@ -262,12 +292,22 @@
           "type": "string",
           "scope": "application",
           "default": "syn",
-          "description": "Path to the 'syn' executable (supports '~' expansion). Defaults to workspace target/debug/syn (trusted workspaces only), ~/.syntra/bin/syn, /opt/homebrew/bin/syn, ~/.cargo/bin/syn, or PATH."
+          "description": "Path to the 'syn' executable (supports '~' expansion). Defaults to the newest workspace target/{release,debug}/syn (trusted workspaces only), ~/.syntra/bin/syn, /opt/homebrew/bin/syn, ~/.cargo/bin/syn, or PATH."
         },
         "syntra.lsp.enabled": {
           "type": "boolean",
           "default": true,
           "description": "Enable or disable the Syntra Language Server (syn lsp)."
+        },
+        "syntra.inlayHints.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline inferred type hints and call-site parameter name hints."
+        },
+        "syntra.codeLens.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline CodeLens actions (Run/Debug on main, Run Test on test_* functions, and reference counts on types)."
         },
         "syntra.format.onSave": {
           "type": "boolean",
@@ -342,6 +382,18 @@
         "icon": "$(rocket)"
       },
       {
+        "command": "syntra.runSingleTest",
+        "title": "Syntra: Run Single Test",
+        "category": "Syntra",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "syntra.runSingleTestNative",
+        "title": "Syntra: Run Single Test (Native)",
+        "category": "Syntra",
+        "icon": "$(rocket)"
+      },
+      {
         "command": "syntra.checkFile",
         "title": "Syntra: Check File for Errors",
         "category": "Syntra"
@@ -382,10 +434,54 @@
         "command": "syntra.showMenu",
         "title": "Syntra: Quick Actions Menu",
         "category": "Syntra"
+      },
+      {
+        "command": "syntra.kestrelValidate",
+        "title": "Syntra: Kestrel Validate Schema",
+        "category": "Syntra",
+        "icon": "$(check)"
+      },
+      {
+        "command": "syntra.kestrelClient",
+        "title": "Syntra: Kestrel Generate Typed Client",
+        "category": "Syntra",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "syntra.kestrelGenerate",
+        "title": "Syntra: Kestrel Generate Migration & Client",
+        "category": "Syntra",
+        "icon": "$(database)"
+      },
+      {
+        "command": "syntra.kestrelMigrate",
+        "title": "Syntra: Kestrel Run Migrations",
+        "category": "Syntra",
+        "icon": "$(play)"
       }
     ],
     "menus": {
       "editor/context": [
+        {
+          "when": "resourceLangId == kestrel-schema",
+          "command": "syntra.kestrelClient",
+          "group": "Syntra@1"
+        },
+        {
+          "when": "resourceLangId == kestrel-schema",
+          "command": "syntra.kestrelGenerate",
+          "group": "Syntra@2"
+        },
+        {
+          "when": "resourceLangId == kestrel-schema",
+          "command": "syntra.kestrelMigrate",
+          "group": "Syntra@3"
+        },
+        {
+          "when": "resourceLangId == kestrel-schema",
+          "command": "syntra.kestrelValidate",
+          "group": "Syntra@4"
+        },
         {
           "when": "resourceLangId == syntra",
           "command": "syntra.runFile",

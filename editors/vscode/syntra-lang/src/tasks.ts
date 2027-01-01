@@ -20,10 +20,11 @@ export class SyntraTaskProvider implements vscode.TaskProvider {
         const folders = vscode.workspace.workspaceFolders;
         if (!folders || folders.length === 0) return [];
 
-        const folder = folders[0];
-        const activeFile = vscode.window.activeTextEditor?.document.languageId === 'syntra'
-            ? vscode.window.activeTextEditor.document.fileName
+        const activeDoc = vscode.window.activeTextEditor?.document.languageId === 'syntra'
+            ? vscode.window.activeTextEditor.document
             : undefined;
+        const activeFile = activeDoc ? activeDoc.fileName : undefined;
+        const folder = (activeDoc && vscode.workspace.getWorkspaceFolder(activeDoc.uri)) || folders[0];
 
         const tasks: vscode.Task[] = [
             this.buildTask(folder, 'test (interpreter)', { type: 'syntra', command: 'test' }, vscode.TaskGroup.Test),

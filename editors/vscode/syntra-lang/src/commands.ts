@@ -7,6 +7,7 @@
  */
 
 import * as vscode from 'vscode';
+import * as fs from 'fs';
 import * as path from 'path';
 import { SyntraLspClient } from './client';
 
@@ -126,7 +127,8 @@ export function registerCommands(context: vscode.ExtensionContext, client: Syntr
             if (editor && editor.document.languageId === 'syntra' && !editor.document.isUntitled) {
                 if (editor.document.isDirty) await editor.document.save();
                 const file = editor.document.fileName;
-                await runTaskCommand(`Test ${path.basename(file)}`, ['test', file], path.dirname(file));
+                const folder = vscode.workspace.getWorkspaceFolder(editor.document.uri);
+                await runTaskCommand(`Test ${path.basename(file)}`, ['test', file], folder?.uri.fsPath || path.dirname(file));
             } else {
                 const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd();
                 await runTaskCommand('Test Workspace', ['test'], cwd);
@@ -138,11 +140,74 @@ export function registerCommands(context: vscode.ExtensionContext, client: Syntr
             if (editor && editor.document.languageId === 'syntra' && !editor.document.isUntitled) {
                 if (editor.document.isDirty) await editor.document.save();
                 const file = editor.document.fileName;
-                await runTaskCommand(`Test Native ${path.basename(file)}`, ['test', '--native', file], path.dirname(file));
+                const folder = vscode.workspace.getWorkspaceFolder(editor.document.uri);
+                await runTaskCommand(`Test Native ${path.basename(file)}`, ['test', '--native', file], folder?.uri.fsPath || path.dirname(file));
             } else {
                 const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd();
                 await runTaskCommand('Test Workspace (Native)', ['test', '--native'], cwd);
             }
+        }),
+
+        vscode.commands.registerCommand('syntra.runSingleTest', async (uriStr?: string, testName?: string) => {
+            const targetUri = uriStr
+                ? vscode.Uri.parse(uriStr)
+                : vscode.window.activeTextEditor?.document.uri;
+            if (!targetUri || targetUri.scheme !== 'file') return;
+            const folder = vscode.workspace.getWorkspaceFolder(targetUri);
+            const args = ['test'];
+            if (testName) args.push('--filter', testName);
+            args.push(targetUri.fsPath);
+            await runTaskCommand(
+                `Test ${testName || path.basename(targetUri.fsPath)}`,
+                args,
+                folder?.uri.fsPath || path.dirname(targetUri.fsPath)
+            );
+        }),
+
+        vscode.commands.registerCommand('syntra.runSingleTestNative', async (uriStr?: string, testName?: string) => {
+            const targetUri = uriStr
+                ? vscode.Uri.parse(uriStr)
+                : vscode.window.activeTextEditor?.document.uri;
+            if (!targetUri || targetUri.scheme !== 'file') return;
+            const folder = vscode.workspace.getWorkspaceFolder(targetUri);
+            const args = ['test', '--native'];
+            if (testName) args.push('--filter', testName);
+            args.push(targetUri.fsPath);
+            await runTaskCommand(
+                `Test Native ${testName || path.basename(targetUri.fsPath)}`,
+                args,
+                folder?.uri.fsPath || path.dirname(targetUri.fsPath)
+            );
+        }),
+
+        vscode.commands.registerCommand('syntra.showReferences', async (uriStr?: string, line?: number, col?: number) => {
+            if (!uriStr || typeof line !== 'number' || typeof col !== 'number') return;
+            const uri = vscode.Uri.parse(uriStr);
+            const pos = new vscode.Position(line, col);
+            let locations: vscode.Location[] = [];
+            if (client.isRunning()) {
+                try {
+                    const res = await client.sendRequest('textDocument/references', {
+                        textDocument: { uri: uriStr },
+                        position: { line, character: col },
+                        context: { includeDeclaration: false },
+                    });
+                    if (Array.isArray(res)) {
+                        locations = res
+                            .filter((loc) => loc && typeof loc.uri === 'string' && loc.range)
+                            .map((loc) => new vscode.Location(
+                                vscode.Uri.parse(loc.uri),
+                                new vscode.Range(
+                                    loc.range.start.line,
+                                    loc.range.start.character,
+                                    loc.range.end.line,
+                                    loc.range.end.character
+                                )
+                            ));
+                    }
+                } catch {}
+            }
+            await vscode.commands.executeCommand('editor.action.showReferences', uri, pos, locations);
         }),
 
         vscode.commands.registerCommand('syntra.experiment', async () => {
@@ -162,7 +227,9 @@ export function registerCommands(context: vscode.ExtensionContext, client: Syntr
         }),
 
         vscode.commands.registerCommand('syntra.installPackages', async () => {
-            const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd();
+            const activeUri = vscode.window.activeTextEditor?.document.uri;
+            const folder = activeUri ? vscode.workspace.getWorkspaceFolder(activeUri) : undefined;
+            const cwd = folder?.uri.fsPath || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd();
             await runTaskCommand('Install Packages', ['install'], cwd);
         }),
 
@@ -177,6 +244,88 @@ export function registerCommands(context: vscode.ExtensionContext, client: Syntr
 
         vscode.commands.registerCommand('syntra.showLspOutput', () => {
             client.getOutputChannel().show(true);
+        }),
+
+        // ── Kestrel ORM CLI Commands (invoked from schema.kestrel CodeLens or Command Palette) ──
+        vscode.commands.registerCommand('syntra.kestrelValidate', async (uriStr?: string) => {
+            const ctxInfo = await resolveKestrelProject(uriStr);
+            if (!ctxInfo) return;
+            await runTaskCommand(
+                'Kestrel: Validate Schema',
+                ['kestrel', 'validate', '--schema', ctxInfo.schemaRel],
+                ctxInfo.projectRoot
+            );
+        }),
+
+        vscode.commands.registerCommand('syntra.kestrelClient', async (uriStr?: string) => {
+            const ctxInfo = await resolveKestrelProject(uriStr);
+            if (!ctxInfo) return;
+            await runTaskCommand(
+                'Kestrel: Generate Client',
+                ['kestrel', 'client', '--schema', ctxInfo.schemaRel],
+                ctxInfo.projectRoot
+            );
+        }),
+
+        vscode.commands.registerCommand('syntra.kestrelGenerate', async (uriStr?: string) => {
+            const ctxInfo = await resolveKestrelProject(uriStr);
+            if (!ctxInfo) return;
+            const migName = await vscode.window.showInputBox({
+                prompt: 'Migration name (snake_case)',
+                value: 'update_schema',
+                placeHolder: 'e.g. add_rides_table',
+                validateInput: (v) => (/^[a-zA-Z0-9_]+$/.test(v.trim()) ? null : 'Use letters, digits, and underscores only'),
+            });
+            if (!migName) return;
+            await runTaskCommand(
+                `Kestrel: Generate Migration (${migName.trim()})`,
+                ['kestrel', 'generate', '--name', migName.trim(), '--schema', ctxInfo.schemaRel],
+                ctxInfo.projectRoot
+            );
+        }),
+
+        vscode.commands.registerCommand('syntra.kestrelMigrate', async (uriStr?: string) => {
+            const ctxInfo = await resolveKestrelProject(uriStr);
+            if (!ctxInfo) return;
+            const dbUrl = await vscode.window.showInputBox({
+                prompt: 'Database URL (or leave default for local SQLite)',
+                value: process.env.DATABASE_URL || 'sqlite://syntraride.db',
+                placeHolder: 'sqlite://app.db or postgres://user:pass@localhost:5432/db',
+            });
+            if (!dbUrl || !dbUrl.trim()) return;
+            await runTaskCommand(
+                'Kestrel: Run Migrations',
+                ['kestrel', 'migrate', '--url', dbUrl.trim()],
+                ctxInfo.projectRoot
+            );
         })
     );
+
+    async function resolveKestrelProject(uriStr?: string): Promise<{ projectRoot: string; schemaRel: string } | null> {
+        const targetUri = uriStr
+            ? vscode.Uri.parse(uriStr)
+            : vscode.window.activeTextEditor?.document.uri;
+        if (!targetUri) {
+            vscode.window.showWarningMessage('Open a schema.kestrel file first.');
+            return null;
+        }
+        const openDoc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === targetUri.toString());
+        if (openDoc && openDoc.isDirty) {
+            await openDoc.save();
+        }
+        const schemaPath = targetUri.fsPath;
+        let dir = path.dirname(schemaPath);
+        let projectRoot = path.basename(dir) === 'db' ? path.dirname(dir) : dir;
+        for (let i = 0; i < 6; i++) {
+            if (fs.existsSync(path.join(dir, 'Package.syn'))) {
+                projectRoot = dir;
+                break;
+            }
+            const parent = path.dirname(dir);
+            if (parent === dir) break;
+            dir = parent;
+        }
+        const schemaRel = path.relative(projectRoot, schemaPath) || 'db/schema.kestrel';
+        return { projectRoot, schemaRel };
+    }
 }

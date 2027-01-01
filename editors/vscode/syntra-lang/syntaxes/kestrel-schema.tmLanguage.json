@@ -1,0 +1,141 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Kestrel Schema",
+  "scopeName": "source.kestrel",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#declarations" },
+    { "include": "#builders" },
+    { "include": "#types-and-modifiers" },
+    { "include": "#properties" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.documentation.kestrel",
+          "match": "///.*$"
+        },
+        {
+          "name": "comment.line.double-slash.kestrel",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.kestrel",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.single.kestrel",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            {
+              "name": "constant.character.escape.kestrel",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.kestrel",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.kestrel",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "name": "keyword.control.kestrel",
+          "match": "\\b(export|const)\\b"
+        },
+        {
+          "name": "entity.name.function.declaration.kestrel",
+          "match": "\\b(source|datasource|defineTable)\\b(?=\\s*\\()"
+        }
+      ]
+    },
+    "builders": {
+      "patterns": [
+        {
+          "name": "support.class.builder.kestrel",
+          "match": "\\b(col|rel)\\b(?=\\s*\\.)"
+        },
+        {
+          "name": "variable.parameter.table.kestrel",
+          "match": "\\bt\\b(?=\\s*\\.)"
+        }
+      ]
+    },
+    "types-and-modifiers": {
+      "patterns": [
+        {
+          "name": "storage.type.column.kestrel",
+          "match": "(?<=\\.)(uuid|varchar|text|int|bigint|float|boolean|timestamp|json|bytes|enum)\\b(?=\\s*\\()"
+        },
+        {
+          "name": "support.function.relation.kestrel",
+          "match": "(?<=\\.)(hasOne|hasMany|belongsTo|manyToMany)\\b(?=\\s*\\()"
+        },
+        {
+          "name": "support.function.modifier.kestrel",
+          "match": "(?<=\\.)(primaryKey|autoIncrement|defaultRandom|notNull|unique|hidden|softDelete|defaultNow|onUpdateNow|column|default|references|table)\\b(?=\\s*\\()"
+        },
+        {
+          "name": "support.function.rule.kestrel",
+          "match": "(?<=\\.)(index|check|trigger|on|asc|desc|afterInsert|beforeInsert|afterUpdate|beforeUpdate|afterDelete|beforeDelete)\\b(?=\\s*\\()"
+        }
+      ]
+    },
+    "properties": {
+      "patterns": [
+        {
+          "name": "support.type.property-name.option.kestrel",
+          "match": "\\b(onDelete|onUpdate|foreignKey|through)\\b(?=\\s*:)"
+        },
+        {
+          "name": "variable.other.property.kestrel",
+          "match": "\\b[a-zA-Z_][a-zA-Z0-9_]*\\b(?=\\s*:)"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.kestrel",
+          "match": "\\b(true|false|null)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.kestrel",
+          "match": "\\b-?\\d+(?:\\.\\d+)?\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "storage.type.function.arrow.kestrel",
+          "match": "=>"
+        }
+      ]
+    }
+  }
+}

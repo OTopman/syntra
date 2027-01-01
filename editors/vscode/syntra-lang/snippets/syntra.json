@@ -11,20 +11,71 @@
   "Function Declaration (func)": {
     "prefix": "func",
     "body": [
-      "func ${1:name}(${2:params}) {",
+      "func ${1:name}(${2:params}): ${3:void} {",
       "\t$0",
       "}"
     ],
-    "description": "Declare a function"
+    "description": "Declare a typed function"
   },
   "Main Function": {
     "prefix": "main",
     "body": [
-      "fn main() {",
+      "func main(): int {",
       "\t$0",
+      "\treturn 0;",
       "}"
     ],
     "description": "Main entry point"
+  },
+  "Public Class Declaration": {
+    "prefix": "pclass",
+    "body": [
+      "public class ${1:Name} {",
+      "\tpublic ${2:string} ${3:field};",
+      "",
+      "\tnew(${2:string} ${3:field}) {",
+      "\t\tthis.${3:field} = ${3:field};",
+      "\t}",
+      "\t$0",
+      "}"
+    ],
+    "description": "Declare an exported public class with constructor"
+  },
+  "Enum Declaration": {
+    "prefix": "enum",
+    "body": [
+      "public enum ${1:Status} {",
+      "\t${2:Pending},",
+      "\t${3:Active},",
+      "\t${4:Failed}(string reason),",
+      "\t$0",
+      "}"
+    ],
+    "description": "Declare a tagged enum (algebraic data type)"
+  },
+  "Match Statement": {
+    "prefix": "match",
+    "body": [
+      "match (${1:value}) {",
+      "\t${2:Pattern} => {",
+      "\t\t$3",
+      "\t},",
+      "\t_ => {",
+      "\t\t$0",
+      "\t},",
+      "}"
+    ],
+    "description": "Exhaustive pattern matching expression or statement"
+  },
+  "Custom DTO Declaration": {
+    "prefix": "custom",
+    "body": [
+      "custom ${1:RequestDto} {",
+      "\t${2:name}: ${3:string},",
+      "\t$0",
+      "}"
+    ],
+    "description": "Declare a custom OpenAPI/JSON DTO schema"
   },
   "Class Declaration": {
     "prefix": "class",
@@ -234,9 +285,23 @@
   "Import Module": {
     "prefix": "import",
     "body": [
-      "import ${1|cli,datetime,regex,compress,http,json,crypto|};"
+      "import \"${1|web,http,sqlite,postgres,json,crypto,email,regex,cli,datetime,compress,event_loop|}\";"
     ],
-    "description": "Import a standard library module"
+    "description": "Import a standard library or package module"
+  },
+  "Selective Import": {
+    "prefix": "import-sel",
+    "body": [
+      "import { ${1:Symbol} } from \"${2:package}\";"
+    ],
+    "description": "Import specific exported symbols from a package"
+  },
+  "Aliased Import": {
+    "prefix": "import-as",
+    "body": [
+      "import \"${1:package}\" as ${2:alias};"
+    ],
+    "description": "Import a package under a namespace alias"
   },
   "Async Function": {
     "prefix": "async",

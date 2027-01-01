@@ -93,7 +93,6 @@ export function registerTestController(
         }
 
         const binary = client.resolveSynBinary();
-        const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
         for (const item of queue) {
             if (token.isCancellationRequested) {
@@ -115,7 +114,9 @@ export function registerTestController(
             }
             args.push(item.uri.fsPath);
 
-            const result = await executeTestProcess(binary, args, cwd || path.dirname(item.uri.fsPath), token);
+            const folder = vscode.workspace.getWorkspaceFolder(item.uri);
+            const cwd = folder?.uri.fsPath || path.dirname(item.uri.fsPath);
+            const result = await executeTestProcess(binary, args, cwd, token);
             const duration = Date.now() - startedAt;
 
             if (result.output) {

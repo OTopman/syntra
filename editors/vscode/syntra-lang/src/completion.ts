@@ -137,7 +137,12 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         }
 
         // 3. Context-specific client-side completions merged with LSP results
-        const isImportContext = /^\s*import\s+("[^"]*)?$/.test(linePrefix);
+        const isSelectiveImportContext = /^\s*import\s+\{[^}]*$/.test(linePrefix);
+        if (isSelectiveImportContext) {
+            return lspItems;
+        }
+        const isImportContext = /^\s*import\s+(?:"[^"]*)?$/.test(linePrefix)
+            || /^\s*import\s+\{[^}]*\}\s+from\s+"[^"]*$/.test(linePrefix);
         if (isImportContext) {
             if (lspItems.length > 0) {
                 return lspItems;
@@ -145,8 +150,8 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             return this.getImportModuleCompletions(linePrefix.includes('"'));
         }
 
-        const isMemberAccess = /\.[A-Za-z0-9_]*$/.test(linePrefix);
-        // When LSP resolved receiver-specific members (e.g. `hero.`, `this.`, `ctx.`, `db.`, `str.`),
+        const isMemberAccess = /(?:[!?]?\.)[A-Za-z0-9_]*$/.test(linePrefix);
+        // When LSP resolved receiver-specific members (e.g. `hero.`, `this.`, `ctx.`, `db.`, `obj!.`),
         // return them directly without polluting with unrelated generic methods.
         if (isMemberAccess && lspItems.length > 0) {
             return lspItems;
@@ -154,7 +159,7 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
 
         let localItems: vscode.CompletionItem[];
         if (isMemberAccess) {
-            localItems = this.getMemberAccessCompletions(document, position, linePrefix);
+            localItems = this.getMemberAccessCompletions(document, position, linePrefix, !lspReady);
         } else if (linePrefix.endsWith(':') || trimmed.endsWith(':') || /:\s*$/.test(linePrefix)) {
             localItems = lspItems.length > 0
                 ? this.getTypeCompletions()
@@ -203,7 +208,8 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             ['string_builder', 'Amortized O(n) mutable string builder (StringBuilder)'],
             ['io', 'High-level file & directory helpers'],
             ['file', 'File namespace utilities'],
-            ['net', 'TCP/TLS networking helpers'],
+            ['net', 'TCP/TLS networking helpers & IoEvents constants'],
+            ['event_loop', 'Non-blocking kqueue/epoll/IOCP EventLoop & min-heap timers'],
             ['concurrency', 'Channels, ThreadPool, Mutex, AtomicInt helpers'],
             ['map', 'Map entry helpers'],
             ['system', 'System namespace utilities'],
@@ -279,6 +285,53 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             }
             classes.set(clsName, members);
         }
+        const enumRe = /\b(?:public\s+|private\s+)?enum\s+([A-Z][A-Za-z0-9_]*)[^{]*\{/g;
+        let em: RegExpExecArray | null;
+        while ((em = enumRe.exec(text)) !== null) {
+            const enumName = em[1];
+            const bodyStart = em.index + em[0].length;
+            let depth = 1;
+            let i = bodyStart;
+            while (i < text.length && depth > 0) {
+                const ch = text[i];
+                if (ch === '{') depth++;
+                else if (ch === '}') depth--;
+                i++;
+            }
+            const body = text.slice(bodyStart, Math.max(bodyStart, i - 1));
+            const members: vscode.CompletionItem[] = [];
+            const seen = new Set<string>();
+            for (const line of body.split('\n')) {
+                const stripped = line.trim();
+                if (!stripped || stripped.startsWith('//') || stripped.startsWith('/*')) continue;
+                const mMatch = stripped.match(/^(?:public\s+|private\s+)?(?:static\s+)?(?:func|fn)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)(?:\s*:\s*([A-Za-z0-9_<>\[\]\?,\s=>()]+))?/);
+                if (mMatch) {
+                    if (!seen.has(mMatch[1])) {
+                        seen.add(mMatch[1]);
+                        const ret = (mMatch[3] || 'void').trim();
+                        members.push(this.createMethod(`${mMatch[1]}(${mMatch[2].trim()})`, ret, `Method of enum ${enumName}.`, `${mMatch[1]}($0)`));
+                    }
+                    continue;
+                }
+                const vMatch = stripped.match(/^([A-Z][A-Za-z0-9_]*)(?:\s*\(([^)]*)\))?\s*,?$/);
+                if (vMatch && !seen.has(vMatch[1])) {
+                    seen.add(vMatch[1]);
+                    const payload = vMatch[2]?.trim();
+                    const item = new vscode.CompletionItem(
+                        payload ? `${vMatch[1]}(${payload})` : vMatch[1],
+                        vscode.CompletionItemKind.EnumMember
+                    );
+                    item.detail = payload ? `${enumName}.${vMatch[1]}(${payload})` : `${enumName}.${vMatch[1]}`;
+                    item.insertText = payload ? new vscode.SnippetString(`${vMatch[1]}($0)`) : vMatch[1];
+                    members.push(item);
+                }
+            }
+            if (!seen.has('toString')) {
+                members.push(this.createMethod('toString()', 'string', `Formats ${enumName} variant as a string.`, 'toString()'));
+            }
+            classes.set(enumName, members);
+        }
+
         return classes;
     }
 
@@ -320,9 +373,9 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             const cleaned = seg.trim();
             const isConst = /^const\s+/.test(cleaned);
             const noConst = cleaned.replace(/^const\s+/, '').trim();
-            const m = noConst.match(/^([A-Z][A-Za-z0-9_]*|string|int|float|bool|any|func|fn)(?:<[^>()]*>)?(\[\])?\s+([a-zA-Z_][A-Za-z0-9_]*)$/);
+            const m = noConst.match(/^([A-Z][A-Za-z0-9_]*|[a-zA-Z_][A-Za-z0-9_]*\.[A-Z][A-Za-z0-9_]*|string|int|float|bool|any|func|fn)(?:<[^>()]*>)?(\[\])?\??\s+([a-zA-Z_][A-Za-z0-9_]*)$/);
             if (!m || keywords.has(m[3])) return null;
-            return { typeName: m[1], isArray: Boolean(m[2]), name: m[3], isConst };
+            return { typeName: m[1].replace(/\./g, '_'), isArray: Boolean(m[2]), name: m[3], isConst };
         };
 
         for (const rawLine of textBefore.split('\n')) {
@@ -545,15 +598,19 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
     private getMemberAccessCompletions(
         document: vscode.TextDocument,
         position: vscode.Position,
-        linePrefix: string
+        linePrefix: string,
+        allowGenericFallback = true
     ): vscode.CompletionItem[] {
-        const match = linePrefix.match(/([a-zA-Z0-9_]+)\.[a-zA-Z0-9_]*$/);
+        const match = linePrefix.match(/([a-zA-Z0-9_]+)[!?]?\.[a-zA-Z0-9_]*$/);
         const receiver = match ? match[1] : '';
         let resolvedType: string | null = null;
         if (receiver) {
             resolvedType = this.resolveLocalReceiverType(document, position, receiver) || receiver;
         } else {
             resolvedType = this.resolveFluentChainType(document, position, linePrefix);
+        }
+        if (resolvedType && resolvedType.endsWith('?')) {
+            resolvedType = resolvedType.slice(0, -1);
         }
 
         // Check user-defined classes / custom DTOs declared in the active document first
@@ -593,6 +650,9 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
                 this.createMethod('push(item)', 'int', 'Appends element to array.', 'push(${1:item})'),
                 this.createMethod('pop()', 'T', 'Removes and returns last element.', 'pop()'),
                 this.createMethod('get(index)', 'T', 'Returns element at index.', 'get(${1:index})'),
+                this.createMethod('getOrNull(index)', 'T?', 'Returns element at index, or null if out of bounds.', 'getOrNull(${1:index})'),
+                this.createMethod('firstOrNull()', 'T?', 'Returns the first element, or null if empty.', 'firstOrNull()'),
+                this.createMethod('lastOrNull()', 'T?', 'Returns the last element, or null if empty.', 'lastOrNull()'),
                 this.createMethod('set(index, value)', 'void', 'Sets element at index.', 'set(${1:index}, ${2:value})'),
                 this.createMethod('join(sep)', 'string', 'Joins string elements with separator.', 'join(${1:","})'),
                 this.createMethod('contains(item)', 'bool', 'Checks if element exists.', 'contains(${1:item})'),
@@ -605,6 +665,7 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             return [
                 this.createMethod('set(key, value)', 'void', 'Inserts or updates entry.', 'set(${1:key}, ${2:value})'),
                 this.createMethod('get(key)', 'V', 'Gets value for key.', 'get(${1:key})'),
+                this.createMethod('getOrNull(key)', 'V?', 'Gets value for key, or null if absent.', 'getOrNull(${1:key})'),
                 this.createMethod('has(key)', 'bool', 'Checks if key exists.', 'has(${1:key})'),
                 this.createMethod('delete(key)', 'bool', 'Removes key.', 'delete(${1:key})'),
                 this.createMethod('remove(key)', 'bool', 'Removes key.', 'remove(${1:key})'),
@@ -636,8 +697,24 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             return this.getTcpListenerMembers();
         } else if (resolvedType === 'TcpStream') {
             return this.getTcpStreamMembers();
+        } else if (resolvedType === 'IoPoller') {
+            return this.getIoPollerMembers();
         } else if (resolvedType === 'Json') {
             return this.getJsonMembers();
+        } else if (
+            resolvedType === 'Error' ||
+            resolvedType === 'NullReferenceError' ||
+            resolvedType === 'IndexOutOfBoundsError' ||
+            resolvedType === 'DivisionByZeroError' ||
+            resolvedType === 'ValueError' ||
+            resolvedType === 'IoError' ||
+            resolvedType === 'NetworkError' ||
+            resolvedType === 'TimeoutError' ||
+            resolvedType === 'DatabaseError'
+        ) {
+            return this.getErrorMembers();
+        } else if (resolvedType === 'StackFrame') {
+            return this.getStackFrameMembers();
         } else if (resolvedType === 'Task') {
             return this.getTaskMembers();
         } else if (resolvedType === 'Channel') {
@@ -678,7 +755,11 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             return getDependencyStaticMethods();
         }
 
-        // Generic collection / string methods
+        if (!allowGenericFallback) {
+            return [];
+        }
+
+        // Generic collection / string methods (offline fallback only)
         return [
             this.createMethod('length()', 'int', 'Returns the length or element count.', 'length()'),
             this.createMethod('push(item)', 'void', 'Appends an element to the array.', 'push(${1:item})'),
@@ -711,6 +792,7 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             this.createMethod('timeMs()', 'int', 'Returns current Unix epoch time in milliseconds.', 'timeMs()'),
             this.createMethod('monotonicMs()', 'int', 'Returns milliseconds from a monotonic clock origin.', 'monotonicMs()'),
             this.createMethod('getEnv(key)', 'string', 'Reads an environment variable value.', 'getEnv(${1:"VAR_NAME"})'),
+            this.createMethod('getEnvOrNull(key)', 'string?', 'Reads an environment variable value, or null if unset.', 'getEnvOrNull(${1:"VAR_NAME"})'),
             this.createMethod('arch()', 'string', 'Returns the host CPU architecture string.', 'arch()'),
             this.createMethod('secureRandomBytes(len)', 'int[]', 'Generates CSPRNG random bytes from OS entropy.', 'secureRandomBytes(${1:32})'),
         ];
@@ -843,6 +925,9 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             this.createMethod('listenTls(port, certPem, keyPem)', 'TcpListener', 'Binds TLS listener on port.', 'listenTls(${1:8443}, ${2:certPem}, ${3:keyPem})'),
             this.createMethod('accept()', 'TcpStream', 'Accepts an incoming connection.', 'accept()'),
             this.createMethod('acceptRaw()', 'TcpStream', 'Accepts raw TCP socket before worker-thread TLS handshake.', 'acceptRaw()'),
+            this.createMethod('setNonBlocking(enabled)', 'void', 'Toggles non-blocking mode on the listening socket.', 'setNonBlocking(${1:true})'),
+            this.createMethod('tryAccept()', 'TcpStream?', 'Non-blocking accept; returns null on EAGAIN/EWOULDBLOCK.', 'tryAccept()'),
+            this.createMethod('port()', 'int', 'Returns the bound local TCP port.', 'port()'),
             this.createMethod('close()', 'void', 'Closes the listener socket.', 'close()'),
         ];
     }
@@ -851,9 +936,16 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         return [
             this.createMethod('connect(host, port)', 'TcpStream', 'Opens a TCP connection to host:port.', 'connect(${1:"127.0.0.1"}, ${2:80})'),
             this.createMethod('connectTls(host, port)', 'TcpStream', 'Opens a verified TLS connection to host:port.', 'connectTls(${1:"example.com"}, ${2:443})'),
-            this.createMethod('startTls(host)', 'bool', 'Upgrades stream to verified TLS.', 'startTls(${1:host})'),
-            this.createMethod('startTlsWithCa(host, caPem)', 'bool', 'Upgrades stream to TLS verified against custom CA PEM.', 'startTlsWithCa(${1:host}, ${2:caPem})'),
-            this.createMethod('acceptTls(certPem, keyPem)', 'bool', 'Performs server-side TLS handshake on accepted socket.', 'acceptTls(${1:certPem}, ${2:keyPem})'),
+            this.createMethod('startTls(host)', 'void', 'Upgrades stream to verified TLS.', 'startTls(${1:host})'),
+            this.createMethod('startTlsWithCa(host, caPem)', 'void', 'Upgrades stream to TLS verified against custom CA PEM.', 'startTlsWithCa(${1:host}, ${2:caPem})'),
+            this.createMethod('acceptTls(certPem, keyPem)', 'void', 'Performs server-side TLS handshake on accepted socket.', 'acceptTls(${1:certPem}, ${2:keyPem})'),
+            this.createMethod('setNonBlocking(enabled)', 'void', 'Toggles non-blocking mode on this stream.', 'setNonBlocking(${1:true})'),
+            this.createMethod('tryReadBytes(maxLen)', 'int[]?', 'Non-blocking binary read: int[] data, [] EOF, or null on EAGAIN.', 'tryReadBytes(${1:65536})'),
+            this.createMethod('tryWriteBytes(data, offset, len)', 'int', 'Non-blocking partial binary write; returns bytes written (>= 0).', 'tryWriteBytes(${1:buf}, ${2:0}, ${3:len})'),
+            this.createMethod('tryWrite(text, offset)', 'int', 'Non-blocking UTF-8 byte-offset write; returns bytes written (>= 0).', 'tryWrite(${1:text}, ${2:0})'),
+            this.createMethod('startAcceptTls(certPem, keyPem)', 'int', 'Starts non-blocking server TLS handshake (0=done, 1=read, 2=write).', 'startAcceptTls(${1:certPem}, ${2:keyPem})'),
+            this.createMethod('stepTlsHandshake()', 'int', 'Advances non-blocking TLS handshake (0=done, 1=read, 2=write).', 'stepTlsHandshake()'),
+            this.createMethod('tlsPendingInterest()', 'int', 'Returns TLS non-blocking wait direction (0=none, 1=read, 2=write).', 'tlsPendingInterest()'),
             this.createMethod('setReadTimeout(ms)', 'void', 'Configures socket read timeout in milliseconds (0 disables).', 'setReadTimeout(${1:5000})'),
             this.createMethod('setWriteTimeout(ms)', 'void', 'Configures socket write timeout in milliseconds (0 disables).', 'setWriteTimeout(${1:5000})'),
             this.createMethod('peerAddr()', 'string', 'Returns remote peer IP:port address.', 'peerAddr()'),
@@ -864,8 +956,22 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             this.createMethod('write(text)', 'int', 'Writes UTF-8 text to socket.', 'write(${1:data})'),
             this.createMethod('writeBytes(data)', 'int', 'Writes raw binary bytes to socket.', 'writeBytes(${1:bytes})'),
             this.createMethod('readWsFrame()', 'string', 'Reads an RFC 6455 WebSocket frame.', 'readWsFrame()'),
-            this.createMethod('writeWsFrame(opcode, payload)', 'bool', 'Writes an RFC 6455 WebSocket frame.', 'writeWsFrame(${1:1}, ${2:payload})'),
+            this.createMethod('writeWsFrame(payload)', 'int', 'Writes an RFC 6455 WebSocket text frame.', 'writeWsFrame(${1:payload})'),
             this.createMethod('close()', 'void', 'Closes the socket stream.', 'close()'),
+        ];
+    }
+
+    private getIoPollerMembers(): vscode.CompletionItem[] {
+        return [
+            this.createMethod('backend()', 'string', 'Returns active OS poller backend ("kqueue", "epoll", or "iocp").', 'backend()'),
+            this.createMethod('registerListener(listener, token, interest)', 'void', 'Registers a non-blocking TcpListener with this poller.', 'registerListener(${1:listener}, ${2:1}, ${3:1})'),
+            this.createMethod('registerStream(stream, token, interest)', 'void', 'Registers a non-blocking TcpStream with this poller.', 'registerStream(${1:stream}, ${2:2}, ${3:1})'),
+            this.createMethod('modifyStream(stream, token, interest)', 'void', 'Updates readiness interest mask for a registered TcpStream.', 'modifyStream(${1:stream}, ${2:2}, ${3:3})'),
+            this.createMethod('deregisterListener(listener)', 'void', 'Removes a TcpListener before closing it.', 'deregisterListener(${1:listener})'),
+            this.createMethod('deregisterStream(stream)', 'void', 'Removes a TcpStream before closing it.', 'deregisterStream(${1:stream})'),
+            this.createMethod('poll(maxEvents, timeoutMs)', 'int[]', 'Polls ready events as packed [token0, flags0, ...] pairs.', 'poll(${1:256}, ${2:100})'),
+            this.createMethod('wake()', 'void', 'Thread-safely interrupts a blocked poll() call.', 'wake()'),
+            this.createMethod('close()', 'void', 'Closes the OS poller handle.', 'close()'),
         ];
     }
 
@@ -1139,6 +1245,32 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
         ];
     }
 
+    private getErrorMembers(): vscode.CompletionItem[] {
+        return [
+            this.createProperty('name', 'string', 'Runtime exception class name.'),
+            this.createProperty('message', 'string', 'Human-readable error description.'),
+            this.createProperty('code', 'string', 'Optional machine-readable error code.'),
+            this.createProperty('stack', 'string', 'Formatted multi-line stack trace.'),
+            this.createProperty('frames', 'StackFrame[]', 'Structured call stack frames (most recent call first).'),
+            this.createProperty('cause', 'Error?', 'Underlying wrapped cause error, or null if none (check with != null or ?.).'),
+            this.createMethod('withCode(code)', 'Error', 'Attaches a machine-readable error code and returns this.', 'withCode(${1:"E_CODE"})'),
+            this.createMethod('withCause(cause)', 'Error', 'Chains an underlying cause Error and returns this.', 'withCause(${1:cause})'),
+            this.createMethod('hasCause()', 'bool', 'Returns true if this Error wraps an underlying cause.', 'hasCause()'),
+            this.createMethod('toString()', 'string', 'Formats the error header, stack trace, and cause chain.', 'toString()'),
+            this.createMethod('wrap(message, cause)', 'Error', 'Static helper creating a new Error wrapping a cause.', 'wrap(${1:"context"}, ${2:cause})'),
+        ];
+    }
+
+    private getStackFrameMembers(): vscode.CompletionItem[] {
+        return [
+            this.createProperty('function', 'string', 'Function or Class.method name for this stack frame.'),
+            this.createProperty('file', 'string', 'Source file path for this stack frame.'),
+            this.createProperty('line', 'int', '1-based source line number.'),
+            this.createProperty('column', 'int', '1-based source column number.'),
+            this.createMethod('toString()', 'string', 'Formats the frame as "at fn (file:line:col)".', 'toString()'),
+        ];
+    }
+
     private getTypeCompletions(): vscode.CompletionItem[] {
         const types = [
             { name: 'int', desc: '64-bit signed integer' },
@@ -1146,6 +1278,16 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             { name: 'bool', desc: 'Boolean value (true or false)' },
             { name: 'string', desc: 'UTF-8 string' },
             { name: 'void', desc: 'Unit / void return type' },
+            { name: 'Error', desc: 'Built-in structured exception base class' },
+            { name: 'StackFrame', desc: 'Structured call stack frame (Error.frames)' },
+            { name: 'NullReferenceError', desc: 'Built-in Error: null dereference' },
+            { name: 'IndexOutOfBoundsError', desc: 'Built-in Error: index out of bounds' },
+            { name: 'DivisionByZeroError', desc: 'Built-in Error: division or modulo by zero' },
+            { name: 'ValueError', desc: 'Built-in Error: invalid value or parse error' },
+            { name: 'IoError', desc: 'Built-in Error: filesystem I/O failure' },
+            { name: 'NetworkError', desc: 'Built-in Error: TCP/TLS/HTTP/WebSocket/SMTP failure' },
+            { name: 'TimeoutError', desc: 'Built-in Error: operation timed out' },
+            { name: 'DatabaseError', desc: 'Built-in Error: SQLite/PostgreSQL/MySQL failure' },
             { name: 'Array<T>', desc: 'Generic dynamically sized array', snippet: 'Array<${1:int}>' },
             { name: 'Map<K, V>', desc: 'Generic hash map key-value store', snippet: 'Map<${1:string}, ${2:any}>' },
             { name: 'Task<T>', desc: 'Asynchronous task continuation handle', snippet: 'Task<${1:void}>' },
@@ -1155,6 +1297,10 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             { name: 'AtomicInt', desc: 'Lock-free 64-bit atomic integer' },
             { name: 'TcpListener', desc: 'IPv4/IPv6 TCP & TLS server listener' },
             { name: 'TcpStream', desc: 'TCP, TLS, and WebSocket stream' },
+            { name: 'IoPoller', desc: 'OS non-blocking event poller (kqueue / epoll / iocp)' },
+            { name: 'EventLoop', desc: 'Non-blocking event loop with min-heap timers (import "event_loop")' },
+            { name: 'AsyncWebSocket', desc: 'Event-driven non-blocking WebSocket (import "web")' },
+            { name: 'WsCallbacks', desc: 'Callback builder for App.wsAsync (import "web")' },
             { name: 'App', desc: 'HTTP web framework application (import "web")' },
             { name: 'Context', desc: 'HTTP route request/response context (import "web")' },
             { name: 'Route', desc: 'Registered HTTP route metadata builder (import "web")' },
@@ -1191,6 +1337,8 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             this.createSnippet('class', 'Class declaration with constructor', 'class ${1:ClassName} {\n\tpublic ${2:int} ${3:id};\n\n\tnew(${2:int} ${3:id}) {\n\t\tthis.${3:id} = ${3:id};\n\t}\n\n\t$0\n}', vscode.CompletionItemKind.Class),
             this.createSnippet('custom', 'Custom DTO schema declaration', 'custom ${1:RequestDto} {\n\t${2:name}: ${3:string}\n}', vscode.CompletionItemKind.Struct),
             this.createSnippet('interface', 'Interface contract declaration', 'interface ${1:InterfaceName} {\n\tfunc ${2:method_name}(${3:params}): ${4:void};\n}', vscode.CompletionItemKind.Interface),
+            this.createSnippet('enum', 'Tagged-union enum declaration', 'enum ${1:EnumName} {\n\t${2:VariantA},\n\t${3:VariantB}(${4:int} ${5:value}),\n}', vscode.CompletionItemKind.Enum),
+            this.createSnippet('match', 'Exhaustive pattern match expression/statement', 'match (${1:value}) {\n\t${2:pattern} => ${3:result},\n\t_ => $0,\n}', vscode.CompletionItemKind.Keyword),
             this.createSnippet('new', 'Instantiate new class instance', 'new ${1:ClassName}(${2:args})', vscode.CompletionItemKind.Keyword),
             this.createSnippet('if', 'Conditional branch', 'if (${1:condition}) {\n\t$0\n}', vscode.CompletionItemKind.Keyword),
             this.createSnippet('if else', 'Conditional if-else branch', 'if (${1:condition}) {\n\t$1\n} else {\n\t$0\n}', vscode.CompletionItemKind.Keyword),
@@ -1216,7 +1364,8 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             this.createKeyword('this', 'Current instance reference'),
             this.createKeyword('throw', 'Throw runtime exception'),
             this.createKeyword('true', 'Boolean literal true'),
-            this.createKeyword('false', 'Boolean literal false')
+            this.createKeyword('false', 'Boolean literal false'),
+            this.createKeyword('null', 'Null literal for nullable T? types')
         );
 
         // 2. Types
@@ -1239,6 +1388,11 @@ export class SyntraCompletionProvider implements vscode.CompletionItemProvider {
             this.createModule('Sqlite', 'Native parameterized SQLite3 database driver'),
             this.createModule('TcpListener', 'IPv4/IPv6 TCP and TLS server socket listener'),
             this.createModule('TcpStream', 'TCP, TLS, and RFC 6455 WebSocket stream'),
+            this.createModule('IoPoller', 'Cross-platform OS event poller (kqueue / epoll / iocp)'),
+            this.createModule('IoEvents', 'Readiness & interest flag constants (import "net")'),
+            this.createModule('EventLoop', 'Non-blocking I/O event loop & min-heap timers (import "event_loop")'),
+            this.createModule('AsyncWebSocket', 'Non-blocking event-loop WebSocket connection (import "web")'),
+            this.createModule('WsCallbacks', 'Event-driven WebSocket callback builder (import "web")'),
             this.createModule('Json', 'RFC 8259 JSON serialization and parsing engine'),
             this.createModule('Task', 'Asynchronous concurrent execution task manager'),
             this.createModule('Channel', 'Bounded/unbounded FIFO concurrency channel primitive'),

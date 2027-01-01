@@ -31,6 +31,56 @@ interface PendingRequest {
     cancelSub?: vscode.Disposable;
 }
 
+/**
+ * Resolves a configured or candidate path to an executable `syn` binary.
+ * If `candidatePath` points to a directory (e.g. `~/.syntra/bin`), automatically probes
+ * `<dir>/syn` (or `<dir>/syn.exe` on Windows) so directory paths never fail with `EACCES`.
+ * Returns `null` if the path does not resolve to an executable regular file.
+ */
+export function resolveExecutableCandidate(
+    candidatePath: string,
+    exeName = process.platform === 'win32' ? 'syn.exe' : 'syn'
+): string | null {
+    let trimmed = candidatePath.trim();
+    if (
+        (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+        (trimmed.startsWith("'") && trimmed.endsWith("'"))
+    ) {
+        trimmed = trimmed.slice(1, -1).trim();
+    }
+    if (!trimmed) {
+        return null;
+    }
+
+    const expanded =
+        trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')
+            ? path.join(os.homedir(), trimmed.slice(1))
+            : trimmed;
+
+    let resolved = expanded;
+    try {
+        const stat = fs.statSync(resolved);
+        if (stat.isDirectory()) {
+            resolved = path.join(resolved, exeName);
+        }
+    } catch (_) {
+        return null;
+    }
+
+    try {
+        const fileStat = fs.statSync(resolved);
+        if (!fileStat.isFile()) {
+            return null;
+        }
+        if (process.platform !== 'win32') {
+            fs.accessSync(resolved, fs.constants.X_OK);
+        }
+        return resolved;
+    } catch (_) {
+        return null;
+    }
+}
+
 export class SyntraLspClient implements vscode.Disposable {
     private clientProcess: ChildProcess | null = null;
     private diagnosticCollection: vscode.DiagnosticCollection;
@@ -104,15 +154,29 @@ export class SyntraLspClient implements vscode.Disposable {
         const exeName = process.platform === 'win32' ? 'syn.exe' : 'syn';
 
         if (configuredRaw && configuredRaw !== 'syn' && configuredRaw !== 'syn.exe') {
-            const expanded =
-                configuredRaw.startsWith('~/') || configuredRaw.startsWith('~\\') || configuredRaw === '~'
-                    ? path.join(os.homedir(), configuredRaw.slice(1))
-                    : configuredRaw;
-            if (fs.existsSync(expanded)) {
-                return expanded;
+            let expandedRaw = configuredRaw;
+            if (
+                vscode.workspace.isTrusted &&
+                vscode.workspace.workspaceFolders &&
+                vscode.workspace.workspaceFolders.length > 0 &&
+                expandedRaw.includes('${workspaceFolder}')
+            ) {
+                expandedRaw = expandedRaw.replace(
+                    /\$\{workspaceFolder\}/g,
+                    vscode.workspace.workspaceFolders[0].uri.fsPath
+                );
+            }
+            const resolvedConfigured = resolveExecutableCandidate(expandedRaw, exeName);
+            if (resolvedConfigured) {
+                if (resolvedConfigured !== configuredRaw) {
+                    this.outputChannel.appendLine(
+                        `[info] Resolved syntra.lsp.path '${configuredRaw}' to executable '${resolvedConfigured}'.`
+                    );
+                }
+                return resolvedConfigured;
             }
             this.outputChannel.appendLine(
-                `[warn] Configured syntra.lsp.path '${configuredRaw}' not found; checking standard locations.`
+                `[warn] Configured syntra.lsp.path '${configuredRaw}' is not a reachable executable (if you specified a directory, ensure '${exeName}' exists inside it); checking standard locations.`
             );
         }
 
@@ -124,15 +188,18 @@ export class SyntraLspClient implements vscode.Disposable {
             let newestWorkspaceBin: { binPath: string; mtimeMs: number } | null = null;
             for (const folder of vscode.workspace.workspaceFolders) {
                 for (const profile of ['release', 'debug']) {
-                    const candidate = path.join(folder.uri.fsPath, 'target', profile, exeName);
-                    try {
-                        if (fs.existsSync(candidate)) {
+                    const candidate = resolveExecutableCandidate(
+                        path.join(folder.uri.fsPath, 'target', profile, exeName),
+                        exeName
+                    );
+                    if (candidate) {
+                        try {
                             const stat = fs.statSync(candidate);
                             if (!newestWorkspaceBin || stat.mtimeMs > newestWorkspaceBin.mtimeMs) {
                                 newestWorkspaceBin = { binPath: candidate, mtimeMs: stat.mtimeMs };
                             }
-                        }
-                    } catch (_) {}
+                        } catch (_) {}
+                    }
                 }
             }
             if (newestWorkspaceBin) {
@@ -147,22 +214,23 @@ export class SyntraLspClient implements vscode.Disposable {
         // 2. Check standard Syntra installer (~/.syntra/bin) and ~/.cargo/bin
         const home = process.env.HOME || process.env.USERPROFILE || os.homedir();
         if (home) {
-            const syntraBin = path.join(home, '.syntra', 'bin', exeName);
-            if (fs.existsSync(syntraBin)) return syntraBin;
+            const syntraBin = resolveExecutableCandidate(path.join(home, '.syntra', 'bin', exeName), exeName);
+            if (syntraBin) return syntraBin;
 
-            const cargoBin = path.join(home, '.cargo', 'bin', exeName);
-            if (fs.existsSync(cargoBin)) return cargoBin;
+            const cargoBin = resolveExecutableCandidate(path.join(home, '.cargo', 'bin', exeName), exeName);
+            if (cargoBin) return cargoBin;
         }
 
         // 3. Check standard macOS / Unix install paths (Apple Silicon + Intel Homebrew)
         if (process.platform !== 'win32') {
-            for (const candidate of ['/opt/homebrew/bin/syn', '/usr/local/bin/syn']) {
-                if (fs.existsSync(candidate)) return candidate;
+            for (const rawCandidate of ['/opt/homebrew/bin/syn', '/usr/local/bin/syn']) {
+                const candidate = resolveExecutableCandidate(rawCandidate, exeName);
+                if (candidate) return candidate;
             }
         }
 
-        // 4. Fallback to configured or PATH 'syn'
-        return configuredRaw || 'syn';
+        // 4. Fallback to PATH 'syn' (never return an unexecutable directory path)
+        return exeName;
     }
 
     /** Spawns the `syn lsp` server child process and completes the initialize handshake. */
@@ -336,6 +404,10 @@ export class SyntraLspClient implements vscode.Disposable {
         this.readyPromise = this.sendRawRequest(child, 'initialize', {
             processId: process.pid,
             rootUri: firstFolder ? firstFolder.uri.toString() : null,
+            workspaceFolders: (vscode.workspace.workspaceFolders || []).map((f) => ({
+                uri: f.uri.toString(),
+                name: f.name,
+            })),
             capabilities: {
                 textDocument: {
                     hover: { contentFormat: ['markdown', 'plaintext'] },
@@ -343,18 +415,34 @@ export class SyntraLspClient implements vscode.Disposable {
                         completionItem: { snippetSupport: true, documentationFormat: ['markdown', 'plaintext'] },
                     },
                     definition: { linkSupport: true },
+                    typeDefinition: { linkSupport: true },
+                    implementation: { linkSupport: true },
                     references: {},
                     rename: { prepareSupport: true },
                     documentSymbol: { hierarchicalDocumentSymbolSupport: true },
                     documentHighlight: {},
                     foldingRange: {},
+                    selectionRange: {},
                     formatting: {},
+                    rangeFormatting: {},
                     signatureHelp: {},
-                    codeAction: {},
+                    codeAction: {
+                        codeActionLiteralSupport: {
+                            codeActionKind: {
+                                valueSet: ['quickfix', 'source.organizeImports'],
+                            },
+                        },
+                    },
+                    codeLens: {},
+                    inlayHint: {},
+                    callHierarchy: {},
+                    typeHierarchy: {},
                     semanticTokens: { requests: { full: true } },
                 },
                 workspace: {
                     symbol: {},
+                    workspaceFolders: true,
+                    didChangeWatchedFiles: { dynamicRegistration: false },
                 },
             },
         })
@@ -619,6 +707,21 @@ export class SyntraLspClient implements vscode.Disposable {
         this.sendNotification('textDocument/didSave', {
             textDocument: { uri: doc.uri.toString() },
             text: doc.getText(),
+        });
+    }
+
+    public notifyWatchedFilesChanged(changes: Array<{ uri: string; type: number }>): void {
+        if (!this.initialized || changes.length === 0) return;
+        this.sendNotification('workspace/didChangeWatchedFiles', { changes });
+    }
+
+    public notifyWorkspaceFoldersChanged(e: vscode.WorkspaceFoldersChangeEvent): void {
+        if (!this.initialized) return;
+        this.sendNotification('workspace/didChangeWorkspaceFolders', {
+            event: {
+                added: e.added.map((f) => ({ uri: f.uri.toString(), name: f.name })),
+                removed: e.removed.map((f) => ({ uri: f.uri.toString(), name: f.name })),
+            },
         });
     }
 

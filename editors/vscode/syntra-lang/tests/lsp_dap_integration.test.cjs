@@ -109,8 +109,16 @@ async function testLiveLsp() {
         assert.equal(caps.textDocumentSync.change, 2);
         assert.equal(caps.hoverProvider, true);
         assert.equal(caps.definitionProvider, true);
+        assert.equal(caps.typeDefinitionProvider, true);
+        assert.equal(caps.implementationProvider, true);
         assert.equal(caps.referencesProvider, true);
         assert.equal(caps.documentFormattingProvider, true);
+        assert.equal(caps.documentRangeFormattingProvider, true);
+        assert.equal(caps.selectionRangeProvider, true);
+        assert.equal(caps.inlayHintProvider, true);
+        assert.equal(caps.callHierarchyProvider, true);
+        assert.equal(caps.typeHierarchyProvider, true);
+        assert.ok(caps.codeLensProvider);
         assert.equal(caps.signatureHelpProvider.triggerCharacters[0], '(');
         assert.equal(caps.foldingRangeProvider, true);
         assert.equal(caps.codeActionProvider, true);
@@ -208,7 +216,7 @@ async function testLiveLsp() {
         const renameResp = await rpc.waitFor((m) => m.id === 5);
         assert.ok(renameResp.result.changes[fileUri].length >= 1);
 
-        // 6. Semantic tokens & Folding ranges
+        // 6. Semantic tokens, Folding ranges, CodeLens, InlayHints, TypeDefinition, SelectionRange
         rpc.send({
             jsonrpc: '2.0',
             id: 6,
@@ -216,7 +224,43 @@ async function testLiveLsp() {
             params: { textDocument: { uri: fileUri } },
         });
         const semResp = await rpc.waitFor((m) => m.id === 6);
-        assert.ok(Array.isArray(semResp.result.data) && semResp.result.data.length >= 5);
+        assert.ok(Array.isArray(semResp.result.data) && semResp.result.data.length >= 25);
+
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 60,
+            method: 'textDocument/codeLens',
+            params: { textDocument: { uri: fileUri } },
+        });
+        const lensResp = await rpc.waitFor((m) => m.id === 60);
+        assert.ok(Array.isArray(lensResp.result) && lensResp.result.some((l) => l.command?.command === 'syntra.runFile'));
+
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 61,
+            method: 'textDocument/typeDefinition',
+            params: { textDocument: { uri: fileUri }, position: { line: 13, character: 12 } },
+        });
+        const tdefResp = await rpc.waitFor((m) => m.id === 61);
+        assert.equal(tdefResp.result.range.start.line, 2, 'typeDefinition on g must jump to class Greeter on line 2');
+
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 62,
+            method: 'textDocument/inlayHint',
+            params: { textDocument: { uri: fileUri }, range: { start: { line: 0, character: 0 }, end: { line: 20, character: 0 } } },
+        });
+        const hintResp = await rpc.waitFor((m) => m.id === 62);
+        assert.ok(Array.isArray(hintResp.result) && hintResp.result.some((h) => h.label === 'name:'));
+
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 63,
+            method: 'textDocument/selectionRange',
+            params: { textDocument: { uri: fileUri }, positions: [{ line: 13, character: 15 }] },
+        });
+        const selResp = await rpc.waitFor((m) => m.id === 63);
+        assert.ok(Array.isArray(selResp.result) && selResp.result[0].parent);
 
         rpc.send({
             jsonrpc: '2.0',
@@ -239,6 +283,70 @@ async function testLiveLsp() {
 
         const exitCode = await new Promise((resolve) => proc.on('exit', resolve));
         assert.equal(exitCode, 0, `syn lsp exited with ${exitCode}; stderr=${Buffer.concat(stderrChunks).toString('utf8')}`);
+    } finally {
+        try { proc.kill(); } catch (_) {}
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+}
+
+async function testLiveLspLocationLinks() {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'syntra_vscode_lsp_links_'));
+    const filePath = path.join(tmpDir, 'links.syn');
+    const source = [
+        'class Widget {',
+        '    public func render(int width): string {',
+        '        return "ok";',
+        '    }',
+        '}',
+        'func main(): void {',
+        '    Widget w = new Widget();',
+        '    w.render(42);',
+        '}',
+    ].join('\n');
+    fs.writeFileSync(filePath, source, 'utf8');
+    const fileUri = `file://${filePath.replace(/\\/g, '/')}`;
+
+    const proc = spawn(synBin, ['lsp'], { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'] });
+    const rpc = createFrameClient(proc);
+    try {
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: {
+                processId: process.pid,
+                rootUri: null,
+                capabilities: { textDocument: { definition: { linkSupport: true } } },
+            },
+        });
+        await rpc.waitFor((m) => m.id === 1);
+        rpc.send({ jsonrpc: '2.0', method: 'initialized', params: {} });
+        rpc.send({
+            jsonrpc: '2.0',
+            method: 'textDocument/didOpen',
+            params: { textDocument: { uri: fileUri, languageId: 'syntra', version: 1, text: source } },
+        });
+        await rpc.waitFor((m) => m.method === 'textDocument/publishDiagnostics');
+
+        rpc.send({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'textDocument/definition',
+            params: { textDocument: { uri: fileUri }, position: { line: 7, character: 8 } },
+        });
+        const defResp = await rpc.waitFor((m) => m.id === 2);
+        assert.ok(Array.isArray(defResp.result) && defResp.result.length === 1, 'expected LocationLink[]');
+        const link = defResp.result[0];
+        assert.equal(link.targetUri, fileUri);
+        assert.equal(link.targetRange.start.line, 1);
+        assert.equal(link.targetRange.end.line, 3, 'targetRange must span full method implementation');
+        assert.equal(link.targetSelectionRange.start.line, 1);
+        assert.equal(link.originSelectionRange.start.line, 7);
+
+        rpc.send({ jsonrpc: '2.0', id: 3, method: 'shutdown', params: null });
+        await rpc.waitFor((m) => m.id === 3);
+        rpc.send({ jsonrpc: '2.0', method: 'exit', params: null });
+        await new Promise((resolve) => proc.on('exit', resolve));
     } finally {
         try { proc.kill(); } catch (_) {}
         fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -317,6 +425,7 @@ async function main() {
     }
 
     await testLiveLsp();
+    await testLiveLspLocationLinks();
     await testLiveDapWithStdoutAndStopOnEntry();
     process.stdout.write('Live syn lsp and syn debug --dap integration tests passed.\n');
 }

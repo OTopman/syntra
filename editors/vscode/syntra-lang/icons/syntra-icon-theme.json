@@ -13,11 +13,13 @@
   },
   "fileExtensions": {
     "syn": "_syntra_file",
-    "sy": "_syntra_file"
+    "sy": "_syntra_file",
+    "kestrel": "_syntra_manifest"
   },
   "fileNames": {
     "Package.syn": "_syntra_manifest",
     "syntra.toml": "_syntra_manifest",
+    "schema.kestrel": "_syntra_manifest",
     "Package.lock": "_syntra_lock",
     "syntra.lock": "_syntra_lock",
     "profile.synlock": "_syntra_lock"

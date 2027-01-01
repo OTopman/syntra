@@ -150,3 +150,57 @@ export class SyntraFormattingProvider implements vscode.DocumentFormattingEditPr
         });
     }
 }
+
+export class SyntraRangeFormattingProvider implements vscode.DocumentRangeFormattingEditProvider {
+    constructor(private readonly client: SyntraLspClient) {}
+
+    public async provideDocumentRangeFormattingEdits(
+        document: vscode.TextDocument,
+        range: vscode.Range,
+        options: vscode.FormattingOptions,
+        token: vscode.CancellationToken
+    ): Promise<vscode.TextEdit[]> {
+        if (document.languageId !== 'syntra') {
+            return [];
+        }
+        const ready = this.client.isRunning()
+            || (typeof this.client.waitUntilReady === 'function' && (await this.client.waitUntilReady(1000)));
+        if (!ready) {
+            return [];
+        }
+        try {
+            if (typeof this.client.ensureDocumentSynced === 'function') {
+                this.client.ensureDocumentSynced(document);
+            }
+            const res = await this.client.sendRequest(
+                'textDocument/rangeFormatting',
+                {
+                    textDocument: { uri: document.uri.toString() },
+                    range: {
+                        start: { line: range.start.line, character: range.start.character },
+                        end: { line: range.end.line, character: range.end.character },
+                    },
+                    options: {
+                        tabSize: options.tabSize,
+                        insertSpaces: options.insertSpaces,
+                    },
+                },
+                token
+            );
+            if (!Array.isArray(res)) return [];
+            return res
+                .filter((e) => e && e.range && typeof e.newText === 'string')
+                .map((e) => vscode.TextEdit.replace(
+                    new vscode.Range(
+                        e.range.start.line,
+                        e.range.start.character,
+                        e.range.end.line,
+                        e.range.end.character
+                    ),
+                    e.newText
+                ));
+        } catch {
+            return [];
+        }
+    }
+}

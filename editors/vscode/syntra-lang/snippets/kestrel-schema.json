@@ -1,0 +1,77 @@
+{
+  "Kestrel Source": {
+    "prefix": "source",
+    "body": [
+      "source('${1|sqlite,postgres,mysql|}');",
+      "$0"
+    ],
+    "description": "Declare Kestrel database dialect source"
+  },
+  "Define Table": {
+    "prefix": "table",
+    "body": [
+      "defineTable('${1:users}', {",
+      "    id:        col.uuid().primaryKey().defaultRandom(),",
+      "    ${2:name}:      col.varchar(120).notNull(),",
+      "    createdAt: col.timestamp().notNull().defaultNow(),",
+      "    updatedAt: col.timestamp().notNull().defaultNow().onUpdateNow(),",
+      "});$0"
+    ],
+    "description": "Define a Kestrel database table"
+  },
+  "Define Table With Rules": {
+    "prefix": "table-rules",
+    "body": [
+      "defineTable('${1:posts}', {",
+      "    id:        col.uuid().primaryKey().defaultRandom(),",
+      "    ${2:userId}:    col.uuid().notNull().references(() => ${3:users}.id, { onDelete: 'cascade' }),",
+      "    createdAt: col.timestamp().notNull().defaultNow(),",
+      "}, (t) => [",
+      "    t.index('idx_${1:posts}_${2:userId}').on(t.${2:userId}, t.createdAt.desc()),",
+      "]);$0"
+    ],
+    "description": "Define a Kestrel table with indexes/triggers"
+  },
+  "Foreign Key Column": {
+    "prefix": "col-fk",
+    "body": [
+      "${1:userId}: col.uuid().notNull().references(() => ${2:users}.id, { onDelete: '${3|cascade,restrict,set null,no action|}' }),"
+    ],
+    "description": "Foreign key column with referential action"
+  },
+  "Enum Column": {
+    "prefix": "col-enum",
+    "body": [
+      "${1:status}: col.enum(['${2:pending}', '${3:active}']).notNull().default('${2:pending}'),"
+    ],
+    "description": "Enum column with default value"
+  },
+  "Has Many Relation": {
+    "prefix": "rel-hasmany",
+    "body": [
+      "${1:posts}: rel.hasMany(() => ${1:posts}.${2:userId}),"
+    ],
+    "description": "One-to-many relation"
+  },
+  "Belongs To Relation": {
+    "prefix": "rel-belongsto",
+    "body": [
+      "${1:user}: rel.belongsTo(() => ${2:users}),"
+    ],
+    "description": "Many-to-one belongsTo relation"
+  },
+  "Many To Many Relation": {
+    "prefix": "rel-m2m",
+    "body": [
+      "${1:roles}: rel.manyToMany(() => ${1:roles}, { through: '${2:user_roles}' }),"
+    ],
+    "description": "Many-to-many relation via join table"
+  },
+  "Table Trigger": {
+    "prefix": "trigger",
+    "body": [
+      "t.trigger('${1:audit_insert}').${2|afterInsert,beforeInsert,afterUpdate,beforeUpdate,afterDelete,beforeDelete|}(\"${3:INSERT INTO audit_logs (entity, entity_id) VALUES ('item', NEW.id);}\"),"
+    ],
+    "description": "Database trigger definition"
+  }
+}

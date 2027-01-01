@@ -14,17 +14,24 @@ import { SyntraLspClient } from './client';
 import { SyntraCompletionProvider } from './completion';
 import { SyntraHoverProvider } from './hover';
 import { SyntraSignatureHelpProvider } from './signatureHelp';
-import { SyntraFormattingProvider } from './formatting';
+import { SyntraFormattingProvider, SyntraRangeFormattingProvider } from './formatting';
 import { SyntraDefinitionProvider } from './definition';
 import { SyntraDocumentSymbolProvider } from './symbols';
 import {
     SYNTRA_SEMANTIC_TOKENS_LEGEND,
+    SyntraCallHierarchyProvider,
     SyntraCodeActionProvider,
+    SyntraCodeLensProvider,
     SyntraDocumentHighlightProvider,
     SyntraFoldingRangeProvider,
+    SyntraImplementationProvider,
+    SyntraInlayHintsProvider,
     SyntraReferenceProvider,
     SyntraRenameProvider,
+    SyntraSelectionRangeProvider,
     SyntraSemanticTokensProvider,
+    SyntraTypeDefinitionProvider,
+    SyntraTypeHierarchyProvider,
     SyntraWorkspaceSymbolProvider,
 } from './lspProviders';
 import { registerDebugger } from './debugger';
@@ -32,6 +39,7 @@ import { SyntraTaskProvider } from './tasks';
 import { registerTestController } from './testRunner';
 import { registerCommands } from './commands';
 import { SyntraStatusBar } from './statusbar';
+import { registerKestrelSchemaSupport } from './kestrelSchema';
 
 let client: SyntraLspClient | null = null;
 
@@ -100,7 +108,20 @@ export function activate(context: vscode.ExtensionContext): void {
                     client?.stop();
                 }
             }
+        }),
+        vscode.workspace.onDidChangeWorkspaceFolders((e) => {
+            client?.notifyWorkspaceFoldersChanged(e);
         })
+    );
+
+    // Watch workspace `.syn`, `Package.syn`, `syntra.toml`, and `syntra.lock` changes on disk
+    // (e.g. after `syn install` or `syn kestrel generate`) so LSP caches and diagnostics auto-refresh.
+    const fileWatcher = vscode.workspace.createFileSystemWatcher('**/*.{syn,sy,toml,lock}');
+    context.subscriptions.push(
+        fileWatcher,
+        fileWatcher.onDidCreate((uri) => client?.notifyWatchedFilesChanged([{ uri: uri.toString(), type: 1 }])),
+        fileWatcher.onDidChange((uri) => client?.notifyWatchedFilesChanged([{ uri: uri.toString(), type: 2 }])),
+        fileWatcher.onDidDelete((uri) => client?.notifyWatchedFilesChanged([{ uri: uri.toString(), type: 3 }]))
     );
 
     // 1. Completion Provider (single registration with clean trigger characters)
@@ -124,14 +145,20 @@ export function activate(context: vscode.ExtensionContext): void {
         )
     );
 
-    // 4. Document Formatting Provider
+    // 4. Document & Range Formatting Providers
     context.subscriptions.push(
-        vscode.languages.registerDocumentFormattingEditProvider('syntra', formattingProvider)
+        vscode.languages.registerDocumentFormattingEditProvider('syntra', formattingProvider),
+        vscode.languages.registerDocumentRangeFormattingEditProvider(
+            'syntra',
+            new SyntraRangeFormattingProvider(client)
+        )
     );
 
-    // 5. Definition Provider
+    // 5. Definition, Type Definition & Implementation Providers
     context.subscriptions.push(
-        vscode.languages.registerDefinitionProvider('syntra', new SyntraDefinitionProvider(client))
+        vscode.languages.registerDefinitionProvider('syntra', new SyntraDefinitionProvider(client)),
+        vscode.languages.registerTypeDefinitionProvider('syntra', new SyntraTypeDefinitionProvider(client)),
+        vscode.languages.registerImplementationProvider('syntra', new SyntraImplementationProvider(client))
     );
 
     // 6. Document Symbol Provider (Outline & Breadcrumbs)
@@ -139,12 +166,14 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.languages.registerDocumentSymbolProvider('syntra', new SyntraDocumentSymbolProvider(client))
     );
 
-    // 7. Full LSP IDE Providers (References, Rename, Highlights, Folding, Semantic Tokens, Code Actions, Workspace Symbols)
+    // 7. Full Tier-1 LSP IDE Providers (References, Rename, Highlights, Folding, Selection Range,
+    //    Semantic Tokens, Code Actions, Inlay Hints, CodeLens, Call/Type Hierarchy, Workspace Symbols)
     context.subscriptions.push(
         vscode.languages.registerReferenceProvider('syntra', new SyntraReferenceProvider(client)),
         vscode.languages.registerRenameProvider('syntra', new SyntraRenameProvider(client)),
         vscode.languages.registerDocumentHighlightProvider('syntra', new SyntraDocumentHighlightProvider(client)),
         vscode.languages.registerFoldingRangeProvider('syntra', new SyntraFoldingRangeProvider(client)),
+        vscode.languages.registerSelectionRangeProvider('syntra', new SyntraSelectionRangeProvider(client)),
         vscode.languages.registerDocumentSemanticTokensProvider(
             'syntra',
             new SyntraSemanticTokensProvider(client),
@@ -155,6 +184,10 @@ export function activate(context: vscode.ExtensionContext): void {
             new SyntraCodeActionProvider(client),
             { providedCodeActionKinds: SyntraCodeActionProvider.providedCodeActionKinds }
         ),
+        vscode.languages.registerInlayHintsProvider('syntra', new SyntraInlayHintsProvider(client)),
+        vscode.languages.registerCodeLensProvider('syntra', new SyntraCodeLensProvider(client)),
+        vscode.languages.registerCallHierarchyProvider('syntra', new SyntraCallHierarchyProvider(client)),
+        vscode.languages.registerTypeHierarchyProvider('syntra', new SyntraTypeHierarchyProvider(client)),
         vscode.languages.registerWorkspaceSymbolProvider(new SyntraWorkspaceSymbolProvider(client))
     );
 
@@ -166,6 +199,9 @@ export function activate(context: vscode.ExtensionContext): void {
     registerTestController(context, client);
     new SyntraStatusBar(context, client);
     registerCommands(context, client);
+
+    // 9. Full Type-Safe Kestrel Schema (*.kestrel) IntelliSense, Diagnostics, Hover, Definition & Rename
+    registerKestrelSchemaSupport(context);
 }
 
 export function deactivate(): void {

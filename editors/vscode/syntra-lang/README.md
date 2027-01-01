@@ -4,10 +4,13 @@ Official VS Code and Cursor extension for the **Syntra** programming language (`
 
 ## Features
 
-- **Syntax Highlighting**: TextMate grammars for `.syn` / `.sy` / `Package.syn` (including `$"...{expr}"` string interpolation, nested block comments `/* ... */`, doc comments `///`, and all v1.0.0 standard-library types) and dedicated `syntra.toml` manifest highlighting.
+- **Syntax Highlighting**: TextMate grammars for `.syn` / `.sy` / `Package.syn` (including `$"...{expr}"` string interpolation, nested block comments `/* ... */`, doc comments `///`, and all v1.0.0 standard-library types), `schema.kestrel` / `*.kestrel` Kestrel ORM schemas (with snippets), and dedicated `syntra.toml` manifest highlighting.
 - **Language Server Protocol (`syn lsp`)**:
-  - Live syntax, type, and memory-domain diagnostics.
-  - Autocomplete, signature help, hover docs, go-to-definition (`F12`), scope-aware rename, and document outline (`Ctrl+Shift+O` / `Cmd+Shift+O`).
+  - Live debounced syntax, type, and memory-domain diagnostics with request cancellation (`$/cancelRequest`) and automatic file-watcher refresh on external `.syn`/`Package.syn` changes.
+  - Full-workspace `.syn` indexing (open and unopened files), semantically scoped cross-file References & Rename (protecting read-only `vendor/` and `stdlib/` packages), and workspace-wide Symbol Search (`Cmd+T` / `Ctrl+T`).
+  - Type-safe autocomplete (including workspace-package auto-imports), signature help, hover docs, Go to Definition (`F12`) with full implementation preview (`LocationLink`), Go to Type Definition, and Go to Implementation.
+  - Full AST Semantic Tokens, Inlay Hints (inferred types and call-site parameter names), CodeLens (`Run`, `Debug`, `Run Test`, `Run Test (Native)`, and clickable reference counts), Call Hierarchy, Type Hierarchy, Smart Selection Range, Range Formatting, and Code Actions (auto-imports, `Implement missing interface methods`, `Generate missing match arms`, and `Organize Imports`).
+  - Multi-root workspace support across LSP, Test Explorer, Tasks, and Commands.
 - **Interactive Debugging (`syn debug --dap`)**: Breakpoints, call stacks, local variables, stepping, and expression evaluation directly in VS Code.
 - **Built-in Commands & Quick Actions Menu**:
   - Run (`syn run`), Run Fast (`syn run --fast`), Run with SAR (`syn run --sar`)
@@ -67,6 +70,8 @@ Custom configuration example (`settings.json`):
 {
   "syntra.lsp.path": "~/.syntra/bin/syn",
   "syntra.lsp.enabled": true,
+  "syntra.inlayHints.enabled": true,
+  "syntra.codeLens.enabled": true,
   "syntra.format.onSave": false
 }
 ```

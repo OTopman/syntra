@@ -112,7 +112,7 @@
       "patterns": [
         {
           "name": "keyword.control.syntra",
-          "match": "\\b(if|else|while|for|in|break|continue|return|try|catch|finally|throw)\\b"
+          "match": "(?<!\\.)\\b(if|else|while|for|in|break|continue|return|try|catch|finally|throw|match|select|case|default)\\b"
         },
         {
           "name": "keyword.declaration.function.syntra",
@@ -132,11 +132,11 @@
       "patterns": [
         {
           "name": "storage.type.primitive.syntra",
-          "match": "\\b(int|float|bool|string|void)\\b"
+          "match": "\\b(int|float|bool|string|void|any|auto)\\b"
         },
         {
           "name": "entity.name.type.class.builtin.syntra",
-          "match": "\\b(Array|Map|Task|Channel|ThreadPool|Mutex|AtomicInt|File|Dir|Signal|Crypto|Sqlite|TcpListener|TcpStream|Math|System|Json|CliArgs|DateTime|Regex|RegexMatch|Crc32|Adler32|LzCodec|HttpRequest|HttpResponse|HttpServer|HttpClient|WebSocket|WebSocketHub|PgClient|PgPool|PgResult|Dependency)\\b"
+          "match": "\\b(Array|Map|Task|Channel|ThreadPool|Mutex|AtomicInt|File|Dir|Signal|Crypto|Sqlite|TcpListener|TcpStream|IoPoller|IoEvents|EventLoop|AsyncWebSocket|WsCallbacks|Math|System|Json|Error|StackFrame|NullReferenceError|IndexOutOfBoundsError|DivisionByZeroError|ValueError|IoError|NetworkError|TimeoutError|DatabaseError|CliArgs|DateTime|Regex|RegexMatch|Crc32|Adler32|LzCodec|HttpRequest|HttpResponse|HttpServer|HttpClient|WebSocket|WebSocketHub|PgClient|PgPool|PgResult|Dependency)\\b"
         },
         {
           "name": "entity.name.type.class.syntra",
@@ -164,6 +164,10 @@
         {
           "name": "keyword.operator.arrow.syntra",
           "match": "=>"
+        },
+        {
+          "name": "keyword.operator.nullish.syntra",
+          "match": "\\?\\?|\\?\\.|\\?\\[|\\?"
         },
         {
           "name": "keyword.operator.comparison.syntra",
