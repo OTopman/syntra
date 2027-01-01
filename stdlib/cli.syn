@@ -115,7 +115,7 @@ public class CliArgs {
     /// @since v0.1.0
     public func getOption(string name): string {
         if (this.options.has(name) == false) {
-            throw "Missing required CLI option '--" + name + "'";
+            throw new ValueError("Missing required CLI option '--" + name + "'");
         }
         return this.options.get(name);
     }
@@ -156,7 +156,7 @@ public class CliArgs {
     /// @since v0.1.0
     public func positionalAt(int index): string {
         if (index < 0 || index >= this.positionalArgs.length()) {
-            throw "Positional argument index " + index + " is out of bounds";
+            throw new IndexOutOfBoundsError("Positional argument index " + index + " is out of bounds");
         }
         return this.positionalArgs[index];
     }
@@ -248,7 +248,7 @@ public class CliParser {
                 onlyPositional = true;
                 i = i + 1;
             } else if (tok.startsWith("---")) {
-                throw "Invalid CLI option syntax '" + tok + "'";
+                throw new ValueError("Invalid CLI option syntax '" + tok + "'");
             } else if (tok.startsWith("--") && tok.length() > 2) {
                 string body = tok.substring(2, tok.length());
                 int eqIdx = body.indexOf("=");
@@ -256,10 +256,10 @@ public class CliParser {
                     string key = body.substring(0, eqIdx);
                     string val = body.substring(eqIdx + 1, body.length());
                     if (key.length() == 0) {
-                        throw "Invalid CLI option syntax '" + tok + "'";
+                        throw new ValueError("Invalid CLI option syntax '" + tok + "'");
                     }
                     if (this.knownFlags.has(key)) {
-                        throw "CLI boolean flag '--" + key + "' does not accept a value";
+                        throw new ValueError("CLI boolean flag '--" + key + "' does not accept a value");
                     }
                     this.recordOption(parsed, key, val);
                     i = i + 1;
@@ -268,7 +268,7 @@ public class CliParser {
                     i = i + 1;
                 } else if (this.knownOptions.has(body)) {
                     if (i + 1 >= rawArgs.length()) {
-                        throw "Missing value for CLI option '--" + body + "'";
+                        throw new ValueError("Missing value for CLI option '--" + body + "'");
                     }
                     this.recordOption(parsed, body, rawArgs[i + 1]);
                     i = i + 2;
@@ -287,12 +287,12 @@ public class CliParser {
                     string shortBody = tok.substring(1, tok.length());
                     int eqIdx = shortBody.indexOf("=");
                     if (eqIdx == 0) {
-                        throw "Invalid CLI option syntax '" + tok + "'";
+                        throw new ValueError("Invalid CLI option syntax '" + tok + "'");
                     } else if (eqIdx == 1) {
                         string shortKey = shortBody.charAt(0);
                         string shortVal = shortBody.substring(2, shortBody.length());
                         if (this.knownFlags.has(shortKey)) {
-                            throw "CLI boolean flag '-" + shortKey + "' does not accept a value";
+                            throw new ValueError("CLI boolean flag '-" + shortKey + "' does not accept a value");
                         }
                         this.recordOption(parsed, shortKey, shortVal);
                         i = i + 1;
@@ -302,7 +302,7 @@ public class CliParser {
                             i = i + 1;
                         } else if (this.knownOptions.has(shortBody)) {
                             if (i + 1 >= rawArgs.length()) {
-                                throw "Missing value for CLI option '-" + shortBody + "'";
+                                throw new ValueError("Missing value for CLI option '-" + shortBody + "'");
                             }
                             this.recordOption(parsed, shortBody, rawArgs[i + 1]);
                             i = i + 2;

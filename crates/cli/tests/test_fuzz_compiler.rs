@@ -343,9 +343,9 @@ fn test_fuzz_compiler_structure_aware_valid_programs() {
         }
         if use_try {
             body.push_str("    try {\n");
-            body.push_str("        if (a < 0) { throw \"neg\"; }\n");
-            body.push_str("    } catch (string err) {\n");
-            body.push_str("        acc = acc + err.length();\n");
+            body.push_str("        if (a < 0) { throw new ValueError(\"neg\"); }\n");
+            body.push_str("    } catch (ValueError err) {\n");
+            body.push_str("        acc = acc + err.message.length();\n");
             body.push_str("    }\n");
         }
         body.push_str("    return acc;\n");

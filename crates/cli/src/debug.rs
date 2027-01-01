@@ -11,7 +11,7 @@ use crate::lsp::JsonValue;
 use syntra_runtime::{
     create_debug_channel, DebugCommand, DebugEvent, Interpreter, PauseReason, Value,
 };
-use syntra_syntax::ast::{Block, ClassMember, Expr, Item, Stmt};
+use syntra_syntax::ast::{Block, ClassMember, Expr, Item, MatchArmBody, Stmt};
 
 fn lock_unpoison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -496,15 +496,23 @@ fn collect_expr_lines(expr: &Expr, src: &str, out: &mut HashSet<usize>) {
                 collect_block_lines(blk, src, out);
             }
         }
-        Expr::Binary { left, right, .. } => {
+        Expr::Binary { left, right, .. } | Expr::NullCoalesce { left, right, .. } => {
             collect_expr_lines(left, src, out);
             collect_expr_lines(right, src, out);
         }
         Expr::Await { expr, .. }
         | Expr::Unary { expr, .. }
-        | Expr::MemberAccess { object: expr, .. } => collect_expr_lines(expr, src, out),
+        | Expr::NonNullAssert { expr, .. }
+        | Expr::MemberAccess { object: expr, .. }
+        | Expr::SafeMemberAccess { object: expr, .. } => collect_expr_lines(expr, src, out),
         Expr::Call { callee, args, .. } => {
             collect_expr_lines(callee, src, out);
+            for a in args {
+                collect_expr_lines(a, src, out);
+            }
+        }
+        Expr::SafeCall { object, args, .. } => {
+            collect_expr_lines(object, src, out);
             for a in args {
                 collect_expr_lines(a, src, out);
             }
@@ -514,9 +522,32 @@ fn collect_expr_lines(expr: &Expr, src: &str, out: &mut HashSet<usize>) {
                 collect_expr_lines(a, src, out);
             }
         }
-        Expr::Index { array, index, .. } => {
+        Expr::Index { array, index, .. } | Expr::SafeIndex { array, index, .. } => {
             collect_expr_lines(array, src, out);
             collect_expr_lines(index, src, out);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_expr_lines(scrutinee, src, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_expr_lines(g, src, out);
+                }
+                match &arm.body {
+                    MatchArmBody::Expr(e) => collect_expr_lines(e, src, out),
+                    MatchArmBody::Block {
+                        stmts, tail_expr, ..
+                    } => {
+                        for s in stmts {
+                            collect_stmt_lines(s, src, out);
+                        }
+                        if let Some(te) = tail_expr {
+                            collect_expr_lines(te, src, out);
+                        }
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -578,19 +609,47 @@ fn collect_stmt_lines(stmt: &Stmt, src: &str, out: &mut HashSet<usize>) {
         }
         Stmt::TryCatch {
             try_block,
-            catch_block,
+            catches,
             finally_block,
             ..
         } => {
             collect_block_lines(try_block, src, out);
-            if let Some(cb) = catch_block {
-                collect_block_lines(cb, src, out);
+            for clause in catches {
+                collect_block_lines(&clause.body, src, out);
             }
             if let Some(fb) = finally_block {
                 collect_block_lines(fb, src, out);
             }
         }
-        Stmt::Throw { expr, .. } | Stmt::Expr { expr, .. } => collect_expr_lines(expr, src, out),
+        Stmt::Throw { expr, .. } => {
+            if let Some(e) = expr {
+                collect_expr_lines(e, src, out);
+            }
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_expr_lines(scrutinee, src, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_expr_lines(g, src, out);
+                }
+                match &arm.body {
+                    MatchArmBody::Expr(e) => collect_expr_lines(e, src, out),
+                    MatchArmBody::Block {
+                        stmts, tail_expr, ..
+                    } => {
+                        for s in stmts {
+                            collect_stmt_lines(s, src, out);
+                        }
+                        if let Some(te) = tail_expr {
+                            collect_expr_lines(te, src, out);
+                        }
+                    }
+                }
+            }
+        }
+        Stmt::Expr { expr, .. } => collect_expr_lines(expr, src, out),
     }
 }
 
@@ -610,6 +669,11 @@ fn collect_item_lines(item: &Item, src: &str, lines: &mut HashSet<usize>) {
                     ClassMember::Method(m) => collect_block_lines(&m.func.body, src, lines),
                     ClassMember::Field(_) => {}
                 }
+            }
+        }
+        Item::Enum(en) => {
+            for m in &en.methods {
+                collect_block_lines(&m.func.body, src, lines);
             }
         }
         Item::Namespace(ns) => {

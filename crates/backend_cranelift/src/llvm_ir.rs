@@ -110,6 +110,8 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
         | "syntra_print_str"
         | "syntra_free"
         | "syntra_set_error"
+        | "syntra_rethrow_error"
+        | "syntra_print_unhandled_error"
         | "syntra_gc_push_root"
         | "syntra_map_clear"
         | "syntra_channel_close"
@@ -118,6 +120,8 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
         | "syntra_threadpool_shutdown"
         | "syntra_tcp_close"
         | "syntra_tcp_listener_close"
+        | "syntra_iopoller_wake"
+        | "syntra_iopoller_close"
         | "syntra_crypto_zeroize"
         | "syntra_mutex_lock"
         | "syntra_mutex_unlock" => (vec![Ptr], Void),
@@ -138,11 +142,22 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
         | "syntra_channel_send"
         | "syntra_atomic_store"
         | "syntra_tcp_set_read_timeout"
-        | "syntra_tcp_set_write_timeout" => (vec![Ptr, I64], Void),
+        | "syntra_tcp_set_write_timeout"
+        | "syntra_tcp_listener_set_nonblocking"
+        | "syntra_tcp_set_nonblocking" => (vec![Ptr, I64], Void),
         "syntra_class_layout_register"
+        | "syntra_class_register_parent"
         | "syntra_obj_set_type"
         | "syntra_schema_register"
-        | "syntra_tcp_start_tls" => (vec![Ptr, Ptr], Void),
+        | "syntra_tcp_start_tls"
+        | "syntra_iopoller_deregister_listener"
+        | "syntra_iopoller_deregister_stream" => (vec![Ptr, Ptr], Void),
+        "syntra_iopoller_register_listener"
+        | "syntra_iopoller_register_stream"
+        | "syntra_iopoller_modify_stream" => (vec![Ptr, Ptr, I64, I64], Void),
+        "syntra_set_typed_error" => (vec![Ptr, Ptr, Ptr], Void),
+        "syntra_trace_push" => (vec![Ptr, Ptr, I64, I64], Void),
+        "syntra_throw_error" => (vec![Ptr, Ptr, Ptr, I64, I64], Void),
         "syntra_array_set" => (vec![Ptr, I64, I64], Void),
         "syntra_sqlite_bind_int" => (vec![I64, I64, I64], Void),
         "syntra_sqlite_bind_float" => (vec![I64, I64, F64], Void),
@@ -163,8 +178,10 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
         | "syntra_system_args"
         | "syntra_system_arch"
         | "syntra_get_error"
+        | "syntra_get_error_obj"
         | "syntra_json_stringify_unsupported"
-        | "syntra_mutex_new" => (vec![], Ptr),
+        | "syntra_mutex_new"
+        | "syntra_iopoller_new" => (vec![], Ptr),
         "syntra_memory_allocated_bytes"
         | "syntra_gc_live_strings"
         | "syntra_gc_live_maps"
@@ -181,6 +198,7 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
         | "syntra_arena_create"
         | "syntra_int_to_str"
         | "syntra_bool_to_str"
+        | "syntra_any_to_str"
         | "syntra_string_from_char_code"
         | "syntra_json_stringify_int"
         | "syntra_json_stringify_bool"
@@ -229,7 +247,13 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
         | "syntra_channel_try_recv"
         | "syntra_channel_select"
         | "syntra_tcp_listener_port"
-        | "syntra_sqlite_open" => (vec![Ptr], I64),
+        | "syntra_sqlite_open"
+        | "syntra_error_has_cause" => (vec![Ptr], I64),
+        "syntra_obj_is_instance" => (vec![Ptr, Ptr], I64),
+        "syntra_error_new"
+        | "syntra_error_with_code"
+        | "syntra_error_with_cause"
+        | "syntra_error_wrap" => (vec![Ptr, Ptr], Ptr),
         "syntra_array_min_f64" | "syntra_array_max_f64" => (vec![Ptr], F64),
         "syntra_crypto_sha256"
         | "syntra_str_to_upper"
@@ -244,6 +268,7 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
         | "File_getPath"
         | "File_readLines"
         | "syntra_system_getenv"
+        | "syntra_system_getenv_or_null"
         | "syntra_map_keys"
         | "syntra_map_values"
         | "syntra_json_parse"
@@ -251,6 +276,8 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
         | "syntra_json_parse_value_root"
         | "syntra_obj_get_type"
         | "syntra_obj_to_str"
+        | "syntra_error_to_string"
+        | "syntra_stack_frame_to_string"
         | "syntra_json_stringify_object"
         | "syntra_json_stringify"
         | "syntra_json_stringify_str"
@@ -300,6 +327,7 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
         | "syntra_json_stringify_array"
         | "syntra_tcp_read"
         | "syntra_tcp_read_bytes"
+        | "syntra_tcp_try_read_bytes"
         | "syntra_tcp_connect"
         | "syntra_tcp_connect_tls" => (vec![Ptr, I64], Ptr),
         "syntra_array_get"
@@ -333,7 +361,12 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
         | "syntra_str_replace"
         | "syntra_threadpool_submit" => (vec![Ptr, Ptr, Ptr], Ptr),
         "syntra_concat_str_n" => (vec![Ptr, Ptr, I64], Ptr),
-        "syntra_str_slice" | "syntra_task_spawn_closure" => (vec![Ptr, I64, I64], Ptr),
+        "syntra_str_slice" | "syntra_task_spawn_closure" | "syntra_iopoller_poll" => {
+            (vec![Ptr, I64, I64], Ptr)
+        }
+        "syntra_tcp_try_write" => (vec![Ptr, Ptr, I64], I64),
+        "syntra_tcp_try_write_bytes" => (vec![Ptr, Ptr, I64, I64], I64),
+        "syntra_tcp_start_accept_tls" => (vec![Ptr, Ptr, Ptr], I64),
         "syntra_invoke_fn2" => (vec![Ptr, I64, I64], I64),
         "syntra_tcp_listen_tls" => (vec![I64, Ptr, Ptr], Ptr),
         "syntra_tcp_connect_tls_ca" => (vec![Ptr, I64, Ptr], Ptr),
@@ -355,6 +388,8 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
         | "syntra_atomic_load"
         | "syntra_threadpool_workers"
         | "syntra_tcp_last_read_timed_out"
+        | "syntra_tcp_step_tls_handshake"
+        | "syntra_tcp_tls_pending_interest"
         | "syntra_file_is_file"
         | "syntra_file_is_dir"
         | "syntra_file_modified_ms"
@@ -362,6 +397,8 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
         | "syntra_dir_create"
         | "syntra_dir_remove" => (vec![Ptr], I64),
         "syntra_tcp_accept_raw"
+        | "syntra_tcp_try_accept"
+        | "syntra_iopoller_backend"
         | "syntra_tcp_peer_addr"
         | "syntra_tcp_local_addr"
         | "syntra_file_read_bytes"
@@ -377,14 +414,20 @@ pub(crate) fn runtime_fn_signature(name: &str) -> Result<RuntimeFnSig, BackendEr
         "syntra_crypto_sha256_bytes"
         | "syntra_crypto_sha512_bytes"
         | "syntra_crypto_sha512_str"
-        | "syntra_crypto_ed25519_public_key" => (vec![Ptr], Ptr),
+        | "syntra_crypto_ed25519_public_key"
+        | "syntra_crypto_ecdsa_p256_public_key" => (vec![Ptr], Ptr),
         "syntra_crypto_hmac_sha256"
+        | "syntra_crypto_hmac_sha512"
         | "syntra_crypto_hkdf_extract"
-        | "syntra_crypto_ed25519_sign" => (vec![Ptr, Ptr], Ptr),
+        | "syntra_crypto_ed25519_sign"
+        | "syntra_crypto_ecdsa_p256_sign" => (vec![Ptr, Ptr], Ptr),
         "syntra_crypto_ct_eq" | "syntra_crypto_ct_eq_str" => (vec![Ptr, Ptr], I64),
         "syntra_crypto_ct_select" => (vec![I64, I64, I64], I64),
         "syntra_crypto_hkdf_expand" => (vec![Ptr, Ptr, I64], Ptr),
         "syntra_crypto_ed25519_verify" => (vec![Ptr, Ptr, Ptr], I64),
+        "syntra_crypto_rsa_sha256_verify" | "syntra_crypto_ecdsa_p256_verify" => {
+            (vec![Ptr, Ptr, Ptr, Ptr], I64)
+        }
         "syntra_crypto_pbkdf2_sha256" => (vec![Ptr, Ptr, I64, I64], Ptr),
         "syntra_crypto_chacha20poly1305_seal"
         | "syntra_crypto_chacha20poly1305_open"
@@ -462,7 +505,9 @@ fn format_llvm_f64(v: f64) -> String {
 fn extract_class_name<'a>(inst_ty: &'a Type, alloc_ty: &'a Type) -> Option<&'a str> {
     for candidate in [alloc_ty, inst_ty] {
         match candidate {
-            Type::Class(name) | Type::GenericInstance(name, _) => return Some(name.as_str()),
+            Type::Class(name) | Type::Enum(name) | Type::GenericInstance(name, _) => {
+                return Some(name.as_str())
+            }
             _ => {}
         }
     }
@@ -3557,6 +3602,7 @@ pub fn compile_and_link_llvm_release_full(
     const FFI_SOURCE: &str = include_str!("../../runtime/native/syntra_ffi.c");
     const DB_SOURCE: &str = include_str!("../../runtime/native/syntra_db.c");
     const CRYPTO_SOURCE: &str = include_str!("../../runtime/native/syntra_crypto.c");
+    const IO_SOURCE: &str = include_str!("../../runtime/native/syntra_io.c");
     static RELEASE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = RELEASE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -3614,9 +3660,18 @@ pub fn compile_and_link_llvm_release_full(
             )
             .ok()
             .flatten();
+            let io_o = crate::compiler::ensure_cached_runtime_object(
+                "syntra_io",
+                IO_SOURCE,
+                None,
+                linux_target,
+                seq,
+            )
+            .ok()
+            .flatten();
 
-            if let (Some(tls_o), Some(ffi_o), Some(db_o), Some(crypto_o)) =
-                (tls_o, ffi_o, db_o, crypto_o)
+            if let (Some(tls_o), Some(ffi_o), Some(db_o), Some(crypto_o), Some(io_o)) =
+                (tls_o, ffi_o, db_o, crypto_o, io_o)
             {
                 let ir_text = emit_module_llvm_ir_with_options(sir_module, target, use_native_cpu)?;
                 let pid = std::process::id();
@@ -3660,6 +3715,7 @@ pub fn compile_and_link_llvm_release_full(
                             .arg(&ffi_o)
                             .arg(&db_o)
                             .arg(&crypto_o)
+                            .arg(&io_o)
                             .arg("-o")
                             .arg(output_binary);
                         if use_native_cpu {

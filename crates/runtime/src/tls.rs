@@ -55,6 +55,39 @@ extern "C" {
         err_cap: usize,
     ) -> c_int;
     fn syntra_tls_close(conn: *mut SyntraTlsConn);
+    fn syntra_tls_accept_nb_begin(
+        server_ctx: *mut SyntraTlsServerCtx,
+        fd: isize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> *mut SyntraTlsConn;
+    fn syntra_tls_handshake_step(
+        conn: *mut SyntraTlsConn,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+    fn syntra_tls_try_read(
+        conn: *mut SyntraTlsConn,
+        buf: *mut c_char,
+        cap: usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+    fn syntra_tls_try_write(
+        conn: *mut SyntraTlsConn,
+        buf: *const c_char,
+        len: usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
+}
+
+/// Outcome of a single non-blocking TLS read or write attempt.
+pub enum TlsNbIo {
+    Bytes(usize),
+    Eof,
+    WantRead,
+    WantWrite,
 }
 
 #[cfg(any(unix, windows))]
@@ -355,6 +388,177 @@ impl TlsTcpStream {
         #[cfg(not(any(unix, windows)))]
         {
             None
+        }
+    }
+
+    pub fn raw_handle(&self) -> Result<isize, String> {
+        #[cfg(any(unix, windows))]
+        {
+            match &self.backing {
+                TlsSocketBacking::Tcp(tcp) => Ok(raw_socket_handle(tcp)),
+                #[cfg(unix)]
+                TlsSocketBacking::Owned(fd) => {
+                    use std::os::fd::AsRawFd;
+                    Ok(fd.as_raw_fd() as isize)
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err("TLS raw socket handle is unsupported on this OS".to_string())
+        }
+    }
+
+    pub fn accept_nb_begin(
+        stream: TcpStream,
+        server_ctx: &TlsServerContext,
+    ) -> Result<Self, String> {
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (stream, server_ctx);
+            Err("TLS server is unsupported on this target OS".to_string())
+        }
+
+        #[cfg(any(unix, windows))]
+        {
+            let fd = raw_socket_handle(&stream);
+            let mut err_buf = [0u8; 512];
+            let conn = unsafe {
+                syntra_tls_accept_nb_begin(
+                    server_ctx.ctx,
+                    fd,
+                    err_buf.as_mut_ptr().cast::<c_char>(),
+                    err_buf.len(),
+                )
+            };
+            if conn.is_null() {
+                let msg = c_err_to_string(&err_buf);
+                return Err(if msg.is_empty() {
+                    "non-blocking TLS server init failed".to_string()
+                } else {
+                    msg
+                });
+            }
+            Ok(Self {
+                backing: TlsSocketBacking::Tcp(stream),
+                conn,
+            })
+        }
+    }
+
+    /// Advances non-blocking server TLS handshake: 0 = done, 1 = WANT_READ, 2 = WANT_WRITE.
+    pub fn handshake_step(&mut self) -> Result<i64, String> {
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err("TLS server is unsupported on this target OS".to_string())
+        }
+        #[cfg(any(unix, windows))]
+        {
+            if self.conn.is_null() {
+                return Err("TLS stream is closed".to_string());
+            }
+            let mut err_buf = [0u8; 512];
+            let rc = unsafe {
+                syntra_tls_handshake_step(
+                    self.conn,
+                    err_buf.as_mut_ptr().cast::<c_char>(),
+                    err_buf.len(),
+                )
+            };
+            if rc >= 0 {
+                Ok(rc as i64)
+            } else {
+                let msg = c_err_to_string(&err_buf);
+                Err(if msg.is_empty() {
+                    "non-blocking TLS handshake failed".to_string()
+                } else {
+                    msg
+                })
+            }
+        }
+    }
+
+    pub fn try_read(&mut self, buf: &mut [u8]) -> Result<TlsNbIo, String> {
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = buf;
+            Err("TLS is unsupported on this target OS".to_string())
+        }
+        #[cfg(any(unix, windows))]
+        {
+            if self.conn.is_null() {
+                return Err("TLS stream is closed".to_string());
+            }
+            if buf.is_empty() {
+                return Ok(TlsNbIo::Bytes(0));
+            }
+            let mut err_buf = [0u8; 512];
+            let n = unsafe {
+                syntra_tls_try_read(
+                    self.conn,
+                    buf.as_mut_ptr().cast::<c_char>(),
+                    buf.len(),
+                    err_buf.as_mut_ptr().cast::<c_char>(),
+                    err_buf.len(),
+                )
+            };
+            if n > 0 {
+                Ok(TlsNbIo::Bytes(n as usize))
+            } else if n == 0 {
+                Ok(TlsNbIo::Eof)
+            } else if n == -3 {
+                Ok(TlsNbIo::WantRead)
+            } else if n == -4 {
+                Ok(TlsNbIo::WantWrite)
+            } else {
+                let msg = c_err_to_string(&err_buf);
+                Err(if msg.is_empty() {
+                    "non-blocking TLS read failed".to_string()
+                } else {
+                    msg
+                })
+            }
+        }
+    }
+
+    pub fn try_write(&mut self, buf: &[u8]) -> Result<TlsNbIo, String> {
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = buf;
+            Err("TLS is unsupported on this target OS".to_string())
+        }
+        #[cfg(any(unix, windows))]
+        {
+            if self.conn.is_null() {
+                return Err("TLS stream is closed".to_string());
+            }
+            if buf.is_empty() {
+                return Ok(TlsNbIo::Bytes(0));
+            }
+            let mut err_buf = [0u8; 512];
+            let n = unsafe {
+                syntra_tls_try_write(
+                    self.conn,
+                    buf.as_ptr().cast::<c_char>(),
+                    buf.len(),
+                    err_buf.as_mut_ptr().cast::<c_char>(),
+                    err_buf.len(),
+                )
+            };
+            if n >= 0 {
+                Ok(TlsNbIo::Bytes(n as usize))
+            } else if n == -3 {
+                Ok(TlsNbIo::WantRead)
+            } else if n == -4 {
+                Ok(TlsNbIo::WantWrite)
+            } else {
+                let msg = c_err_to_string(&err_buf);
+                Err(if msg.is_empty() {
+                    "non-blocking TLS write failed".to_string()
+                } else {
+                    msg
+                })
+            }
         }
     }
 

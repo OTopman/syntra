@@ -135,8 +135,8 @@ impl EscapePromotionPass {
                 match &mut inst.op {
                     Op::Alloc { domain, ty } if *domain != MemoryDomain::Stack => {
                         let size_ok = match ty {
-                            Type::Class(c) | Type::GenericInstance(c, _) => {
-                                // Fail closed when class byte size is unknown!
+                            Type::Class(c) | Type::Enum(c) | Type::GenericInstance(c, _) => {
+                                // Fail closed when class/enum byte size is unknown!
                                 class_sizes.get(c).copied().unwrap_or(usize::MAX) <= max_bytes
                             }
                             _ => true,

@@ -89,7 +89,7 @@ public class Regex {
     /// Compiles `pattern` into a bounded Thompson-NFA `Regex`.
     public static func compile(string pattern): Regex {
         if (pattern.length() > 1024) {
-            throw "Regex pattern exceeds maximum allowed length (1024 scalars)";
+            throw new ValueError("Regex pattern exceeds maximum allowed length (1024 scalars)");
         }
         Regex rx = new Regex(pattern);
         rx.compileInternal(pattern);
@@ -99,7 +99,7 @@ public class Regex {
     private func addState(int op, int val, int out1, int out2): int {
         int id = this.stateOp.length();
         if (id >= 2048) {
-            throw "Compiled regex exceeds maximum NFA state limit (2048)";
+            throw new ValueError("Compiled regex exceeds maximum NFA state limit (2048)");
         }
         this.stateOp.push(op);
         this.stateVal.push(val);
@@ -187,7 +187,7 @@ public class Regex {
 
         RegexFrag root = this.parseAlternation();
         if (this.cursor < this.patLen) {
-            throw "Invalid regex: unexpected ')' at position " + this.cursor;
+            throw new ValueError("Invalid regex: unexpected ')' at position " + this.cursor);
         }
         int matchSt = this.addState(4, 0, -1, -1);
         this.patchOuts(root.outs, matchSt);
@@ -302,13 +302,13 @@ public class Regex {
         while (this.cursor < this.patLen && this.patChars[this.cursor] >= 48 && this.patChars[this.cursor] <= 57) {
             minCount = minCount * 10 + (this.patChars[this.cursor] - 48);
             if (minCount > 256) {
-                throw "Invalid regex: repetition count exceeds maximum (256)";
+                throw new ValueError("Invalid regex: repetition count exceeds maximum (256)");
             }
             digits = digits + 1;
             this.cursor = this.cursor + 1;
         }
         if (digits == 0) {
-            throw "Invalid regex: malformed repetition quantifier";
+            throw new ValueError("Invalid regex: malformed repetition quantifier");
         }
         int maxCount = minCount;
         bool unbounded = false;
@@ -322,21 +322,21 @@ public class Regex {
                 while (this.cursor < this.patLen && this.patChars[this.cursor] >= 48 && this.patChars[this.cursor] <= 57) {
                     maxCount = maxCount * 10 + (this.patChars[this.cursor] - 48);
                     if (maxCount > 256) {
-                        throw "Invalid regex: repetition upper bound exceeds maximum (256)";
+                        throw new ValueError("Invalid regex: repetition upper bound exceeds maximum (256)");
                     }
                     maxDigits = maxDigits + 1;
                     this.cursor = this.cursor + 1;
                 }
                 if (maxDigits == 0) {
-                    throw "Invalid regex: malformed repetition upper bound";
+                    throw new ValueError("Invalid regex: malformed repetition upper bound");
                 }
                 if (maxCount < minCount) {
-                    throw "Invalid regex: repetition max is less than min";
+                    throw new ValueError("Invalid regex: repetition max is less than min");
                 }
             }
         }
         if (this.cursor >= this.patLen || this.patChars[this.cursor] != 125) { // '}'
-            throw "Invalid regex: unclosed '{m,n}' repetition quantifier";
+            throw new ValueError("Invalid regex: unclosed '{m,n}' repetition quantifier");
         }
         this.cursor = this.cursor + 1;
 
@@ -432,7 +432,7 @@ public class Regex {
         if (quantified && this.cursor < this.patLen) {
             int nextCh = this.patChars[this.cursor];
             if (nextCh == 42 || nextCh == 43 || nextCh == 63 || this.startsCountedQuantifier(this.cursor)) {
-                throw "Invalid regex: chained quantifier at position " + this.cursor;
+                throw new ValueError("Invalid regex: chained quantifier at position " + this.cursor);
             }
         }
         return atom;
@@ -441,15 +441,15 @@ public class Regex {
     private func parseAtom(): RegexFrag {
         int ch = this.patChars[this.cursor];
         if (ch == 42 || ch == 43 || ch == 63) { // '*', '+', '?'
-            throw "Invalid regex: quantifier with nothing to repeat at position " + this.cursor;
+            throw new ValueError("Invalid regex: quantifier with nothing to repeat at position " + this.cursor);
         }
         if (this.startsCountedQuantifier(this.cursor)) {
-            throw "Invalid regex: repetition quantifier with nothing to repeat at position " + this.cursor;
+            throw new ValueError("Invalid regex: repetition quantifier with nothing to repeat at position " + this.cursor);
         }
         if (ch == 40) { // '(' or '(?:'
             this.groupDepth = this.groupDepth + 1;
             if (this.groupDepth > 64) {
-                throw "Invalid regex: maximum group nesting depth (64) exceeded";
+                throw new ValueError("Invalid regex: maximum group nesting depth (64) exceeded");
             }
             this.cursor = this.cursor + 1;
             if (this.cursor + 1 < this.patLen && this.patChars[this.cursor] == 63 && this.patChars[this.cursor + 1] == 58) {
@@ -457,7 +457,7 @@ public class Regex {
             }
             RegexFrag inner = this.parseAlternation();
             if (this.cursor >= this.patLen || this.patChars[this.cursor] != 41) {
-                throw "Invalid regex: unclosed '(' group";
+                throw new ValueError("Invalid regex: unclosed '(' group");
             }
             this.cursor = this.cursor + 1;
             this.groupDepth = this.groupDepth - 1;
@@ -484,7 +484,7 @@ public class Regex {
         if (ch == 92) { // '\'
             this.cursor = this.cursor + 1;
             if (this.cursor >= this.patLen) {
-                throw "Invalid regex: trailing backslash escape";
+                throw new ValueError("Invalid regex: trailing backslash escape");
             }
             int esc = this.patChars[this.cursor];
             this.cursor = this.cursor + 1;
@@ -519,7 +519,7 @@ public class Regex {
         this.cursor = this.cursor + 1;
         if (c == 92) { // '\'
             if (this.cursor >= this.patLen) {
-                throw "Invalid regex: trailing backslash inside character class";
+                throw new ValueError("Invalid regex: trailing backslash inside character class");
             }
             int esc = this.patChars[this.cursor];
             this.cursor = this.cursor + 1;
@@ -531,7 +531,7 @@ public class Regex {
     private func parseCharClass(): RegexFrag {
         this.cursor = this.cursor + 1; // consume '['
         if (this.cursor >= this.patLen) {
-            throw "Invalid regex: unclosed '[' character class";
+            throw new ValueError("Invalid regex: unclosed '[' character class");
         }
         bool negated = false;
         if (this.patChars[this.cursor] == 94) { // '^'
@@ -546,7 +546,7 @@ public class Regex {
             if (raw == 92 && this.cursor + 1 < this.patLen && this.isShorthandEscape(this.patChars[this.cursor + 1])) {
                 int esc = this.patChars[this.cursor + 1];
                 if (esc == 68 || esc == 87 || esc == 83) {
-                    throw "Invalid regex: negated shorthand class unsupported inside [...]";
+                    throw new ValueError("Invalid regex: negated shorthand class unsupported inside [...]");
                 }
                 this.cursor = this.cursor + 2;
                 this.addShorthandRanges(esc);
@@ -558,7 +558,7 @@ public class Regex {
                     this.cursor = this.cursor + 1; // '-'
                     int endCode = this.parseClassItemCode();
                     if (endCode < startCode) {
-                        throw "Invalid regex: reversed character class range";
+                        throw new ValueError("Invalid regex: reversed character class range");
                     }
                     this.addRange(startCode, endCode);
                 } else {
@@ -568,7 +568,7 @@ public class Regex {
         }
 
         if (this.cursor >= this.patLen || this.patChars[this.cursor] != 93) {
-            throw "Invalid regex: unclosed '[' character class";
+            throw new ValueError("Invalid regex: unclosed '[' character class");
         }
         this.cursor = this.cursor + 1;
         this.finishClass(cid);

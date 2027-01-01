@@ -45,7 +45,7 @@ public class PgWire {
         while (i < utf.length()) {
             int b = utf[i] & 255;
             if (b == 0) {
-                throw "PostgreSQL string contains forbidden NUL byte";
+                throw new ValueError("PostgreSQL string contains forbidden NUL byte");
             }
             buf.push(b);
             i = i + 1;
@@ -55,7 +55,7 @@ public class PgWire {
 
     public static func readI16(int[] buf, int off): int {
         if (off < 0 || off + 2 > buf.length()) {
-            throw "PostgreSQL frame truncated while reading int16";
+            throw new DatabaseError("PostgreSQL frame truncated while reading int16");
         }
         int hi = buf[off] & 255;
         int lo = buf[off + 1] & 255;
@@ -64,7 +64,7 @@ public class PgWire {
 
     public static func readI32(int[] buf, int off): int {
         if (off < 0 || off + 4 > buf.length()) {
-            throw "PostgreSQL frame truncated while reading int32";
+            throw new DatabaseError("PostgreSQL frame truncated while reading int32");
         }
         int b0 = buf[off] & 255;
         int b1 = buf[off + 1] & 255;
@@ -214,7 +214,7 @@ public class PgWire {
         while (i < user.length()) {
             int c = user.charCodeAt(i);
             if (c < 32 || c == 127) {
-                throw "PostgreSQL SCRAM-SHA-256 username contains forbidden control character";
+                throw new ValueError("PostgreSQL SCRAM-SHA-256 username contains forbidden control character");
             }
             if (c == 61) { // '='
                 parts.push("=3D");
@@ -382,7 +382,7 @@ public class PgClient {
         this.rxPos = 0;
         this.closed = false;
         this.txStatus = 73; // 'I' idle
-        int now = System.timeMs();
+        int now = System.monotonicMs();
         this.createdAtMs = now;
         this.lastUsedMs = now;
         this.isTls = false;
@@ -401,7 +401,7 @@ public class PgClient {
         } catch (e) {
             client.closed = true;
             sock.close();
-            throw e;
+            throw;
         }
     }
 
@@ -417,7 +417,7 @@ public class PgClient {
             sock.writeBytes(sslReq);
             int[] resp = sock.readBytes(1);
             if (resp.length() < 1 || (resp[0] & 255) != 83) {
-                throw "PostgreSQL server rejected SSLRequest (expected 'S')";
+                throw new DatabaseError("PostgreSQL server rejected SSLRequest (expected 'S')");
             }
             if (caPemPath.length() > 0) {
                 sock.startTlsWithCa(host, caPemPath);
@@ -430,7 +430,55 @@ public class PgClient {
             return client;
         } catch (e) {
             sock.close();
-            throw e;
+            throw;
+        }
+    }
+
+    /// Poisons and immediately closes the underlying TCP/TLS socket so dead/desynced connections
+    /// never leak OS file descriptors or PostgreSQL backend slots.
+    private func poison(): void {
+        if (this.closed == false) {
+            this.closed = true;
+            try {
+                this.stream.close();
+            } catch (e) {
+            }
+        }
+    }
+
+    /// Writes wire bytes in <= 8 MiB chunks (staying under the 16 MiB runtime `writeBytes` limit)
+    /// and poisons the connection on any transport write error.
+    private func writeAllChunked(int[] data): void {
+        try {
+            int n = data.length();
+            if (n <= 8388608) {
+                this.stream.writeBytes(data);
+                return;
+            }
+            int off = 0;
+            while (off < n) {
+                int end = off + 8388608;
+                if (end > n) { end = n; }
+                int[] slice = [];
+                int k = off;
+                while (k < end) {
+                    slice.push(data[k]);
+                    k = k + 1;
+                }
+                this.stream.writeBytes(slice);
+                off = end;
+            }
+        } catch (wErr) {
+            this.poison();
+            throw;
+        }
+    }
+
+    /// Configures read and write socket timeouts (milliseconds) on the underlying connection.
+    public func setTimeouts(int readMs, int writeMs): void {
+        if (this.closed == false) {
+            if (readMs >= 0) { this.stream.setReadTimeout(readMs); }
+            if (writeMs >= 0) { this.stream.setWriteTimeout(writeMs); }
         }
     }
 
@@ -447,10 +495,20 @@ public class PgClient {
                 this.rxBuf = remaining;
                 this.rxPos = 0;
             }
-            int[] chunk = this.stream.readBytes(65536);
+            int[] chunk = [];
+            try {
+                chunk = this.stream.readBytes(65536);
+            } catch (rErr) {
+                this.poison();
+                throw;
+            }
             if (chunk.length() == 0) {
-                this.closed = true;
-                throw "PostgreSQL connection closed unexpectedly";
+                bool timedOut = this.stream.lastReadTimedOut();
+                this.poison();
+                if (timedOut) {
+                    throw new TimeoutError("PostgreSQL socket read timed out");
+                }
+                throw new DatabaseError("PostgreSQL connection closed unexpectedly");
             }
             PgWire.pushBytes(this.rxBuf, chunk);
         }
@@ -473,8 +531,8 @@ public class PgClient {
         int tag = hdr[0] & 255;
         int totalLen = PgWire.readI32(hdr, 1);
         if (totalLen < 4 || totalLen > 16777216) {
-            this.closed = true;
-            throw "PostgreSQL invalid frame length: " + totalLen;
+            this.poison();
+            throw new DatabaseError("PostgreSQL invalid frame length: " + totalLen);
         }
         int payloadLen = totalLen - 4;
         int[] payload = [];
@@ -526,8 +584,8 @@ public class PgClient {
                 } else if (authType == 3) {
                     // AuthenticationCleartextPassword: refuse downgrade over unencrypted TCP
                     if (this.isTls == false && this.allowCleartextAuth == false) {
-                        this.closed = true;
-                        throw "PostgreSQL refused cleartext password authentication over unencrypted connection";
+                        this.poison();
+                        throw new DatabaseError("PostgreSQL refused cleartext password authentication over unencrypted connection");
                     }
                     int[] pwPayload = [];
                     PgWire.pushCStr(pwPayload, password);
@@ -537,16 +595,16 @@ public class PgClient {
                     this.completeScramSha256(user, password, f.payload);
                     authOk = true;
                 } else {
-                    throw "PostgreSQL unsupported authentication method: " + authType;
+                    throw new DatabaseError("PostgreSQL unsupported authentication method: " + authType);
                 }
             } else if (f.tag == 69) {
                 // 'E' ErrorResponse
-                throw PgWire.parseErrorResponse(f.payload);
+                throw new DatabaseError(PgWire.parseErrorResponse(f.payload));
             } else if (f.tag == 90) {
                 // 'Z' ReadyForQuery
                 if (authOk == false) {
-                    this.closed = true;
-                    throw "PostgreSQL server sent ReadyForQuery without completing authentication";
+                    this.poison();
+                    throw new DatabaseError("PostgreSQL server sent ReadyForQuery without completing authentication");
                 }
                 if (f.payload.length() > 0) {
                     this.txStatus = f.payload[0] & 255;
@@ -558,7 +616,7 @@ public class PgClient {
 
     public func completeScramSha256(string user, string password, int[] mechPayload): void {
         if (PgWire.containsMechanism(mechPayload, "SCRAM-SHA-256") == false) {
-            throw "PostgreSQL server does not offer SCRAM-SHA-256 authentication";
+            throw new DatabaseError("PostgreSQL server does not offer SCRAM-SHA-256 authentication");
         }
 
         string safeUser = PgWire.escapeScramUsername(user);
@@ -576,10 +634,10 @@ public class PgClient {
 
         PgFrame fCont = this.readAuthFrame();
         if (fCont.tag == 69) {
-            throw PgWire.parseErrorResponse(fCont.payload);
+            throw new DatabaseError(PgWire.parseErrorResponse(fCont.payload));
         }
         if (fCont.tag != 82 || PgWire.readI32(fCont.payload, 0) != 11) {
-            throw "PostgreSQL expected AuthenticationSASLContinue (11)";
+            throw new DatabaseError("PostgreSQL expected AuthenticationSASLContinue (11)");
         }
 
         string serverFirstMsg = PgWire.decodeUtf8Slice(fCont.payload, 4, fCont.payload.length() - 4);
@@ -587,11 +645,11 @@ public class PgClient {
         string saltB64 = PgWire.scramField(serverFirstMsg, "s=");
         string iterStr = PgWire.scramField(serverFirstMsg, "i=");
         if (serverNonce.startsWith(clientNonce) == false || serverNonce.length() <= clientNonce.length()) {
-            throw "PostgreSQL SCRAM-SHA-256 server nonce mismatch or missing server entropy";
+            throw new DatabaseError("PostgreSQL SCRAM-SHA-256 server nonce mismatch or missing server entropy");
         }
         int iterations = iterStr.toInt();
         if (iterations < 1 || iterations > 600000) {
-            throw "PostgreSQL SCRAM-SHA-256 invalid iteration count: " + iterations;
+            throw new DatabaseError("PostgreSQL SCRAM-SHA-256 invalid iteration count: " + iterations);
         }
 
         int[] passBytes = Sha256.utf8Bytes(password);
@@ -624,25 +682,25 @@ public class PgClient {
 
             PgFrame fFinal = this.readAuthFrame();
             if (fFinal.tag == 69) {
-                throw PgWire.parseErrorResponse(fFinal.payload);
+                throw new DatabaseError(PgWire.parseErrorResponse(fFinal.payload));
             }
             if (fFinal.tag != 82 || PgWire.readI32(fFinal.payload, 0) != 12) {
-                throw "PostgreSQL expected AuthenticationSASLFinal (12)";
+                throw new DatabaseError("PostgreSQL expected AuthenticationSASLFinal (12)");
             }
 
             string serverFinalMsg = PgWire.decodeUtf8Slice(fFinal.payload, 4, fFinal.payload.length() - 4);
             string serverSigB64 = PgWire.scramField(serverFinalMsg, "v=");
             int[] actualServerSig = Base64.decode(serverSigB64);
             if (ConstantTime.equals(expectedServerSig, actualServerSig) == false) {
-                throw "PostgreSQL SCRAM-SHA-256 server signature verification failed";
+                throw new DatabaseError("PostgreSQL SCRAM-SHA-256 server signature verification failed");
             }
 
             PgFrame fOk = this.readAuthFrame();
             if (fOk.tag == 69) {
-                throw PgWire.parseErrorResponse(fOk.payload);
+                throw new DatabaseError(PgWire.parseErrorResponse(fOk.payload));
             }
             if (fOk.tag != 82 || PgWire.readI32(fOk.payload, 0) != 0) {
-                throw "PostgreSQL expected AuthenticationOk (0) after SCRAM-SHA-256";
+                throw new DatabaseError("PostgreSQL expected AuthenticationOk (0) after SCRAM-SHA-256");
             }
         } finally {
             Zeroize.wipe(passBytes);
@@ -670,15 +728,16 @@ public class PgClient {
                     if (f.payload.length() > 0) {
                         this.txStatus = f.payload[0] & 255;
                     }
-                    this.lastUsedMs = System.timeMs();
+                    this.lastUsedMs = System.monotonicMs();
                     return true;
                 }
                 if (f.tag == 69) {
+                    this.poison();
                     return false;
                 }
             }
         } catch (e) {
-            this.closed = true;
+            this.poison();
             return false;
         }
         return false;
@@ -688,7 +747,10 @@ public class PgClient {
     /// int8, float8, bool, binary bytea, and UTF-8 text).
     public func queryTyped(string sql, PgParam[] params): PgResult {
         if (this.closed) {
-            throw "PostgreSQL client connection is closed";
+            throw new DatabaseError("PostgreSQL client connection is closed");
+        }
+        if (params.length() > 32767) {
+            throw new ValueError("PostgreSQL extended query supports at most 32767 parameters");
         }
 
         // 1. Parse ('P'): unnamed stmt "", query\0, param OIDs
@@ -750,7 +812,7 @@ public class PgClient {
         PgWire.pushBytes(batch, PgWire.buildTypedMessage(68, descPayload));
         PgWire.pushBytes(batch, PgWire.buildTypedMessage(69, execPayload));
         PgWire.pushBytes(batch, PgWire.buildTypedMessage(83, syncPayload));
-        this.stream.writeBytes(batch);
+        this.writeAllChunked(batch);
 
         string[] columns = [];
         Map<string, string>[] rows = [];
@@ -761,25 +823,29 @@ public class PgClient {
 
         while (done == false) {
             PgFrame f = this.readFrame();
+            if (f.tag == 71 || f.tag == 87) {
+                this.poison();
+                throw new DatabaseError("PostgreSQL COPY protocol is not supported by queryTyped");
+            }
             if (f.tag == 84) {
                 // 'T' RowDescription
                 columns = [];
-                int colCount = PgWire.readI16(f.payload, 0);
-                if (colCount < 0) {
-                    this.closed = true;
-                    throw "PostgreSQL invalid RowDescription column count";
+                if (f.payload.length() < 2) {
+                    this.poison();
+                    throw new DatabaseError("PostgreSQL truncated RowDescription header");
                 }
+                int colCount = PgWire.readI16(f.payload, 0);
                 int pos = 2;
                 int c = 0;
                 while (c < colCount) {
                     if (pos >= f.payload.length()) {
-                        this.closed = true;
-                        throw "PostgreSQL truncated RowDescription column metadata";
+                        this.poison();
+                        throw new DatabaseError("PostgreSQL truncated RowDescription column metadata");
                     }
                     int z = PgWire.findZero(f.payload, pos);
                     if (z >= f.payload.length() || z + 1 + 18 > f.payload.length()) {
-                        this.closed = true;
-                        throw "PostgreSQL truncated RowDescription column descriptor";
+                        this.poison();
+                        throw new DatabaseError("PostgreSQL truncated RowDescription column descriptor");
                     }
                     columns.push(PgWire.decodeUtf8Slice(f.payload, pos, z - pos));
                     pos = z + 1 + 18;
@@ -787,16 +853,20 @@ public class PgClient {
                 }
             } else if (f.tag == 68) {
                 // 'D' DataRow
-                int colCount = PgWire.readI16(f.payload, 0);
-                if (colCount < 0) {
-                    this.closed = true;
-                    throw "PostgreSQL invalid DataRow column count";
+                if (f.payload.length() < 2) {
+                    this.poison();
+                    throw new DatabaseError("PostgreSQL truncated DataRow header");
                 }
+                int colCount = PgWire.readI16(f.payload, 0);
                 Map<string, string> row = new Map<string, string>();
                 Map<string, bool> nflags = new Map<string, bool>();
                 int pos = 2;
                 int c = 0;
                 while (c < colCount) {
+                    if (pos + 4 > f.payload.length()) {
+                        this.poison();
+                        throw new DatabaseError("PostgreSQL truncated DataRow field length");
+                    }
                     int flen = PgWire.readI32(f.payload, pos);
                     pos = pos + 4;
                     string colName = "col_" + c;
@@ -808,8 +878,8 @@ public class PgClient {
                         nflags.set(colName, true);
                     } else {
                         if (pos + flen > f.payload.length()) {
-                            this.closed = true;
-                            throw "PostgreSQL truncated DataRow field payload";
+                            this.poison();
+                            throw new DatabaseError("PostgreSQL truncated DataRow field payload");
                         }
                         row.set(colName, PgWire.decodeUtf8Slice(f.payload, pos, flen));
                         nflags.set(colName, false);
@@ -835,9 +905,9 @@ public class PgClient {
             }
         }
 
-        this.lastUsedMs = System.timeMs();
+        this.lastUsedMs = System.monotonicMs();
         if (pendingError.length() > 0) {
-            throw pendingError;
+            throw new DatabaseError(pendingError);
         }
         PgResult res = new PgResult(columns, rows, commandTag);
         res.nullFlags = nullFlags;
@@ -866,6 +936,41 @@ public class PgClient {
     public func executeTyped(string sql, PgParam[] params): int {
         PgResult res = this.queryTyped(sql, params);
         return PgWire.parseTrailingRowCount(res.commandTag);
+    }
+
+    /// Executes a multi-statement SQL script using PostgreSQL Simple Query Protocol (`'Q'`, 0x51).
+    /// Drains all result/command messages through `ReadyForQuery` ('Z') so the connection remains synchronized.
+    public func execSimple(string sql): void {
+        if (this.closed) {
+            throw new DatabaseError("PostgreSQL client connection is closed");
+        }
+        int[] payload = [];
+        PgWire.pushCStr(payload, sql);
+        this.writeAllChunked(PgWire.buildTypedMessage(81, payload));
+
+        string pendingError = "";
+        bool done = false;
+        while (done == false) {
+            PgFrame f = this.readFrame();
+            if (f.tag == 71 || f.tag == 87) {
+                this.poison();
+                throw new DatabaseError("PostgreSQL COPY protocol is not supported by execSimple");
+            }
+            if (f.tag == 69) {
+                if (pendingError.length() == 0) {
+                    pendingError = PgWire.parseErrorResponse(f.payload);
+                }
+            } else if (f.tag == 90) {
+                if (f.payload.length() > 0) {
+                    this.txStatus = f.payload[0] & 255;
+                }
+                done = true;
+            }
+        }
+        this.lastUsedMs = System.monotonicMs();
+        if (pendingError.length() > 0) {
+            throw new DatabaseError(pendingError);
+        }
     }
 
     public func begin(): void {
@@ -914,13 +1019,14 @@ public class PgPool {
     public int maxIdleMs;
     public int maxLifetimeMs;
     public int acquireTimeoutMs;
+    public int queryTimeoutMs;
     private Mutex lock;
     private int activeCount;
     private bool poolClosed;
 
     public constructor(string host, int port, string user, string password, string database, int maxSize) {
         if (maxSize < 1) {
-            throw "PgPool maxSize must be >= 1";
+            throw new ValueError("PgPool maxSize must be >= 1");
         }
         this.host = host;
         this.port = port;
@@ -934,6 +1040,7 @@ public class PgPool {
         this.maxIdleMs = 300000;       // 5 minutes
         this.maxLifetimeMs = 1800000;  // 30 minutes
         this.acquireTimeoutMs = 5000;  // 5 seconds
+        this.queryTimeoutMs = 30000;   // 30 seconds
         this.lock = new Mutex();
         this.activeCount = 0;
         this.poolClosed = false;
@@ -942,6 +1049,15 @@ public class PgPool {
     public func withTls(string caPemPath): PgPool {
         this.useTls = true;
         this.caPemPath = caPemPath;
+        return this;
+    }
+
+    public func withTimeouts(int acquireMs, int queryMs): PgPool {
+        if (acquireMs > 0) { this.acquireTimeoutMs = acquireMs; }
+        if (queryMs < 0 || queryMs > 86400000) {
+            throw new ValueError("PgPool queryTimeoutMs must be between 0 and 86400000 ms");
+        }
+        this.queryTimeoutMs = queryMs;
         return this;
     }
 
@@ -968,17 +1084,18 @@ public class PgPool {
     }
 
     public func acquire(): PgClient {
-        int deadline = System.timeMs() + this.acquireTimeoutMs;
+        int deadline = System.monotonicMs() + this.acquireTimeoutMs;
         while (true) {
             PgClient[] found = [];
+            PgClient[] expiredToClose = [];
             bool shouldConnect = false;
 
             this.lock.lock();
             try {
                 if (this.poolClosed) {
-                    throw "PgPool is closed";
+                    throw new DatabaseError("PgPool is closed");
                 }
-                int now = System.timeMs();
+                int now = System.monotonicMs();
                 while (this.idle.length() > 0) {
                     int lastIdx = this.idle.length() - 1;
                     PgClient popped = this.idle[lastIdx];
@@ -990,7 +1107,7 @@ public class PgPool {
                     }
                     this.idle = nextIdle;
                     if (this.isExpired(popped, now)) {
-                        popped.close();
+                        expiredToClose.push(popped);
                     } else {
                         found.push(popped);
                         popped.pooledCheckedOut = true;
@@ -1006,6 +1123,13 @@ public class PgPool {
                 this.lock.unlock();
             }
 
+            // Close expired sockets OUTSIDE `this.lock` so slow peers never stall concurrent pool operations
+            int ei = 0;
+            while (ei < expiredToClose.length()) {
+                expiredToClose[ei].close();
+                ei = ei + 1;
+            }
+
             if (found.length() > 0) {
                 PgClient candidate = found[0];
                 if (candidate.ping()) {
@@ -1018,46 +1142,68 @@ public class PgPool {
                     this.activeCount = this.activeCount - 1;
                 }
                 this.lock.unlock();
+                if (System.monotonicMs() >= deadline) {
+                    throw new TimeoutError("PgPool acquire timed out (maxSize=" + this.maxSize + " exhausted)");
+                }
                 continue;
             }
 
             if (shouldConnect) {
+                PgClient? dialed = null;
                 try {
                     if (this.useTls) {
-                        PgClient tlsClient = PgClient.connectTls(this.host, this.port, this.user, this.password, this.database, this.caPemPath);
-                        this.lock.lock();
-                        tlsClient.pooledCheckedOut = true;
-                        this.lock.unlock();
-                        return tlsClient;
+                        dialed = PgClient.connectTls(this.host, this.port, this.user, this.password, this.database, this.caPemPath);
+                    } else {
+                        dialed = PgClient.connect(this.host, this.port, this.user, this.password, this.database);
                     }
-                    PgClient tcpClient = PgClient.connect(this.host, this.port, this.user, this.password, this.database);
-                    this.lock.lock();
-                    tcpClient.pooledCheckedOut = true;
-                    this.lock.unlock();
-                    return tcpClient;
+                    // Always apply configured queryTimeoutMs (including 0 to disable default 15s timeout)
+                    dialed!.setTimeouts(this.queryTimeoutMs, this.queryTimeoutMs);
                 } catch (e) {
+                    if (dialed != null) {
+                        dialed!.close();
+                    }
                     this.lock.lock();
                     if (this.activeCount > 0) {
                         this.activeCount = this.activeCount - 1;
                     }
                     this.lock.unlock();
-                    throw e;
+                    throw;
                 }
+                PgClient ready = dialed!;
+                bool closedMidDial = false;
+                this.lock.lock();
+                try {
+                    if (this.poolClosed) {
+                        closedMidDial = true;
+                        if (this.activeCount > 0) {
+                            this.activeCount = this.activeCount - 1;
+                        }
+                    } else {
+                        ready.pooledCheckedOut = true;
+                    }
+                } finally {
+                    this.lock.unlock();
+                }
+                if (closedMidDial) {
+                    ready.close();
+                    throw new DatabaseError("PgPool is closed");
+                }
+                return ready;
             }
 
-            if (System.timeMs() >= deadline) {
-                throw "PgPool acquire timed out (maxSize=" + this.maxSize + " exhausted)";
+            if (System.monotonicMs() >= deadline) {
+                throw new TimeoutError("PgPool acquire timed out (maxSize=" + this.maxSize + " exhausted)");
             }
             Task.sleep(5);
         }
-        throw "PgPool acquire failed";
+        throw new DatabaseError("PgPool acquire failed");
     }
 
     public func release(PgClient client): void {
         this.lock.lock();
         try {
             if (client.pooledCheckedOut == false) {
-                throw "PgPool.release called on connection that is already released or not checked out";
+                throw new DatabaseError("PgPool.release called on connection that is already released or not checked out");
             }
             client.pooledCheckedOut = false;
         } finally {
@@ -1078,7 +1224,7 @@ public class PgPool {
                 }
             }
         } finally {
-            int now = System.timeMs();
+            int now = System.monotonicMs();
             bool keep = false;
             this.lock.lock();
             try {

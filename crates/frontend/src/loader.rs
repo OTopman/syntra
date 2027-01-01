@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use syntra_diagnostics::{Diagnostic, Span};
+use syntra_diagnostics::{Diagnostic, SourceFileEntry, Span};
 use syntra_syntax::ast::{
-    Block, ClassMember, Expr, ImportDecl, ImportKind, Item, NamespaceDecl, Program, Stmt, TypeRef,
-    Visibility,
+    Block, ClassMember, Expr, ImportDecl, ImportKind, Item, MatchArm, MatchArmBody, NamespaceDecl,
+    Pattern, PatternBinding, Program, Stmt, TypeRef, Visibility,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1328,6 +1328,7 @@ pub fn resolve_package_module_file(
 pub fn item_name_and_visibility(item: &Item) -> Option<(&str, Visibility)> {
     match item {
         Item::Class(c) => Some((c.name.as_str(), c.visibility)),
+        Item::Enum(e) => Some((e.name.as_str(), e.visibility)),
         Item::Interface(i) => Some((i.name.as_str(), i.visibility)),
         Item::Function(f) => Some((f.name.as_str(), f.visibility)),
         Item::ExternFunc(e) => Some((e.name.as_str(), e.visibility)),
@@ -1353,12 +1354,78 @@ fn rewrite_type_ref(ty: &mut TypeRef, renames: &HashMap<String, String>) {
     }
 }
 
+fn rewrite_pattern(
+    pat: &mut Pattern,
+    renames: &HashMap<String, String>,
+    arm_shadow: &mut HashSet<String>,
+) {
+    match pat {
+        Pattern::Wildcard(_)
+        | Pattern::Null(_)
+        | Pattern::BoolLit(_, _)
+        | Pattern::IntLit(_, _)
+        | Pattern::StringLit(_, _) => {}
+        Pattern::Binding(name, _) => {
+            arm_shadow.insert(name.clone());
+        }
+        Pattern::EnumVariant {
+            enum_name,
+            generic_args,
+            bindings,
+            ..
+        } => {
+            if let Some(mapped) = renames.get(enum_name.as_str()) {
+                *enum_name = mapped.clone();
+            }
+            for g in generic_args {
+                rewrite_type_ref(g, renames);
+            }
+            for b in bindings {
+                if let PatternBinding::Ident(name, _) = b {
+                    arm_shadow.insert(name.clone());
+                }
+            }
+        }
+    }
+}
+
+fn rewrite_match_arms(
+    arms: &mut [MatchArm],
+    renames: &HashMap<String, String>,
+    shadowed: &HashSet<String>,
+) {
+    for arm in arms {
+        let mut arm_shadow = shadowed.clone();
+        for pat in &mut arm.patterns {
+            rewrite_pattern(pat, renames, &mut arm_shadow);
+        }
+        if let Some(guard) = &mut arm.guard {
+            rewrite_expr(guard, renames, &arm_shadow);
+        }
+        match &mut arm.body {
+            MatchArmBody::Expr(e) => rewrite_expr(e, renames, &arm_shadow),
+            MatchArmBody::Block {
+                stmts, tail_expr, ..
+            } => {
+                let mut local_shadow = arm_shadow;
+                for s in stmts {
+                    rewrite_stmt(s, renames, &mut local_shadow);
+                }
+                if let Some(tail) = tail_expr {
+                    rewrite_expr(tail, renames, &local_shadow);
+                }
+            }
+        }
+    }
+}
+
 fn rewrite_expr(expr: &mut Expr, renames: &HashMap<String, String>, shadowed: &HashSet<String>) {
     match expr {
         Expr::Integer(_, _)
         | Expr::Float(_, _)
         | Expr::StringLit(_, _)
         | Expr::BoolLit(_, _)
+        | Expr::Null(_)
         | Expr::This(_)
         | Expr::Super(_) => {}
         Expr::Variable(name, _) => {
@@ -1368,11 +1435,13 @@ fn rewrite_expr(expr: &mut Expr, renames: &HashMap<String, String>, shadowed: &H
                 }
             }
         }
-        Expr::Binary { left, right, .. } => {
+        Expr::Binary { left, right, .. } | Expr::NullCoalesce { left, right, .. } => {
             rewrite_expr(left, renames, shadowed);
             rewrite_expr(right, renames, shadowed);
         }
-        Expr::Unary { expr: inner, .. } | Expr::Await { expr: inner, .. } => {
+        Expr::Unary { expr: inner, .. }
+        | Expr::Await { expr: inner, .. }
+        | Expr::NonNullAssert { expr: inner, .. } => {
             rewrite_expr(inner, renames, shadowed);
         }
         Expr::Call { callee, args, .. } => {
@@ -1381,8 +1450,36 @@ fn rewrite_expr(expr: &mut Expr, renames: &HashMap<String, String>, shadowed: &H
                 rewrite_expr(a, renames, shadowed);
             }
         }
-        Expr::MemberAccess { object, .. } => {
+        Expr::MemberAccess { object, .. } | Expr::SafeMemberAccess { object, .. } => {
             rewrite_expr(object, renames, shadowed);
+        }
+        Expr::GenericMember {
+            base, generic_args, ..
+        } => {
+            if !shadowed.contains(base.as_str()) {
+                if let Some(mapped) = renames.get(base.as_str()) {
+                    *base = mapped.clone();
+                }
+            }
+            for g in generic_args {
+                rewrite_type_ref(g, renames);
+            }
+        }
+        Expr::SafeCall { object, args, .. } => {
+            rewrite_expr(object, renames, shadowed);
+            for a in args {
+                rewrite_expr(a, renames, shadowed);
+            }
+        }
+        Expr::SafeIndex { array, index, .. } => {
+            rewrite_expr(array, renames, shadowed);
+            rewrite_expr(index, renames, shadowed);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            rewrite_expr(scrutinee, renames, shadowed);
+            rewrite_match_arms(arms, renames, shadowed);
         }
         Expr::New {
             class_name,
@@ -1501,28 +1598,37 @@ fn rewrite_stmt(
         }
         Stmt::TryCatch {
             try_block,
-            catch_param,
-            catch_type,
-            catch_block,
+            catches,
             finally_block,
             ..
         } => {
             rewrite_block(try_block, renames, shadowed);
-            if let Some(ct) = catch_type {
-                rewrite_type_ref(ct, renames);
-            }
-            if let Some(cb) = catch_block {
+            for clause in catches {
+                if let Some(ct) = &mut clause.param_type {
+                    rewrite_type_ref(ct, renames);
+                }
                 let mut catch_shadow = shadowed.clone();
-                if let Some(cp) = catch_param {
+                if let Some(cp) = &clause.param {
                     catch_shadow.insert(cp.clone());
                 }
-                rewrite_block(cb, renames, &catch_shadow);
+                rewrite_block(&mut clause.body, renames, &catch_shadow);
             }
             if let Some(fb) = finally_block {
                 rewrite_block(fb, renames, shadowed);
             }
         }
-        Stmt::Throw { expr, .. } | Stmt::Expr { expr, .. } => {
+        Stmt::Throw { expr, .. } => {
+            if let Some(e) = expr {
+                rewrite_expr(e, renames, shadowed);
+            }
+        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            rewrite_expr(scrutinee, renames, shadowed);
+            rewrite_match_arms(arms, renames, shadowed);
+        }
+        Stmt::Expr { expr, .. } => {
             rewrite_expr(expr, renames, shadowed);
         }
     }
@@ -1594,6 +1700,31 @@ pub fn rewrite_items_with_renames(items: &mut [Item], renames: &HashMap<String, 
                             rewrite_block(&mut m.func.body, renames, &shadow);
                         }
                     }
+                }
+            }
+            Item::Enum(en) => {
+                if let Some(mapped) = renames.get(&en.name) {
+                    en.name = mapped.clone();
+                }
+                let generic_shadow: HashSet<String> = en.generic_params.iter().cloned().collect();
+                for variant in &mut en.variants {
+                    for field in &mut variant.fields {
+                        rewrite_type_ref(&mut field.ty, renames);
+                    }
+                }
+                for m in &mut en.methods {
+                    let mut shadow = generic_shadow.clone();
+                    for gp in &m.func.generic_params {
+                        shadow.insert(gp.clone());
+                    }
+                    for p in &mut m.func.params {
+                        rewrite_type_ref(&mut p.ty, renames);
+                        shadow.insert(p.name.clone());
+                    }
+                    if let Some(rt) = &mut m.func.return_type {
+                        rewrite_type_ref(rt, renames);
+                    }
+                    rewrite_block(&mut m.func.body, renames, &shadow);
                 }
             }
             Item::Interface(iface) => {
@@ -1676,7 +1807,7 @@ pub fn wrap_imported_module_items(
 
     for item in child_items {
         match item {
-            Item::Class(_) | Item::Interface(_) => {
+            Item::Class(_) | Item::Enum(_) | Item::Interface(_) => {
                 top_level_classes.push(item);
             }
             Item::Function(ref f) if !f.name.starts_with("__priv_") => {
@@ -1717,6 +1848,8 @@ pub struct ModuleLoader {
     root_manifest_dir: Option<PathBuf>,
     priv_counter: u64,
     pub sources: HashMap<PathBuf, String>,
+    source_files: Vec<SourceFileEntry>,
+    source_file_ids: HashMap<PathBuf, u32>,
     package_manifest: Option<(PathBuf, PackageManifest)>,
 }
 
@@ -1779,8 +1912,48 @@ impl ModuleLoader {
             root_manifest_dir: None,
             priv_counter: 0,
             sources: HashMap::new(),
+            source_files: Vec::new(),
+            source_file_ids: HashMap::new(),
             package_manifest: None,
         }
+    }
+
+    fn register_source_file(&mut self, canonical: &Path, raw_path: &Path, source: &str) -> u32 {
+        if let Some(&existing) = self.source_file_ids.get(canonical) {
+            return existing;
+        }
+        let display_path = self
+            .root_manifest_dir
+            .as_deref()
+            .and_then(|root| canonical.strip_prefix(root).ok())
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|cwd| cwd.canonicalize().ok())
+                    .and_then(|cwd| {
+                        canonical
+                            .strip_prefix(&cwd)
+                            .ok()
+                            .map(|rel| rel.to_path_buf())
+                    })
+                    .as_deref()
+                    .map(|_| raw_path)
+            })
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| {
+                if let Ok(cwd) = std::env::current_dir().and_then(|c| c.canonicalize()) {
+                    if let Ok(rel) = canonical.strip_prefix(&cwd) {
+                        return rel.to_string_lossy().replace('\\', "/");
+                    }
+                }
+                raw_path.to_string_lossy().replace('\\', "/")
+            });
+        self.source_files
+            .push(SourceFileEntry::new(display_path, source.to_string()));
+        let file_id = self.source_files.len() as u32;
+        self.source_file_ids
+            .insert(canonical.to_path_buf(), file_id);
+        file_id
     }
 
     pub fn with_search_paths(mut self, paths: Vec<PathBuf>) -> Self {
@@ -1964,9 +2137,10 @@ impl ModuleLoader {
             )]
         })?;
 
+        let root_file_id = self.register_source_file(&canonical_root, root_path, &source);
         self.sources.insert(canonical_root, source.clone());
 
-        let root_prog = syntra_syntax::parse(&source)?;
+        let root_prog = syntra_syntax::parse_with_file_id(&source, root_file_id)?;
         let mut final_items = Vec::new();
 
         for item in root_prog.items {
@@ -1978,7 +2152,10 @@ impl ModuleLoader {
             }
         }
 
-        Ok(Program { items: final_items })
+        Ok(Program {
+            items: final_items,
+            source_files: self.source_files.clone(),
+        })
     }
 
     fn next_priv_id(&mut self) -> u64 {
@@ -2071,9 +2248,10 @@ impl ModuleLoader {
                 import_span,
             )]
         })?;
+        let unit_file_id = self.register_source_file(&canonical, file, &source);
         self.sources.insert(canonical.clone(), source.clone());
 
-        let prog = syntra_syntax::parse(&source)?;
+        let prog = syntra_syntax::parse_with_file_id(&source, unit_file_id)?;
         let mut own_file_items = Vec::new();
         let mut file_private_names = HashSet::new();
         let mut file_private_renames = HashMap::new();

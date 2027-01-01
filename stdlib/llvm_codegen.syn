@@ -360,7 +360,7 @@ public class LlvmCodegen {
         if (name == "syntra_str_char_at" || name == "syntra_str_index" || name == "syntra_str_slice" || name == "syntra_str_trim" || name == "syntra_str_to_upper" || name == "syntra_str_to_lower" || name == "syntra_str_replace" || name == "syntra_str_split" || name == "syntra_array_join") {
             return "ptr";
         }
-        if (name == "syntra_file_read_text" || name == "syntra_file_canonical_path" || name == "syntra_file_read_lines" || name == "syntra_system_args" || name == "syntra_system_getenv" || name == "syntra_system_arch" || name == "syntra_get_error" || name == "syntra_crypto_secure_random") {
+        if (name == "syntra_file_read_text" || name == "syntra_file_canonical_path" || name == "syntra_file_read_lines" || name == "syntra_system_args" || name == "syntra_system_getenv" || name == "syntra_system_arch" || name == "syntra_get_error" || name == "syntra_get_error_obj" || name == "syntra_error_new" || name == "syntra_error_with_code" || name == "syntra_error_with_cause" || name == "syntra_error_to_string" || name == "syntra_error_wrap" || name == "syntra_stack_frame_to_string" || name == "syntra_crypto_secure_random") {
             return "ptr";
         }
         return "i64";
@@ -368,7 +368,8 @@ public class LlvmCodegen {
 
     func isKnownPtrRuntimeFn(string name): bool {
         if (name == "syntra_println_str" || name == "syntra_print_str" || name == "syntra_free") { return true; }
-        if (name == "syntra_set_error" || name == "syntra_get_error" || name == "syntra_has_error" || name == "syntra_clear_error") { return true; }
+        if (name == "syntra_set_error" || name == "syntra_set_typed_error" || name == "syntra_get_error" || name == "syntra_get_error_obj" || name == "syntra_has_error" || name == "syntra_clear_error") { return true; }
+        if (name == "syntra_error_new" || name == "syntra_error_with_code" || name == "syntra_error_with_cause" || name == "syntra_error_has_cause" || name == "syntra_error_to_string" || name == "syntra_error_wrap" || name == "syntra_stack_frame_to_string" || name == "syntra_rethrow_error" || name == "syntra_print_unhandled_error" || name == "syntra_class_register_parent" || name == "syntra_obj_is_instance") { return true; }
         if (name == "syntra_arena_reset" || name == "syntra_arena_destroy" || name == "syntra_arena_bytes_allocated") { return true; }
         if (name == "syntra_array_len" || name == "syntra_array_join") { return true; }
         if (name == "syntra_concat_str" || name == "syntra_concat_str_new" || name == "syntra_str_len" || name == "syntra_str_is_empty" || name == "syntra_str_eq") { return true; }
@@ -416,6 +417,18 @@ public class LlvmCodegen {
             }
             return "i64";
         }
+        if (name == "syntra_throw_error") {
+            if (idx < 3) {
+                return "ptr";
+            }
+            return "i64";
+        }
+        if (name == "syntra_trace_push") {
+            if (idx < 2) {
+                return "ptr";
+            }
+            return "i64";
+        }
         if (name.startsWith("syntra_")) {
             if (this.isKnownPtrRuntimeFn(name) == false) {
                 this.addError("Unknown runtime C ABI signature in self-hosted LLVM backend: " + name);
@@ -432,7 +445,7 @@ public class LlvmCodegen {
         if (name == "syntra_free" || name == "syntra_array_set" || name == "syntra_system_exit") {
             return true;
         }
-        if (name == "syntra_set_error" || name == "syntra_clear_error" || name == "syntra_map_clear") {
+        if (name == "syntra_set_error" || name == "syntra_set_typed_error" || name == "syntra_throw_error" || name == "syntra_rethrow_error" || name == "syntra_trace_push" || name == "syntra_print_unhandled_error" || name == "syntra_class_register_parent" || name == "syntra_clear_error" || name == "syntra_map_clear") {
             return true;
         }
         if (name == "syntra_map_set" || name == "syntra_map_set_string" || name == "syntra_map_set_bool" || name == "syntra_map_set_float") {

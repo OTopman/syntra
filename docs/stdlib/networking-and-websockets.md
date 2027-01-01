@@ -28,7 +28,20 @@ Syntra `v1.0.0` exposes cross-platform TCP sockets (text and binary), verified T
 * **Hashes & KDFs:** `Sha256`, `Sha512`, `HmacSha256`, `Pbkdf2` (PBKDF2-HMAC-SHA256), and `HkdfSha256` (RFC 5869).
 * **Constant-Time & Entropy Primitives:** `SecureRandom.bytes` / `.hex` (OS CSPRNG, capped at 1 MiB), `ConstantTime.equals` / `.equalsHex` / `.select` (backed by native `syntra_crypto_ct_memeq` and `syntra_crypto_ct_select_i64`), and `Zeroize.wipe` (volatile zeroization).
 
+## Scalable Non-Blocking Async I/O (`IoPoller`, `EventLoop`, `App.listenAsync`)
+
+Syntra provides a cross-platform non-blocking OS event loop backed by **`kqueue`** (macOS/BSD), **`epoll`** + `eventfd` (Linux), and **`IOCP`** (`CreateIoCompletionPort` on Windows), shared identically across the Interpreter, Cranelift, and LLVM `--release` backends:
+
+* **Built-In `IoPoller` & Non-Blocking Sockets:**
+  * `new IoPoller()` creates a kernel event multiplexer (`backend()` returns `"kqueue"`, `"epoll"`, or `"iocp"`), exposes `registerListener`, `registerStream`, `modifyStream`, `deregisterListener`, `deregisterStream`, `poll(maxEvents, timeoutMs)` (packed `[token, flags, ...]`), thread-safe `wake()`, and `close()`.
+  * `TcpListener` exposes `setNonBlocking(bool)` and `tryAccept(): TcpStream?` (returns `null` on `EAGAIN`).
+  * `TcpStream` exposes `setNonBlocking(bool)`, `tryReadBytes(maxLen): int[]?` (`int[]` data, `[]` EOF, `null` `EAGAIN`/TLS want), `tryWriteBytes(data, offset, len): int`, `tryWrite(text, offset): int`, and non-blocking server TLS (`startAcceptTls`, `stepTlsHandshake`, `tlsPendingInterest`).
+* **General-Purpose `EventLoop` (`import "event_loop"`):**
+  * High-level non-blocking reactor with `onAccept`, `onReadable`, `onWritable`, bounded non-blocking outbound write queues (`writeAsync`, `writeStringAsync`), O(log N) binary min-heap timers (`setTimeout`, `setInterval`, `clearTimer`), and thread-safe cross-thread `post(cb)`.
+* **High-Concurrency HTTP / HTTPS & WebSockets (`App.listenAsync`, `App.listenTlsAsync`, `App.wsAsync`):**
+  * Existing `app.get/post/put/patch/delete` routes work unchanged on `app.listenAsync(port, workers)` and `app.listenTlsAsync(port, certPem, keyPem, workers)` (with non-blocking incremental TLS 1.2+ handshakes, Slowloris/idle timeout sweeps, and bounded per-connection write queues).
+  * Event-driven WebSockets (`app.wsAsync(path, new WsCallbacks().onOpen(...).onMessage(...).onBinary(...).onClose(...).onError(...))`) hold **zero OS worker threads** per open socket, enabling 10,000+ simultaneous connections with thread-safe `WebSocketHub.broadcastAsync` / `sendToAsync`.
+
 ## Platform Boundaries
 
-* **Windows TLS:** Verified native TLS relies on OpenSSL/LibreSSL (`libssl`) on Unix; Windows verified TLS and non-Unix `syn mail` TLS are not yet implemented and fail closed.
-* **Experimental HTTP Reactor:** `TcpListener.serveReactor` uses `kqueue` (macOS) / `epoll` (Linux) and is an opt-in experimental surface; use `App.listenConcurrent` / `App.listenTlsConcurrent` for production HTTP/HTTPS workloads.
+* **Legacy `TcpListener.serveReactor`:** Remains explicitly fail-closed because it has no user handler callback; use `App.listenAsync` / `App.listenTlsAsync` (non-blocking event loop) or `App.listenConcurrent` / `App.listenTlsConcurrent` (thread-pool) for production HTTP/HTTPS workloads.

@@ -77,10 +77,10 @@ func main(): void {{
     print(m2);
     print(f2);
 
-    if (m1 < 4.24 || m1 > 4.26) {{ throw "dyn fmaxf mismatch"; }}
-    if (f1 < 9.99 || f1 > 10.01) {{ throw "dyn fmaf mismatch"; }}
-    if (m2 < 4.24 || m2 > 4.26) {{ throw "dir fmaxf mismatch"; }}
-    if (f2 < 9.99 || f2 > 10.01) {{ throw "dir fmaf mismatch"; }}
+    if (m1 < 4.24 || m1 > 4.26) {{ throw new Error("dyn fmaxf mismatch"); }}
+    if (f1 < 9.99 || f1 > 10.01) {{ throw new Error("dyn fmaf mismatch"); }}
+    if (m2 < 4.24 || m2 > 4.26) {{ throw new Error("dir fmaxf mismatch"); }}
+    if (f2 < 9.99 || f2 > 10.01) {{ throw new Error("dir fmaf mismatch"); }}
     print("F32_FFI_PARITY_OK");
 }}
 "#
@@ -328,5 +328,15 @@ fn test_remediation_p2_windows_msvc_and_hardening_static_invariants() {
     assert!(
         build_rs.contains("cargo:rustc-link-lib=crypt32"),
         "build.rs must link crypt32 on Windows"
+    );
+
+    // 5. syntra_io.c: cross-platform kqueue / epoll / Windows IOCP backend invariants.
+    let io_c = fs::read_to_string(root.join("crates/runtime/native/syntra_io.c")).unwrap();
+    assert!(
+        io_c.contains("EVFILT_USER")
+            && io_c.contains("epoll_create1")
+            && io_c.contains("CreateIoCompletionPort")
+            && io_c.contains("CancelIoEx"),
+        "syntra_io.c must provide kqueue, epoll, and cancel-safe Windows IOCP backends"
     );
 }

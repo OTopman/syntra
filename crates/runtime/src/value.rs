@@ -133,7 +133,33 @@ impl fmt::Debug for AtomicIntHandle {
     }
 }
 
-pub type TaskResult = Result<Value, String>;
+#[derive(Debug, Clone)]
+pub struct ThrownTaskError {
+    pub class_name: String,
+    pub message: String,
+    pub code: String,
+    pub obj: Value,
+    pub frames: Vec<syntra_diagnostics::TraceFrameInfo>,
+    pub causes: Vec<syntra_diagnostics::CauseTraceInfo>,
+    pub span: syntra_diagnostics::Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum TaskError {
+    Message(String),
+    Thrown(Box<ThrownTaskError>),
+}
+
+impl fmt::Display for TaskError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TaskError::Message(m) => write!(f, "{m}"),
+            TaskError::Thrown(t) => write!(f, "{}: {}", t.class_name, t.message),
+        }
+    }
+}
+
+pub type TaskResult = Result<Value, TaskError>;
 pub type ScopeMap = Arc<Mutex<HashMap<String, Value>>>;
 pub const MAX_SECURE_RANDOM_BYTES: usize = 1_048_576;
 const MAX_VALUE_RECURSION_DEPTH: usize = 64;
@@ -544,12 +570,12 @@ impl TaskHandle {
         }
     }
 
-    pub fn await_result(&self) -> Result<Value, String> {
+    pub fn await_result(&self) -> TaskResult {
         let join_handle = lock_unpoison(&self.handle).take();
         if let Some(handle) = join_handle {
             let result = handle
                 .join()
-                .unwrap_or_else(|_| Err("Task execution panicked".to_string()));
+                .unwrap_or_else(|_| Err(TaskError::Message("Task execution panicked".to_string())));
             let (result_lock, cvar) = &*self.shared_result;
             let mut result_guard = result_lock
                 .lock()
@@ -633,6 +659,54 @@ impl fmt::Debug for TaskHandle {
 static NEXT_POOL_ID: AtomicUsize = AtomicUsize::new(1);
 static ACTIVE_POOL_WORKERS: AtomicUsize = AtomicUsize::new(0);
 const MAX_ACTIVE_POOL_WORKERS: usize = 128;
+const MAX_ACTIVE_SPAWNED_TASKS: usize = 128;
+static ACTIVE_SPAWNED_TASKS: AtomicUsize = AtomicUsize::new(0);
+
+struct SpawnedTaskGuard;
+
+impl Drop for SpawnedTaskGuard {
+    fn drop(&mut self) {
+        ACTIVE_SPAWNED_TASKS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Spawns a bounded dedicated OS thread for `Task.spawn` (matching native `syntra_task_spawn`
+/// semantics without eagerly reserving worker stacks or starving `ThreadPool` worker budgets).
+pub fn spawn_bounded_task_thread<F>(task_name: &str, f: F) -> Result<TaskHandle, String>
+where
+    F: FnOnce() -> TaskResult + Send + 'static,
+{
+    let mut active = ACTIVE_SPAWNED_TASKS.load(Ordering::SeqCst);
+    loop {
+        let next = active
+            .checked_add(1)
+            .filter(|&n| n <= MAX_ACTIVE_SPAWNED_TASKS)
+            .ok_or_else(|| {
+                format!("Runtime task limit ({MAX_ACTIVE_SPAWNED_TASKS}) would be exceeded")
+            })?;
+        match ACTIVE_SPAWNED_TASKS.compare_exchange(
+            active,
+            next,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => break,
+            Err(observed) => active = observed,
+        }
+    }
+    // Create RAII guard immediately after CAS so any error or panic in Builder::spawn
+    // (including e.g. invalid thread names) still decrements ACTIVE_SPAWNED_TASKS.
+    let guard = SpawnedTaskGuard;
+    let handle = std::thread::Builder::new()
+        .name(task_name.to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let _guard = guard;
+            f()
+        })
+        .map_err(|err| format!("Could not spawn task thread: {err}"))?;
+    Ok(TaskHandle::new(handle))
+}
 
 struct WorkerCountGuard;
 
@@ -976,6 +1050,11 @@ impl ArenaHandle {
             Value::String(s) => 24usize
                 .checked_add(s.len())
                 .ok_or_else(|| "Arena allocation size overflow".to_string())?,
+            Value::Enum { fields, .. } => fields
+                .len()
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(8))
+                .ok_or_else(|| "Arena allocation size overflow".to_string())?,
             _ => 16usize,
         };
         let aligned_size = size
@@ -1079,6 +1158,36 @@ impl TcpListenerHandle {
             closed: Arc::new(AtomicBool::new(false)),
         }
     }
+
+    pub fn raw_handle(&self) -> Result<isize, String> {
+        let lock = lock_unpoison(&self.listener);
+        let Some(ref l) = *lock else {
+            return Err("TcpListener is closed".to_string());
+        };
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            Ok(l.as_raw_fd() as isize)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            Ok(l.as_raw_socket() as isize)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err("TcpListener raw handle unsupported on this OS".to_string())
+        }
+    }
+
+    pub fn set_nonblocking(&self, enabled: bool) -> Result<(), String> {
+        let lock = lock_unpoison(&self.listener);
+        let Some(ref l) = *lock else {
+            return Err("TcpListener is closed".to_string());
+        };
+        l.set_nonblocking(enabled)
+            .map_err(|e| format!("TcpListener.setNonBlocking failed: {e}"))
+    }
 }
 
 impl PartialEq for TcpListenerHandle {
@@ -1131,6 +1240,7 @@ pub struct TcpStreamHandle {
     pub read_lock: Arc<Mutex<()>>,
     pub write_lock: Arc<Mutex<()>>,
     pub last_read_timed_out: Arc<AtomicBool>,
+    pub last_tls_interest: Arc<AtomicUsize>,
 }
 
 impl TcpStreamHandle {
@@ -1143,6 +1253,7 @@ impl TcpStreamHandle {
             read_lock: Arc::new(Mutex::new(())),
             write_lock: Arc::new(Mutex::new(())),
             last_read_timed_out: Arc::new(AtomicBool::new(false)),
+            last_tls_interest: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -1157,7 +1268,223 @@ impl TcpStreamHandle {
             read_lock: Arc::new(Mutex::new(())),
             write_lock: Arc::new(Mutex::new(())),
             last_read_timed_out: Arc::new(AtomicBool::new(false)),
+            last_tls_interest: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub fn raw_handle(&self) -> Result<isize, String> {
+        let lock = lock_unpoison(&self.stream);
+        match lock.as_ref() {
+            Some(TcpTransport::Plain(s)) => {
+                #[cfg(unix)]
+                {
+                    use std::os::fd::AsRawFd;
+                    Ok(s.as_raw_fd() as isize)
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::AsRawSocket;
+                    Ok(s.as_raw_socket() as isize)
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    Err("TcpStream raw handle unsupported on this OS".to_string())
+                }
+            }
+            Some(TcpTransport::Tls(t)) => lock_unpoison(t).raw_handle(),
+            None => Err("TcpStream is closed".to_string()),
+        }
+    }
+
+    pub fn set_nonblocking(&self, enabled: bool) -> Result<(), String> {
+        let fd = self.raw_handle()?;
+        crate::io_poll::set_fd_nonblocking(fd, enabled)
+            .map_err(|e| format!("TcpStream.setNonBlocking failed: {e}"))
+    }
+
+    pub fn try_read_bytes(&self, max_len: usize) -> Result<Option<Vec<u8>>, String> {
+        use std::io::Read;
+        let cap = max_len.clamp(1, 16 * 1024 * 1024);
+        let mut lock = lock_unpoison(&self.stream);
+        match lock.as_mut() {
+            Some(TcpTransport::Plain(s)) => {
+                let mut buf = vec![0u8; cap];
+                match s.read(&mut buf) {
+                    Ok(0) => {
+                        self.last_tls_interest.store(0, Ordering::SeqCst);
+                        Ok(Some(Vec::new()))
+                    }
+                    Ok(n) => {
+                        buf.truncate(n);
+                        self.last_tls_interest.store(0, Ordering::SeqCst);
+                        Ok(Some(buf))
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        self.last_tls_interest.store(0, Ordering::SeqCst);
+                        Ok(None)
+                    }
+                    Err(e) => Err(format!("TcpStream.tryReadBytes failed: {e}")),
+                }
+            }
+            Some(TcpTransport::Tls(t)) => {
+                let mut buf = vec![0u8; cap];
+                let mut tls = lock_unpoison(t);
+                match tls.try_read(&mut buf)? {
+                    crate::tls::TlsNbIo::Bytes(n) => {
+                        buf.truncate(n);
+                        self.last_tls_interest.store(0, Ordering::SeqCst);
+                        Ok(Some(buf))
+                    }
+                    crate::tls::TlsNbIo::Eof => {
+                        self.last_tls_interest.store(0, Ordering::SeqCst);
+                        Ok(Some(Vec::new()))
+                    }
+                    crate::tls::TlsNbIo::WantRead => {
+                        self.last_tls_interest.store(1, Ordering::SeqCst);
+                        Ok(None)
+                    }
+                    crate::tls::TlsNbIo::WantWrite => {
+                        self.last_tls_interest.store(2, Ordering::SeqCst);
+                        Ok(None)
+                    }
+                }
+            }
+            None => Err("TcpStream is closed".to_string()),
+        }
+    }
+
+    pub fn try_write_bytes(&self, data: &[u8]) -> Result<usize, String> {
+        use std::io::Write;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut lock = lock_unpoison(&self.stream);
+        match lock.as_mut() {
+            Some(TcpTransport::Plain(s)) => match s.write(data) {
+                Ok(n) => {
+                    self.last_tls_interest.store(0, Ordering::SeqCst);
+                    Ok(n)
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    self.last_tls_interest.store(0, Ordering::SeqCst);
+                    Ok(0)
+                }
+                Err(e) => Err(format!("TcpStream.tryWriteBytes failed: {e}")),
+            },
+            Some(TcpTransport::Tls(t)) => {
+                let mut tls = lock_unpoison(t);
+                match tls.try_write(data)? {
+                    crate::tls::TlsNbIo::Bytes(n) => {
+                        self.last_tls_interest.store(0, Ordering::SeqCst);
+                        Ok(n)
+                    }
+                    crate::tls::TlsNbIo::Eof => {
+                        self.last_tls_interest.store(0, Ordering::SeqCst);
+                        Err("TcpStream TLS peer closed during write".to_string())
+                    }
+                    crate::tls::TlsNbIo::WantRead => {
+                        self.last_tls_interest.store(1, Ordering::SeqCst);
+                        Ok(0)
+                    }
+                    crate::tls::TlsNbIo::WantWrite => {
+                        self.last_tls_interest.store(2, Ordering::SeqCst);
+                        Ok(0)
+                    }
+                }
+            }
+            None => Err("TcpStream is closed".to_string()),
+        }
+    }
+
+    pub fn start_accept_tls(
+        &self,
+        cert_pem_path: &std::path::Path,
+        key_pem_path: &std::path::Path,
+    ) -> Result<i64, String> {
+        let mut lock = lock_unpoison(&self.stream);
+        let current = lock.take();
+        match current {
+            Some(TcpTransport::Plain(stream)) => {
+                type TlsServerCtxCache =
+                    Mutex<HashMap<(String, String), Arc<crate::tls::TlsServerContext>>>;
+                static NB_SERVER_CTX_CACHE: OnceLock<TlsServerCtxCache> = OnceLock::new();
+                let cache = NB_SERVER_CTX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+                let key = (
+                    cert_pem_path.to_string_lossy().into_owned(),
+                    key_pem_path.to_string_lossy().into_owned(),
+                );
+                let server_ctx = {
+                    let guard = lock_unpoison(cache);
+                    guard.get(&key).cloned()
+                };
+                let server_ctx = match server_ctx {
+                    Some(ctx) => ctx,
+                    None => {
+                        let created = Arc::new(crate::tls::TlsServerContext::new(
+                            cert_pem_path,
+                            key_pem_path,
+                        )?);
+                        let mut guard = lock_unpoison(cache);
+                        if guard.len() >= 16 {
+                            guard.clear();
+                        }
+                        guard.insert(key, Arc::clone(&created));
+                        created
+                    }
+                };
+                let _ = stream.set_nonblocking(true);
+                let mut tls = crate::tls::TlsTcpStream::accept_nb_begin(stream, &server_ctx)?;
+                let step = tls.handshake_step();
+                *lock = Some(TcpTransport::Tls(Arc::new(Mutex::new(tls))));
+                match step {
+                    Ok(code) => {
+                        self.last_tls_interest
+                            .store(code.max(0) as usize, Ordering::SeqCst);
+                        Ok(code)
+                    }
+                    Err(e) => {
+                        self.last_tls_interest.store(0, Ordering::SeqCst);
+                        Err(e)
+                    }
+                }
+            }
+            Some(TcpTransport::Tls(existing)) => {
+                *lock = Some(TcpTransport::Tls(existing));
+                Err("TcpStream is already upgraded to TLS".to_string())
+            }
+            None => Err("TcpStream is closed".to_string()),
+        }
+    }
+
+    pub fn step_tls_handshake(&self) -> Result<i64, String> {
+        let lock = lock_unpoison(&self.stream);
+        match lock.as_ref() {
+            Some(TcpTransport::Tls(t)) => {
+                let mut tls = lock_unpoison(t);
+                let code = tls.handshake_step()?;
+                self.last_tls_interest
+                    .store(code.max(0) as usize, Ordering::SeqCst);
+                Ok(code)
+            }
+            Some(TcpTransport::Plain(_)) => {
+                Err("TcpStream is not in a TLS handshake state".to_string())
+            }
+            None => Err("TcpStream is closed".to_string()),
+        }
+    }
+
+    pub fn tls_pending_interest(&self) -> i64 {
+        self.last_tls_interest.load(Ordering::SeqCst) as i64
     }
 
     pub fn set_read_timeout(&self, ms: i64) -> Result<(), String> {
@@ -1347,12 +1674,57 @@ pub struct Instance {
     pub fields: HashMap<String, Value>,
 }
 
+#[derive(Clone)]
+pub struct IoPollerHandle {
+    pub id: usize,
+    pub poller: Arc<Mutex<Option<Arc<crate::io_poll::NativeIoPoller>>>>,
+}
+
+impl IoPollerHandle {
+    pub fn new() -> Result<Self, String> {
+        let native = crate::io_poll::NativeIoPoller::new()?;
+        Ok(Self {
+            id: NEXT_NET_ID.fetch_add(1, Ordering::Relaxed),
+            poller: Arc::new(Mutex::new(Some(Arc::new(native)))),
+        })
+    }
+
+    pub fn get_native(&self) -> Result<Arc<crate::io_poll::NativeIoPoller>, String> {
+        let lock = lock_unpoison(&self.poller);
+        lock.clone().ok_or_else(|| "IoPoller is closed".to_string())
+    }
+
+    pub fn close(&self) {
+        let mut lock = lock_unpoison(&self.poller);
+        let _ = lock.take();
+    }
+}
+
+impl PartialEq for IoPollerHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl fmt::Debug for IoPollerHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IoPoller(id={})", self.id)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Value {
     Int(i64),
     Float(f64),
     Bool(bool),
     String(String),
+    Null,
+    Enum {
+        enum_name: String,
+        variant: String,
+        tag: usize,
+        fields: Vec<Value>,
+    },
     Array(Arc<Mutex<Vec<Value>>>),
     Map(Arc<Mutex<HashMap<String, Value>>>),
     Object(Arc<Mutex<Instance>>),
@@ -1361,6 +1733,7 @@ pub enum Value {
     ThreadPool(ThreadPoolHandle),
     TcpListener(TcpListenerHandle),
     TcpStream(TcpStreamHandle),
+    IoPoller(IoPollerHandle),
     Arena(ArenaHandle),
     Mutex(SyntraMutexHandle),
     AtomicInt(AtomicIntHandle),
@@ -1387,6 +1760,29 @@ fn value_eq_inner(
         (Value::Float(a), Value::Float(b)) => a == b,
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::String(a), Value::String(b)) => a == b,
+        (Value::Null, Value::Null) => true,
+        (
+            Value::Enum {
+                enum_name: e1,
+                tag: t1,
+                fields: f1,
+                ..
+            },
+            Value::Enum {
+                enum_name: e2,
+                tag: t2,
+                fields: f2,
+                ..
+            },
+        ) => {
+            e1 == e2
+                && t1 == t2
+                && f1.len() == f2.len()
+                && f1
+                    .iter()
+                    .zip(f2.iter())
+                    .all(|(x, y)| value_eq_inner(x, y, seen, depth + 1))
+        }
         (Value::Array(a), Value::Array(b)) => {
             if Arc::ptr_eq(a, b) {
                 return true;
@@ -1450,6 +1846,7 @@ fn value_eq_inner(
         (Value::ThreadPool(a), Value::ThreadPool(b)) => a == b,
         (Value::TcpListener(a), Value::TcpListener(b)) => a == b,
         (Value::TcpStream(a), Value::TcpStream(b)) => a == b,
+        (Value::IoPoller(a), Value::IoPoller(b)) => a == b,
         (Value::Arena(a), Value::Arena(b)) => a == b,
         (Value::Mutex(a), Value::Mutex(b)) => a == b,
         (Value::AtomicInt(a), Value::AtomicInt(b)) => a == b,
@@ -1472,6 +1869,8 @@ impl Value {
             Value::Int(i) => *i != 0,
             Value::Float(f) => *f != 0.0,
             Value::String(s) => !s.is_empty(),
+            Value::Null => false,
+            Value::Enum { .. } => true,
             Value::Array(arr) => !lock_unpoison(arr).is_empty(),
             Value::Map(m) => !lock_unpoison(m).is_empty(),
             Value::Object(_) => true,
@@ -1480,6 +1879,7 @@ impl Value {
             Value::ThreadPool(_) => true,
             Value::TcpListener(_) => true,
             Value::TcpStream(_) => true,
+            Value::IoPoller(_) => true,
             Value::Arena(_) => true,
             Value::Mutex(_) => true,
             Value::AtomicInt(_) => true,
@@ -1502,6 +1902,26 @@ impl Value {
             Value::Float(fl) => write!(f, "{fl}"),
             Value::Bool(b) => write!(f, "{b}"),
             Value::String(s) => write!(f, "{s}"),
+            Value::Null => write!(f, "null"),
+            Value::Enum {
+                enum_name,
+                variant,
+                fields,
+                ..
+            } => {
+                write!(f, "{enum_name}.{variant}")?;
+                if !fields.is_empty() {
+                    write!(f, "(")?;
+                    for (i, v) in fields.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        v.fmt_with_seen(f, seen, depth + 1)?;
+                    }
+                    write!(f, ")")?;
+                }
+                Ok(())
+            }
             Value::Array(arr) => {
                 let id = Arc::as_ptr(arr) as usize;
                 if !seen.insert(id) {
@@ -1550,6 +1970,7 @@ impl Value {
             Value::ThreadPool(p) => write!(f, "<ThreadPool #{} ({} workers)>", p.id(), p.workers()),
             Value::TcpListener(l) => write!(f, "<TcpListener port={}>", l.port),
             Value::TcpStream(s) => write!(f, "<TcpStream #{}>", s.id),
+            Value::IoPoller(p) => write!(f, "<IoPoller #{}>", p.id),
             Value::Arena(a) => write!(
                 f,
                 "<Arena #{} (allocated={} bytes)>",

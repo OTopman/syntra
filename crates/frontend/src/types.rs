@@ -1,5 +1,5 @@
 use std::fmt;
-use syntra_syntax::ast::TypeRef;
+use syntra_syntax::ast::{TypePostfix, TypeRef};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {
@@ -8,8 +8,12 @@ pub enum Type {
     Bool,
     String,
     Void,
+    Null,
+    Never,
+    Nullable(Box<Type>),
     Array(Box<Type>),
     Class(String),
+    Enum(String),
     Interface(String),
     GenericParam(String),
     GenericInstance(String, Vec<Type>),
@@ -39,6 +43,8 @@ impl Type {
                 "bool" | "c_bool" => Type::Bool,
                 "string" => Type::String,
                 "void" => Type::Void,
+                "null" => Type::Null,
+                "never" => Type::Never,
                 "any" => Type::Any,
                 "func" => Type::Unknown,
                 custom => {
@@ -51,15 +57,27 @@ impl Type {
             }
         };
 
-        let dims = if type_ref.array_dims > 0 {
-            type_ref.array_dims
-        } else if type_ref.is_array {
-            1
+        if !type_ref.postfix_mods.is_empty() {
+            for m in &type_ref.postfix_mods {
+                match m {
+                    TypePostfix::Array => base = Type::Array(Box::new(base)),
+                    TypePostfix::Nullable => base = Type::Nullable(Box::new(base)),
+                }
+            }
         } else {
-            0
-        };
-        for _ in 0..dims {
-            base = Type::Array(Box::new(base));
+            let dims = if type_ref.array_dims > 0 {
+                type_ref.array_dims
+            } else if type_ref.is_array {
+                1
+            } else {
+                0
+            };
+            for _ in 0..dims {
+                base = Type::Array(Box::new(base));
+            }
+            if type_ref.is_nullable {
+                base = Type::Nullable(Box::new(base));
+            }
         }
         base
     }
@@ -68,9 +86,43 @@ impl Type {
         matches!(self, Type::Int | Type::Float)
     }
 
+    pub fn is_nullable(&self) -> bool {
+        matches!(self, Type::Nullable(_))
+    }
+
+    pub fn unwrap_nullable(&self) -> &Type {
+        match self {
+            Type::Nullable(inner) => inner,
+            other => other,
+        }
+    }
+
+    pub fn into_nullable(self) -> Type {
+        match self {
+            Type::Nullable(_) | Type::Null | Type::Unknown | Type::Any => self,
+            other => Type::Nullable(Box::new(other)),
+        }
+    }
+
+    /// Reference types that do not have a valid non-null zero-default and must be
+    /// initialized on class instances unless declared nullable (`[NULL-005]`).
+    pub fn requires_definite_field_init(&self) -> bool {
+        matches!(
+            self,
+            Type::Class(_)
+                | Type::Interface(_)
+                | Type::Enum(_)
+                | Type::Function { .. }
+                | Type::GenericInstance(_, _)
+        )
+    }
+
     fn is_invariant_compatible(&self, other: &Type) -> bool {
         if self == other || *self == Type::Unknown || *other == Type::Unknown {
             return true;
+        }
+        if let (Type::Nullable(a), Type::Nullable(b)) = (self, other) {
+            return a.is_invariant_compatible(b);
         }
         if let (Type::Array(a), Type::Array(b)) = (self, other) {
             return a.is_invariant_compatible(b);
@@ -88,6 +140,7 @@ impl Type {
 
     pub fn is_assignable_to(&self, target: &Type) -> bool {
         if self == target
+            || *self == Type::Never
             || *self == Type::Unknown
             || *target == Type::Unknown
             || *target == Type::Any
@@ -97,6 +150,24 @@ impl Type {
         // `Type::Any` is a sound top type only: any value widens to `any`,
         // but `any` NEVER implicitly narrows to a concrete type.
         if *self == Type::Any {
+            return false;
+        }
+
+        // `null` is only assignable to `T?`, `null`, `any`, or `<unknown>`.
+        if *self == Type::Null {
+            return matches!(target, Type::Nullable(_));
+        }
+
+        // Nullable targets accept `T?` (covariant in inner) or non-null `T` (widening).
+        if let Type::Nullable(dst_inner) = target {
+            if let Type::Nullable(src_inner) = self {
+                return src_inner.is_assignable_to(dst_inner);
+            }
+            return self.is_assignable_to(dst_inner);
+        }
+
+        // A nullable value `T?` NEVER implicitly narrows to a non-nullable target `T`.
+        if matches!(self, Type::Nullable(_)) {
             return false;
         }
 
@@ -158,8 +229,18 @@ impl fmt::Display for Type {
             Type::Bool => write!(f, "bool"),
             Type::String => write!(f, "string"),
             Type::Void => write!(f, "void"),
+            Type::Null => write!(f, "null"),
+            Type::Never => write!(f, "never"),
+            Type::Nullable(inner) => {
+                if matches!(inner.as_ref(), Type::Function { .. }) {
+                    write!(f, "({inner})?")
+                } else {
+                    write!(f, "{inner}?")
+                }
+            }
             Type::Array(elem) => write!(f, "{elem}[]"),
             Type::Class(name) => write!(f, "{name}"),
+            Type::Enum(name) => write!(f, "{name}"),
             Type::Interface(name) => write!(f, "{name}"),
             Type::GenericParam(name) => write!(f, "{name}"),
             Type::GenericInstance(name, args) => {

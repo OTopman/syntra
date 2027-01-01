@@ -71,11 +71,65 @@ const string DEFAULT_HOST = "127.0.0.1";
 
 ---
 
-## 🛡️ Null Safety
+## 🛡️ Compile-Time Null Safety (`T?`)
 
-In Syntra, primitive types (`int`, `float`, `bool`) cannot be null. Reference variables can be initialized with `new` and checked before use:
+Syntra types are **non-nullable by default**. A variable of type `User`, `string`, `int`, `float`, `bool`, or `int[]` can never hold `null`. To opt into nullability for any type (including primitives, classes, interfaces, enums, arrays, and function types), append `?`:
 
 ```syntra
-User user = new User(1, "alice");
-user.display();
+User? maybeUser = null;
+int? score = 0;         // Distinct from null!
+int?[] scores = [0, null, 42];
+int[]? maybeList = null;
+((int) => int)? mapper = null;
+```
+
+### Null-Safety Operators
+
+| Operator | Meaning | Example |
+| :--- | :--- | :--- |
+| `?.` | Safe member access / method call (short-circuits to `null`) | `string? city = user?.address?.city;` |
+| `?[` | Safe indexing (short-circuits to `null`) | `int? first = maybeList?[0];` |
+| `??` | Null-coalescing fallback (short-circuits right-hand side) | `string label = name ?? "guest";` |
+| `!` | Checked non-null assertion (throws `NullReferenceError` with stack trace on `null`) | `User u = maybeUser!;` |
+
+### Flow-Sensitive Smart Narrowing
+
+The type checker automatically narrows nullable local variables and parameters to their non-nullable type `T` after null checks:
+
+```syntra
+func greet(User? user): string {
+    if (user == null) {
+        return "anonymous";
+    }
+    // `user` is automatically narrowed to `User` here:
+    return "Hello, " + user.name;
+}
+```
+
+Smart narrowing also tracks `if (x != null)`, `&&` / `||` short-circuit conditions, `while (node != null)`, and invalidates narrowing on reassignment or mutable closure capture.
+
+### Definite Field Initialization & Null-Safe Helpers
+
+- Non-nullable reference fields (`Class`, `Interface`, `Enum`, `Function`) on classes must be initialized either inline or in every constructor, or declared nullable (`T?`) (`[NULL-005]`).
+- Built-in `Error.cause` has type `Error?` (check with `err.cause?.message` or `err.hasCause()`).
+- Opt-in null-safe helpers: `Map.getOrNull(key): V?`, `Array.getOrNull(i): T?`, `Array.firstOrNull(): T?`, `Array.lastOrNull(): T?`, `System.getEnvOrNull(name): string?`.
+
+---
+
+## 🧩 Tagged-Union Enums
+
+Syntra `enum` declarations support unit variants, typed payload variants, generics, methods, structural equality (`==`/`!=`), and formatting (`.toString()`):
+
+```syntra
+public enum Result<T, E> {
+    Ok(T value),
+    Err(E error),
+
+    public func isOk(): bool {
+        return match (this) {
+            Result.Ok(_) => true,
+            Result.Err(_) => false,
+        };
+    }
+}
 ```

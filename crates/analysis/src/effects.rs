@@ -442,7 +442,9 @@ impl EffectAnalyzer {
             }
             "syntra_file_exists" | "syntra_file_size" => effect(true, false, false, true, false),
             "syntra_file_canonical_path" => effect(true, false, true, true, false),
-            "syntra_system_args" | "syntra_system_getenv" => effect(true, false, true, true, false),
+            "syntra_system_args" | "syntra_system_getenv" | "syntra_system_getenv_or_null" => {
+                effect(true, false, true, true, false)
+            }
             "syntra_system_time_ms"
             | "syntra_system_monotonic_ms"
             | "syntra_system_exec"
@@ -453,6 +455,26 @@ impl EffectAnalyzer {
             // Network and server operations may block, mutate connection state, or create workers.
             "syntra_http_serve_reactor"
             | "syntra_tcp_accept"
+            | "syntra_tcp_accept_raw"
+            | "syntra_tcp_try_accept"
+            | "syntra_tcp_listener_set_nonblocking"
+            | "syntra_tcp_set_nonblocking"
+            | "syntra_tcp_try_read_bytes"
+            | "syntra_tcp_try_write_bytes"
+            | "syntra_tcp_try_write"
+            | "syntra_tcp_start_accept_tls"
+            | "syntra_tcp_step_tls_handshake"
+            | "syntra_tcp_tls_pending_interest"
+            | "syntra_iopoller_new"
+            | "syntra_iopoller_backend"
+            | "syntra_iopoller_register_listener"
+            | "syntra_iopoller_register_stream"
+            | "syntra_iopoller_modify_stream"
+            | "syntra_iopoller_deregister_listener"
+            | "syntra_iopoller_deregister_stream"
+            | "syntra_iopoller_poll"
+            | "syntra_iopoller_wake"
+            | "syntra_iopoller_close"
             | "syntra_tcp_close"
             | "syntra_tcp_listener_close"
             | "syntra_tcp_connect"
@@ -545,9 +567,26 @@ impl EffectAnalyzer {
             | "syntra_arena_reset" => effect(true, true, true, false, false),
 
             // Runtime error state is shared mutable state; formatting and parsing allocate strings.
-            "syntra_clear_error" | "syntra_set_error" => effect(true, true, false, false, false),
-            "syntra_get_error" | "syntra_has_error" => effect(true, false, false, false, false),
-            "syntra_bool_to_str"
+            "syntra_clear_error" => effect(true, true, false, false, false),
+            "syntra_set_error"
+            | "syntra_set_typed_error"
+            | "syntra_throw_error"
+            | "syntra_rethrow_error"
+            | "syntra_trace_push"
+            | "syntra_error_with_code"
+            | "syntra_error_with_cause" => effect(true, true, true, false, false),
+            "syntra_get_error"
+            | "syntra_get_error_obj"
+            | "syntra_has_error"
+            | "syntra_error_has_cause"
+            | "syntra_obj_is_instance" => effect(true, false, false, false, false),
+            "syntra_error_new"
+            | "syntra_error_wrap"
+            | "syntra_error_to_string"
+            | "syntra_stack_frame_to_string" => effect(true, false, true, false, false),
+            "syntra_print_unhandled_error" => effect(true, false, false, true, false),
+            "syntra_any_to_str"
+            | "syntra_bool_to_str"
             | "syntra_concat_str"
             | "syntra_concat_str_new"
             | "syntra_concat_str3"
@@ -581,9 +620,10 @@ impl EffectAnalyzer {
             | "syntra_ws_compute_accept"
             | "syntra_crypto_sha256" => effect(true, false, true, false, false),
             "syntra_free" => effect(true, true, false, false, false),
-            "syntra_schema_register" | "syntra_class_layout_register" | "syntra_obj_set_type" => {
-                effect(true, true, true, false, false)
-            }
+            "syntra_schema_register"
+            | "syntra_class_layout_register"
+            | "syntra_class_register_parent"
+            | "syntra_obj_set_type" => effect(true, true, true, false, false),
 
             // Unknown foreign/runtime calls are conservatively effectful. This prevents a new
             // intrinsic from being reported as deterministic pure before its contract is added.

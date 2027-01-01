@@ -10,12 +10,17 @@ use logos::Logos;
 use syntra_diagnostics::{Diagnostic, Span};
 
 pub fn tokenize(source: &str) -> (Vec<(Token, Span)>, Vec<Diagnostic>) {
+    tokenize_with_file_id(source, 0)
+}
+
+pub fn tokenize_with_file_id(source: &str, file_id: u32) -> (Vec<(Token, Span)>, Vec<Diagnostic>) {
     let mut lexer = Token::lexer(source);
     let mut tokens = Vec::new();
     let mut diagnostics = Vec::new();
 
     while let Some(res) = lexer.next() {
-        let span = Span::from(lexer.span());
+        let range = lexer.span();
+        let span = Span::with_file(range.start, range.end, file_id);
         match res {
             Ok(Token::Comment) => {} // Skip regular trivia comments
             Ok(token) => tokens.push((token, span)),
@@ -32,12 +37,16 @@ pub fn tokenize(source: &str) -> (Vec<(Token, Span)>, Vec<Diagnostic>) {
 }
 
 pub fn parse(source: &str) -> Result<Program, Vec<Diagnostic>> {
-    let (tokens, mut diagnostics) = tokenize(source);
+    parse_with_file_id(source, 0)
+}
+
+pub fn parse_with_file_id(source: &str, file_id: u32) -> Result<Program, Vec<Diagnostic>> {
+    let (tokens, mut diagnostics) = tokenize_with_file_id(source, file_id);
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
 
-    let end_span = Span::new(source.len(), source.len());
+    let end_span = Span::with_file(source.len(), source.len(), file_id);
     let mut parser = Parser::new(&tokens, end_span);
 
     match parser.parse_program_recovering() {
@@ -351,5 +360,183 @@ mod tests {
                 ..
             } if matches!(**expr, ast::Expr::Index { .. })
         ));
+    }
+
+    #[test]
+    fn test_parse_nullable_types_and_null_operators() {
+        let src = r#"
+        func demo(int? a, int?[] b, int[]? c, int?[]? d, Map<string, User?> m, ((int) => string)? f): string? {
+            string? x = null;
+            string? y = a?.toString();
+            int? z = b?[0];
+            string w = x ?? y ?? "fallback";
+            int raw = z!;
+            bool eq = x == null || y != null;
+            int prec = a ?? 1 + 2;
+            return w;
+        }
+        "#;
+        let prog = parse(src).expect("Nullable types and operators should parse");
+        let Item::Function(f) = &prog.items[0] else {
+            panic!("expected function");
+        };
+        assert_eq!(f.params.len(), 6);
+        assert!(f.params[0].ty.is_nullable);
+        assert_eq!(
+            f.params[0].ty.postfix_mods,
+            vec![ast::TypePostfix::Nullable]
+        );
+        assert_eq!(
+            f.params[1].ty.postfix_mods,
+            vec![ast::TypePostfix::Nullable, ast::TypePostfix::Array]
+        );
+        assert!(!f.params[1].ty.is_nullable);
+        assert_eq!(
+            f.params[2].ty.postfix_mods,
+            vec![ast::TypePostfix::Array, ast::TypePostfix::Nullable]
+        );
+        assert!(f.params[2].ty.is_nullable);
+        assert_eq!(
+            f.params[3].ty.postfix_mods,
+            vec![
+                ast::TypePostfix::Nullable,
+                ast::TypePostfix::Array,
+                ast::TypePostfix::Nullable
+            ]
+        );
+        assert!(f.params[3].ty.is_nullable);
+        assert!(f.params[4].ty.generic_args[1].is_nullable);
+        assert!(f.params[5].ty.is_nullable);
+        assert!(f.params[5].ty.fn_params.is_some());
+        assert!(f.return_type.as_ref().unwrap().is_nullable);
+
+        // Verify `x ?? y ?? "fallback"` is right-associative: x ?? (y ?? "fallback")
+        let Stmt::VarDecl { init: w_init, .. } = &f.body.statements[3] else {
+            panic!("expected VarDecl for w");
+        };
+        assert!(matches!(
+            w_init,
+            ast::Expr::NullCoalesce { right, .. } if matches!(**right, ast::Expr::NullCoalesce { .. })
+        ));
+
+        // Verify `a ?? 1 + 2` binds `+` tighter than `??`: a ?? (1 + 2)
+        let Stmt::VarDecl {
+            init: prec_init, ..
+        } = &f.body.statements[6]
+        else {
+            panic!("expected VarDecl for prec");
+        };
+        assert!(matches!(
+            prec_init,
+            ast::Expr::NullCoalesce { right, .. } if matches!(**right, ast::Expr::Binary { op: ast::BinaryOp::Add, .. })
+        ));
+
+        // Verify `int??` is rejected with [NULL-004]
+        let bad = parse("func bad(int?? x): void {}").expect_err("T?? must be rejected");
+        assert!(
+            bad.iter().any(|d| d.code == "NULL-004"),
+            "expected NULL-004, got {bad:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_enums_match_and_contextual_router_match() {
+        let src = r#"
+        public enum Role {
+            Rider,
+            Driver,
+            Admin
+        }
+
+        enum RideState {
+            Requested,
+            Assigned(int driverId, int etaSeconds),
+            Cancelled(string),
+
+            public func isTerminal(): bool {
+                return match (this) {
+                    RideState.Cancelled(_) => true,
+                    _ => false,
+                };
+            }
+        }
+
+        public enum Result<T, E> {
+            Ok(T value),
+            Err(E error),
+        }
+
+        func handle(RideState s, int? maybe, Router router): int {
+            Result<int, string> r = Result<int, string>.Ok(200);
+            bool matched = router.match("GET", "/health", []);
+            int code = match s {
+                RideState.Requested => 0,
+                RideState.Assigned(d, eta) if eta > 0 => {
+                    int bonus = d + eta;
+                    bonus
+                }
+                RideState.Assigned(_, _) | RideState.Cancelled(_) => -1,
+            };
+            match (maybe) {
+                null => throw new ValueError("missing"),
+                n => {
+                    println(n);
+                }
+            }
+            return code;
+        }
+        "#;
+        let prog = parse(src).expect("Enums, match expr/stmt, and router.match must parse cleanly");
+        assert_eq!(prog.items.len(), 4);
+        let Item::Enum(role) = &prog.items[0] else {
+            panic!("expected Role enum");
+        };
+        assert_eq!(role.visibility, ast::Visibility::Public);
+        assert_eq!(role.variants.len(), 3);
+
+        let Item::Enum(ride) = &prog.items[1] else {
+            panic!("expected RideState enum");
+        };
+        assert_eq!(ride.variants.len(), 3);
+        assert_eq!(ride.variants[1].fields.len(), 2);
+        assert_eq!(ride.variants[1].fields[0].name, "driverId");
+        assert_eq!(ride.variants[2].fields.len(), 1);
+        assert_eq!(ride.methods.len(), 1);
+
+        let Item::Enum(res) = &prog.items[2] else {
+            panic!("expected Result enum");
+        };
+        assert_eq!(res.generic_params, vec!["T".to_string(), "E".to_string()]);
+
+        let Item::Function(h) = &prog.items[3] else {
+            panic!("expected handle function");
+        };
+        // stmt 0: Result<int, string>.Ok(200)
+        let Stmt::VarDecl { init: r_init, .. } = &h.body.statements[0] else {
+            panic!("expected Result VarDecl");
+        };
+        assert!(matches!(
+            r_init,
+            ast::Expr::Call { callee, .. } if matches!(**callee, ast::Expr::GenericMember { .. })
+        ));
+        // stmt 1: router.match(...) remains a normal Call on MemberAccess
+        let Stmt::VarDecl { init: m_init, .. } = &h.body.statements[1] else {
+            panic!("expected router.match VarDecl");
+        };
+        assert!(matches!(
+            m_init,
+            ast::Expr::Call { callee, .. }
+                if matches!(**callee, ast::Expr::MemberAccess { ref member, .. } if member == "match")
+        ));
+        // stmt 2: match expression
+        let Stmt::VarDecl {
+            init: code_init, ..
+        } = &h.body.statements[2]
+        else {
+            panic!("expected code VarDecl");
+        };
+        assert!(matches!(code_init, ast::Expr::Match { arms, .. } if arms.len() == 3));
+        // stmt 3: match statement
+        assert!(matches!(h.body.statements[3], ast::Stmt::Match { .. }));
     }
 }

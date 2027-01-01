@@ -499,6 +499,7 @@ public class Lexer {
         // Keyword recognition
         if (word == "func" || word == "fn") { return new Token("KwFunc", word, span); }
         if (word == "class") { return new Token("KwClass", word, span); }
+        if (word == "enum") { return new Token("KwEnum", word, span); }
         if (word == "interface") { return new Token("KwInterface", word, span); }
         if (word == "namespace") { return new Token("KwNamespace", word, span); }
         if (word == "import") { return new Token("KwImport", word, span); }
@@ -518,6 +519,7 @@ public class Lexer {
         if (word == "this") { return new Token("KwThis", word, span); }
         if (word == "true") { return new Token("KwTrue", word, span); }
         if (word == "false") { return new Token("KwFalse", word, span); }
+        if (word == "null") { return new Token("KwNull", word, span); }
         if (word == "public") { return new Token("KwPublic", word, span); }
         if (word == "private") { return new Token("KwPrivate", word, span); }
         if (word == "static") { return new Token("KwStatic", word, span); }
@@ -583,11 +585,16 @@ public class Lexer {
         if (c == 47) { return new Token("Slash", "/", span); }
         if (c == 37) { return new Token("Percent", "%", span); }
 
-        if (c == 61) { // '=' or '=='
+        if (c == 61) { // '=', '==', or '=>'
             if (this.peek() == 61) {
                 this.advance();
                 span.end = this.pos;
                 return new Token("EqualEqual", "==", span);
+            }
+            if (this.peek() == 62) {
+                this.advance();
+                span.end = this.pos;
+                return new Token("FatArrow", "=>", span);
             }
             return new Token("Assign", "=", span);
         }
@@ -625,10 +632,32 @@ public class Lexer {
             return new Token("AmpAmp", "&&", span);
         }
 
-        if (c == 124 && this.peek() == 124) { // '||'
-            this.advance();
-            span.end = this.pos;
-            return new Token("PipePipe", "||", span);
+        if (c == 124) { // '||' or '|'
+            if (this.peek() == 124) {
+                this.advance();
+                span.end = this.pos;
+                return new Token("PipePipe", "||", span);
+            }
+            return new Token("Pipe", "|", span);
+        }
+
+        if (c == 63) { // '?.', '?[', '??', or '?'
+            if (this.peek() == 46) {
+                this.advance();
+                span.end = this.pos;
+                return new Token("QuestionDot", "?.", span);
+            }
+            if (this.peek() == 91) {
+                this.advance();
+                span.end = this.pos;
+                return new Token("QuestionBracket", "?[", span);
+            }
+            if (this.peek() == 63) {
+                this.advance();
+                span.end = this.pos;
+                return new Token("QuestionQuestion", "??", span);
+            }
+            return new Token("Question", "?", span);
         }
 
         string unkMsg = "LEXER ERROR at " + startLine + ":" + startCol + ": Unexpected character '" + this.src.charAt(startPos) + "'";
@@ -810,7 +839,7 @@ public class Parser {
     /// @returns Assignment or higher-precedence expression node.
     /// @since v0.1.0
     func parseAssignment(): AstNode {
-        AstNode expr = this.parseLogicalOr();
+        AstNode expr = this.parseNullCoalesce();
 
         if (this.matchToken("Assign")) {
             Token eqTok = this.tokens[this.pos - 1];
@@ -819,6 +848,22 @@ public class Parser {
             assignNode.addChild(expr);
             assignNode.addChild(value);
             return assignNode;
+        }
+
+        return expr;
+    }
+
+    /// Parses null-coalescing expressions (`a ?? b`).
+    func parseNullCoalesce(): AstNode {
+        AstNode expr = this.parseLogicalOr();
+
+        if (this.matchToken("QuestionQuestion")) {
+            Token opTok = this.tokens[this.pos - 1];
+            AstNode right = this.parseNullCoalesce();
+            AstNode coal = this.allocNode("NullCoalesce", "??", 0, opTok.span);
+            coal.addChild(expr);
+            coal.addChild(right);
+            return coal;
         }
 
         return expr;
@@ -984,6 +1029,40 @@ public class Parser {
                 AstNode memberNode = this.allocNode("MemberAccess", memberTok.text, 0, memberTok.span);
                 memberNode.addChild(expr);
                 expr = memberNode;
+            } else if (this.matchToken("QuestionDot")) { // Null-safe Member Access / Call: expr?.member
+                Token memberTok = this.consume("Identifier", "Expected member identifier after '?.'");
+                if (this.matchToken("LParen")) {
+                    AstNode callNode = this.allocNode("SafeCall", memberTok.text, 0, memberTok.span);
+                    callNode.addChild(expr);
+                    if (this.check("RParen") == false) {
+                        bool moreArgs = true;
+                        while (moreArgs) {
+                            callNode.addChild(this.parseExpression());
+                            if (this.matchToken("Comma") == false) {
+                                moreArgs = false;
+                            }
+                        }
+                    }
+                    this.consume("RParen", "Expected ')' after safe call arguments");
+                    expr = callNode;
+                } else {
+                    AstNode memberNode = this.allocNode("SafeMemberAccess", memberTok.text, 0, memberTok.span);
+                    memberNode.addChild(expr);
+                    expr = memberNode;
+                }
+            } else if (this.matchToken("QuestionBracket")) { // Null-safe Index: expr?[index]
+                Token qbracket = this.tokens[this.pos - 1];
+                AstNode indexExpr = this.parseExpression();
+                this.consume("RBracket", "Expected ']' after safe index expression");
+                AstNode indexNode = this.allocNode("SafeIndex", "", 0, qbracket.span);
+                indexNode.addChild(expr);
+                indexNode.addChild(indexExpr);
+                expr = indexNode;
+            } else if (this.matchToken("Bang")) { // Non-null assertion: expr!
+                Token bangTok = this.tokens[this.pos - 1];
+                AstNode assertNode = this.allocNode("NonNullAssert", "!", 0, bangTok.span);
+                assertNode.addChild(expr);
+                expr = assertNode;
             } else if (this.matchToken("LBracket")) { // Index Access: expr[index]
                 Token lbracket = this.tokens[this.pos - 1];
                 AstNode indexExpr = this.parseExpression();
@@ -1021,6 +1100,12 @@ public class Parser {
         }
         if (this.matchToken("KwFalse")) {
             return this.allocNode("BoolLit", "false", 0, tok.span);
+        }
+        if (this.matchToken("KwNull")) {
+            return this.allocNode("NullLit", "null", 0, tok.span);
+        }
+        if (this.isStartOfMatch()) {
+            return this.parseMatchExpr();
         }
         if (this.matchToken("Identifier")) {
             return this.allocNode("Identifier", tok.text, 0, tok.span);
@@ -1098,6 +1183,81 @@ public class Parser {
     ///
     /// @returns Statement `AstNode`.
     /// @since v0.1.0
+    func isStartOfMatch(): bool {
+        if (this.check("Identifier") == false || this.peek().text != "match") {
+            return false;
+        }
+        if (this.pos + 1 >= this.count) {
+            return false;
+        }
+        string nextK = this.tokens[this.pos + 1].kind;
+        if (nextK == "LParen") {
+            int depth = 1;
+            int idx = this.pos + 2;
+            while (idx < this.count && depth > 0) {
+                string k = this.tokens[idx].kind;
+                if (k == "LParen") {
+                    depth = depth + 1;
+                } else if (k == "RParen") {
+                    depth = depth - 1;
+                }
+                idx = idx + 1;
+            }
+            return depth == 0 && idx < this.count && this.tokens[idx].kind == "LBrace";
+        }
+        int scan = this.pos + 1;
+        while (scan < this.count) {
+            string k = this.tokens[scan].kind;
+            if (k == "LBrace") {
+                return true;
+            }
+            if (k == "Semicolon" || k == "RBrace" || k == "EOF") {
+                return false;
+            }
+            scan = scan + 1;
+        }
+        return false;
+    }
+
+    func parseMatchExpr(): AstNode {
+        Token matchTok = this.advance();
+        AstNode scrutinee = this.allocNode("EmptyNode", "", 0, matchTok.span);
+        if (this.matchToken("LParen")) {
+            scrutinee = this.parseExpression();
+            this.consume("RParen", "Expected ')' after match scrutinee");
+        } else {
+            scrutinee = this.parseExpression();
+        }
+        this.consume("LBrace", "Expected '{' to start match arms");
+        AstNode matchNode = this.allocNode("MatchExpr", "", 0, matchTok.span);
+        matchNode.addChild(scrutinee);
+
+        while (this.check("RBrace") == false && this.isEof() == false) {
+            Token armTok = this.peek();
+            AstNode armNode = this.allocNode("MatchArm", "", 0, armTok.span);
+            // Parse pattern tokens until '=>' or 'if'
+            string patText = "";
+            while (this.check("FatArrow") == false && this.check("KwIf") == false && this.isEof() == false) {
+                Token pt = this.advance();
+                patText = patText + pt.text;
+            }
+            armNode.name = patText;
+            if (this.matchToken("KwIf")) {
+                armNode.addChild(this.parseExpression());
+            }
+            this.consume("FatArrow", "Expected '=>' in match arm");
+            if (this.check("LBrace")) {
+                armNode.addChild(this.parseBlock());
+            } else {
+                armNode.addChild(this.parseExpression());
+            }
+            this.matchToken("Comma");
+            matchNode.addChild(armNode);
+        }
+        this.consume("RBrace", "Expected '}' after match arms");
+        return matchNode;
+    }
+
     func isGenericVarDecl(): bool {
         if (this.pos + 1 >= this.count || this.tokens[this.pos + 1].kind != "Less") {
             return false;
@@ -1110,7 +1270,7 @@ public class Parser {
                 depth = depth + 1;
             } else if (k == "Greater") {
                 depth = depth - 1;
-            } else if (k != "Identifier" && k != "KwInt" && k != "KwFloat" && k != "KwBool" && k != "KwString" && k != "KwVoid" && k != "Comma" && k != "LBracket" && k != "RBracket") {
+            } else if (k != "Identifier" && k != "KwInt" && k != "KwFloat" && k != "KwBool" && k != "KwString" && k != "KwVoid" && k != "Comma" && k != "LBracket" && k != "RBracket" && k != "Question" && k != "QuestionBracket") {
                 return false;
             }
             idx = idx + 1;
@@ -1118,8 +1278,17 @@ public class Parser {
         if (depth != 0 || idx >= this.count) {
             return false;
         }
-        if (this.tokens[idx].kind == "LBracket" && idx + 1 < this.count && this.tokens[idx + 1].kind == "RBracket") {
-            idx = idx + 2;
+        bool scanningPost = true;
+        while (scanningPost && idx < this.count) {
+            if (this.tokens[idx].kind == "Question") {
+                idx = idx + 1;
+            } else if (this.tokens[idx].kind == "LBracket" && idx + 1 < this.count && this.tokens[idx + 1].kind == "RBracket") {
+                idx = idx + 2;
+            } else if (this.tokens[idx].kind == "QuestionBracket" && idx + 1 < this.count && this.tokens[idx + 1].kind == "RBracket") {
+                idx = idx + 2;
+            } else {
+                scanningPost = false;
+            }
         }
         return idx < this.count && this.tokens[idx].kind == "Identifier";
     }
@@ -1132,7 +1301,13 @@ public class Parser {
             if (this.pos + 1 < this.count && this.tokens[this.pos + 1].kind == "Identifier") {
                 return true;
             }
-            if (this.pos + 3 < this.count && this.tokens[this.pos + 1].kind == "LBracket" && this.tokens[this.pos + 2].kind == "RBracket" && this.tokens[this.pos + 3].kind == "Identifier") {
+            if (this.pos + 2 < this.count && this.tokens[this.pos + 1].kind == "Question" && this.tokens[this.pos + 2].kind == "Identifier") {
+                return true;
+            }
+            if (this.pos + 3 < this.count && (this.tokens[this.pos + 1].kind == "LBracket" || this.tokens[this.pos + 1].kind == "QuestionBracket") && this.tokens[this.pos + 2].kind == "RBracket" && this.tokens[this.pos + 3].kind == "Identifier") {
+                return true;
+            }
+            if (this.pos + 4 < this.count && (this.tokens[this.pos + 1].kind == "LBracket" || this.tokens[this.pos + 1].kind == "QuestionBracket") && this.tokens[this.pos + 2].kind == "RBracket" && this.tokens[this.pos + 3].kind == "Question" && this.tokens[this.pos + 4].kind == "Identifier") {
                 return true;
             }
             if (this.isGenericVarDecl()) {
@@ -1164,9 +1339,19 @@ public class Parser {
             }
             typeName = typeName + "<" + argsText + ">";
         }
-        if (this.matchToken("LBracket")) {
-            this.consume("RBracket", "Expected ']' for array type");
-            typeName = typeName + "[]";
+        bool scanningPost = true;
+        while (scanningPost) {
+            if (this.matchToken("Question")) {
+                typeName = typeName + "?";
+            } else if (this.matchToken("QuestionBracket")) {
+                this.consume("RBracket", "Expected ']' for nullable array type");
+                typeName = typeName + "?[]";
+            } else if (this.matchToken("LBracket")) {
+                this.consume("RBracket", "Expected ']' for array type");
+                typeName = typeName + "[]";
+            } else {
+                scanningPost = false;
+            }
         }
         return typeName;
     }
@@ -1186,6 +1371,10 @@ public class Parser {
 
         if (this.check("KwIf")) {
             return this.parseIfStatement();
+        }
+
+        if (this.isStartOfMatch()) {
+            return this.parseMatchExpr();
         }
 
         if (this.check("KwWhile")) {
@@ -1319,19 +1508,31 @@ public class Parser {
         AstNode tryBlock = this.parseBlock();
         string catchParam = "";
         AstNode catchBody = this.allocNode("Block", "", 0, tryTok.span);
-        if (this.matchToken("KwCatch")) {
-            this.consume("LParen", "Expected '(' after 'catch'");
-            if (this.check("RParen") == false) {
-                Token firstTok = this.advance();
-                if (this.check("Identifier")) {
-                    Token pName = this.advance();
-                    catchParam = pName.text;
-                } else {
-                    catchParam = firstTok.text;
+        bool firstCatch = true;
+        while (this.matchToken("KwCatch")) {
+            string thisParam = "";
+            if (this.matchToken("LParen")) {
+                if (this.check("RParen") == false) {
+                    Token firstTok = this.advance();
+                    if (this.check("Identifier")) {
+                        Token pName = this.advance();
+                        thisParam = pName.text;
+                    } else {
+                        thisParam = firstTok.text;
+                    }
                 }
+                this.consume("RParen", "Expected ')' after catch parameter");
             }
-            this.consume("RParen", "Expected ')' after catch parameter");
-            catchBody = this.parseBlock();
+            AstNode body = this.parseBlock();
+            if (firstCatch) {
+                catchParam = thisParam;
+                catchBody = body;
+                firstCatch = false;
+            }
+        }
+        if (this.check("Identifier") && this.peek().text == "finally") {
+            this.advance();
+            AstNode _finBody = this.parseBlock();
         }
         AstNode tryNode = this.allocNode("TryStmt", catchParam, 0, tryTok.span);
         tryNode.addChild(tryBlock);
@@ -1341,9 +1542,12 @@ public class Parser {
 
     func parseThrowStatement(): AstNode {
         Token throwTok = this.consume("KwThrow", "Expected 'throw'");
+        AstNode throwNode = this.allocNode("ThrowStmt", "", 0, throwTok.span);
+        if (this.matchToken("Semicolon")) {
+            return throwNode;
+        }
         AstNode expr = this.parseExpression();
         this.matchToken("Semicolon");
-        AstNode throwNode = this.allocNode("ThrowStmt", "", 0, throwTok.span);
         throwNode.addChild(expr);
         return throwNode;
     }
@@ -1388,6 +1592,8 @@ public class Parser {
                 nsNode.addChild(this.parseFunctionDecl());
             } else if (this.check("KwClass")) {
                 nsNode.addChild(this.parseClassDecl());
+            } else if (this.check("KwEnum")) {
+                nsNode.addChild(this.parseEnumDecl());
             } else if (this.check("KwNamespace")) {
                 nsNode.addChild(this.parseNamespaceDecl());
             } else if (this.check("KwImport")) {
@@ -1538,6 +1744,65 @@ public class Parser {
         return classNode;
     }
 
+    /// Parses an `enum Name { ... }` declaration.
+    func parseEnumDecl(): AstNode {
+        Token enumTok = this.consume("KwEnum", "Expected 'enum'");
+        Token nameTok = this.consume("Identifier", "Expected enum name");
+        if (this.matchToken("Less")) {
+            int depth = 1;
+            while (depth > 0 && this.isEof() == false) {
+                Token gt = this.advance();
+                if (gt.kind == "Less") { depth = depth + 1; }
+                else if (gt.kind == "Greater") { depth = depth - 1; }
+            }
+        }
+        AstNode enumNode = this.allocNode("EnumDecl", nameTok.text, 0, enumTok.span);
+        this.consume("LBrace", "Expected '{' for enum body");
+
+        while (this.check("RBrace") == false && this.isEof() == false) {
+            bool isStatic = false;
+            while (this.check("KwPublic") || this.check("KwPrivate") || this.check("KwStatic")) {
+                if (this.check("KwStatic")) { isStatic = true; }
+                this.advance();
+            }
+            if (this.check("KwFunc") || (this.check("Identifier") && this.peek().text == "fn")) {
+                AstNode mNode = this.parseFunctionDecl();
+                if (isStatic) { mNode.intVal = 1; }
+                enumNode.addChild(mNode);
+            } else if (this.check("Identifier")) {
+                Token vTok = this.advance();
+                AstNode vNode = this.allocNode("EnumVariant", vTok.text, 0, vTok.span);
+                if (this.matchToken("LParen")) {
+                    if (this.check("RParen") == false) {
+                        bool moreFields = true;
+                        while (moreFields && this.isEof() == false) {
+                            Token fTok = this.peek();
+                            string fType = this.parseTypeSpec();
+                            string fName = "";
+                            if (this.check("Identifier")) {
+                                fName = this.advance().text;
+                            }
+                            AstNode fNode = this.allocNode("EnumField", fName, 0, fTok.span);
+                            fNode.extra = fType;
+                            vNode.addChild(fNode);
+                            if (this.matchToken("Comma") == false) {
+                                moreFields = false;
+                            }
+                        }
+                    }
+                    this.consume("RParen", "Expected ')' after enum variant payload");
+                }
+                this.matchToken("Comma");
+                this.matchToken("Semicolon");
+                enumNode.addChild(vNode);
+            } else {
+                this.advance();
+            }
+        }
+        this.consume("RBrace", "Expected '}' at end of enum body");
+        return enumNode;
+    }
+
     /// Parses a complete compilation unit into a `Program` AST root node.
     ///
     /// Consumes tokens until EOF, parsing top-level functions, classes, namespaces, and statements.
@@ -1556,6 +1821,8 @@ public class Parser {
                 prog.addChild(this.parseFunctionDecl());
             } else if (this.check("KwClass")) {
                 prog.addChild(this.parseClassDecl());
+            } else if (this.check("KwEnum")) {
+                prog.addChild(this.parseEnumDecl());
             } else if (this.check("KwNamespace")) {
                 prog.addChild(this.parseNamespaceDecl());
             } else if (this.check("KwImport")) {

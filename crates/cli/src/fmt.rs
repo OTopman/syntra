@@ -117,6 +117,87 @@ pub fn format_source(source: &str) -> String {
     out
 }
 
+/// Formats only lines `start_line..=end_line` (0-based, inclusive) while computing true
+/// brace/string/comment indentation context from all preceding lines.
+pub fn format_line_range(source: &str, start_line: usize, end_line: usize) -> String {
+    let mut out = String::new();
+    let mut indent_level: usize = 0;
+    let mut block_comment_depth: usize = 0;
+    let mut str_mode = ScanStringMode::None;
+
+    for (idx, raw_line) in source.lines().enumerate() {
+        if idx > end_line {
+            break;
+        }
+        let in_range = idx >= start_line;
+        if in_range && idx > start_line {
+            out.push('\n');
+        }
+
+        if str_mode != ScanStringMode::None {
+            let scan = format_and_scan_line(raw_line, &mut block_comment_depth, &mut str_mode);
+            if in_range {
+                out.push_str(&scan.formatted);
+            }
+            continue;
+        }
+
+        let trimmed_end = raw_line.trim_end();
+        let trimmed = trimmed_end.trim_start();
+
+        if block_comment_depth > 0 {
+            if in_range && !trimmed.is_empty() {
+                append_indent(&mut out, indent_level);
+                if trimmed.starts_with('*') {
+                    out.push(' ');
+                }
+                out.push_str(trimmed);
+            }
+            let chars: Vec<char> = trimmed.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
+                    block_comment_depth += 1;
+                    i += 2;
+                } else if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '/' {
+                    block_comment_depth = block_comment_depth.saturating_sub(1);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if trimmed.starts_with("//") {
+            if in_range {
+                append_indent(&mut out, indent_level);
+                out.push_str(trimmed);
+            }
+            continue;
+        }
+
+        let scan = format_and_scan_line(trimmed, &mut block_comment_depth, &mut str_mode);
+        indent_level = indent_level.saturating_sub(scan.leading_closers);
+
+        if in_range {
+            append_indent(&mut out, indent_level);
+            out.push_str(&scan.formatted);
+        }
+
+        let remaining_closes = scan.total_closes.saturating_sub(scan.leading_closers);
+        indent_level = indent_level
+            .saturating_add(scan.total_opens)
+            .saturating_sub(remaining_closes);
+    }
+
+    out
+}
+
 fn append_indent(buf: &mut String, level: usize) {
     for _ in 0..level {
         buf.push_str("    ");

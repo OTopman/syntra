@@ -173,12 +173,15 @@ func main(): int {
     .expect("write consumer_test.syn");
 
     // 3. Reject untrusted signer before extracting
+    let cache_dir = root.join("cache");
+    let empty_cache_dir = root.join("empty_cache");
     let wrong_signer_out = Command::new(syn_bin())
         .arg("install")
         .arg("--registry")
         .arg(&registry_dir)
         .arg("--expected-signer")
         .arg(&wrong_pub_hex)
+        .env("SYNTRA_PACKAGE_CACHE_DIR", &cache_dir)
         .current_dir(&consumer_dir)
         .output()
         .expect("run syn install with wrong signer");
@@ -194,6 +197,7 @@ func main(): int {
         .arg(&registry_dir)
         .arg("--expected-signer")
         .arg(&pub_hex)
+        .env("SYNTRA_PACKAGE_CACHE_DIR", &cache_dir)
         .current_dir(&consumer_dir)
         .output()
         .expect("run syn install with valid signer");
@@ -241,6 +245,7 @@ func main(): int {
         .arg(&registry_dir)
         .arg("--expected-signer")
         .arg(&pub_hex)
+        .env("SYNTRA_PACKAGE_CACHE_DIR", &empty_cache_dir)
         .current_dir(&consumer_dir)
         .output()
         .expect("run syn install on corrupted archive");
@@ -261,6 +266,7 @@ func main(): int {
         .arg(&registry_dir)
         .arg("--expected-signer")
         .arg(&pub_hex)
+        .env("SYNTRA_PACKAGE_CACHE_DIR", &empty_cache_dir)
         .current_dir(&consumer_dir)
         .output()
         .expect("run syn install on tampered signature");

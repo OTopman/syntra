@@ -378,10 +378,10 @@ func retFromTry(bool early): float {
 func retFromCatch(): string {
     try {
         println("t2:try");
-        throw "err2";
+        throw new Error("err2");
     } catch (e) {
-        println("t2:catch:" + e);
-        return "from_catch:" + e;
+        println("t2:catch:" + e.message);
+        return "from_catch:" + e.message;
     } finally {
         println("t2:finally");
     }
@@ -399,7 +399,7 @@ func finallyOverridesReturn(): int {
 
 func finallyOverridesThrow(): int {
     try {
-        throw "suppressed_by_finally_return";
+        throw new Error("suppressed_by_finally_return");
     } finally {
         println("t4:finally_override_throw");
         return 88;
@@ -412,10 +412,10 @@ func finallyThrowOverridesReturn(): string {
             return "never_returned";
         } finally {
             println("t8:finally_throws");
-            throw "finally_err";
+            throw new Error("finally_err");
         }
     } catch (ef) {
-        return "t8:caught:" + ef;
+        return "t8:caught:" + ef.message;
     }
 }
 
@@ -431,12 +431,12 @@ func main(): int {
     try {
         try {
             println("t5:inner_try");
-            throw "inner_boom";
+            throw new Error("inner_boom");
         } finally {
             println("t5:inner_finally");
         }
     } catch (e) {
-        println("t5:outer_caught:" + e);
+        println("t5:outer_caught:" + e.message);
     } finally {
         println("t5:outer_finally");
     }
@@ -450,22 +450,22 @@ func main(): int {
         } finally {
             println("t6:div_finally");
         }
-    } catch (e) {
-        println("t6:div_caught:" + e);
+    } catch (DivisionByZeroError e) {
+        println("t6:div_caught:" + e.message);
     }
 
     // Rethrow from catch block still runs its own finally once before outer catch
     try {
         try {
-            throw "first";
+            throw new Error("first");
         } catch (e) {
-            println("t7:inner_catch:" + e);
-            throw "rethrown:" + e;
+            println("t7:inner_catch:" + e.message);
+            throw new Error("rethrown:" + e.message);
         } finally {
             println("t7:inner_finally");
         }
     } catch (e2) {
-        println("t7:outer_catch:" + e2);
+        println("t7:outer_catch:" + e2.message);
     }
 
     // Throw inside finally overrides prior return from try
@@ -521,7 +521,7 @@ mapped=20,40
 func main(): int {
     try {
         println("BEFORE_THROW");
-        throw "UNCAUGHT_BOOM";
+        throw new Error("UNCAUGHT_BOOM");
     } finally {
         println("FINALLY_RAN_ONCE");
     }

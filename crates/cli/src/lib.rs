@@ -480,6 +480,13 @@ enum Commands {
         #[command(subcommand)]
         command: MailCommand,
     },
+    /// Run Kestrel ORM schema validation, typed client codegen, migrations, and introspection
+    #[command(alias = "db")]
+    Kestrel {
+        /// Kestrel subcommand and flags (e.g. validate, client, generate --name init, migrate --url ...)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 struct LoadedProgram {
@@ -631,7 +638,7 @@ fn enforce_frontend_and_strict_domains(
     if let Err(diagnostics) = syntra_frontend::check_with_domains(program, strict_domains) {
         eprintln!("❌ Type / Memory-Domain Error:\n");
         for diag in diagnostics {
-            diag.emit(filename, source);
+            diag.emit_with_sources(filename, source, &program.source_files);
         }
         exit(1);
     }
@@ -1010,7 +1017,7 @@ fn execute_file(file: &Path, args: Vec<String>, sar: bool, allow_ffi: bool) {
             }
         },
         Err(err) => {
-            eprintln!("\n❌ Runtime Error: {err}");
+            eprintln!("\n❌ {}", err.format_with_sources(&program.source_files));
             exit(1);
         }
     }
@@ -1809,7 +1816,7 @@ fn check_file(file: &Path, dump_ast: bool, dump_sir: bool) {
         Err(diagnostics) => {
             eprintln!("❌ Check failed with {} error(s):\n", diagnostics.len());
             for diag in diagnostics {
-                diag.emit(&filename, &source);
+                diag.emit_with_sources(&filename, &source, &program.source_files);
             }
             exit(1);
         }
@@ -1962,7 +1969,10 @@ fn synthesize_filtered_test_program(
         .cloned()
         .collect();
     items.extend(harness_prog.items);
-    Ok(syntra_syntax::ast::Program { items })
+    Ok(syntra_syntax::ast::Program {
+        items,
+        source_files: program.source_files.clone(),
+    })
 }
 
 fn execute_single_test_file(
@@ -5522,6 +5532,9 @@ fn run_inner() {
         Some(Commands::Mail { command }) => {
             handle_mail_command(command);
         }
+        Some(Commands::Kestrel { args }) => {
+            run_kestrel_command(args);
+        }
         None => {
             if let Some(file) = cli.file {
                 execute_file(&file, cli.args, false, false);
@@ -5530,6 +5543,85 @@ fn run_inner() {
             }
         }
     }
+}
+
+fn resolve_kestrel_cli_path(cwd: &Path) -> Option<PathBuf> {
+    if let Ok(override_path) = std::env::var("SYNTRA_KESTREL_CLI") {
+        let p = PathBuf::from(override_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    // 1. Check project manifest & standard local package paths walking up from `cwd`
+    let mut cur = Some(cwd);
+    for _ in 0..6 {
+        let Some(dir) = cur else { break };
+        for rel in [
+            "vendor/kestrel/cli.syn",
+            ".syntra/packages/kestrel/cli.syn",
+            "packages/kestrel/cli.syn",
+        ] {
+            let cand = dir.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        let manifest_path = dir.join("Package.syn");
+        if manifest_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&manifest_path) {
+                if let Ok(manifest) = syntra_frontend::PackageManifest::parse_checked(&raw) {
+                    for dep in &manifest.dependencies {
+                        if dep.name == "kestrel" {
+                            if let Some(ref dep_path) = dep.path {
+                                let cand = dir.join(dep_path).join("cli.syn");
+                                if cand.is_file() {
+                                    return Some(cand);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = dir.parent();
+    }
+
+    // 2. Check next to installed `syn` executable (`../share/syntra/packages/kestrel/cli.syn` or repo root)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for rel in [
+                "../share/syntra/packages/kestrel/cli.syn",
+                "../share/syntra/kestrel/cli.syn",
+            ] {
+                let cand = exe_dir.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        let mut ecur = exe.parent();
+        for _ in 0..5 {
+            let Some(dir) = ecur else { break };
+            let cand = dir.join("packages/kestrel/cli.syn");
+            if cand.is_file() {
+                return Some(cand);
+            }
+            ecur = dir.parent();
+        }
+    }
+
+    None
+}
+
+fn run_kestrel_command(args: Vec<String>) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let Some(cli_path) = resolve_kestrel_cli_path(&cwd) else {
+        eprintln!("❌ Could not locate Kestrel CLI (`cli.syn`).");
+        eprintln!("   Add `kestrel` to your project's Package.syn and run `syn install`, or set SYNTRA_KESTREL_CLI.");
+        exit(1);
+    };
+    execute_file(&cli_path, args, false, false);
 }
 
 #[cfg(test)]
@@ -5613,6 +5705,19 @@ mod tests {
             }
             _ => panic!("Expected Commands::Run --bin"),
         }
+    }
+
+    #[test]
+    fn test_cli_parse_kestrel_and_db_alias() {
+        let cli1 = Cli::try_parse_from(["syn", "kestrel", "generate", "--name", "init"]).unwrap();
+        assert!(
+            matches!(cli1.command, Some(Commands::Kestrel { ref args }) if args == &["generate", "--name", "init"])
+        );
+        let cli2 =
+            Cli::try_parse_from(["syn", "db", "client", "--schema", "db/schema.kestrel"]).unwrap();
+        assert!(
+            matches!(cli2.command, Some(Commands::Kestrel { ref args }) if args == &["client", "--schema", "db/schema.kestrel"])
+        );
     }
 
     #[test]

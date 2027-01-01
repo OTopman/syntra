@@ -282,7 +282,7 @@ public class LzCodec {
     public static func compressBytes(int[] data): int[] {
         int n = data.length();
         if (n > 16777216) {
-            throw "LzCodec: input exceeds maximum supported size (16 MiB)";
+            throw new ValueError("LzCodec: input exceeds maximum supported size (16 MiB)");
         }
 
         int[] out = [];
@@ -360,20 +360,20 @@ public class LzCodec {
 
     public static func decompressBytes(int[] compressed, int maxOutputBytes): int[] {
         if (maxOutputBytes < 0) {
-            throw "LzCodec: maxOutputBytes must be non-negative";
+            throw new ValueError("LzCodec: maxOutputBytes must be non-negative");
         }
         int totalLen = compressed.length();
         // Minimum valid frame: 4 (magic) + 4 (length) + 4 (CRC32) = 12 bytes
         if (totalLen < 12) {
-            throw "LzCodec: truncated SLZ1 frame";
+            throw new ValueError("LzCodec: truncated SLZ1 frame");
         }
         if ((compressed[0] & 255) != 83 || (compressed[1] & 255) != 76 || (compressed[2] & 255) != 90 || (compressed[3] & 255) != 49) {
-            throw "LzCodec: invalid SLZ1 magic header";
+            throw new ValueError("LzCodec: invalid SLZ1 magic header");
         }
 
         int declaredLen = LzCodec.readU32Le(compressed, 4);
         if (declaredLen < 0 || declaredLen > maxOutputBytes) {
-            throw "LzCodec: declared output length exceeds maxOutputBytes limit";
+            throw new ValueError("LzCodec: declared output length exceeds maxOutputBytes limit");
         }
 
         int streamEnd = totalLen - 4;
@@ -388,10 +388,10 @@ public class LzCodec {
             if (token < 128) {
                 int litLen = token + 1;
                 if (pos + litLen > streamEnd) {
-                    throw "LzCodec: truncated literal run in SLZ1 stream";
+                    throw new ValueError("LzCodec: truncated literal run in SLZ1 stream");
                 }
                 if (out.length() + litLen > declaredLen || out.length() + litLen > maxOutputBytes) {
-                    throw "LzCodec: decompressed payload exceeds length bound";
+                    throw new ValueError("LzCodec: decompressed payload exceeds length bound");
                 }
                 int k = 0;
                 while (k < litLen) {
@@ -402,16 +402,16 @@ public class LzCodec {
             } else {
                 int matchLen = (token & 127) + 3;
                 if (pos + 2 > streamEnd) {
-                    throw "LzCodec: truncated back-reference in SLZ1 stream";
+                    throw new ValueError("LzCodec: truncated back-reference in SLZ1 stream");
                 }
                 int dist = (compressed[pos] & 255) | ((compressed[pos + 1] & 255) << 8);
                 pos = pos + 2;
 
                 if (dist < 1 || dist > out.length()) {
-                    throw "LzCodec: back-reference distance out of bounds";
+                    throw new ValueError("LzCodec: back-reference distance out of bounds");
                 }
                 if (out.length() + matchLen > declaredLen || out.length() + matchLen > maxOutputBytes) {
-                    throw "LzCodec: decompressed match exceeds length bound";
+                    throw new ValueError("LzCodec: decompressed match exceeds length bound");
                 }
                 int k = 0;
                 while (k < matchLen) {
@@ -423,12 +423,12 @@ public class LzCodec {
         }
 
         if (out.length() != declaredLen) {
-            throw "LzCodec: decompressed length mismatch against SLZ1 header";
+            throw new ValueError("LzCodec: decompressed length mismatch against SLZ1 header");
         }
 
         int actualCrc = Crc32.computeBytes(out);
         if (actualCrc != expectedCrc) {
-            throw "LzCodec: CRC-32 checksum mismatch in SLZ1 trailer";
+            throw new ValueError("LzCodec: CRC-32 checksum mismatch in SLZ1 trailer");
         }
 
         return out;

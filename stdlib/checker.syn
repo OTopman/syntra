@@ -591,6 +591,56 @@ public class TypeChecker {
         // Built-in Map Class
         ClassSymbol mapCls = new ClassSymbol("Map", new Span(0, 0, 0, 0));
         this.classes.push(mapCls);
+
+        // Built-in StackFrame Class
+        Span zeroSpan = new Span(0, 0, 0, 0);
+        ClassSymbol sfCls = new ClassSymbol("StackFrame", zeroSpan);
+        sfCls.addField("function", Type.String());
+        sfCls.addField("file", Type.String());
+        sfCls.addField("line", Type.Int());
+        sfCls.addField("column", Type.Int());
+        sfCls.addMethod(new FnSymbol("toString", Type.String(), zeroSpan));
+        this.classes.push(sfCls);
+
+        // Built-in Error base class and 8 standard subclasses
+        string[] errorNames = [
+            "Error",
+            "NullReferenceError",
+            "IndexOutOfBoundsError",
+            "DivisionByZeroError",
+            "ValueError",
+            "IoError",
+            "NetworkError",
+            "TimeoutError",
+            "DatabaseError"
+        ];
+        int ei = 0;
+        while (ei < errorNames.length()) {
+            string ename = errorNames[ei];
+            ClassSymbol errCls = new ClassSymbol(ename, zeroSpan);
+            errCls.addField("name", Type.String());
+            errCls.addField("message", Type.String());
+            errCls.addField("code", Type.String());
+            errCls.addField("stack", Type.String());
+            errCls.addField("frames", Type.Array(Type.Class("StackFrame")));
+            errCls.addField("cause", Type.Class("Error"));
+            errCls.hasExplicitCtor = true;
+            errCls.ctor = new FnSymbol("new", Type.Class(ename), zeroSpan);
+            errCls.ctor.addParam("message", Type.String());
+
+            FnSymbol withCodeFn = new FnSymbol("withCode", Type.Class("Error"), zeroSpan);
+            withCodeFn.addParam("code", Type.String());
+            errCls.addMethod(withCodeFn);
+
+            FnSymbol withCauseFn = new FnSymbol("withCause", Type.Class("Error"), zeroSpan);
+            withCauseFn.addParam("cause", Type.Class("Error"));
+            errCls.addMethod(withCauseFn);
+
+            errCls.addMethod(new FnSymbol("hasCause", Type.Bool(), zeroSpan));
+            errCls.addMethod(new FnSymbol("toString", Type.String(), zeroSpan));
+            this.classes.push(errCls);
+            ei = ei + 1;
+        }
     }
 
     /// Pushes a new lexical scope frame onto the scope stack.
@@ -1184,7 +1234,7 @@ public class TypeChecker {
         if (tryNode.childCount() > 1) {
             this.enterScope();
             if (tryNode.name.length() > 0) {
-                this.defineVar(new VarSymbol(tryNode.name, Type.String(), false, tryNode.span));
+                this.defineVar(new VarSymbol(tryNode.name, Type.Class("Error"), false, tryNode.span));
             }
             this.checkBlock(tryNode.getChild(1));
             this.exitScope();

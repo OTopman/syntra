@@ -645,7 +645,12 @@ func main(): int {
             .output()
             .expect("invalid JSON binary failed to run");
         assert_eq!(invalid_output.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&invalid_output.stdout).contains("Json.parse"));
+        let invalid_stderr = String::from_utf8_lossy(&invalid_output.stderr);
+        assert!(
+            invalid_stderr.contains("Unhandled ValueError")
+                && invalid_stderr.contains("Json.parse"),
+            "expected structured ValueError on stderr, got: {invalid_stderr}"
+        );
 
         let nested_items_ok_code = r#"
 func main(): int {
@@ -702,8 +707,11 @@ func main(): int {
             .output()
             .expect("unsupported JSON binary failed to run");
         assert_eq!(unsupported_value_output.status.code(), Some(1));
+        let unsupported_stderr = String::from_utf8_lossy(&unsupported_value_output.stderr);
         assert!(
-            String::from_utf8_lossy(&unsupported_value_output.stdout).contains("Json.stringify")
+            unsupported_stderr.contains("Unhandled ValueError")
+                && unsupported_stderr.contains("Json.stringify"),
+            "expected structured ValueError on stderr, got: {unsupported_stderr}"
         );
 
         let _ = fs::remove_file(valid_obj);
@@ -3274,5 +3282,119 @@ func main(): int {
             let _ = fs::remove_file(&cl_bin);
             let _ = fs::remove_file(&llvm_bin);
         }
+    }
+
+    #[test]
+    fn test_gc_reclaims_completed_threadpool_tasks_and_mutexes() {
+        let test_c_code = r#"
+#include <stdint.h>
+#include <stdio.h>
+
+extern void* syntra_alloc(int64_t size);
+extern void* syntra_mutex_new(void);
+extern void syntra_mutex_lock(void* mtx);
+extern void syntra_mutex_unlock(void* mtx);
+extern void* syntra_closure_new(void* fn, void* env);
+extern void* syntra_task_spawn(void* fn, void* arg);
+extern int64_t syntra_task_join(void* task);
+extern void syntra_task_sleep(int64_t ms);
+extern void* syntra_threadpool_new(int64_t workers);
+extern int64_t syntra_threadpool_try_submit_closure(void* pool, void* closure, int64_t has_arg, int64_t user_arg);
+extern void syntra_threadpool_shutdown(void* pool);
+extern void syntra_gc_collect(void);
+extern int64_t syntra_gc_total_live_bytes(void);
+
+static volatile int g_stop = 0;
+static volatile int g_done = 0;
+
+static int64_t long_lived_bg(int64_t unused) {
+    (void)unused;
+    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
+        syntra_task_sleep(5);
+    }
+    return 7;
+}
+
+static int64_t short_job(void* env) {
+    void* mtx = syntra_mutex_new();
+    syntra_mutex_lock(mtx);
+    int64_t* payload = (int64_t*)env;
+    payload[0] = 12345;
+    syntra_mutex_unlock(mtx);
+    __atomic_add_fetch(&g_done, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int main(void) {
+    // Keep one long-lived background Task active on g_active_task_list for the entire test.
+    void* bg = syntra_task_spawn((void*)long_lived_bg, NULL);
+    void* pool = syntra_threadpool_new(2);
+
+    const int N = 1500;
+    for (int i = 0; i < N; i++) {
+        // Each closure captures a 2 KiB object (~3 MiB total across 1500 tasks) plus allocates a Mutex.
+        void* env = syntra_alloc(2048);
+        void* clo = syntra_closure_new((void*)short_job, env);
+        while (!syntra_threadpool_try_submit_closure(pool, clo, 0, 0)) {
+            syntra_task_sleep(1);
+        }
+    }
+
+    while (__atomic_load_n(&g_done, __ATOMIC_ACQUIRE) < N) {
+        syntra_task_sleep(2);
+    }
+
+    // Run GC while `bg` is STILL RUNNING — must NOT pin the 1500 completed pool tasks via gc_prev/gc_next!
+    syntra_gc_collect();
+    syntra_gc_collect();
+    int64_t live_after = syntra_gc_total_live_bytes();
+
+    __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
+    int64_t bg_res = syntra_task_join(bg);
+    syntra_threadpool_shutdown(pool);
+
+    if (bg_res != 7) {
+        fprintf(stderr, "bg task returned %lld\n", (long long)bg_res);
+        return 10;
+    }
+    // 1500 * 2048 bytes = >3 MiB if leaked; reclaimed heap with only `bg` alive must stay well under 512 KiB.
+    if (live_after > 512 * 1024) {
+        fprintf(stderr, "completed threadpool tasks/mutexes leaked: live_after=%lld bytes\n", (long long)live_after);
+        return 11;
+    }
+    return 42;
+}
+"#;
+        let dir = temp_test_dir("gc_threadpool_mutex_reclaim");
+        let src_c = dir.join("test_reclaim.c");
+        let bin = dir.join("test_reclaim");
+        fs::write(&src_c, test_c_code).unwrap();
+
+        let rt_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/native/syntra_rt.c");
+        let compile = Command::new("clang")
+            .arg("-O1")
+            .arg("-g")
+            .arg(&src_c)
+            .arg(&rt_path)
+            .arg("-o")
+            .arg(&bin)
+            .args(native_rt_link_flags())
+            .output()
+            .expect("compile GC threadpool/mutex reclaim test");
+        assert!(
+            compile.status.success(),
+            "compile failed:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let out = Command::new(&bin).output().expect("run reclaim test");
+        assert_eq!(
+            out.status.code(),
+            Some(42),
+            "reclaim test failed (status={:?}):\nSTDERR:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

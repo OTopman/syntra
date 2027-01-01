@@ -27,17 +27,17 @@ public class DateTime {
     /// Constructs a validated UTC `DateTime`; throws on out-of-range calendar or time fields.
     new(int year, int month, int day, int hour, int minute, int second, int millisecond) {
         if (year < 0 || year > 9999) {
-            throw "DateTime year out of supported range [0..9999]: " + year;
+            throw new ValueError("DateTime year out of supported range [0..9999]: " + year);
         }
         int dim = DateTime.daysInMonth(year, month);
         if (dim == 0 || day < 1 || day > dim) {
-            throw "Invalid calendar date: " + year + "-" + month + "-" + day;
+            throw new ValueError("Invalid calendar date: " + year + "-" + month + "-" + day);
         }
         if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
-            throw "Invalid time of day: " + hour + ":" + minute + ":" + second;
+            throw new ValueError("Invalid time of day: " + hour + ":" + minute + ":" + second);
         }
         if (millisecond < 0 || millisecond > 999) {
-            throw "Invalid millisecond component: " + millisecond;
+            throw new ValueError("Invalid millisecond component: " + millisecond);
         }
         this.year = year;
         this.month = month;
@@ -100,14 +100,14 @@ public class DateTime {
 
     private static func parseDigitsStrict(string text, string fieldName): int {
         if (text.length() == 0) {
-            throw "Invalid ISO-8601 " + fieldName + ": empty field";
+            throw new ValueError("Invalid ISO-8601 " + fieldName + ": empty field");
         }
         int val = 0;
         int i = 0;
         while (i < text.length()) {
             int code = text.charCodeAt(i);
             if (code < 48 || code > 57) {
-                throw "Invalid ISO-8601 " + fieldName + ": non-digit character in '" + text + "'";
+                throw new ValueError("Invalid ISO-8601 " + fieldName + ": non-digit character in '" + text + "'");
             }
             val = val * 10 + (code - 48);
             i = i + 1;
@@ -161,17 +161,17 @@ public class DateTime {
     /// @since v0.1.0
     public static func fromYmdHmsMs(int year, int month, int day, int hour, int minute, int second, int millisecond): DateTime {
         if (year < 0 || year > 9999) {
-            throw "DateTime year out of supported range [0..9999]: " + year;
+            throw new ValueError("DateTime year out of supported range [0..9999]: " + year);
         }
         int dim = DateTime.daysInMonth(year, month);
         if (dim == 0 || day < 1 || day > dim) {
-            throw "Invalid calendar date: " + year + "-" + month + "-" + day;
+            throw new ValueError("Invalid calendar date: " + year + "-" + month + "-" + day);
         }
         if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
-            throw "Invalid time of day: " + hour + ":" + minute + ":" + second;
+            throw new ValueError("Invalid time of day: " + hour + ":" + minute + ":" + second);
         }
         if (millisecond < 0 || millisecond > 999) {
-            throw "Invalid millisecond component: " + millisecond;
+            throw new ValueError("Invalid millisecond component: " + millisecond);
         }
         return new DateTime(year, month, day, hour, minute, second, millisecond);
     }
@@ -228,10 +228,10 @@ public class DateTime {
     public static func parseIso8601(string iso): DateTime {
         int len = iso.length();
         if (len < 20) {
-            throw "Invalid ISO-8601 timestamp (too short): '" + iso + "'";
+            throw new ValueError("Invalid ISO-8601 timestamp (too short): '" + iso + "'");
         }
         if (iso.charAt(4) != "-" || iso.charAt(7) != "-" || (iso.charAt(10) != "T" && iso.charAt(10) != "t") || iso.charAt(13) != ":" || iso.charAt(16) != ":") {
-            throw "Invalid ISO-8601 separator layout: '" + iso + "'";
+            throw new ValueError("Invalid ISO-8601 separator layout: '" + iso + "'");
         }
 
         int year = DateTime.parseDigitsStrict(iso.substring(0, 4), "year");
@@ -257,7 +257,7 @@ public class DateTime {
                 idx = idx + 1;
             }
             if (fracDigits == 0) {
-                throw "Invalid ISO-8601 fractional seconds in '" + iso + "'";
+                throw new ValueError("Invalid ISO-8601 fractional seconds in '" + iso + "'");
             }
         }
 
@@ -270,23 +270,23 @@ public class DateTime {
                 sign = -1;
             }
             if (iso.charAt(idx + 3) != ":") {
-                throw "Invalid ISO-8601 timezone offset in '" + iso + "'";
+                throw new ValueError("Invalid ISO-8601 timezone offset in '" + iso + "'");
             }
             int offH = DateTime.parseDigitsStrict(iso.substring(idx + 1, idx + 3), "offset hour");
             int offM = DateTime.parseDigitsStrict(iso.substring(idx + 4, idx + 6), "offset minute");
             if (offH > 23 || offM > 59) {
-                throw "ISO-8601 timezone offset out of range in '" + iso + "'";
+                throw new ValueError("ISO-8601 timezone offset out of range in '" + iso + "'");
             }
             offsetSeconds = sign * (offH * 3600 + offM * 60);
         } else {
-            throw "Invalid or missing ISO-8601 timezone designator in '" + iso + "'";
+            throw new ValueError("Invalid or missing ISO-8601 timezone designator in '" + iso + "'");
         }
 
         DateTime baseDt = DateTime.fromYmdHmsMs(year, month, day, hour, minute, second, ms);
         if (offsetSeconds != 0) {
             DateTime shifted = DateTime.fromUnixMs(baseDt.toUnixMs() - offsetSeconds * 1000);
             if (shifted.year < 0 || shifted.year > 9999) {
-                throw "ISO-8601 timestamp year out of range [0..9999] after timezone normalization: '" + iso + "'";
+                throw new ValueError("ISO-8601 timestamp year out of range [0..9999] after timezone normalization: '" + iso + "'");
             }
             return shifted;
         }
@@ -345,14 +345,14 @@ public class DateTime {
         int maxCount = maxI64 / unitMs;
         int minCount = minI64 / unitMs;
         if (count > maxCount || count < minCount) {
-            throw "DateTime duration arithmetic overflow";
+            throw new ValueError("DateTime duration arithmetic overflow");
         }
         int delta = count * unitMs;
         if (delta > 0 && baseMs > maxI64 - delta) {
-            throw "DateTime addition overflow";
+            throw new ValueError("DateTime addition overflow");
         }
         if (delta < 0 && baseMs < minI64 - delta) {
-            throw "DateTime subtraction underflow";
+            throw new ValueError("DateTime subtraction underflow");
         }
         return baseMs + delta;
     }
@@ -384,10 +384,10 @@ public class DateTime {
         int maxI64 = 9223372036854775807;
         int minI64 = -9223372036854775807 - 1;
         if (b < 0 && a > maxI64 + b) {
-            throw "DateTime.diffMs overflow";
+            throw new ValueError("DateTime.diffMs overflow");
         }
         if (b > 0 && a < minI64 + b) {
-            throw "DateTime.diffMs underflow";
+            throw new ValueError("DateTime.diffMs underflow");
         }
         return a - b;
     }

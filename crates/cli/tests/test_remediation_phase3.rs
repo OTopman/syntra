@@ -402,7 +402,7 @@ func bad(): int {
     Node n = a.alloc(new Node(1));
     try {
         a.reset();
-        throw "boom";
+        throw new Error("boom");
     } catch (e) {
         return n.id;
     }
@@ -669,7 +669,7 @@ class SafeWorker implements Worker {
 class ThrowingWorker implements Worker {
     public func run(int x): int {
         if (x < 0) {
-            throw "worker_neg";
+            throw new Error("worker_neg");
         }
         return x + 1;
     }
@@ -683,7 +683,7 @@ class BaseHandler {
 class FailingHandler extends BaseHandler {
     public func process(int n): int {
         if (n == 0) {
-            throw "handler_zero";
+            throw new Error("handler_zero");
         }
         return n + 10;
     }
@@ -709,9 +709,9 @@ func test_catch_shadows_boxed_var(): int {
     () => string read_outer = () => e;
     string caught_val = "";
     try {
-        throw "inner_thrown";
+        throw new Error("inner_thrown");
     } catch (e) {
-        caught_val = e;
+        caught_val = e.message;
     }
     if (read_outer() == "outer_captured" && caught_val == "inner_thrown") {
         return 1;
@@ -730,7 +730,7 @@ func main(): int {
     try {
         int r = w.run(-5);
     } catch (err) {
-        if (err == "worker_neg") {
+        if (err.message == "worker_neg") {
             iface_caught = 1;
         }
     }
@@ -741,7 +741,7 @@ func main(): int {
     try {
         int r2 = h.process(0);
     } catch (err2) {
-        if (err2 == "handler_zero") {
+        if (err2.message == "handler_zero") {
             base_caught = 1;
         }
     }

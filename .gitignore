@@ -32,7 +32,11 @@ opt_test
 *.synlock
 *.synlock.bak
 Package.lock
+!examples/syntraride_realtime/Package.lock
 syntra.lock
+*.db
+*.db-wal
+*.db-shm
 
 # ==============================================================================
 # Benchmarks Scratch & Interpose Artifacts
@@ -88,4 +92,9 @@ audit_output/
 # remediation_output/
 
 my_app/
+examples/my_app/
 packages/kestrel/
+packages/redis/
+packages/jwt/
+packages/storage/
+packages/telemetry/

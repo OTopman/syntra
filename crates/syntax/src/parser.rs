@@ -69,7 +69,10 @@ impl<'a> Parser<'a> {
             }
         }
         if self.errors.is_empty() {
-            Ok(Program { items })
+            Ok(Program {
+                items,
+                source_files: Vec::new(),
+            })
         } else {
             Err(std::mem::take(&mut self.errors))
         }
@@ -102,6 +105,7 @@ impl<'a> Parser<'a> {
                     | Token::Async
                     | Token::Extern
                     | Token::Class
+                    | Token::Enum
                     | Token::Custom
                     | Token::Struct
                     | Token::Interface
@@ -190,6 +194,8 @@ impl<'a> Parser<'a> {
             || self.check(&Token::Struct)
         {
             Ok(Item::Class(self.parse_class(doc, visibility)?))
+        } else if self.check(&Token::Enum) {
+            Ok(Item::Enum(self.parse_enum(doc, visibility)?))
         } else if self.check(&Token::Interface) {
             Ok(Item::Interface(self.parse_interface(doc, visibility)?))
         } else if self.check(&Token::Namespace) {
@@ -432,7 +438,13 @@ impl<'a> Parser<'a> {
         while !self.check(&Token::RBrace) && !self.is_at_end() {
             let m_doc = self.parse_doc_comments();
             let leading_async = self.match_token(&Token::Async);
-            self.expect(&Token::Func, "Expected 'func' for interface method")?;
+            let async_span = if leading_async {
+                Some(self.prev_span())
+            } else {
+                None
+            };
+            let func_span = self.expect(&Token::Func, "Expected 'func' for interface method")?;
+            let m_start = async_span.unwrap_or(func_span);
             let trailing_async = !leading_async && self.match_token(&Token::Async);
             let is_async = leading_async || trailing_async;
             let (m_name, _) = self.expect_ident("Expected method name")?;
@@ -456,7 +468,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            self.expect(
+            let semi_span = self.expect(
                 &Token::Semicolon,
                 "Expected ';' after interface method signature",
             )?;
@@ -468,7 +480,7 @@ impl<'a> Parser<'a> {
                 doc: m_doc,
                 params,
                 return_type,
-                span: self.prev_span(),
+                span: Span::new(m_start.start, semi_span.end),
             });
         }
 
@@ -697,6 +709,134 @@ impl<'a> Parser<'a> {
         }))
     }
 
+    // --- Tagged Union / Enum Parsing ---
+    fn parse_enum(
+        &mut self,
+        doc: Option<String>,
+        visibility: Visibility,
+    ) -> Result<EnumDecl, Diagnostic> {
+        let enum_span = self.expect(&Token::Enum, "Expected 'enum'")?;
+        let (name, _) = self.expect_ident("Expected enum name")?;
+
+        let mut generic_params = Vec::new();
+        if self.match_token(&Token::Less) {
+            loop {
+                let (gp, _) = self.expect_ident("Expected generic parameter name")?;
+                generic_params.push(gp);
+                if !self.match_token(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::Greater, "Expected '>' after generic parameters")?;
+        }
+
+        self.expect(&Token::LBrace, "Expected '{' to open enum body")?;
+
+        let mut variants = Vec::new();
+        let mut methods = Vec::new();
+
+        while !self.check(&Token::RBrace) && !self.is_at_end() {
+            let member_doc = self.parse_doc_comments();
+            if self.check(&Token::RBrace) {
+                break;
+            }
+
+            // Check if this entry is a method on the enum
+            if matches!(
+                self.peek_token(),
+                Some(
+                    Token::Public
+                        | Token::Private
+                        | Token::Static
+                        | Token::Override
+                        | Token::Async
+                        | Token::Func
+                )
+            ) {
+                let mut is_public = true;
+                let mut is_static = false;
+                let mut is_override = false;
+                loop {
+                    if self.match_token(&Token::Public) {
+                        is_public = true;
+                    } else if self.match_token(&Token::Private) {
+                        is_public = false;
+                    } else if self.match_token(&Token::Static) {
+                        is_static = true;
+                    } else if self.match_token(&Token::Override) {
+                        is_override = true;
+                    } else {
+                        break;
+                    }
+                }
+                let is_async = self.match_token(&Token::Async);
+                let fn_span = self.peek_span();
+                let func_vis = if is_public {
+                    Visibility::Public
+                } else {
+                    Visibility::Private
+                };
+                let func = self.parse_function(member_doc, is_async, func_vis)?;
+                let span = fn_span.merge(func.span);
+                methods.push(MethodDecl {
+                    is_public,
+                    is_static,
+                    is_override,
+                    func,
+                    span,
+                });
+                continue;
+            }
+
+            // Enum variant: `VariantName` or `VariantName(Type name, Type name2)` or `VariantName(Type, Type)`
+            let (v_name, v_start) = self.expect_ident("Expected enum variant name")?;
+            let mut fields = Vec::new();
+            let mut v_end = v_start;
+            if self.match_token(&Token::LParen) {
+                let mut field_idx = 0usize;
+                while !self.check(&Token::RParen) && !self.is_at_end() {
+                    let f_ty = self.parse_type()?;
+                    let (f_name, f_span) = if let Some(Token::Ident(_)) = self.peek_token() {
+                        let (id, sp) = self.expect_ident("Expected enum payload field name")?;
+                        (id, f_ty.span.merge(sp))
+                    } else {
+                        (format!("_{field_idx}"), f_ty.span)
+                    };
+                    fields.push(EnumField {
+                        ty: f_ty,
+                        name: f_name,
+                        span: f_span,
+                    });
+                    field_idx += 1;
+                    if !self.match_token(&Token::Comma) {
+                        break;
+                    }
+                }
+                v_end = self.expect(&Token::RParen, "Expected ')' after enum variant payload")?;
+            }
+            if !self.match_token(&Token::Comma) {
+                let _ = self.match_token(&Token::Semicolon);
+            }
+            variants.push(EnumVariant {
+                name: v_name,
+                fields,
+                doc: member_doc,
+                span: v_start.merge(v_end),
+            });
+        }
+
+        let rbrace_span = self.expect(&Token::RBrace, "Expected '}' to close enum body")?;
+        Ok(EnumDecl {
+            visibility,
+            name,
+            generic_params,
+            doc,
+            variants,
+            methods,
+            span: enum_span.merge(rbrace_span),
+        })
+    }
+
     // --- Function Parsing ---
     fn parse_function(
         &mut self,
@@ -798,10 +938,78 @@ impl<'a> Parser<'a> {
         res
     }
 
+    fn parse_type_postfix(
+        &mut self,
+        start_span: Span,
+        array_dims: &mut usize,
+        postfix_mods: &mut Vec<TypePostfix>,
+    ) -> Result<Span, Diagnostic> {
+        let mut end_span = start_span;
+        loop {
+            if self.match_token(&Token::LBracket) {
+                let rb_span = self.expect(&Token::RBracket, "Expected ']' for array type")?;
+                *array_dims += 1;
+                postfix_mods.push(TypePostfix::Array);
+                end_span = rb_span;
+                if *array_dims > MAX_ARRAY_DIMS {
+                    return Err(Diagnostic::error(
+                        "LANG-010",
+                        format!("Maximum array nesting dimensions ({MAX_ARRAY_DIMS}) exceeded"),
+                        rb_span,
+                    ));
+                }
+            } else if self.match_token(&Token::Question) {
+                let q_span = self.prev_span();
+                if postfix_mods.last() == Some(&TypePostfix::Nullable) {
+                    return Err(Diagnostic::error(
+                        "NULL-004",
+                        "Redundant double-nullable type 'T??' is not allowed; use 'T?'",
+                        q_span,
+                    ));
+                }
+                postfix_mods.push(TypePostfix::Nullable);
+                end_span = q_span;
+            } else if self.check(&Token::QuestionBracket) {
+                // `T?[]` lexes as `?[`, `]` because `?[ ` is a single token for safe indexing.
+                let qb_span = self.peek_span();
+                if postfix_mods.last() == Some(&TypePostfix::Nullable) {
+                    return Err(Diagnostic::error(
+                        "NULL-004",
+                        "Redundant double-nullable type 'T??' is not allowed; use 'T?'",
+                        qb_span,
+                    ));
+                }
+                self.advance();
+                let rb_span = self.expect(&Token::RBracket, "Expected ']' after '?[' in type")?;
+                postfix_mods.push(TypePostfix::Nullable);
+                postfix_mods.push(TypePostfix::Array);
+                *array_dims += 1;
+                end_span = rb_span;
+                if *array_dims > MAX_ARRAY_DIMS {
+                    return Err(Diagnostic::error(
+                        "LANG-010",
+                        format!("Maximum array nesting dimensions ({MAX_ARRAY_DIMS}) exceeded"),
+                        rb_span,
+                    ));
+                }
+            } else if self.check(&Token::QuestionQuestion) {
+                let qq_span = self.peek_span();
+                return Err(Diagnostic::error(
+                    "NULL-004",
+                    "Redundant double-nullable type 'T??' is not allowed; use 'T?'",
+                    qq_span,
+                ));
+            } else {
+                break;
+            }
+        }
+        Ok(end_span)
+    }
+
     fn parse_type_inner(&mut self) -> Result<TypeRef, Diagnostic> {
         let span = self.peek_span();
 
-        // Function type syntax: (T1, T2) => RetType, or grouped function-type array: ((T1) => RetType)[]
+        // Function type syntax: (T1, T2) => RetType, or grouped type: ((T1) => RetType)[] / ((T1) => RetType)?
         if self.match_token(&Token::LParen) {
             let mut fn_params = Vec::new();
             if !self.check(&Token::RParen) {
@@ -815,48 +1023,54 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            self.expect(&Token::RParen, "Expected ')' in function type")?;
+            let rparen_span = self.expect(&Token::RParen, "Expected ')' in function type")?;
             if fn_params.len() == 1
-                && fn_params[0].fn_params.is_some()
                 && !self.check(&Token::FatArrow)
-                && self.check(&Token::LBracket)
+                && matches!(
+                    self.peek_token(),
+                    Some(
+                        Token::LBracket
+                            | Token::Question
+                            | Token::QuestionBracket
+                            | Token::QuestionQuestion
+                    )
+                )
             {
                 let mut grouped = fn_params.remove(0);
-                while self.match_token(&Token::LBracket) {
-                    let rb_span = self.expect(&Token::RBracket, "Expected ']' for array type")?;
-                    grouped.array_dims += 1;
-                    grouped.is_array = true;
-                    grouped.span = span.merge(rb_span);
-                    if grouped.array_dims > MAX_ARRAY_DIMS {
-                        return Err(Diagnostic::error(
-                            "LANG-010",
-                            format!("Maximum array nesting dimensions ({MAX_ARRAY_DIMS}) exceeded"),
-                            rb_span,
-                        ));
+                if grouped.postfix_mods.is_empty() {
+                    for _ in 0..grouped.array_dims {
+                        grouped.postfix_mods.push(TypePostfix::Array);
+                    }
+                    if grouped.is_nullable {
+                        grouped.postfix_mods.push(TypePostfix::Nullable);
                     }
                 }
+                let end_span = self.parse_type_postfix(
+                    rparen_span,
+                    &mut grouped.array_dims,
+                    &mut grouped.postfix_mods,
+                )?;
+                grouped.is_nullable = grouped.postfix_mods.last() == Some(&TypePostfix::Nullable);
+                grouped.is_array = grouped.array_dims > 0 && !grouped.is_nullable;
+                grouped.span = span.merge(end_span);
                 return Ok(grouped);
             }
             self.expect(&Token::FatArrow, "Expected '=>' in function type")?;
             let ret = self.parse_type()?;
-            let end_span = ret.span;
+            let mut end_span = ret.span;
             let mut array_dims = 0usize;
-            while self.match_token(&Token::LBracket) {
-                let rb_span = self.expect(&Token::RBracket, "Expected ']' for array type")?;
-                array_dims += 1;
-                if array_dims > MAX_ARRAY_DIMS {
-                    return Err(Diagnostic::error(
-                        "LANG-010",
-                        format!("Maximum array nesting dimensions ({MAX_ARRAY_DIMS}) exceeded"),
-                        rb_span,
-                    ));
-                }
+            let mut postfix_mods = Vec::new();
+            if matches!(self.peek_token(), Some(Token::LBracket)) {
+                end_span = self.parse_type_postfix(end_span, &mut array_dims, &mut postfix_mods)?;
             }
+            let is_nullable = postfix_mods.last() == Some(&TypePostfix::Nullable);
             return Ok(TypeRef {
                 name: "__fn".to_string(),
                 generic_args: Vec::new(),
-                is_array: array_dims > 0,
+                is_array: array_dims > 0 && !is_nullable,
                 array_dims,
+                is_nullable,
+                postfix_mods,
                 fn_params: Some(fn_params),
                 fn_return: Some(Box::new(ret)),
                 span: span.merge(end_span),
@@ -915,26 +1129,21 @@ impl<'a> Parser<'a> {
         }
 
         let mut array_dims = 0usize;
-        while self.match_token(&Token::LBracket) {
-            let rb_span = self.expect(&Token::RBracket, "Expected ']' for array type")?;
-            array_dims += 1;
-            if array_dims > MAX_ARRAY_DIMS {
-                return Err(Diagnostic::error(
-                    "LANG-010",
-                    format!("Maximum array nesting dimensions ({MAX_ARRAY_DIMS}) exceeded"),
-                    rb_span,
-                ));
-            }
-        }
+        let mut postfix_mods = Vec::new();
+        let end_span =
+            self.parse_type_postfix(self.prev_span(), &mut array_dims, &mut postfix_mods)?;
+        let is_nullable = postfix_mods.last() == Some(&TypePostfix::Nullable);
 
         Ok(TypeRef {
             name,
             generic_args,
-            is_array: array_dims > 0,
+            is_array: array_dims > 0 && !is_nullable,
             array_dims,
+            is_nullable,
+            postfix_mods,
             fn_params: None,
             fn_return: None,
-            span,
+            span: span.merge(end_span),
         })
     }
 
@@ -1048,36 +1257,50 @@ impl<'a> Parser<'a> {
             });
         }
 
-        // Throw statement
+        // Throw statement: `throw <expr>;` or bare re-throw `throw;`
         if self.match_token(&Token::Throw) {
             let throw_span = self.prev_span();
+            if self.match_token(&Token::Semicolon) {
+                return Ok(Stmt::Throw {
+                    expr: None,
+                    span: throw_span.merge(self.prev_span()),
+                });
+            }
             let expr = self.parse_expression(0)?;
             let semi_span = self.expect(&Token::Semicolon, "Expected ';' after throw")?;
             return Ok(Stmt::Throw {
-                expr,
+                expr: Some(expr),
                 span: throw_span.merge(semi_span),
             });
         }
 
-        // Try / Catch / Finally statement
+        // Try / Catch+ / Finally statement
         if self.match_token(&Token::Try) {
             let try_span = self.prev_span();
             let try_block = self.parse_block()?;
 
-            let mut catch_param = None;
-            let mut catch_type = None;
-            let mut catch_block = None;
-            if self.match_token(&Token::Catch) {
+            let mut catches = Vec::new();
+            while self.match_token(&Token::Catch) {
+                let catch_kw_span = self.prev_span();
+                let mut param = None;
+                let mut param_type = None;
                 if self.match_token(&Token::LParen) {
                     if self.is_start_of_type_decl(false) {
-                        catch_type = Some(self.parse_type()?);
+                        param_type = Some(self.parse_type()?);
                     }
                     let (p_name, _) =
                         self.expect_ident("Expected identifier for catch parameter")?;
-                    catch_param = Some(p_name);
+                    param = Some(p_name);
                     self.expect(&Token::RParen, "Expected ')' after catch parameter")?;
                 }
-                catch_block = Some(self.parse_block()?);
+                let body = self.parse_block()?;
+                let c_span = catch_kw_span.merge(body.span);
+                catches.push(CatchClause {
+                    param,
+                    param_type,
+                    body,
+                    span: c_span,
+                });
             }
 
             let mut finally_block = None;
@@ -1085,7 +1308,7 @@ impl<'a> Parser<'a> {
                 finally_block = Some(self.parse_block()?);
             }
 
-            if catch_block.is_none() && finally_block.is_none() {
+            if catches.is_empty() && finally_block.is_none() {
                 return Err(Diagnostic::error(
                     "LANG-010",
                     "Expected 'catch' or 'finally' block after 'try'",
@@ -1095,17 +1318,15 @@ impl<'a> Parser<'a> {
 
             let end_span = if let Some(ref fb) = finally_block {
                 fb.span
-            } else if let Some(ref cb) = catch_block {
-                cb.span
+            } else if let Some(last_c) = catches.last() {
+                last_c.span
             } else {
                 try_block.span
             };
 
             return Ok(Stmt::TryCatch {
                 try_block,
-                catch_param,
-                catch_type,
-                catch_block,
+                catches,
                 finally_block,
                 span: try_span.merge(end_span),
             });
@@ -1283,6 +1504,17 @@ impl<'a> Parser<'a> {
             });
         }
 
+        // 5a-0. Contextual `match` statement: `match (expr) { ... }` or `match expr { ... }`
+        if self.is_start_of_match() {
+            let (scrutinee, arms, span) = self.parse_match_common()?;
+            let _ = self.match_token(&Token::Semicolon);
+            return Ok(Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            });
+        }
+
         // 5a. Inferred function/lambda variable declaration: `func doubleIt = (int x) => x * 2;`
         if self.check(&Token::Func)
             && matches!(
@@ -1393,9 +1625,17 @@ impl<'a> Parser<'a> {
                     idx += 1;
                     idx = self.scan_type_end_depth(idx, type_depth + 1)?;
                 } else if item_count == 1
-                    && self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::LBracket)
+                    && matches!(
+                        self.tokens.get(idx).map(|(t, _)| t),
+                        Some(
+                            Token::LBracket
+                                | Token::Question
+                                | Token::QuestionBracket
+                                | Token::QuestionQuestion
+                        )
+                    )
                 {
-                    // Grouped function-type array: ((Context) => void)[]
+                    // Grouped type with postfix `[]` / `?` / `?[]`: e.g. `((Context) => void)[]`, `((int) => string)?`
                 } else {
                     return None;
                 }
@@ -1446,7 +1686,10 @@ impl<'a> Parser<'a> {
                             | Token::RBracket
                             | Token::LParen
                             | Token::RParen
-                            | Token::FatArrow => {}
+                            | Token::FatArrow
+                            | Token::Question
+                            | Token::QuestionBracket
+                            | Token::QuestionQuestion => {}
                             _ => return None,
                         }
                         idx += 1;
@@ -1459,16 +1702,501 @@ impl<'a> Parser<'a> {
             _ => return None,
         }
         let mut dims = 0usize;
-        while self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::LBracket)
-            && self.tokens.get(idx + 1).map(|(t, _)| t) == Some(&Token::RBracket)
-        {
-            dims += 1;
-            if dims > MAX_ARRAY_DIMS {
-                return None;
+        loop {
+            if self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::LBracket)
+                && self.tokens.get(idx + 1).map(|(t, _)| t) == Some(&Token::RBracket)
+            {
+                dims += 1;
+                if dims > MAX_ARRAY_DIMS {
+                    return None;
+                }
+                idx += 2;
+            } else if self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::Question) {
+                idx += 1;
+            } else if self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::QuestionBracket)
+                && self.tokens.get(idx + 1).map(|(t, _)| t) == Some(&Token::RBracket)
+            {
+                dims += 1;
+                if dims > MAX_ARRAY_DIMS {
+                    return None;
+                }
+                idx += 2;
+            } else if self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::QuestionQuestion) {
+                idx += 1;
+            } else {
+                break;
             }
-            idx += 2;
         }
         Some(idx)
+    }
+
+    /// Lookahead for `<TypeArgs>.Variant` starting at `start_idx` (which must point to `Token::Less`).
+    /// Returns `Some(after_gt_idx)` only when balanced `<...>` of type tokens is immediately
+    /// followed by `.Ident`, guaranteeing zero ambiguity with `<` comparisons.
+    fn try_scan_generic_args_before_dot(&self, start_idx: usize) -> Option<usize> {
+        if self.tokens.get(start_idx).map(|(t, _)| t) != Some(&Token::Less) {
+            return None;
+        }
+        let mut idx = start_idx + 1;
+        let mut depth: i32 = 1;
+        while idx < self.tokens.len() && depth > 0 {
+            if depth > MAX_TYPE_DEPTH as i32 {
+                return None;
+            }
+            match &self.tokens[idx].0 {
+                Token::Less => depth += 1,
+                Token::Greater => depth -= 1,
+                Token::GreaterGreater => {
+                    if depth >= 2 {
+                        depth -= 2;
+                    } else {
+                        return None;
+                    }
+                }
+                Token::Ident(_)
+                | Token::Dot
+                | Token::IntType
+                | Token::FloatType
+                | Token::BoolType
+                | Token::StringType
+                | Token::VoidType
+                | Token::Comma
+                | Token::LBracket
+                | Token::RBracket
+                | Token::LParen
+                | Token::RParen
+                | Token::FatArrow
+                | Token::Question
+                | Token::QuestionBracket => {}
+                _ => return None,
+            }
+            idx += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+        if self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::Dot)
+            && matches!(
+                self.tokens.get(idx + 1).map(|(t, _)| t),
+                Some(Token::Ident(_))
+            )
+        {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    /// Contextual lookahead for `match (expr) { ... }` or `match expr { ... }`.
+    /// Keeps `match` usable as a method/field/variable identifier (`router.match(...)`).
+    fn is_start_of_match(&self) -> bool {
+        let Some(Token::Ident(kw)) = self.peek_token() else {
+            return false;
+        };
+        if kw != "match" {
+            return false;
+        }
+        let Some((next_tok, _)) = self.tokens.get(self.cursor + 1) else {
+            return false;
+        };
+        if *next_tok == Token::LParen {
+            let mut idx = self.cursor + 2;
+            let mut depth = 1usize;
+            while idx < self.tokens.len() && depth > 0 {
+                match &self.tokens[idx].0 {
+                    Token::LParen => depth += 1,
+                    Token::RParen => depth -= 1,
+                    _ => {}
+                }
+                idx += 1;
+            }
+            return depth == 0 && self.tokens.get(idx).map(|(t, _)| t) == Some(&Token::LBrace);
+        }
+        // Unparenthesized form: `match expr { ... }`
+        let starts_expr = matches!(
+            next_tok,
+            Token::Ident(_)
+                | Token::This
+                | Token::Super
+                | Token::IntegerLit(_)
+                | Token::FloatLit(_)
+                | Token::StringLit(_)
+                | Token::InterpolatedStringLit(_)
+                | Token::True
+                | Token::False
+                | Token::Null
+                | Token::New
+                | Token::Await
+                | Token::Minus
+                | Token::Bang
+                | Token::Tilde
+                | Token::LBracket
+        );
+        if !starts_expr {
+            return false;
+        }
+        let mut idx = self.cursor + 1;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        while idx < self.tokens.len() {
+            match &self.tokens[idx].0 {
+                Token::LParen => paren += 1,
+                Token::RParen => {
+                    if paren == 0 {
+                        return false;
+                    }
+                    paren -= 1;
+                }
+                Token::LBracket | Token::QuestionBracket => bracket += 1,
+                Token::RBracket => {
+                    if bracket == 0 {
+                        return false;
+                    }
+                    bracket -= 1;
+                }
+                Token::LBrace if paren == 0 && bracket == 0 => return true,
+                Token::Semicolon | Token::RBrace | Token::Comma | Token::FatArrow
+                    if paren == 0 && bracket == 0 =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        false
+    }
+
+    #[inline(never)]
+    fn parse_match_common(&mut self) -> Result<(Expr, Vec<MatchArm>, Span), Diagnostic> {
+        self.enter_depth(self.peek_span())?;
+        let res = self.parse_match_common_inner();
+        self.exit_depth();
+        res
+    }
+
+    fn parse_match_common_inner(&mut self) -> Result<(Expr, Vec<MatchArm>, Span), Diagnostic> {
+        let match_span = self.peek_span();
+        self.advance(); // consume contextual 'match'
+
+        let scrutinee = if self.match_token(&Token::LParen) {
+            let e = self.parse_expression(0)?;
+            self.expect(&Token::RParen, "Expected ')' after match scrutinee")?;
+            e
+        } else {
+            self.parse_expression(0)?
+        };
+
+        self.expect(&Token::LBrace, "Expected '{' to open match arms")?;
+        let mut arms = Vec::new();
+        while !self.check(&Token::RBrace) && !self.is_at_end() {
+            let arm_start = self.peek_span();
+            let mut patterns = vec![self.parse_pattern()?];
+            while self.match_token(&Token::Pipe) {
+                patterns.push(self.parse_pattern()?);
+            }
+
+            let guard = if self.match_token(&Token::If) {
+                Some(self.parse_expression(0)?)
+            } else {
+                None
+            };
+
+            self.expect(&Token::FatArrow, "Expected '=>' after match pattern")?;
+
+            let body = if self.check(&Token::LBrace) {
+                self.parse_match_arm_block()?
+            } else if self.check(&Token::Throw)
+                || self.check(&Token::Return)
+                || self.check(&Token::Break)
+                || self.check(&Token::Continue)
+            {
+                // Allow concise diverging arms like `null => throw ...`, `0 => return 1`, `2 => break,`
+                let st_start = self.peek_span();
+                let stmt = if self.match_token(&Token::Throw) {
+                    if self.check(&Token::Comma)
+                        || self.check(&Token::Semicolon)
+                        || self.check(&Token::RBrace)
+                    {
+                        Stmt::Throw {
+                            expr: None,
+                            span: st_start,
+                        }
+                    } else {
+                        let e = self.parse_expression(0)?;
+                        let sp = st_start.merge(e.span());
+                        Stmt::Throw {
+                            expr: Some(e),
+                            span: sp,
+                        }
+                    }
+                } else if self.match_token(&Token::Break) {
+                    Stmt::Break { span: st_start }
+                } else if self.match_token(&Token::Continue) {
+                    Stmt::Continue { span: st_start }
+                } else {
+                    self.advance(); // consume return
+                    if self.check(&Token::Comma)
+                        || self.check(&Token::Semicolon)
+                        || self.check(&Token::RBrace)
+                    {
+                        Stmt::Return {
+                            value: None,
+                            span: st_start,
+                        }
+                    } else {
+                        let e = self.parse_expression(0)?;
+                        let sp = st_start.merge(e.span());
+                        Stmt::Return {
+                            value: Some(e),
+                            span: sp,
+                        }
+                    }
+                };
+                let sp = stmt.span();
+                MatchArmBody::Block {
+                    stmts: vec![stmt],
+                    tail_expr: None,
+                    span: sp,
+                }
+            } else {
+                MatchArmBody::Expr(Box::new(self.parse_expression(0)?))
+            };
+
+            let arm_end = body.span();
+            let _ = self.match_token(&Token::Comma) || self.match_token(&Token::Semicolon);
+            arms.push(MatchArm {
+                patterns,
+                guard,
+                body,
+                span: arm_start.merge(arm_end),
+            });
+        }
+        let rbrace_span = self.expect(&Token::RBrace, "Expected '}' to close match expression")?;
+        Ok((scrutinee, arms, match_span.merge(rbrace_span)))
+    }
+
+    fn parse_pattern(&mut self) -> Result<Pattern, Diagnostic> {
+        let span = self.peek_span();
+        match self.peek_token().cloned() {
+            Some(Token::Null) => {
+                self.advance();
+                Ok(Pattern::Null(span))
+            }
+            Some(Token::True) => {
+                self.advance();
+                Ok(Pattern::BoolLit(true, span))
+            }
+            Some(Token::False) => {
+                self.advance();
+                Ok(Pattern::BoolLit(false, span))
+            }
+            Some(Token::IntegerLit(v)) => {
+                self.advance();
+                if v > i64::MAX as u64 {
+                    return Err(Diagnostic::error(
+                        "LANG-010",
+                        format!("Integer pattern '{v}' overflows signed 64-bit integer range"),
+                        span,
+                    ));
+                }
+                Ok(Pattern::IntLit(v as i64, span))
+            }
+            Some(Token::Minus) => {
+                self.advance();
+                if let Some(Token::IntegerLit(v)) = self.peek_token().cloned() {
+                    let end = self.peek_span();
+                    self.advance();
+                    let val = if v == 9223372036854775808u64 {
+                        i64::MIN
+                    } else if v <= i64::MAX as u64 {
+                        -(v as i64)
+                    } else {
+                        return Err(Diagnostic::error(
+                            "LANG-010",
+                            format!("Integer pattern '-{v}' overflows signed 64-bit integer range"),
+                            span.merge(end),
+                        ));
+                    };
+                    Ok(Pattern::IntLit(val, span.merge(end)))
+                } else {
+                    Err(Diagnostic::error(
+                        "LANG-010",
+                        "Expected integer literal after '-' in match pattern",
+                        self.peek_span(),
+                    ))
+                }
+            }
+            Some(Token::StringLit(s)) => {
+                self.advance();
+                Ok(Pattern::StringLit(s, span))
+            }
+            Some(Token::Ident(name)) => {
+                self.advance();
+                if name == "_" {
+                    return Ok(Pattern::Wildcard(span));
+                }
+
+                // Check for Enum.Variant or ns.Enum.Variant or Enum<T, E>.Variant
+                let mut generic_args = Vec::new();
+                if self.try_scan_generic_args_before_dot(self.cursor).is_some() {
+                    self.advance(); // consume '<'
+                    loop {
+                        generic_args.push(self.parse_type()?);
+                        if !self.match_token(&Token::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect_generic_close("Expected '>' after generic enum pattern arguments")?;
+                }
+
+                if self.match_token(&Token::Dot) {
+                    let mut segments = vec![name];
+                    let (seg, mut end_span) =
+                        self.expect_ident("Expected variant name after '.' in pattern")?;
+                    segments.push(seg);
+                    while self.match_token(&Token::Dot) {
+                        let (next_seg, next_sp) =
+                            self.expect_ident("Expected identifier after '.' in pattern")?;
+                        segments.push(next_seg);
+                        end_span = next_sp;
+                    }
+                    let variant = segments.pop().unwrap();
+                    let enum_name = segments.join("_");
+
+                    let mut bindings = Vec::new();
+                    let mut has_parens = false;
+                    if self.match_token(&Token::LParen) {
+                        has_parens = true;
+                        while !self.check(&Token::RParen) && !self.is_at_end() {
+                            let (b_name, b_span) = self.expect_ident(
+                                "Expected binding identifier or '_' in enum variant pattern",
+                            )?;
+                            if b_name == "_" {
+                                bindings.push(PatternBinding::Wildcard(b_span));
+                            } else {
+                                bindings.push(PatternBinding::Ident(b_name, b_span));
+                            }
+                            if !self.match_token(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        end_span = self
+                            .expect(&Token::RParen, "Expected ')' after enum pattern bindings")?;
+                    }
+                    return Ok(Pattern::EnumVariant {
+                        enum_name,
+                        generic_args,
+                        variant,
+                        bindings,
+                        has_parens,
+                        span: span.merge(end_span),
+                    });
+                }
+
+                Ok(Pattern::Binding(name, span))
+            }
+            other => Err(Diagnostic::error(
+                "LANG-010",
+                format!("Expected match pattern, found {other:?}"),
+                span,
+            )),
+        }
+    }
+
+    fn parse_match_arm_block(&mut self) -> Result<MatchArmBody, Diagnostic> {
+        let lbrace = self.expect(&Token::LBrace, "Expected '{' for match arm block")?;
+        let mut stmts = Vec::new();
+        let mut tail_expr = None;
+
+        while !self.check(&Token::RBrace) && !self.is_at_end() {
+            if self.is_start_of_match() {
+                let (scrutinee, arms, sp) = self.parse_match_common()?;
+                if self.check(&Token::RBrace) {
+                    tail_expr = Some(Box::new(Expr::Match {
+                        scrutinee: Box::new(scrutinee),
+                        arms,
+                        span: sp,
+                    }));
+                    break;
+                }
+                let _ = self.match_token(&Token::Semicolon);
+                stmts.push(Stmt::Match {
+                    scrutinee,
+                    arms,
+                    span: sp,
+                });
+                continue;
+            }
+            let is_stmt_start = matches!(
+                self.peek_token(),
+                Some(
+                    Token::Const
+                        | Token::Return
+                        | Token::Break
+                        | Token::Continue
+                        | Token::If
+                        | Token::While
+                        | Token::For
+                        | Token::Try
+                        | Token::Throw
+                )
+            ) || (self.check(&Token::Func)
+                && matches!(
+                    self.tokens.get(self.cursor + 1).map(|(t, _)| t),
+                    Some(Token::Ident(_))
+                )
+                && self.tokens.get(self.cursor + 2).map(|(t, _)| t) == Some(&Token::Assign))
+                || self.is_start_of_type_decl(true);
+
+            if is_stmt_start {
+                stmts.push(self.parse_statement()?);
+                continue;
+            }
+
+            let expr = self.parse_expression(0)?;
+            if self.match_token(&Token::Assign) {
+                let val = self.parse_expression(0)?;
+                let semi = self.expect(&Token::Semicolon, "Expected ';' after assignment")?;
+                let sp = expr.span().merge(semi);
+                stmts.push(Stmt::Assignment {
+                    target: expr,
+                    value: val,
+                    span: sp,
+                });
+            } else if let Some(op) = self.match_compound_assign_op() {
+                let val = self.parse_expression(0)?;
+                let semi =
+                    self.expect(&Token::Semicolon, "Expected ';' after compound assignment")?;
+                let sp = expr.span().merge(semi);
+                stmts.push(Stmt::CompoundAssign {
+                    op,
+                    target: expr,
+                    value: val,
+                    span: sp,
+                });
+            } else if self.match_token(&Token::Semicolon) {
+                let semi = self.prev_span();
+                let sp = expr.span().merge(semi);
+                stmts.push(Stmt::Expr { expr, span: sp });
+            } else if self.check(&Token::RBrace) {
+                tail_expr = Some(Box::new(expr));
+                break;
+            } else {
+                return Err(Diagnostic::error(
+                    "LANG-010",
+                    "Expected ';' or '}' after expression in match arm block",
+                    self.peek_span(),
+                ));
+            }
+        }
+
+        let rbrace = self.expect(&Token::RBrace, "Expected '}' to close match arm block")?;
+        Ok(MatchArmBody::Block {
+            stmts,
+            tail_expr,
+            span: lbrace.merge(rbrace),
+        })
     }
 
     /// Returns true if the current position starts a typed declaration (`Type name ...`).
@@ -1584,6 +2312,78 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
+            // Check for safe navigation: object?.member or object?.method(args)
+            if self.match_token(&Token::QuestionDot) {
+                chain_steps += 1;
+                let (member, m_span) =
+                    self.expect_ident("Expected property or method name after '?.'")?;
+                if self.match_token(&Token::LParen) {
+                    let args = self.parse_arg_list()?;
+                    let rparen_span =
+                        self.expect(&Token::RParen, "Expected ')' after safe method arguments")?;
+                    let span = left.span().merge(rparen_span);
+                    left = Expr::SafeCall {
+                        object: Box::new(left),
+                        member,
+                        args,
+                        span,
+                    };
+                } else {
+                    let span = left.span().merge(m_span);
+                    left = Expr::SafeMemberAccess {
+                        object: Box::new(left),
+                        member,
+                        span,
+                    };
+                }
+                continue;
+            }
+
+            // Check for safe index access: arr?[i]
+            if self.match_token(&Token::QuestionBracket) {
+                chain_steps += 1;
+                let index = self.parse_expression(0)?;
+                let rbracket_span =
+                    self.expect(&Token::RBracket, "Expected ']' after safe index")?;
+                let span = left.span().merge(rbracket_span);
+                left = Expr::SafeIndex {
+                    array: Box::new(left),
+                    index: Box::new(index),
+                    span,
+                };
+                continue;
+            }
+
+            // Check for postfix non-null assertion: expr!
+            if self.match_token(&Token::Bang) {
+                chain_steps += 1;
+                let bang_span = self.prev_span();
+                let span = left.span().merge(bang_span);
+                left = Expr::NonNullAssert {
+                    expr: Box::new(left),
+                    span,
+                };
+                continue;
+            }
+
+            // Check for short-circuiting null coalescing: lhs ?? rhs (right-associative, below ||)
+            if self.check(&Token::QuestionQuestion) {
+                let (l_bp, r_bp) = (2u8, 1u8);
+                if l_bp < min_bp {
+                    break;
+                }
+                self.advance();
+                chain_steps += 1;
+                let right = self.parse_expression(r_bp)?;
+                let span = left.span().merge(right.span());
+                left = Expr::NullCoalesce {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    span,
+                };
+                continue;
+            }
+
             // Check for binary operators
             let op = match self.peek_token() {
                 Some(Token::Plus) => BinaryOp::Add,
@@ -1629,18 +2429,18 @@ impl<'a> Parser<'a> {
 
     fn infix_binding_power(&self, op: BinaryOp) -> (u8, u8) {
         match op {
-            BinaryOp::Or => (1, 2),
-            BinaryOp::And => (3, 4),
-            BinaryOp::BitwiseOr => (5, 6),
-            BinaryOp::BitwiseXor => (7, 8),
-            BinaryOp::BitwiseAnd => (9, 10),
-            BinaryOp::EqualEqual | BinaryOp::NotEqual => (11, 12),
+            BinaryOp::Or => (3, 4),
+            BinaryOp::And => (5, 6),
+            BinaryOp::BitwiseOr => (7, 8),
+            BinaryOp::BitwiseXor => (9, 10),
+            BinaryOp::BitwiseAnd => (11, 12),
+            BinaryOp::EqualEqual | BinaryOp::NotEqual => (13, 14),
             BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual => {
-                (13, 14)
+                (15, 16)
             }
-            BinaryOp::Shl | BinaryOp::Shr => (15, 16),
-            BinaryOp::Add | BinaryOp::Sub => (17, 18),
-            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => (19, 20),
+            BinaryOp::Shl | BinaryOp::Shr => (17, 18),
+            BinaryOp::Add | BinaryOp::Sub => (19, 20),
+            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => (21, 22),
         }
     }
 
@@ -1677,7 +2477,7 @@ impl<'a> Parser<'a> {
             Some(Token::Await) => {
                 let await_span = self.peek_span();
                 self.advance(); // consume 'await'
-                let expr = self.parse_expression(21)?;
+                let expr = self.parse_expression(23)?;
                 let span = await_span.merge(expr.span());
                 Ok(Expr::Await {
                     expr: Box::new(expr),
@@ -1693,7 +2493,7 @@ impl<'a> Parser<'a> {
                     self.advance();
                     return Ok(Expr::Integer(i64::MIN, minus_span.merge(lit_span)));
                 }
-                let expr = self.parse_expression(21)?;
+                let expr = self.parse_expression(23)?;
                 match expr {
                     Expr::Integer(val, span) => {
                         Ok(Expr::Integer(val.wrapping_neg(), minus_span.merge(span)))
@@ -1712,7 +2512,7 @@ impl<'a> Parser<'a> {
             Some(Token::Bang) => {
                 let bang_span = self.peek_span();
                 self.advance(); // consume '!'
-                let expr = self.parse_expression(21)?;
+                let expr = self.parse_expression(23)?;
                 let span = bang_span.merge(expr.span());
                 Ok(Expr::Unary {
                     op: UnaryOp::Not,
@@ -1723,7 +2523,7 @@ impl<'a> Parser<'a> {
             Some(Token::Tilde) => {
                 let tilde_span = self.peek_span();
                 self.advance(); // consume '~'
-                let expr = self.parse_expression(21)?;
+                let expr = self.parse_expression(23)?;
                 let span = tilde_span.merge(expr.span());
                 Ok(Expr::Unary {
                     op: UnaryOp::BitNot,
@@ -1739,6 +2539,10 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Expr::BoolLit(false, span))
             }
+            Some(Token::Null) => {
+                self.advance();
+                Ok(Expr::Null(span))
+            }
             Some(Token::This) => {
                 self.advance();
                 Ok(Expr::This(span))
@@ -1747,62 +2551,30 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Expr::Super(span))
             }
-            Some(Token::New) => {
-                self.advance(); // consume 'new'
-                let (mut class_name, _) = self.expect_ident("Expected class name after 'new'")?;
-                while self.match_token(&Token::Dot) {
-                    let (seg, _) = self.expect_ident("Expected class name segment after '.'")?;
-                    class_name.push('_');
-                    class_name.push_str(&seg);
-                }
-                let mut generic_args = Vec::new();
-                if self.match_token(&Token::Less) {
-                    loop {
-                        generic_args.push(self.parse_type()?);
-                        if !self.match_token(&Token::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect_generic_close("Expected '>' after generic type arguments")?;
-                }
-                self.expect(&Token::LParen, "Expected '(' for constructor arguments")?;
-                let args = self.parse_arg_list()?;
-                let rparen_span =
-                    self.expect(&Token::RParen, "Expected ')' after constructor arguments")?;
-                Ok(Expr::New {
-                    class_name,
-                    generic_args,
-                    args,
-                    span: span.merge(rparen_span),
-                })
-            }
+            Some(Token::New) => self.parse_new_expr(span),
             Some(Token::Ident(name)) => {
+                // Contextual match expression: `match (x) { ... }` or `match x { ... }`
+                if name == "match" && self.is_start_of_match() {
+                    let (scrutinee, arms, sp) = self.parse_match_common()?;
+                    return Ok(Expr::Match {
+                        scrutinee: Box::new(scrutinee),
+                        arms,
+                        span: sp,
+                    });
+                }
                 if let Some(next_tok) = self.tokens.get(self.cursor + 1).map(|(t, _)| t) {
                     if *next_tok == Token::FatArrow {
                         let name = name.clone();
-                        let id_span = span;
-                        self.advance(); // consume ident
-                        self.advance(); // consume '=>'
-                        let (body_expr, body_block) = if self.check(&Token::LBrace) {
-                            (None, Some(self.parse_block()?))
-                        } else {
-                            (Some(Box::new(self.parse_expression(0)?)), None)
-                        };
-                        let end_span = body_expr
-                            .as_ref()
-                            .map(|e| e.span())
-                            .unwrap_or_else(|| body_block.as_ref().unwrap().span);
-                        return Ok(Expr::Lambda {
-                            params: vec![Param {
-                                ty: TypeRef::simple("any", id_span),
-                                name,
-                                span: id_span,
-                            }],
-                            body_expr,
-                            body_block,
-                            span: id_span.merge(end_span),
-                        });
+                        return self.parse_single_ident_lambda(name, span);
                     }
+                }
+                // Generic enum/type member access: `Result<int, string>.Ok`
+                if self
+                    .try_scan_generic_args_before_dot(self.cursor + 1)
+                    .is_some()
+                {
+                    let base = name.clone();
+                    return self.parse_generic_member_expr(base, span);
                 }
                 let name = name.clone();
                 self.advance();
@@ -1824,55 +2596,7 @@ impl<'a> Parser<'a> {
                 };
 
                 if is_lambda {
-                    let lparen_span = span;
-                    self.advance(); // consume '('
-                    let mut params = Vec::new();
-                    if !self.check(&Token::RParen) {
-                        loop {
-                            if self.is_start_of_type_decl(false) {
-                                let ty = self.parse_type()?;
-                                let (p_name, p_span) =
-                                    self.expect_ident("Expected parameter name")?;
-                                params.push(Param {
-                                    ty,
-                                    name: p_name,
-                                    span: p_span,
-                                });
-                            } else {
-                                let (p_name, p_span) =
-                                    self.expect_ident("Expected parameter name")?;
-                                params.push(Param {
-                                    ty: TypeRef::simple("any", p_span),
-                                    name: p_name,
-                                    span: p_span,
-                                });
-                            }
-                            if !self.match_token(&Token::Comma) {
-                                break;
-                            }
-                            if self.check(&Token::RParen) {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect(&Token::RParen, "Expected ')' after lambda parameters")?;
-                    self.expect(&Token::FatArrow, "Expected '=>' in lambda")?;
-
-                    let (body_expr, body_block) = if self.check(&Token::LBrace) {
-                        (None, Some(self.parse_block()?))
-                    } else {
-                        (Some(Box::new(self.parse_expression(0)?)), None)
-                    };
-                    let end_span = body_expr
-                        .as_ref()
-                        .map(|e| e.span())
-                        .unwrap_or_else(|| body_block.as_ref().unwrap().span);
-                    return Ok(Expr::Lambda {
-                        params,
-                        body_expr,
-                        body_block,
-                        span: lparen_span.merge(end_span),
-                    });
+                    return self.parse_paren_lambda_expr(span);
                 }
 
                 self.advance();
@@ -1903,6 +2627,138 @@ impl<'a> Parser<'a> {
                 span,
             )),
         }
+    }
+
+    #[inline(never)]
+    fn parse_new_expr(&mut self, span: Span) -> Result<Expr, Diagnostic> {
+        self.advance(); // consume 'new'
+        let (mut class_name, _) = self.expect_ident("Expected class name after 'new'")?;
+        while self.match_token(&Token::Dot) {
+            let (seg, _) = self.expect_ident("Expected class name segment after '.'")?;
+            class_name.push('_');
+            class_name.push_str(&seg);
+        }
+        let mut generic_args = Vec::new();
+        if self.match_token(&Token::Less) {
+            loop {
+                generic_args.push(self.parse_type()?);
+                if !self.match_token(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect_generic_close("Expected '>' after generic type arguments")?;
+        }
+        self.expect(&Token::LParen, "Expected '(' for constructor arguments")?;
+        let args = self.parse_arg_list()?;
+        let rparen_span =
+            self.expect(&Token::RParen, "Expected ')' after constructor arguments")?;
+        Ok(Expr::New {
+            class_name,
+            generic_args,
+            args,
+            span: span.merge(rparen_span),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_single_ident_lambda(
+        &mut self,
+        name: String,
+        id_span: Span,
+    ) -> Result<Expr, Diagnostic> {
+        self.advance(); // consume ident
+        self.advance(); // consume '=>'
+        let (body_expr, body_block) = if self.check(&Token::LBrace) {
+            (None, Some(self.parse_block()?))
+        } else {
+            (Some(Box::new(self.parse_expression(0)?)), None)
+        };
+        let end_span = body_expr
+            .as_ref()
+            .map(|e| e.span())
+            .unwrap_or_else(|| body_block.as_ref().unwrap().span);
+        Ok(Expr::Lambda {
+            params: vec![Param {
+                ty: TypeRef::simple("any", id_span),
+                name,
+                span: id_span,
+            }],
+            body_expr,
+            body_block,
+            span: id_span.merge(end_span),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_generic_member_expr(&mut self, base: String, span: Span) -> Result<Expr, Diagnostic> {
+        self.advance(); // consume ident
+        self.advance(); // consume '<'
+        let mut generic_args = Vec::new();
+        loop {
+            generic_args.push(self.parse_type()?);
+            if !self.match_token(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect_generic_close("Expected '>' after generic type arguments")?;
+        self.expect(&Token::Dot, "Expected '.' after generic type arguments")?;
+        let (member, m_span) = self.expect_ident("Expected variant or member name after '.'")?;
+        Ok(Expr::GenericMember {
+            base,
+            generic_args,
+            member,
+            span: span.merge(m_span),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_paren_lambda_expr(&mut self, lparen_span: Span) -> Result<Expr, Diagnostic> {
+        self.advance(); // consume '('
+        let mut params = Vec::new();
+        if !self.check(&Token::RParen) {
+            loop {
+                if self.is_start_of_type_decl(false) {
+                    let ty = self.parse_type()?;
+                    let (p_name, p_span) = self.expect_ident("Expected parameter name")?;
+                    params.push(Param {
+                        ty,
+                        name: p_name,
+                        span: p_span,
+                    });
+                } else {
+                    let (p_name, p_span) = self.expect_ident("Expected parameter name")?;
+                    params.push(Param {
+                        ty: TypeRef::simple("any", p_span),
+                        name: p_name,
+                        span: p_span,
+                    });
+                }
+                if !self.match_token(&Token::Comma) {
+                    break;
+                }
+                if self.check(&Token::RParen) {
+                    break;
+                }
+            }
+        }
+        self.expect(&Token::RParen, "Expected ')' after lambda parameters")?;
+        self.expect(&Token::FatArrow, "Expected '=>' in lambda")?;
+
+        let (body_expr, body_block) = if self.check(&Token::LBrace) {
+            (None, Some(self.parse_block()?))
+        } else {
+            (Some(Box::new(self.parse_expression(0)?)), None)
+        };
+        let end_span = body_expr
+            .as_ref()
+            .map(|e| e.span())
+            .unwrap_or_else(|| body_block.as_ref().unwrap().span);
+        Ok(Expr::Lambda {
+            params,
+            body_expr,
+            body_block,
+            span: lparen_span.merge(end_span),
+        })
     }
 
     fn parse_interpolated_string(&mut self, raw: &str, span: Span) -> Result<Expr, Diagnostic> {
@@ -2106,8 +2962,8 @@ impl<'a> Parser<'a> {
         if self.check(&Token::GreaterGreater) {
             let full = self.peek_span();
             let mid = full.start.saturating_add(1).min(full.end);
-            self.split_greater = Some(Span::new(mid, full.end));
-            return Ok(Span::new(full.start, mid));
+            self.split_greater = Some(Span::with_file(mid, full.end, full.file_id));
+            return Ok(Span::with_file(full.start, mid, full.file_id));
         }
         Err(Diagnostic::error("LANG-010", err_msg, self.peek_span()))
     }
@@ -2149,7 +3005,7 @@ impl<'a> Parser<'a> {
     fn prev_span(&self) -> Span {
         if let Some(sp) = self.split_greater {
             let start = sp.start.saturating_sub(1);
-            return Span::new(start, sp.start);
+            return Span::with_file(start, sp.start, sp.file_id);
         }
         if self.cursor > 0 {
             self.tokens[self.cursor - 1].1

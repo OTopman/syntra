@@ -32,9 +32,13 @@ pub enum BackendError {
 
 fn extract_class_name<'a>(inst_ty: &'a Type, alloc_ty: &'a Type) -> Option<&'a str> {
     match inst_ty {
-        Type::Class(name) | Type::GenericInstance(name, _) => Some(name.as_str()),
+        Type::Class(name) | Type::Enum(name) | Type::GenericInstance(name, _) => {
+            Some(name.as_str())
+        }
         _ => match alloc_ty {
-            Type::Class(name) | Type::GenericInstance(name, _) => Some(name.as_str()),
+            Type::Class(name) | Type::Enum(name) | Type::GenericInstance(name, _) => {
+                Some(name.as_str())
+            }
             _ => None,
         },
     }
@@ -204,13 +208,16 @@ fn to_cl_type(ty: &Type, ptr_type: types::Type) -> types::Type {
         Type::Float => types::F64,
         Type::Bool => types::I8,
         Type::String
+        | Type::Null
+        | Type::Nullable(_)
         | Type::Class(_)
+        | Type::Enum(_)
         | Type::Interface(_)
         | Type::Array(_)
         | Type::GenericInstance(_, _)
         | Type::GenericParam(_)
         | Type::Function { .. } => ptr_type,
-        Type::Void | Type::Unknown | Type::Any => types::I64,
+        Type::Void | Type::Never | Type::Unknown | Type::Any => types::I64,
     }
 }
 
@@ -518,6 +525,16 @@ fn declare_runtime_imports_internal(
         .declare_function("syntra_bool_to_str", Linkage::Import, &sig)
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_bool_to_str".to_string(), fid);
+
+    // syntra_any_to_str(i64) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_any_to_str", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_any_to_str".to_string(), fid);
 
     // syntra_alloc(i64) -> ptr
     let mut sig = cl_module.make_signature();
@@ -1232,6 +1249,16 @@ fn declare_runtime_imports_internal(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_system_getenv".to_string(), fid);
 
+    // syntra_system_getenv_or_null(ptr) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_system_getenv_or_null", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_system_getenv_or_null".to_string(), fid);
+
     // syntra_system_time_ms() -> i64
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -1303,6 +1330,164 @@ fn declare_runtime_imports_internal(
         .declare_function("syntra_clear_error", Linkage::Import, &sig)
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_clear_error".to_string(), fid);
+
+    // syntra_set_typed_error(ptr, ptr, ptr) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_set_typed_error", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_set_typed_error".to_string(), fid);
+
+    // syntra_get_error_obj() -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_get_error_obj", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_get_error_obj".to_string(), fid);
+
+    // syntra_class_register_parent(ptr, ptr) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_class_register_parent", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_class_register_parent".to_string(), fid);
+
+    // syntra_obj_is_instance(ptr, ptr) -> i64
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_obj_is_instance", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_obj_is_instance".to_string(), fid);
+
+    // syntra_error_new(ptr, ptr) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_error_new", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_error_new".to_string(), fid);
+
+    // syntra_error_with_code(ptr, ptr) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_error_with_code", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_error_with_code".to_string(), fid);
+
+    // syntra_error_with_cause(ptr, ptr) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_error_with_cause", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_error_with_cause".to_string(), fid);
+
+    // syntra_error_has_cause(ptr) -> i64
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_error_has_cause", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_error_has_cause".to_string(), fid);
+
+    // syntra_error_to_string(ptr) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_error_to_string", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_error_to_string".to_string(), fid);
+
+    // syntra_error_wrap(ptr, ptr) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_error_wrap", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_error_wrap".to_string(), fid);
+
+    // syntra_stack_frame_to_string(ptr) -> ptr
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_stack_frame_to_string", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_stack_frame_to_string".to_string(), fid);
+
+    // syntra_throw_error(ptr, ptr, ptr, i64, i64) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_throw_error", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_throw_error".to_string(), fid);
+
+    // syntra_rethrow_error(ptr) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_rethrow_error", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_rethrow_error".to_string(), fid);
+
+    // syntra_trace_push(ptr, ptr, i64, i64) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_trace_push", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_trace_push".to_string(), fid);
+
+    // syntra_print_unhandled_error(ptr) -> void
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_print_unhandled_error", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_print_unhandled_error".to_string(), fid);
 
     // syntra_crypto_sha256(ptr) -> ptr
     let mut sig = cl_module.make_signature();
@@ -2179,6 +2364,150 @@ fn declare_runtime_imports_internal(
         .map_err(|e| BackendError::Module(e.to_string()))?;
     func_ids.insert("syntra_tcp_start_tls_ca".to_string(), fid);
 
+    // Non-blocking sockets & IoPoller (kqueue / epoll / IOCP)
+    for name in [
+        "syntra_tcp_listener_set_nonblocking",
+        "syntra_tcp_set_nonblocking",
+    ] {
+        let mut sig = cl_module.make_signature();
+        sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+        sig.params.push(AbiParam::new(ptr_type));
+        sig.params.push(AbiParam::new(types::I64));
+        let fid = cl_module
+            .declare_function(name, Linkage::Import, &sig)
+            .map_err(|e| BackendError::Module(e.to_string()))?;
+        func_ids.insert(name.to_string(), fid);
+    }
+
+    for name in ["syntra_tcp_try_accept", "syntra_iopoller_backend"] {
+        let mut sig = cl_module.make_signature();
+        sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+        sig.params.push(AbiParam::new(ptr_type));
+        sig.returns.push(AbiParam::new(ptr_type));
+        let fid = cl_module
+            .declare_function(name, Linkage::Import, &sig)
+            .map_err(|e| BackendError::Module(e.to_string()))?;
+        func_ids.insert(name.to_string(), fid);
+    }
+
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_tcp_try_read_bytes", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_tcp_try_read_bytes".to_string(), fid);
+
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_tcp_try_write_bytes", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_tcp_try_write_bytes".to_string(), fid);
+
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_tcp_try_write", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_tcp_try_write".to_string(), fid);
+
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = cl_module
+        .declare_function("syntra_tcp_start_accept_tls", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_tcp_start_accept_tls".to_string(), fid);
+
+    for name in [
+        "syntra_tcp_step_tls_handshake",
+        "syntra_tcp_tls_pending_interest",
+    ] {
+        let mut sig = cl_module.make_signature();
+        sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+        sig.params.push(AbiParam::new(ptr_type));
+        sig.returns.push(AbiParam::new(types::I64));
+        let fid = cl_module
+            .declare_function(name, Linkage::Import, &sig)
+            .map_err(|e| BackendError::Module(e.to_string()))?;
+        func_ids.insert(name.to_string(), fid);
+    }
+
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_iopoller_new", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_iopoller_new".to_string(), fid);
+
+    for name in [
+        "syntra_iopoller_register_listener",
+        "syntra_iopoller_register_stream",
+        "syntra_iopoller_modify_stream",
+    ] {
+        let mut sig = cl_module.make_signature();
+        sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+        sig.params.push(AbiParam::new(ptr_type));
+        sig.params.push(AbiParam::new(ptr_type));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        let fid = cl_module
+            .declare_function(name, Linkage::Import, &sig)
+            .map_err(|e| BackendError::Module(e.to_string()))?;
+        func_ids.insert(name.to_string(), fid);
+    }
+
+    for name in [
+        "syntra_iopoller_deregister_listener",
+        "syntra_iopoller_deregister_stream",
+    ] {
+        let mut sig = cl_module.make_signature();
+        sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+        sig.params.push(AbiParam::new(ptr_type));
+        sig.params.push(AbiParam::new(ptr_type));
+        let fid = cl_module
+            .declare_function(name, Linkage::Import, &sig)
+            .map_err(|e| BackendError::Module(e.to_string()))?;
+        func_ids.insert(name.to_string(), fid);
+    }
+
+    let mut sig = cl_module.make_signature();
+    sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+    sig.params.push(AbiParam::new(ptr_type));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(ptr_type));
+    let fid = cl_module
+        .declare_function("syntra_iopoller_poll", Linkage::Import, &sig)
+        .map_err(|e| BackendError::Module(e.to_string()))?;
+    func_ids.insert("syntra_iopoller_poll".to_string(), fid);
+
+    for name in ["syntra_iopoller_wake", "syntra_iopoller_close"] {
+        let mut sig = cl_module.make_signature();
+        sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
+        sig.params.push(AbiParam::new(ptr_type));
+        let fid = cl_module
+            .declare_function(name, Linkage::Import, &sig)
+            .map_err(|e| BackendError::Module(e.to_string()))?;
+        func_ids.insert(name.to_string(), fid);
+    }
+
     // Safe Bounded C FFI runtime helpers
     let mut sig = cl_module.make_signature();
     sig.call_conv = CallConv::triple_default(cl_module.isa().triple());
@@ -2363,6 +2692,31 @@ fn declare_runtime_imports_internal(
         (
             "syntra_crypto_ed25519_verify",
             &[ptr_type, ptr_type, ptr_type],
+            Some(types::I64),
+        ),
+        (
+            "syntra_crypto_hmac_sha512",
+            &[ptr_type, ptr_type],
+            Some(ptr_type),
+        ),
+        (
+            "syntra_crypto_rsa_sha256_verify",
+            &[ptr_type, ptr_type, ptr_type, ptr_type],
+            Some(types::I64),
+        ),
+        (
+            "syntra_crypto_ecdsa_p256_public_key",
+            &[ptr_type],
+            Some(ptr_type),
+        ),
+        (
+            "syntra_crypto_ecdsa_p256_sign",
+            &[ptr_type, ptr_type],
+            Some(ptr_type),
+        ),
+        (
+            "syntra_crypto_ecdsa_p256_verify",
+            &[ptr_type, ptr_type, ptr_type, ptr_type],
             Some(types::I64),
         ),
         // Phase 3A sync, sockets, binary File/Dir, and Signal intrinsics
@@ -4578,7 +4932,7 @@ pub(crate) fn ensure_cached_runtime_object(
     let target_key = cross_target.unwrap_or(&host_triple);
     let section_flags = if linux_target { "sections" } else { "default" };
     let key = runtime_cache_fingerprint(&[
-        b"syntra_rt_obj_v5",
+        b"syntra_rt_obj_v6",
         name.as_bytes(),
         std::env::consts::OS.as_bytes(),
         std::env::consts::ARCH.as_bytes(),
@@ -4608,6 +4962,7 @@ pub(crate) fn ensure_cached_runtime_object(
         .arg("-DSYNTRA_ENABLE_FFI")
         .arg("-DSYNTRA_ENABLE_DB")
         .arg("-DSYNTRA_ENABLE_CRYPTO")
+        .arg("-DSYNTRA_ENABLE_IO")
         .arg("-O3")
         .arg("-o")
         .arg(&tmp_o);
@@ -4661,7 +5016,7 @@ pub(crate) fn ensure_cached_runtime_thinlto_object(
     };
     let host_triple = target_lexicon::Triple::host().to_string();
     let key = runtime_cache_fingerprint(&[
-        b"syntra_rt_thinlto_v6",
+        b"syntra_rt_thinlto_v7",
         name.as_bytes(),
         std::env::consts::OS.as_bytes(),
         std::env::consts::ARCH.as_bytes(),
@@ -4695,6 +5050,7 @@ pub(crate) fn ensure_cached_runtime_thinlto_object(
         .arg("-DSYNTRA_ENABLE_FFI")
         .arg("-DSYNTRA_ENABLE_DB")
         .arg("-DSYNTRA_ENABLE_CRYPTO")
+        .arg("-DSYNTRA_ENABLE_IO")
         .arg(&tmp_c)
         .arg("-o")
         .arg(&tmp_o);
@@ -4749,6 +5105,7 @@ pub fn link_executable_with_libs(
     const FFI_SOURCE: &str = include_str!("../../runtime/native/syntra_ffi.c");
     const DB_SOURCE: &str = include_str!("../../runtime/native/syntra_db.c");
     const CRYPTO_SOURCE: &str = include_str!("../../runtime/native/syntra_crypto.c");
+    const IO_SOURCE: &str = include_str!("../../runtime/native/syntra_io.c");
     static LINK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = LINK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -4792,20 +5149,28 @@ pub fn link_executable_with_libs(
         linux_target,
         seq,
     )?;
+    let cached_io =
+        ensure_cached_runtime_object("syntra_io", IO_SOURCE, cross_target, linux_target, seq)?;
 
     let c_compiler = resolve_c_compiler();
     let mut temp_sources = Vec::new();
     let mut cmd = Command::new(c_compiler);
     cmd.arg(obj_path);
 
-    if let (Some(rt_o), Some(tls_o), Some(ffi_o), Some(db_o), Some(crypto_o)) =
-        (cached_rt, cached_tls, cached_ffi, cached_db, cached_crypto)
-    {
+    if let (Some(rt_o), Some(tls_o), Some(ffi_o), Some(db_o), Some(crypto_o), Some(io_o)) = (
+        cached_rt,
+        cached_tls,
+        cached_ffi,
+        cached_db,
+        cached_crypto,
+        cached_io,
+    ) {
         cmd.arg(&rt_o)
             .arg(&tls_o)
             .arg(&ffi_o)
             .arg(&db_o)
-            .arg(&crypto_o);
+            .arg(&crypto_o)
+            .arg(&io_o);
     } else {
         let pid = std::process::id();
         let rt_c_path = obj_path.with_file_name(format!("syntra_rt_{pid}_{seq}.c"));
@@ -4813,26 +5178,31 @@ pub fn link_executable_with_libs(
         let ffi_c_path = obj_path.with_file_name(format!("syntra_ffi_{pid}_{seq}.c"));
         let db_c_path = obj_path.with_file_name(format!("syntra_db_{pid}_{seq}.c"));
         let crypto_c_path = obj_path.with_file_name(format!("syntra_crypto_{pid}_{seq}.c"));
+        let io_c_path = obj_path.with_file_name(format!("syntra_io_{pid}_{seq}.c"));
         fs::write(&rt_c_path, RT_SOURCE)?;
         fs::write(&tls_c_path, TLS_SOURCE)?;
         fs::write(&ffi_c_path, FFI_SOURCE)?;
         fs::write(&db_c_path, DB_SOURCE)?;
         fs::write(&crypto_c_path, CRYPTO_SOURCE)?;
+        fs::write(&io_c_path, IO_SOURCE)?;
         cmd.arg(&rt_c_path)
             .arg(&tls_c_path)
             .arg(&ffi_c_path)
             .arg(&db_c_path)
             .arg(&crypto_c_path)
+            .arg(&io_c_path)
             .arg("-DSYNTRA_ENABLE_TLS")
             .arg("-DSYNTRA_ENABLE_FFI")
             .arg("-DSYNTRA_ENABLE_DB")
             .arg("-DSYNTRA_ENABLE_CRYPTO")
+            .arg("-DSYNTRA_ENABLE_IO")
             .arg("-O3");
         temp_sources.push(rt_c_path);
         temp_sources.push(tls_c_path);
         temp_sources.push(ffi_c_path);
         temp_sources.push(db_c_path);
         temp_sources.push(crypto_c_path);
+        temp_sources.push(io_c_path);
     }
 
     cmd.arg("-o").arg(output_binary);

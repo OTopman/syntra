@@ -1603,6 +1603,9 @@ static int sc_unpackneg(sc_gf r[4], const uint8_t p[32]) {
     sc_M(chk, chk, den);
     if (sc_neq25519(chk, num)) return -1;
 
+    if (sc_neq25519(r[0], SC_GF0) == 0 && ((p[31] >> 7) & 1u) == 1u) {
+        return -1;
+    }
     if (sc_par25519(r[0]) == ((p[31] >> 7) & 1u)) {
         sc_Z(r[0], SC_GF0, r[0]);
     }
@@ -1716,4 +1719,889 @@ int syntra_crypto_ed25519_verify_raw(
     uint8_t t[32];
     sc_ge_pack(t, p);
     return syntra_crypto_ct_memeq(sig64, 32u, t, 32u);
+}
+
+/* ============================================================================
+ * 8. Native Constant-Time HMAC-SHA512 (RFC 2104, Guaranteed Key Zeroization)
+ * ============================================================================ */
+
+void syntra_crypto_hmac_sha512_raw(
+    const uint8_t* key,
+    size_t key_len,
+    const uint8_t* msg,
+    size_t msg_len,
+    uint8_t out64[64]
+) {
+    if (!out64) return;
+    uint8_t kblock[128];
+    uint8_t ipad[128];
+    uint8_t opad[128];
+    uint8_t inner[64];
+    memset(kblock, 0, sizeof(kblock));
+    if (key && key_len > 128u) {
+        syntra_crypto_sha512_raw(key, key_len, kblock);
+    } else if (key && key_len > 0u) {
+        memcpy(kblock, key, key_len);
+    }
+    for (int i = 0; i < 128; i++) {
+        ipad[i] = (uint8_t)(kblock[i] ^ 0x36u);
+        opad[i] = (uint8_t)(kblock[i] ^ 0x5cu);
+    }
+
+    sc_sha512_ctx_t ctx;
+    sc_sha512_init(&ctx);
+    sc_sha512_update(&ctx, ipad, 128u);
+    if (msg && msg_len > 0u) {
+        sc_sha512_update(&ctx, msg, msg_len);
+    }
+    sc_sha512_final(&ctx, inner);
+
+    sc_sha512_init(&ctx);
+    sc_sha512_update(&ctx, opad, 128u);
+    sc_sha512_update(&ctx, inner, 64u);
+    sc_sha512_final(&ctx, out64);
+
+    syntra_crypto_zeroize_buf(kblock, sizeof(kblock));
+    syntra_crypto_zeroize_buf(ipad, sizeof(ipad));
+    syntra_crypto_zeroize_buf(opad, sizeof(opad));
+    syntra_crypto_zeroize_buf(inner, sizeof(inner));
+}
+
+/* ============================================================================
+ * 9. Portable 32-Bit Limb Montgomery Big-Integer Engine (Shared by RS256 & ES256)
+ * ============================================================================ */
+
+#define SC_BN_MAX_LIMBS 128u /* Up to 4096 bits (512 bytes) */
+
+static uint32_t sc_bn_mont_n0prime(uint32_t n0) {
+    /* Compute -n0^{-1} mod 2^32 via 5 Newton-Raphson iterations (requires odd n0). */
+    uint32_t inv = 1u;
+    for (int i = 0; i < 5; i++) {
+        inv = inv * (2u - n0 * inv);
+    }
+    return 0u - inv;
+}
+
+static int sc_bn_cmp(const uint32_t* a, const uint32_t* b, size_t n) {
+    for (size_t i = n; i > 0u; i--) {
+        if (a[i - 1u] < b[i - 1u]) return -1;
+        if (a[i - 1u] > b[i - 1u]) return 1;
+    }
+    return 0;
+}
+
+static int sc_bn_is_zero(const uint32_t* a, size_t n) {
+    uint32_t acc = 0u;
+    for (size_t i = 0; i < n; i++) {
+        acc |= a[i];
+    }
+    return acc == 0u;
+}
+
+static uint32_t sc_bn_add_raw(uint32_t* r, const uint32_t* a, const uint32_t* b, size_t n) {
+    uint64_t carry = 0ull;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t s = (uint64_t)a[i] + (uint64_t)b[i] + carry;
+        r[i] = (uint32_t)s;
+        carry = s >> 32;
+    }
+    return (uint32_t)carry;
+}
+
+static uint32_t sc_bn_sub_raw(uint32_t* r, const uint32_t* a, const uint32_t* b, size_t n) {
+    uint64_t borrow = 0ull;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t diff = (uint64_t)a[i] - (uint64_t)b[i] - borrow;
+        r[i] = (uint32_t)diff;
+        borrow = diff >> 63;
+    }
+    return (uint32_t)borrow;
+}
+
+static void sc_bn_mod_add(
+    uint32_t* r,
+    const uint32_t* a,
+    const uint32_t* b,
+    const uint32_t* mod,
+    size_t n
+) {
+    uint32_t tmp[SC_BN_MAX_LIMBS];
+    uint32_t carry = sc_bn_add_raw(tmp, a, b, n);
+    uint32_t diff[SC_BN_MAX_LIMBS];
+    uint32_t borrow = sc_bn_sub_raw(diff, tmp, mod, n);
+    uint32_t use_diff = carry | (1u - borrow);
+    uint32_t mask = 0u - use_diff;
+    for (size_t i = 0; i < n; i++) {
+        r[i] = (diff[i] & mask) | (tmp[i] & ~mask);
+    }
+    syntra_crypto_zeroize_buf(tmp, n * sizeof(uint32_t));
+    syntra_crypto_zeroize_buf(diff, n * sizeof(uint32_t));
+}
+
+static void sc_bn_mod_sub(
+    uint32_t* r,
+    const uint32_t* a,
+    const uint32_t* b,
+    const uint32_t* mod,
+    size_t n
+) {
+    uint32_t diff[SC_BN_MAX_LIMBS];
+    uint32_t borrow = sc_bn_sub_raw(diff, a, b, n);
+    uint32_t added[SC_BN_MAX_LIMBS];
+    (void)sc_bn_add_raw(added, diff, mod, n);
+    uint32_t mask = 0u - borrow;
+    for (size_t i = 0; i < n; i++) {
+        r[i] = (added[i] & mask) | (diff[i] & ~mask);
+    }
+    syntra_crypto_zeroize_buf(diff, n * sizeof(uint32_t));
+    syntra_crypto_zeroize_buf(added, n * sizeof(uint32_t));
+}
+
+static void sc_bn_from_be(uint32_t* dst, size_t nlimbs, const uint8_t* src, size_t src_len) {
+    memset(dst, 0, nlimbs * sizeof(uint32_t));
+    for (size_t i = 0; i < src_len; i++) {
+        size_t pos = src_len - 1u - i;
+        size_t limb = i >> 2;
+        unsigned shift = (unsigned)((i & 3u) << 3);
+        if (limb < nlimbs) {
+            dst[limb] |= ((uint32_t)src[pos]) << shift;
+        }
+    }
+}
+
+static void sc_bn_to_be(uint8_t* dst, size_t dst_len, const uint32_t* src, size_t nlimbs) {
+    memset(dst, 0, dst_len);
+    for (size_t i = 0; i < dst_len; i++) {
+        size_t pos = dst_len - 1u - i;
+        size_t limb = i >> 2;
+        unsigned shift = (unsigned)((i & 3u) << 3);
+        if (limb < nlimbs) {
+            dst[pos] = (uint8_t)((src[limb] >> shift) & 0xffu);
+        }
+    }
+}
+
+/* CIOS Montgomery multiplication: r = a * b * R^{-1} mod m, where R = 2^(32*n). */
+static void sc_bn_mont_mul(
+    uint32_t* r,
+    const uint32_t* a,
+    const uint32_t* b,
+    const uint32_t* mod,
+    uint32_t n0prime,
+    size_t n
+) {
+    uint32_t t[SC_BN_MAX_LIMBS + 2u];
+    memset(t, 0, (n + 2u) * sizeof(uint32_t));
+
+    for (size_t i = 0; i < n; i++) {
+        uint64_t carry = 0ull;
+        uint64_t ai = (uint64_t)a[i];
+        for (size_t j = 0; j < n; j++) {
+            uint64_t p = ai * (uint64_t)b[j] + (uint64_t)t[j] + carry;
+            t[j] = (uint32_t)p;
+            carry = p >> 32;
+        }
+        uint64_t s1 = (uint64_t)t[n] + carry;
+        t[n] = (uint32_t)s1;
+        t[n + 1u] = (uint32_t)(s1 >> 32);
+
+        uint32_t m = (uint32_t)((uint64_t)t[0] * (uint64_t)n0prime);
+        uint64_t m64 = (uint64_t)m;
+        carry = ((uint64_t)t[0] + m64 * (uint64_t)mod[0]) >> 32;
+        for (size_t j = 1u; j < n; j++) {
+            uint64_t p = m64 * (uint64_t)mod[j] + (uint64_t)t[j] + carry;
+            t[j - 1u] = (uint32_t)p;
+            carry = p >> 32;
+        }
+        uint64_t s2 = (uint64_t)t[n] + carry;
+        t[n - 1u] = (uint32_t)s2;
+        t[n] = t[n + 1u] + (uint32_t)(s2 >> 32);
+    }
+
+    uint32_t diff[SC_BN_MAX_LIMBS];
+    uint32_t borrow = sc_bn_sub_raw(diff, t, mod, n);
+    uint32_t t_nz = (t[n] | (0u - t[n])) >> 31;
+    uint32_t use_diff = t_nz | (1u - borrow);
+    uint32_t mask = 0u - use_diff;
+    for (size_t i = 0; i < n; i++) {
+        r[i] = (diff[i] & mask) | (t[i] & ~mask);
+    }
+    syntra_crypto_zeroize_buf(t, (n + 2u) * sizeof(uint32_t));
+    syntra_crypto_zeroize_buf(diff, n * sizeof(uint32_t));
+}
+
+/* Computes R^2 mod m where R = 2^(32*n) by doubling 1 mod m (64*n steps). */
+static void sc_bn_mont_r2(uint32_t* r2, const uint32_t* mod, size_t n) {
+    memset(r2, 0, n * sizeof(uint32_t));
+    r2[0] = 1u;
+    size_t total_bits = n * 64u;
+    for (size_t bit = 0; bit < total_bits; bit++) {
+        sc_bn_mod_add(r2, r2, r2, mod, n);
+    }
+}
+
+/* Computes base_mont^exp mod m in Montgomery domain (exp in big-endian bytes). */
+static void sc_bn_mont_pow_be(
+    uint32_t* out_mont,
+    const uint32_t* base_mont,
+    const uint8_t* exp_be,
+    size_t exp_len,
+    const uint32_t* one_mont,
+    const uint32_t* mod,
+    uint32_t n0prime,
+    size_t n
+) {
+    uint32_t acc[SC_BN_MAX_LIMBS];
+    memcpy(acc, one_mont, n * sizeof(uint32_t));
+    for (size_t i = 0; i < exp_len; i++) {
+        uint8_t byte = exp_be[i];
+        for (int bit = 7; bit >= 0; bit--) {
+            sc_bn_mont_mul(acc, acc, acc, mod, n0prime, n);
+            if (((byte >> bit) & 1u) != 0u) {
+                sc_bn_mont_mul(acc, acc, base_mont, mod, n0prime, n);
+            }
+        }
+    }
+    memcpy(out_mont, acc, n * sizeof(uint32_t));
+    syntra_crypto_zeroize_buf(acc, n * sizeof(uint32_t));
+}
+
+/* ============================================================================
+ * 10. RSASSA-PKCS1-v1_5 + SHA-256 Verification (RFC 8017 §8.2.2 / JWT RS256)
+ * ============================================================================ */
+
+int syntra_crypto_rsa_sha256_verify_raw(
+    const uint8_t* n_bytes,
+    size_t n_len,
+    const uint8_t* e_bytes,
+    size_t e_len,
+    const uint8_t* msg,
+    size_t msg_len,
+    const uint8_t* sig,
+    size_t sig_len
+) {
+    if (!n_bytes || !e_bytes || !sig || (msg_len > 0u && !msg)) {
+        return 0;
+    }
+
+    /* Strip leading zero octets on modulus and exponent to determine exact byte lengths. */
+    while (n_len > 0u && n_bytes[0] == 0u) {
+        n_bytes++;
+        n_len--;
+    }
+    while (e_len > 0u && e_bytes[0] == 0u) {
+        e_bytes++;
+        e_len--;
+    }
+
+    /* Support 1024-bit through 4096-bit RSA moduli (128..512 bytes) and bound e <= 2^32-1 (<= 4 bytes) to prevent CPU DoS. */
+    if (n_len < 128u || n_len > 512u || e_len == 0u || e_len > 4u) {
+        return 0;
+    }
+    /* Modulus and public exponent MUST be odd (and e >= 3). */
+    if ((n_bytes[n_len - 1u] & 1u) == 0u || (e_bytes[e_len - 1u] & 1u) == 0u) {
+        return 0;
+    }
+    if (e_len == 1u && e_bytes[0] < 3u) {
+        return 0;
+    }
+    /* RFC 8017 §8.2.2: signature length MUST equal exact modulus length k. */
+    if (sig_len != n_len) {
+        return 0;
+    }
+
+    size_t nlimbs = (n_len + 3u) >> 2;
+    if (nlimbs > SC_BN_MAX_LIMBS) {
+        return 0;
+    }
+
+    uint32_t mod[SC_BN_MAX_LIMBS];
+    uint32_t s_val[SC_BN_MAX_LIMBS];
+    sc_bn_from_be(mod, nlimbs, n_bytes, n_len);
+    sc_bn_from_be(s_val, nlimbs, sig, sig_len);
+
+    /* RFC 8017 §8.2.2 step 2a: signature integer s MUST satisfy 0 <= s < n. */
+    if (sc_bn_cmp(s_val, mod, nlimbs) >= 0) {
+        return 0;
+    }
+
+    uint32_t n0prime = sc_bn_mont_n0prime(mod[0]);
+    uint32_t r2[SC_BN_MAX_LIMBS];
+    uint32_t one[SC_BN_MAX_LIMBS];
+    uint32_t one_mont[SC_BN_MAX_LIMBS];
+    uint32_t s_mont[SC_BN_MAX_LIMBS];
+    uint32_t m_mont[SC_BN_MAX_LIMBS];
+    uint32_t m_val[SC_BN_MAX_LIMBS];
+
+    memset(one, 0, nlimbs * sizeof(uint32_t));
+    one[0] = 1u;
+    sc_bn_mont_r2(r2, mod, nlimbs);
+    sc_bn_mont_mul(one_mont, one, r2, mod, n0prime, nlimbs);
+    sc_bn_mont_mul(s_mont, s_val, r2, mod, n0prime, nlimbs);
+    sc_bn_mont_pow_be(m_mont, s_mont, e_bytes, e_len, one_mont, mod, n0prime, nlimbs);
+    sc_bn_mont_mul(m_val, m_mont, one, mod, n0prime, nlimbs);
+
+    uint8_t em[512];
+    sc_bn_to_be(em, n_len, m_val, nlimbs);
+
+    /* Strict RFC 8017 §9.2 EMSA-PKCS1-v1_5 SHA-256 DigestInfo (19 bytes) + 32-byte digest. */
+    static const uint8_t SHA256_DIGEST_INFO[19] = {
+        0x30u, 0x31u, 0x30u, 0x0du, 0x06u, 0x09u, 0x60u, 0x86u,
+        0x48u, 0x01u, 0x65u, 0x03u, 0x04u, 0x02u, 0x01u, 0x05u,
+        0x00u, 0x04u, 0x20u
+    };
+    uint8_t digest[32];
+    syntra_crypto_sha256_raw(msg, msg_len, digest);
+
+    uint8_t expected[512];
+    size_t t_len = 19u + 32u; /* 51 bytes */
+    size_t ps_len = n_len - t_len - 3u;
+    expected[0] = 0x00u;
+    expected[1] = 0x01u;
+    memset(expected + 2u, 0xffu, ps_len);
+    expected[2u + ps_len] = 0x00u;
+    memcpy(expected + 3u + ps_len, SHA256_DIGEST_INFO, 19u);
+    memcpy(expected + 3u + ps_len + 19u, digest, 32u);
+
+    return syntra_crypto_ct_memeq(em, n_len, expected, n_len);
+}
+
+/* ============================================================================
+ * 11. NIST P-256 (secp256r1) ECDSA + SHA-256 (RFC 7518 ES256 & RFC 6979)
+ * ============================================================================ */
+
+static const uint32_t SC_P256_P[8] = {
+    0xffffffffu, 0xffffffffu, 0xffffffffu, 0x00000000u,
+    0x00000000u, 0x00000000u, 0x00000001u, 0xffffffffu
+};
+
+static const uint32_t SC_P256_N[8] = {
+    0xfc632551u, 0xf3b9cac2u, 0xa7179e84u, 0xbce6faadu,
+    0xffffffffu, 0xffffffffu, 0x00000000u, 0xffffffffu
+};
+
+static const uint32_t SC_P256_B_RAW[8] = {
+    0x27d2604bu, 0x3bce3c3eu, 0xcc53b0f6u, 0x651d06b0u,
+    0x769886bcu, 0xb3ebbd55u, 0xaa3a93e7u, 0x5ac635d8u
+};
+
+static const uint32_t SC_P256_GX_RAW[8] = {
+    0xd898c296u, 0xf4a13945u, 0x2deb33a0u, 0x77037d81u,
+    0x63a440f2u, 0xf8bce6e5u, 0xe12c4247u, 0x6b17d1f2u
+};
+
+static const uint32_t SC_P256_GY_RAW[8] = {
+    0x37bf51f5u, 0xcbb64068u, 0x6b315eceu, 0x2bce3357u,
+    0x7c0f9e16u, 0x8ee7eb4au, 0xfe1a7f9bu, 0x4fe342e2u
+};
+
+/* Precomputed Montgomery constants: R = 2^256 mod P and R^2 mod P (p0' = 1). */
+static const uint32_t SC_P256_P_ONE_M[8] = {
+    0x00000001u, 0x00000000u, 0x00000000u, 0xffffffffu,
+    0xffffffffu, 0xffffffffu, 0xfffffffeu, 0x00000000u
+};
+
+static const uint32_t SC_P256_P_R2[8] = {
+    0x00000003u, 0x00000000u, 0xffffffffu, 0xfffffffbu,
+    0xfffffffeu, 0xffffffffu, 0xfffffffdu, 0x00000004u
+};
+
+typedef struct {
+    uint32_t x[8];
+    uint32_t y[8];
+    uint32_t z[8]; /* Homogeneous projective (X:Y:Z) in Montgomery domain mod P; O = (0:1:0) */
+} sc_p256_proj_t;
+
+static void sc_p256_fp_add(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    sc_bn_mod_add(r, a, b, SC_P256_P, 8u);
+}
+
+static void sc_p256_fp_sub(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    sc_bn_mod_sub(r, a, b, SC_P256_P, 8u);
+}
+
+static void sc_p256_fp_mul(uint32_t r[8], const uint32_t a[8], const uint32_t b[8]) {
+    sc_bn_mont_mul(r, a, b, SC_P256_P, 1u, 8u);
+}
+
+static void sc_p256_fp_sqr(uint32_t r[8], const uint32_t a[8]) {
+    sc_bn_mont_mul(r, a, a, SC_P256_P, 1u, 8u);
+}
+
+static void sc_p256_fp_inv(uint32_t r[8], const uint32_t a_mont[8]) {
+    /* a^{p-2} mod p in Montgomery domain (constant-time Fermat inversion). */
+    static const uint8_t P_MINUS_2_BE[32] = {
+        0xffu, 0xffu, 0xffu, 0xffu, 0x00u, 0x00u, 0x00u, 0x01u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0xffu, 0xffu, 0xffu, 0xffu,
+        0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xfdu
+    };
+    sc_bn_mont_pow_be(r, a_mont, P_MINUS_2_BE, 32u, SC_P256_P_ONE_M, SC_P256_P, 1u, 8u);
+}
+
+static void sc_p256_fn_inv(uint32_t r[8], const uint32_t a_mont[8], const uint32_t n_one_m[8], uint32_t n0prime) {
+    /* a^{n-2} mod n in Montgomery domain. */
+    static const uint8_t N_MINUS_2_BE[32] = {
+        0xffu, 0xffu, 0xffu, 0xffu, 0x00u, 0x00u, 0x00u, 0x00u,
+        0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu, 0xffu,
+        0xbcu, 0xe6u, 0xfau, 0xadu, 0xa7u, 0x17u, 0x9eu, 0x84u,
+        0xf3u, 0xb9u, 0xcau, 0xc2u, 0xfcu, 0x63u, 0x25u, 0x4fu
+    };
+    sc_bn_mont_pow_be(r, a_mont, N_MINUS_2_BE, 32u, n_one_m, SC_P256_N, n0prime, 8u);
+}
+
+static void sc_p256_proj_set_inf(sc_p256_proj_t* p) {
+    memset(p, 0, sizeof(*p));
+    memcpy(p->y, SC_P256_P_ONE_M, sizeof(SC_P256_P_ONE_M));
+}
+
+/* Complete, branchless homogeneous projective point doubling for a = -3
+ * (Renes-Costello-Batina 2015, ePrint 2015/1060 Algorithm 6).
+ * Constant-time for all inputs including point at infinity O = (0:1:0). */
+static void sc_p256_proj_dbl(sc_p256_proj_t* out, const sc_p256_proj_t* p, const uint32_t bm[8]) {
+    uint32_t t0[8], t1[8], t2[8], t3[8], x3[8], y3[8], z3[8];
+    uint32_t x[8], y[8], z[8];
+    memcpy(x, p->x, sizeof(x));
+    memcpy(y, p->y, sizeof(y));
+    memcpy(z, p->z, sizeof(z));
+
+    sc_p256_fp_sqr(t0, x);          /*  1. t0 = X^2 */
+    sc_p256_fp_sqr(t1, y);          /*  2. t1 = Y^2 */
+    sc_p256_fp_sqr(t2, z);          /*  3. t2 = Z^2 */
+    sc_p256_fp_mul(t3, x, y);       /*  4. t3 = X*Y */
+    sc_p256_fp_add(t3, t3, t3);     /*  5. t3 = 2*X*Y */
+    sc_p256_fp_mul(z3, x, z);       /*  6. Z3 = X*Z */
+    sc_p256_fp_add(z3, z3, z3);     /*  7. Z3 = 2*X*Z */
+    sc_p256_fp_mul(y3, bm, t2);     /*  8. Y3 = b*Z^2 */
+    sc_p256_fp_sub(y3, y3, z3);     /*  9. Y3 = b*Z^2 - Z3 */
+    sc_p256_fp_add(x3, y3, y3);     /* 10. X3 = 2*Y3 */
+    sc_p256_fp_add(y3, x3, y3);     /* 11. Y3 = 3*Y3 */
+    sc_p256_fp_sub(x3, t1, y3);     /* 12. X3 = Y^2 - Y3 */
+    sc_p256_fp_add(y3, t1, y3);     /* 13. Y3 = Y^2 + Y3 */
+    sc_p256_fp_mul(y3, x3, y3);     /* 14. Y3 = X3*Y3 */
+    sc_p256_fp_mul(x3, x3, t3);     /* 15. X3 = X3*t3 */
+    sc_p256_fp_add(t3, t2, t2);     /* 16. t3 = 2*Z^2 */
+    sc_p256_fp_add(t2, t2, t3);     /* 17. t2 = 3*Z^2 */
+    sc_p256_fp_mul(z3, bm, z3);     /* 18. Z3 = b*Z3 */
+    sc_p256_fp_sub(z3, z3, t2);     /* 19. Z3 = Z3 - 3*Z^2 */
+    sc_p256_fp_sub(z3, z3, t0);     /* 20. Z3 = Z3 - X^2 */
+    sc_p256_fp_add(t3, z3, z3);     /* 21. t3 = 2*Z3 */
+    sc_p256_fp_add(z3, z3, t3);     /* 22. Z3 = 3*Z3 */
+    sc_p256_fp_add(t3, t0, t0);     /* 23. t3 = 2*X^2 */
+    sc_p256_fp_add(t0, t3, t0);     /* 24. t0 = 3*X^2 */
+    sc_p256_fp_sub(t0, t0, t2);     /* 25. t0 = 3*X^2 - 3*Z^2 */
+    sc_p256_fp_mul(t0, t0, z3);     /* 26. t0 = t0*Z3 */
+    sc_p256_fp_add(y3, y3, t0);     /* 27. Y3 = Y3 + t0 */
+    sc_p256_fp_mul(t0, y, z);       /* 28. t0 = Y*Z */
+    sc_p256_fp_add(t0, t0, t0);     /* 29. t0 = 2*Y*Z */
+    sc_p256_fp_mul(z3, t0, z3);     /* 30. Z3 = t0*Z3 */
+    sc_p256_fp_sub(x3, x3, z3);     /* 31. X3 = X3 - Z3 */
+    sc_p256_fp_mul(z3, t0, t1);     /* 32. Z3 = t0*Y^2 */
+    sc_p256_fp_add(z3, z3, z3);     /* 33. Z3 = 2*Z3 */
+    sc_p256_fp_add(z3, z3, z3);     /* 34. Z3 = 4*Z3 */
+
+    memcpy(out->x, x3, sizeof(x3));
+    memcpy(out->y, y3, sizeof(y3));
+    memcpy(out->z, z3, sizeof(z3));
+
+    syntra_crypto_zeroize_buf(t0, sizeof(t0));
+    syntra_crypto_zeroize_buf(t1, sizeof(t1));
+    syntra_crypto_zeroize_buf(t2, sizeof(t2));
+    syntra_crypto_zeroize_buf(t3, sizeof(t3));
+    syntra_crypto_zeroize_buf(x3, sizeof(x3));
+    syntra_crypto_zeroize_buf(y3, sizeof(y3));
+    syntra_crypto_zeroize_buf(z3, sizeof(z3));
+    syntra_crypto_zeroize_buf(x, sizeof(x));
+    syntra_crypto_zeroize_buf(y, sizeof(y));
+    syntra_crypto_zeroize_buf(z, sizeof(z));
+}
+
+/* Complete, branchless homogeneous projective point addition for a = -3
+ * (Renes-Costello-Batina 2015, ePrint 2015/1060 Algorithm 4).
+ * Constant-time with zero exceptional cases (handles O+P, P+O, P+P, P+(-P), O+O uniformly). */
+static void sc_p256_proj_add(
+    sc_p256_proj_t* out,
+    const sc_p256_proj_t* p1,
+    const sc_p256_proj_t* p2,
+    const uint32_t bm[8]
+) {
+    uint32_t t0[8], t1[8], t2[8], t3[8], t4[8], x3[8], y3[8], z3[8];
+    uint32_t x1[8], y1[8], z1[8], x2[8], y2[8], z2[8];
+    memcpy(x1, p1->x, sizeof(x1));
+    memcpy(y1, p1->y, sizeof(y1));
+    memcpy(z1, p1->z, sizeof(z1));
+    memcpy(x2, p2->x, sizeof(x2));
+    memcpy(y2, p2->y, sizeof(y2));
+    memcpy(z2, p2->z, sizeof(z2));
+
+    sc_p256_fp_mul(t0, x1, x2);     /*  1. t0 = X1*X2 */
+    sc_p256_fp_mul(t1, y1, y2);     /*  2. t1 = Y1*Y2 */
+    sc_p256_fp_mul(t2, z1, z2);     /*  3. t2 = Z1*Z2 */
+    sc_p256_fp_add(t3, x1, y1);     /*  4. t3 = X1 + Y1 */
+    sc_p256_fp_add(t4, x2, y2);     /*  5. t4 = X2 + Y2 */
+    sc_p256_fp_mul(t3, t3, t4);     /*  6. t3 = (X1+Y1)*(X2+Y2) */
+    sc_p256_fp_add(t4, t0, t1);     /*  7. t4 = t0 + t1 */
+    sc_p256_fp_sub(t3, t3, t4);     /*  8. t3 = X1*Y2 + X2*Y1 */
+    sc_p256_fp_add(t4, y1, z1);     /*  9. t4 = Y1 + Z1 */
+    sc_p256_fp_add(x3, y2, z2);     /* 10. X3 = Y2 + Z2 */
+    sc_p256_fp_mul(t4, t4, x3);     /* 11. t4 = (Y1+Z1)*(Y2+Z2) */
+    sc_p256_fp_add(x3, t1, t2);     /* 12. X3 = t1 + t2 */
+    sc_p256_fp_sub(t4, t4, x3);     /* 13. t4 = Y1*Z2 + Y2*Z1 */
+    sc_p256_fp_add(x3, x1, z1);     /* 14. X3 = X1 + Z1 */
+    sc_p256_fp_add(y3, x2, z2);     /* 15. Y3 = X2 + Z2 */
+    sc_p256_fp_mul(x3, x3, y3);     /* 16. X3 = (X1+Z1)*(X2+Z2) */
+    sc_p256_fp_add(y3, t0, t2);     /* 17. Y3 = t0 + t2 */
+    sc_p256_fp_sub(y3, x3, y3);     /* 18. Y3 = X1*Z2 + X2*Z1 */
+    sc_p256_fp_mul(z3, bm, t2);     /* 19. Z3 = b*t2 */
+    sc_p256_fp_sub(x3, y3, z3);     /* 20. X3 = Y3 - Z3 */
+    sc_p256_fp_add(z3, x3, x3);     /* 21. Z3 = 2*X3 */
+    sc_p256_fp_add(x3, x3, z3);     /* 22. X3 = 3*X3 */
+    sc_p256_fp_sub(z3, t1, x3);     /* 23. Z3 = t1 - X3 */
+    sc_p256_fp_add(x3, t1, x3);     /* 24. X3 = t1 + X3 */
+    sc_p256_fp_mul(y3, bm, y3);     /* 25. Y3 = b*Y3 */
+    sc_p256_fp_add(t1, t2, t2);     /* 26. t1 = 2*t2 */
+    sc_p256_fp_add(t2, t1, t2);     /* 27. t2 = 3*t2 */
+    sc_p256_fp_sub(y3, y3, t2);     /* 28. Y3 = Y3 - t2 */
+    sc_p256_fp_sub(y3, y3, t0);     /* 29. Y3 = Y3 - t0 */
+    sc_p256_fp_add(t1, y3, y3);     /* 30. t1 = 2*Y3 */
+    sc_p256_fp_add(y3, t1, y3);     /* 31. Y3 = 3*Y3 */
+    sc_p256_fp_add(t1, t0, t0);     /* 32. t1 = 2*t0 */
+    sc_p256_fp_add(t0, t1, t0);     /* 33. t0 = 3*t0 */
+    sc_p256_fp_sub(t0, t0, t2);     /* 34. t0 = 3*t0 - 3*t2 */
+    sc_p256_fp_mul(t1, t4, y3);     /* 35. t1 = t4*Y3 */
+    sc_p256_fp_mul(t2, t0, y3);     /* 36. t2 = t0*Y3 */
+    sc_p256_fp_mul(y3, x3, z3);     /* 37. Y3 = X3*Z3 */
+    sc_p256_fp_add(y3, y3, t2);     /* 38. Y3 = Y3 + t2 */
+    sc_p256_fp_mul(x3, t3, x3);     /* 39. X3 = t3*X3 */
+    sc_p256_fp_sub(x3, x3, t1);     /* 40. X3 = X3 - t1 */
+    sc_p256_fp_mul(z3, t4, z3);     /* 41. Z3 = t4*Z3 */
+    sc_p256_fp_mul(t1, t3, t0);     /* 42. t1 = t3*t0 */
+    sc_p256_fp_add(z3, z3, t1);     /* 43. Z3 = Z3 + t1 */
+
+    memcpy(out->x, x3, sizeof(x3));
+    memcpy(out->y, y3, sizeof(y3));
+    memcpy(out->z, z3, sizeof(z3));
+
+    syntra_crypto_zeroize_buf(t0, sizeof(t0));
+    syntra_crypto_zeroize_buf(t1, sizeof(t1));
+    syntra_crypto_zeroize_buf(t2, sizeof(t2));
+    syntra_crypto_zeroize_buf(t3, sizeof(t3));
+    syntra_crypto_zeroize_buf(t4, sizeof(t4));
+    syntra_crypto_zeroize_buf(x3, sizeof(x3));
+    syntra_crypto_zeroize_buf(y3, sizeof(y3));
+    syntra_crypto_zeroize_buf(z3, sizeof(z3));
+    syntra_crypto_zeroize_buf(x1, sizeof(x1));
+    syntra_crypto_zeroize_buf(y1, sizeof(y1));
+    syntra_crypto_zeroize_buf(z1, sizeof(z1));
+    syntra_crypto_zeroize_buf(x2, sizeof(x2));
+    syntra_crypto_zeroize_buf(y2, sizeof(y2));
+    syntra_crypto_zeroize_buf(z2, sizeof(z2));
+}
+
+static void sc_p256_proj_cselect(sc_p256_proj_t* out, const sc_p256_proj_t* a, const sc_p256_proj_t* b, uint32_t choose_b) {
+    uint32_t mask = 0u - (choose_b & 1u);
+    for (int i = 0; i < 8; i++) {
+        out->x[i] = (b->x[i] & mask) | (a->x[i] & ~mask);
+        out->y[i] = (b->y[i] & mask) | (a->y[i] & ~mask);
+        out->z[i] = (b->z[i] & mask) | (a->z[i] & ~mask);
+    }
+}
+
+/* Strictly constant-time complete-formula double-and-add-always scalar multiplication (immune to Minerva timing leaks). */
+static void sc_p256_scalarmult(sc_p256_proj_t* out, const sc_p256_proj_t* base, const uint32_t k[8]) {
+    uint32_t bm[8];
+    sc_p256_fp_mul(bm, SC_P256_B_RAW, SC_P256_P_R2);
+
+    sc_p256_proj_t acc, added;
+    sc_p256_proj_set_inf(&acc);
+    for (int limb = 7; limb >= 0; limb--) {
+        uint32_t w = k[limb];
+        for (int bit = 31; bit >= 0; bit--) {
+            sc_p256_proj_dbl(&acc, &acc, bm);
+            sc_p256_proj_add(&added, &acc, base, bm);
+            sc_p256_proj_cselect(&acc, &acc, &added, (w >> bit) & 1u);
+        }
+    }
+    *out = acc;
+    syntra_crypto_zeroize_buf(&acc, sizeof(acc));
+    syntra_crypto_zeroize_buf(&added, sizeof(added));
+    syntra_crypto_zeroize_buf(bm, sizeof(bm));
+}
+
+static void sc_p256_load_generator(sc_p256_proj_t* g) {
+    sc_p256_fp_mul(g->x, SC_P256_GX_RAW, SC_P256_P_R2);
+    sc_p256_fp_mul(g->y, SC_P256_GY_RAW, SC_P256_P_R2);
+    memcpy(g->z, SC_P256_P_ONE_M, sizeof(SC_P256_P_ONE_M));
+}
+
+static int sc_p256_proj_to_affine_raw(uint32_t ax[8], uint32_t ay[8], const sc_p256_proj_t* p) {
+    if (sc_bn_is_zero(p->z, 8u)) {
+        return 0;
+    }
+    uint32_t zinv[8], xm[8], ym[8];
+    uint32_t one[8] = {1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    sc_p256_fp_inv(zinv, p->z);
+    sc_p256_fp_mul(xm, p->x, zinv);
+    sc_p256_fp_mul(ym, p->y, zinv);
+    sc_p256_fp_mul(ax, xm, one);
+    if (ay) {
+        sc_p256_fp_mul(ay, ym, one);
+    }
+    syntra_crypto_zeroize_buf(zinv, sizeof(zinv));
+    syntra_crypto_zeroize_buf(xm, sizeof(xm));
+    syntra_crypto_zeroize_buf(ym, sizeof(ym));
+    return 1;
+}
+
+/* Validates (x, y) is a valid affine point on P-256: 0 <= x,y < p and y^2 == x^3 - 3x + b (mod p). */
+static int sc_p256_point_is_on_curve(const uint32_t x_raw[8], const uint32_t y_raw[8]) {
+    if (sc_bn_cmp(x_raw, SC_P256_P, 8u) >= 0 || sc_bn_cmp(y_raw, SC_P256_P, 8u) >= 0) {
+        return 0;
+    }
+    if (sc_bn_is_zero(x_raw, 8u) && sc_bn_is_zero(y_raw, 8u)) {
+        return 0;
+    }
+    uint32_t xm[8], ym[8], bm[8], lhs[8], rhs[8], x2[8], x3[8], x3_term[8];
+    sc_p256_fp_mul(xm, x_raw, SC_P256_P_R2);
+    sc_p256_fp_mul(ym, y_raw, SC_P256_P_R2);
+    sc_p256_fp_mul(bm, SC_P256_B_RAW, SC_P256_P_R2);
+
+    sc_p256_fp_sqr(lhs, ym);
+    sc_p256_fp_sqr(x2, xm);
+    sc_p256_fp_mul(x3, x2, xm);
+    sc_p256_fp_add(x3_term, xm, xm);
+    sc_p256_fp_add(x3_term, x3_term, xm); /* 3*x */
+    sc_p256_fp_sub(rhs, x3, x3_term);
+    sc_p256_fp_add(rhs, rhs, bm);
+    return sc_bn_cmp(lhs, rhs, 8u) == 0;
+}
+
+static void sc_p256_reduce_n(uint32_t r[8], const uint32_t a[8]) {
+    uint32_t diff[8];
+    uint32_t borrow = sc_bn_sub_raw(diff, a, SC_P256_N, 8u);
+    uint32_t mask = 0u - (1u - borrow);
+    for (int i = 0; i < 8; i++) {
+        r[i] = (diff[i] & mask) | (a[i] & ~mask);
+    }
+}
+
+int syntra_crypto_ecdsa_p256_public_key_raw(
+    const uint8_t priv32[32],
+    uint8_t pub_x32_out[32],
+    uint8_t pub_y32_out[32]
+) {
+    if (!priv32 || !pub_x32_out || !pub_y32_out) {
+        return -1;
+    }
+    uint32_t d[8];
+    sc_bn_from_be(d, 8u, priv32, 32u);
+    if (sc_bn_is_zero(d, 8u) || sc_bn_cmp(d, SC_P256_N, 8u) >= 0) {
+        syntra_crypto_zeroize_buf(d, sizeof(d));
+        return -1;
+    }
+
+    sc_p256_proj_t g, q;
+    sc_p256_load_generator(&g);
+    sc_p256_scalarmult(&q, &g, d);
+
+    uint32_t qx[8], qy[8];
+    int ok = sc_p256_proj_to_affine_raw(qx, qy, &q);
+    if (ok) {
+        sc_bn_to_be(pub_x32_out, 32u, qx, 8u);
+        sc_bn_to_be(pub_y32_out, 32u, qy, 8u);
+    }
+    syntra_crypto_zeroize_buf(d, sizeof(d));
+    syntra_crypto_zeroize_buf(&q, sizeof(q));
+    return ok ? 0 : -1;
+}
+
+/* Deterministic RFC 6979 ECDSA P-256 + SHA-256 signing -> 64-byte IEEE P1363 (r || s). */
+int syntra_crypto_ecdsa_p256_sign_raw(
+    const uint8_t priv32[32],
+    const uint8_t* msg,
+    size_t msg_len,
+    uint8_t sig64_out[64]
+) {
+    if (!priv32 || !sig64_out || (msg_len > 0u && !msg)) {
+        return -1;
+    }
+    uint32_t d[8];
+    sc_bn_from_be(d, 8u, priv32, 32u);
+    if (sc_bn_is_zero(d, 8u) || sc_bn_cmp(d, SC_P256_N, 8u) >= 0) {
+        syntra_crypto_zeroize_buf(d, sizeof(d));
+        return -1;
+    }
+
+    uint8_t h1[32];
+    syntra_crypto_sha256_raw(msg, msg_len, h1);
+    uint32_t z_raw[8], z[8];
+    sc_bn_from_be(z_raw, 8u, h1, 32u);
+    sc_p256_reduce_n(z, z_raw);
+
+    uint8_t bx[64];
+    sc_bn_to_be(bx, 32u, d, 8u);
+    sc_bn_to_be(bx + 32u, 32u, z, 8u);
+
+    /* RFC 6979 §3.2 HMAC-SHA256 DRBG initialization */
+    uint8_t v_buf[32];
+    uint8_t k_buf[32];
+    uint8_t tmp_in[32 + 1 + 64];
+    memset(v_buf, 0x01u, 32u);
+    memset(k_buf, 0x00u, 32u);
+
+    memcpy(tmp_in, v_buf, 32u);
+    tmp_in[32] = 0x00u;
+    memcpy(tmp_in + 33u, bx, 64u);
+    syntra_crypto_hmac_sha256_raw(k_buf, 32u, tmp_in, 97u, k_buf);
+    syntra_crypto_hmac_sha256_raw(k_buf, 32u, v_buf, 32u, v_buf);
+
+    memcpy(tmp_in, v_buf, 32u);
+    tmp_in[32] = 0x01u;
+    memcpy(tmp_in + 33u, bx, 64u);
+    syntra_crypto_hmac_sha256_raw(k_buf, 32u, tmp_in, 97u, k_buf);
+    syntra_crypto_hmac_sha256_raw(k_buf, 32u, v_buf, 32u, v_buf);
+
+    uint32_t n0prime = sc_bn_mont_n0prime(SC_P256_N[0]);
+    uint32_t n_r2[8], n_one_m[8];
+    uint32_t one[8] = {1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    sc_bn_mont_r2(n_r2, SC_P256_N, 8u);
+    sc_bn_mont_mul(n_one_m, one, n_r2, SC_P256_N, n0prime, 8u);
+
+    sc_p256_proj_t g;
+    sc_p256_load_generator(&g);
+
+    uint32_t d_m[8], z_m[8];
+    sc_bn_mont_mul(d_m, d, n_r2, SC_P256_N, n0prime, 8u);
+    sc_bn_mont_mul(z_m, z, n_r2, SC_P256_N, n0prime, 8u);
+
+    int rc = -1;
+    for (int attempt = 0; attempt < 64; attempt++) {
+        syntra_crypto_hmac_sha256_raw(k_buf, 32u, v_buf, 32u, v_buf);
+        uint32_t k[8];
+        sc_bn_from_be(k, 8u, v_buf, 32u);
+
+        if (!sc_bn_is_zero(k, 8u) && sc_bn_cmp(k, SC_P256_N, 8u) < 0) {
+            sc_p256_proj_t pt;
+            sc_p256_scalarmult(&pt, &g, k);
+            uint32_t rx[8], r[8];
+            if (sc_p256_proj_to_affine_raw(rx, NULL, &pt)) {
+                sc_p256_reduce_n(r, rx);
+                if (!sc_bn_is_zero(r, 8u)) {
+                    uint32_t r_m[8], k_m[8], kinv_m[8], rd_m[8], num_m[8], s_m[8], s[8];
+                    sc_bn_mont_mul(r_m, r, n_r2, SC_P256_N, n0prime, 8u);
+                    sc_bn_mont_mul(k_m, k, n_r2, SC_P256_N, n0prime, 8u);
+                    sc_p256_fn_inv(kinv_m, k_m, n_one_m, n0prime);
+                    sc_bn_mont_mul(rd_m, r_m, d_m, SC_P256_N, n0prime, 8u);
+                    sc_bn_mod_add(num_m, z_m, rd_m, SC_P256_N, 8u);
+                    sc_bn_mont_mul(s_m, kinv_m, num_m, SC_P256_N, n0prime, 8u);
+                    sc_bn_mont_mul(s, s_m, one, SC_P256_N, n0prime, 8u);
+                    if (!sc_bn_is_zero(s, 8u)) {
+                        sc_bn_to_be(sig64_out, 32u, r, 8u);
+                        sc_bn_to_be(sig64_out + 32u, 32u, s, 8u);
+                        rc = 0;
+                    }
+                    syntra_crypto_zeroize_buf(r_m, sizeof(r_m));
+                    syntra_crypto_zeroize_buf(k_m, sizeof(k_m));
+                    syntra_crypto_zeroize_buf(kinv_m, sizeof(kinv_m));
+                    syntra_crypto_zeroize_buf(rd_m, sizeof(rd_m));
+                    syntra_crypto_zeroize_buf(num_m, sizeof(num_m));
+                    syntra_crypto_zeroize_buf(s_m, sizeof(s_m));
+                    syntra_crypto_zeroize_buf(s, sizeof(s));
+                }
+            }
+            syntra_crypto_zeroize_buf(rx, sizeof(rx));
+            syntra_crypto_zeroize_buf(r, sizeof(r));
+            syntra_crypto_zeroize_buf(&pt, sizeof(pt));
+        }
+        syntra_crypto_zeroize_buf(k, sizeof(k));
+        if (rc == 0) {
+            break;
+        }
+
+        /* Retry per RFC 6979 §3.2(h)(3) */
+        memcpy(tmp_in, v_buf, 32u);
+        tmp_in[32] = 0x00u;
+        syntra_crypto_hmac_sha256_raw(k_buf, 32u, tmp_in, 33u, k_buf);
+        syntra_crypto_hmac_sha256_raw(k_buf, 32u, v_buf, 32u, v_buf);
+    }
+
+    syntra_crypto_zeroize_buf(d, sizeof(d));
+    syntra_crypto_zeroize_buf(d_m, sizeof(d_m));
+    syntra_crypto_zeroize_buf(bx, sizeof(bx));
+    syntra_crypto_zeroize_buf(v_buf, sizeof(v_buf));
+    syntra_crypto_zeroize_buf(k_buf, sizeof(k_buf));
+    syntra_crypto_zeroize_buf(tmp_in, sizeof(tmp_in));
+    return rc;
+}
+
+int syntra_crypto_ecdsa_p256_verify_raw(
+    const uint8_t pub_x32[32],
+    const uint8_t pub_y32[32],
+    const uint8_t* msg,
+    size_t msg_len,
+    const uint8_t sig64[64]
+) {
+    if (!pub_x32 || !pub_y32 || !sig64 || (msg_len > 0u && !msg)) {
+        return 0;
+    }
+
+    uint32_t qx[8], qy[8], r[8], s[8];
+    sc_bn_from_be(qx, 8u, pub_x32, 32u);
+    sc_bn_from_be(qy, 8u, pub_y32, 32u);
+    if (!sc_p256_point_is_on_curve(qx, qy)) {
+        return 0;
+    }
+
+    sc_bn_from_be(r, 8u, sig64, 32u);
+    sc_bn_from_be(s, 8u, sig64 + 32u, 32u);
+    if (sc_bn_is_zero(r, 8u) || sc_bn_cmp(r, SC_P256_N, 8u) >= 0) {
+        return 0;
+    }
+    if (sc_bn_is_zero(s, 8u) || sc_bn_cmp(s, SC_P256_N, 8u) >= 0) {
+        return 0;
+    }
+
+    uint8_t digest[32];
+    syntra_crypto_sha256_raw(msg, msg_len, digest);
+    uint32_t z_raw[8], z[8];
+    sc_bn_from_be(z_raw, 8u, digest, 32u);
+    sc_p256_reduce_n(z, z_raw);
+
+    uint32_t n0prime = sc_bn_mont_n0prime(SC_P256_N[0]);
+    uint32_t n_r2[8], n_one_m[8];
+    uint32_t one[8] = {1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    sc_bn_mont_r2(n_r2, SC_P256_N, 8u);
+    sc_bn_mont_mul(n_one_m, one, n_r2, SC_P256_N, n0prime, 8u);
+
+    uint32_t s_m[8], w_m[8], z_m[8], r_m[8], u1_m[8], u2_m[8], u1[8], u2[8];
+    sc_bn_mont_mul(s_m, s, n_r2, SC_P256_N, n0prime, 8u);
+    sc_p256_fn_inv(w_m, s_m, n_one_m, n0prime);
+    sc_bn_mont_mul(z_m, z, n_r2, SC_P256_N, n0prime, 8u);
+    sc_bn_mont_mul(r_m, r, n_r2, SC_P256_N, n0prime, 8u);
+    sc_bn_mont_mul(u1_m, z_m, w_m, SC_P256_N, n0prime, 8u);
+    sc_bn_mont_mul(u2_m, r_m, w_m, SC_P256_N, n0prime, 8u);
+    sc_bn_mont_mul(u1, u1_m, one, SC_P256_N, n0prime, 8u);
+    sc_bn_mont_mul(u2, u2_m, one, SC_P256_N, n0prime, 8u);
+
+    sc_p256_proj_t g, q, p1, p2, pt;
+    uint32_t bm[8];
+    sc_p256_fp_mul(bm, SC_P256_B_RAW, SC_P256_P_R2);
+    sc_p256_load_generator(&g);
+    sc_p256_fp_mul(q.x, qx, SC_P256_P_R2);
+    sc_p256_fp_mul(q.y, qy, SC_P256_P_R2);
+    memcpy(q.z, SC_P256_P_ONE_M, sizeof(SC_P256_P_ONE_M));
+
+    sc_p256_scalarmult(&p1, &g, u1);
+    sc_p256_scalarmult(&p2, &q, u2);
+    sc_p256_proj_add(&pt, &p1, &p2, bm);
+
+    uint32_t rx[8], v[8];
+    if (!sc_p256_proj_to_affine_raw(rx, NULL, &pt)) {
+        return 0;
+    }
+    sc_p256_reduce_n(v, rx);
+
+    uint8_t v_be[32];
+    sc_bn_to_be(v_be, 32u, v, 8u);
+    return syntra_crypto_ct_memeq(v_be, 32u, sig64, 32u);
 }

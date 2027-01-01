@@ -559,7 +559,7 @@ async func asyncObj(int code, string msg): BoxedResult {
 
 async func asyncVoidFail(bool failNow): void {
     if (failNow) {
-        throw "boom-from-worker";
+        throw new Error("boom-from-worker");
     }
 }
 
@@ -593,7 +593,7 @@ func main(): int {
 
     try {
         Task<int> bad = Task.spawn(() => {
-            throw "spawn-boom";
+            throw new Error("spawn-boom");
             return 1;
         });
         bad.join();
@@ -609,5 +609,49 @@ func main(): int {
     let (stdout, code) = run_differential(&tmp, "typed_async_parity", src);
     assert_eq!(code, 42);
     assert!(stdout.contains("ASYNC_TYPED_OK\n"));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_any_string_coercion_and_map_any_parity() {
+    let tmp = unique_temp_dir("syntra_any_str_parity");
+    let src = r#"
+func main(): int {
+    // 1. Json.parse Map<string, any> -> string and int coercion via "" + and println
+    Map<string, any> parsed = Json.parse("{\"email\":\"ada@syntraride.app\",\"fare\":1500,\"zero\":0}");
+    string email = "" + parsed.get("email");
+    string fare = "" + parsed.get("fare");
+    string zero = "" + parsed.get("zero");
+    if (email != "ada@syntraride.app") { return 11; }
+    if (fare != "1500") { return 12; }
+    if (zero != "0") { return 13; }
+    println(parsed.get("email"));
+    println(parsed.get("fare"));
+
+    // 2. User-constructed Map<string, any> with SSO short strings, long heap strings, and ints
+    Map<string, any> m = new Map<string, any>();
+    m.set("short", "hi");
+    m.set("long", "a-much-longer-heap-allocated-map-string-value-for-sso-overflow");
+    m.set("count", 42);
+    if (m.has("short") && ("" + m.get("short")) != "hi") { return 14; }
+    if (m.has("long") && ("" + m.get("long")) != "a-much-longer-heap-allocated-map-string-value-for-sso-overflow") {
+        return 15;
+    }
+    if (m.has("count") && ("" + m.get("count")) != "42") { return 16; }
+
+    // Ensure returned string survives map mutation/clear
+    string saved = "" + m.get("short");
+    m.clear();
+    if (saved != "hi") { return 17; }
+
+    println("ANY_STR_PARITY_OK");
+    return 42;
+}
+"#;
+    let (stdout, code) = run_differential(&tmp, "any_str_parity", src);
+    assert_eq!(code, 42);
+    assert!(stdout.contains("ada@syntraride.app\n"));
+    assert!(stdout.contains("1500\n"));
+    assert!(stdout.contains("ANY_STR_PARITY_OK\n"));
     let _ = fs::remove_dir_all(&tmp);
 }

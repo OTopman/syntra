@@ -426,7 +426,8 @@ impl<'a> AstJitLowerer<'a> {
             | Stmt::Throw { .. }
             | Stmt::CompoundAssign { .. }
             | Stmt::Break { .. }
-            | Stmt::Continue { .. } => Err(()),
+            | Stmt::Continue { .. }
+            | Stmt::Match { .. } => Err(()),
         }
     }
 

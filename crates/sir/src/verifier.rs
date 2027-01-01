@@ -71,6 +71,10 @@ impl<'a> SirVerifier<'a> {
             return true;
         }
         match (from, to) {
+            (Type::Nullable(s), Type::Nullable(d)) => self.types_assignable(s, d),
+            (s, Type::Nullable(d)) if *s != Type::Null && !matches!(s, Type::Nullable(_)) => {
+                self.types_assignable(s, d)
+            }
             (Type::Class(sub), Type::Class(base)) => {
                 if let Some(parents) = self.class_parents {
                     let mut cur = parents.get(sub);
@@ -555,7 +559,12 @@ impl<'a> SirVerifier<'a> {
     fn is_object_like(ty: &Type) -> bool {
         matches!(
             ty,
-            Type::Class(_) | Type::GenericInstance(_, _) | Type::Interface(_) | Type::Unknown
+            Type::Class(_)
+                | Type::Enum(_)
+                | Type::Nullable(_)
+                | Type::GenericInstance(_, _)
+                | Type::Interface(_)
+                | Type::Unknown
         )
     }
 
@@ -581,10 +590,10 @@ impl<'a> SirVerifier<'a> {
 
         match &instruction.op {
             Op::ConstInt(_) => {
-                if !matches!(instruction.ty, Type::Int | Type::Unknown) {
+                if !matches!(instruction.ty, Type::Int | Type::Enum(_) | Type::Unknown) {
                     self.push_type_error(
                         format!(
-                            "ConstInt result type must be 'int', found '{}'",
+                            "ConstInt result type must be 'int' or unit enum, found '{}'",
                             instruction.ty
                         ),
                         instruction.span,
@@ -722,14 +731,17 @@ impl<'a> SirVerifier<'a> {
                         if let (Some(lt), Some(rt)) = (l_ty, r_ty) {
                             let both_numeric = matches!(lt, Type::Int | Type::Float)
                                 && matches!(rt, Type::Int | Type::Float);
-                            let both_nullish_ref =
-                                Self::is_object_like(lt) && Self::is_object_like(rt);
+                            let both_nullish_ref = (Self::is_object_like(lt) || *lt == Type::Null)
+                                && (Self::is_object_like(rt) || *rt == Type::Null);
+                            let int_or_enum = matches!(lt, Type::Int | Type::Enum(_))
+                                && matches!(rt, Type::Int | Type::Enum(_));
                             if lt == &Type::Void
                                 || rt == &Type::Void
                                 || (!both_numeric
                                     && !both_nullish_ref
-                                    && !lt.is_assignable_to(rt)
-                                    && !rt.is_assignable_to(lt))
+                                    && !int_or_enum
+                                    && !self.types_assignable(lt, rt)
+                                    && !self.types_assignable(rt, lt))
                             {
                                 self.push_type_error(
                                     format!("Equality operands '{lt}' and '{rt}' are incompatible"),
@@ -970,7 +982,7 @@ impl<'a> SirVerifier<'a> {
                             Type::Array(elem_ty) => {
                                 if **elem_ty != Type::Unknown
                                     && *val_ty != Type::Unknown
-                                    && !val_ty.is_assignable_to(elem_ty)
+                                    && !self.types_assignable(val_ty, elem_ty)
                                 {
                                     self.push_type_error(
                                         format!(

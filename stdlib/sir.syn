@@ -220,6 +220,8 @@ public class SirLowering {
         this.module = new SirModule(moduleName);
         this.nextValueId = 0;
         this.nextBlockId = 0;
+        this.currentFunction = new SirFunction("", new Type("void", "void", false));
+        this.currentBlock = new SirBlock(0);
         this.varBindings = [];
         this.currentScopeStart = 0;
         this.currentClassName = "";
@@ -726,14 +728,14 @@ public class SirLowering {
 
         sirFn.addBlock(catchBlock);
         this.currentBlock = catchBlock;
-        SirValue errMsg = this.emit("call", "", "", "syntra_get_error", Type.String(), tryNode.span);
+        SirValue errObj = this.emit("call", "", "", "syntra_get_error_obj", Type.Class("Error"), tryNode.span);
         this.emit("call", "", "", "syntra_clear_error", Type.Void(), tryNode.span);
 
         int savedLen = this.varBindings.length();
         int prevScopeStart = this.currentScopeStart;
         this.currentScopeStart = savedLen;
         if (tryNode.name.length() > 0) {
-            this.bindVar(tryNode.name, errMsg);
+            this.bindVar(tryNode.name, errObj);
         }
         if (tryNode.childCount() > 1) {
             this.lowerBlock(tryNode.getChild(1), sirFn);
@@ -749,12 +751,18 @@ public class SirLowering {
     }
 
     func lowerThrowStmt(AstNode throwNode, SirFunction sirFn) {
-        SirValue msgVal = this.emit("const.str", "", "", "Runtime error", Type.String(), throwNode.span);
         if (throwNode.childCount() > 0) {
-            SirValue rawVal = this.lowerExpression(throwNode.getChild(0));
-            msgVal = this.coerceToString(rawVal, throwNode.span);
+            SirValue errVal = this.lowerExpression(throwNode.getChild(0));
+            SirValue fnNameVal = this.emit("const.str", "", "", sirFn.name, Type.String(), throwNode.span);
+            SirValue fileVal = this.emit("const.str", "", "", this.module.name, Type.String(), throwNode.span);
+            SirValue lineVal = this.emit("const.int", "" + throwNode.span.line, "", "", Type.Int(), throwNode.span);
+            SirValue colVal = this.emit("const.int", "" + throwNode.span.col, "", "", Type.Int(), throwNode.span);
+            string throwArgs = errVal.toString() + ", " + fnNameVal.toString() + ", " + fileVal.toString() + ", " + lineVal.toString() + ", " + colVal.toString();
+            this.emit("call", throwArgs, "", "syntra_throw_error", Type.Void(), throwNode.span);
+        } else {
+            SirValue activeErr = this.emit("call", "", "", "syntra_get_error_obj", Type.Class("Error"), throwNode.span);
+            this.emit("call", activeErr.toString(), "", "syntra_rethrow_error", Type.Void(), throwNode.span);
         }
-        this.emit("call", msgVal.toString(), "", "syntra_set_error", Type.Void(), throwNode.span);
         if (this.catchTargetIds.length() > 0) {
             int catchId = this.catchTargetIds[this.catchTargetIds.length() - 1];
             this.currentBlock.setTerminator(new SirTerminator("br", "", catchId, 0));
@@ -1328,6 +1336,14 @@ public class SirLowering {
                 Type mapTy = Type.Class("Map");
                 mapTy.extra = expr.extra;
                 return this.emit("call", "", "", "syntra_map_new", mapTy, expr.span);
+            }
+            if (expr.name == "Error" || expr.name == "NullReferenceError" || expr.name == "IndexOutOfBoundsError" || expr.name == "DivisionByZeroError" || expr.name == "ValueError" || expr.name == "IoError" || expr.name == "NetworkError" || expr.name == "TimeoutError" || expr.name == "DatabaseError") {
+                SirValue clsStr = this.emit("const.str", "", "", expr.name, Type.String(), expr.span);
+                SirValue msgVal = this.emit("const.str", "", "", "", Type.String(), expr.span);
+                if (expr.childCount() > 0) {
+                    msgVal = this.lowerExpression(expr.getChild(0));
+                }
+                return this.emit("call", clsStr.toString() + ", " + msgVal.toString(), "", "syntra_error_new", Type.Class(expr.name), expr.span);
             }
             if (this.checker.hasClass(expr.name) == false) {
                 this.addError("Cannot lower 'new " + expr.name + "' in standalone codegen");

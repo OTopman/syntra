@@ -157,6 +157,8 @@ pub enum Token {
     // Keywords - OOP & Types
     #[token("class")]
     Class,
+    #[token("enum")]
+    Enum,
     #[token("custom")]
     Custom,
     #[token("struct")]
@@ -196,11 +198,13 @@ pub enum Token {
     #[token("void")]
     VoidType,
 
-    // Boolean Literals
+    // Boolean & Null Literals
     #[token("true")]
     True,
     #[token("false")]
     False,
+    #[token("null")]
+    Null,
 
     // Punctuation & Delimiters
     #[token("(")]
@@ -223,6 +227,14 @@ pub enum Token {
     Comma,
     #[token(".")]
     Dot,
+    #[token("?.")]
+    QuestionDot,
+    #[token("?[")]
+    QuestionBracket,
+    #[token("??")]
+    QuestionQuestion,
+    #[token("?")]
+    Question,
 
     // Operators - Arithmetic & Compound Assignment
     #[token("=")]

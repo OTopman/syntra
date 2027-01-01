@@ -164,13 +164,15 @@ mod tests {
                 if (condition) { return 1; }
                 else { return 2; }
             }
-            func fail(): int { throw "failure"; }
+            func fail(): int { throw new Error("failure"); }
             func guarded(bool condition): int {
                 try {
                     if (condition) { return 3; }
-                    throw "failure";
-                } catch (error) {
+                    throw new ValueError("failure");
+                } catch (ValueError error) {
                     return 4;
+                } catch (error) {
+                    return 5;
                 } finally {
                     int cleanup = 0;
                 }
@@ -467,6 +469,16 @@ mod tests {
     #[test]
     fn test_system_and_error_handling_type_check() {
         let src = r#"
+        class NotFoundError extends Error {
+            public string resource;
+            new(string resource) {
+                super("Missing " + resource);
+                this.name = "NotFoundError";
+                this.code = "E_NOT_FOUND";
+                this.resource = resource;
+            }
+        }
+
         func main(): int {
             string[] args = System.args();
             string env = System.getEnv("PATH");
@@ -475,9 +487,19 @@ mod tests {
             string greeting = $"Hello {user}, time is {now}";
 
             try {
-                throw "runtime problem";
-            } catch (string err) {
-                greeting = err;
+                throw new NotFoundError("rider").withCode("E_404");
+            } catch (NotFoundError nf) {
+                greeting = nf.resource + ":" + nf.message + nf.stack;
+                StackFrame[] fs = nf.frames;
+                if (fs.length() > 0) {
+                    greeting = fs[0].file;
+                }
+            } catch (err) {
+                greeting = err.toString();
+                if (err.hasCause()) {
+                    greeting = err.cause?.message ?? "";
+                }
+                throw;
             } finally {
                 now = 0;
             }
@@ -491,6 +513,35 @@ mod tests {
             }
             panic!("Type check failed: {} errors", diags.len());
         }
+    }
+
+    #[test]
+    fn strict_error_type_rules_reject_invalid_throw_rethrow_and_catch() {
+        // [ERR-001] throwing non-Error
+        let bad_throw = syntra_syntax::parse("func main(): void { throw \"boom\"; }").unwrap();
+        let diags = check(&bad_throw).expect_err("must reject string throw");
+        assert!(diags.iter().any(|d| d.code == "ERR-001"));
+
+        // [ERR-002] bare throw; outside catch
+        let bad_rethrow = syntra_syntax::parse("func main(): void { throw; }").unwrap();
+        let diags = check(&bad_rethrow).expect_err("must reject bare throw outside catch");
+        assert!(diags.iter().any(|d| d.code == "ERR-002"));
+
+        // [ERR-003] catch (string e)
+        let bad_catch = syntra_syntax::parse(
+            "func main(): void { try { throw new Error(\"x\"); } catch (string e) {} }",
+        )
+        .unwrap();
+        let diags = check(&bad_catch).expect_err("must reject catch (string e)");
+        assert!(diags.iter().any(|d| d.code == "ERR-003"));
+
+        // [ERR-004] unreachable catch clause after broader Error catch
+        let bad_order = syntra_syntax::parse(
+            "func main(): void { try { throw new ValueError(\"x\"); } catch (Error e) {} catch (ValueError v) {} }",
+        )
+        .unwrap();
+        let diags = check(&bad_order).expect_err("must reject unreachable catch");
+        assert!(diags.iter().any(|d| d.code == "ERR-004"));
     }
 
     #[test]

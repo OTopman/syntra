@@ -44,11 +44,13 @@ struct syntra_tls_conn {
     void* ssl;
     int sock_fd;
     int owns_ctx;
+    int handshake_done;
 #if defined(_WIN32)
     CRITICAL_SECTION io_lock;
 #else
     pthread_mutex_t io_lock;
 #endif
+    int (*ssl_accept)(void*);
     int (*ssl_read)(void*, void*, int);
     int (*ssl_write)(void*, const void*, int);
     int (*ssl_get_error)(const void*, int);
@@ -536,8 +538,12 @@ syntra_tls_conn_t* syntra_tls_connect_fd(
         syntra_tls_set_err(err_buf, err_cap, "failed to enforce TLS 1.2 minimum protocol version");
         return NULL;
     }
-    /* SSL_CTRL_MODE = 33, SSL_MODE_AUTO_RETRY = 0x4 */
-    (void)g_tls_syms.ctx_ctrl(ctx, 33, 0x4L, NULL);
+    /* SSL_CTRL_MODE = 33:
+     * SSL_MODE_ENABLE_PARTIAL_WRITE (0x1) |
+     * SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER (0x2) |
+     * SSL_MODE_AUTO_RETRY (0x4)
+     * Required so non-blocking SSL_write retries across newly sliced buffers succeed cleanly. */
+    (void)g_tls_syms.ctx_ctrl(ctx, 33, 0x7L, NULL);
 
     if (ca_pem_path && ca_pem_path[0] != '\0') {
         if (!g_tls_syms.ctx_load_verify ||
@@ -680,7 +686,9 @@ syntra_tls_conn_t* syntra_tls_connect_fd(
     conn->ssl = ssl;
     conn->sock_fd = sock_int;
     conn->owns_ctx = 1;
+    conn->handshake_done = 1;
     syntra_tls_conn_lock_init(conn);
+    conn->ssl_accept = g_tls_syms.ssl_accept;
     conn->ssl_read = g_tls_syms.ssl_read;
     conn->ssl_write = g_tls_syms.ssl_write;
     conn->ssl_get_error = g_tls_syms.ssl_get_error;
@@ -729,8 +737,12 @@ syntra_tls_server_ctx_t* syntra_tls_server_ctx_new(
         syntra_tls_set_err(err_buf, err_cap, "failed to enforce TLS 1.2 minimum protocol version on server");
         return NULL;
     }
-    /* SSL_CTRL_MODE = 33, SSL_MODE_AUTO_RETRY = 0x4 */
-    (void)g_tls_syms.ctx_ctrl(ctx, 33, 0x4L, NULL);
+    /* SSL_CTRL_MODE = 33:
+     * SSL_MODE_ENABLE_PARTIAL_WRITE (0x1) |
+     * SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER (0x2) |
+     * SSL_MODE_AUTO_RETRY (0x4)
+     * Required so non-blocking SSL_write retries across newly sliced buffers succeed cleanly. */
+    (void)g_tls_syms.ctx_ctrl(ctx, 33, 0x7L, NULL);
 
     if (g_tls_syms.ctx_use_cert_chain(ctx, cert_pem_path) != 1) {
         g_tls_syms.ctx_free(ctx);
@@ -864,7 +876,9 @@ syntra_tls_conn_t* syntra_tls_accept_fd(
     }
     conn->ssl = ssl;
     conn->sock_fd = sock_int;
+    conn->handshake_done = 1;
     syntra_tls_conn_lock_init(conn);
+    conn->ssl_accept = g_tls_syms.ssl_accept;
     conn->ssl_read = g_tls_syms.ssl_read;
     conn->ssl_write = g_tls_syms.ssl_write;
     conn->ssl_get_error = g_tls_syms.ssl_get_error;
@@ -1052,6 +1066,208 @@ void syntra_tls_close(syntra_tls_conn_t* conn) {
     free(conn);
 }
 
+/* ─── Non-Blocking Server TLS Support (Event Loop) ─────────────────────── */
+
+syntra_tls_conn_t* syntra_tls_accept_nb_begin(
+    syntra_tls_server_ctx_t* server_ctx,
+    intptr_t fd,
+    char* err_buf,
+    size_t err_cap
+) {
+    int sock_int = -1;
+    if (!server_ctx || !server_ctx->ctx || !syntra_tls_sock_to_int(fd, &sock_int)) {
+        syntra_tls_set_err(err_buf, err_cap, "non-blocking TLS accept requires a valid server context and socket");
+        return NULL;
+    }
+    syntra_init_tls_syms_once();
+    if (!g_tls_syms.server_ready) {
+        syntra_tls_set_err(err_buf, err_cap, "loaded libssl lacks required TLS server symbols");
+        return NULL;
+    }
+    void* ssl = g_tls_syms.ssl_new(server_ctx->ctx);
+    if (!ssl) {
+        syntra_tls_set_err(err_buf, err_cap, "SSL_new (non-blocking server) failed");
+        return NULL;
+    }
+    if (g_tls_syms.ssl_set_fd(ssl, sock_int) != 1) {
+        g_tls_syms.ssl_free(ssl);
+        syntra_tls_set_err(err_buf, err_cap, "SSL_set_fd (non-blocking server) failed");
+        return NULL;
+    }
+    syntra_tls_conn_t* conn = (syntra_tls_conn_t*)calloc(1, sizeof(syntra_tls_conn_t));
+    if (!conn) {
+        g_tls_syms.ssl_free(ssl);
+        syntra_tls_set_err(err_buf, err_cap, "TLS connection allocation failed");
+        return NULL;
+    }
+    if (g_tls_syms.ctx_up_ref && g_tls_syms.ctx_up_ref(server_ctx->ctx) == 1) {
+        conn->ctx = server_ctx->ctx;
+        conn->owns_ctx = 1;
+    } else {
+        conn->ctx = NULL;
+        conn->owns_ctx = 0;
+    }
+    conn->ssl = ssl;
+    conn->sock_fd = sock_int;
+    conn->handshake_done = 0;
+    syntra_tls_conn_lock_init(conn);
+    conn->ssl_accept = g_tls_syms.ssl_accept;
+    conn->ssl_read = g_tls_syms.ssl_read;
+    conn->ssl_write = g_tls_syms.ssl_write;
+    conn->ssl_get_error = g_tls_syms.ssl_get_error;
+    conn->ssl_shutdown = g_tls_syms.ssl_shutdown;
+    conn->ssl_free = g_tls_syms.ssl_free;
+    conn->ctx_free = g_tls_syms.ctx_free;
+    conn->err_clear_error = g_tls_syms.err_clear_error;
+    return conn;
+}
+
+/* Advances non-blocking server TLS handshake one step:
+ *   0 = complete, 1 = WANT_READ, 2 = WANT_WRITE, -1 = fatal error. */
+int syntra_tls_handshake_step(syntra_tls_conn_t* conn, char* err_buf, size_t err_cap) {
+    if (!conn) {
+        syntra_tls_set_err(err_buf, err_cap, "TLS connection is null");
+        return -1;
+    }
+    syntra_tls_conn_lock(conn);
+    if (!conn->ssl || !conn->ssl_accept) {
+        syntra_tls_conn_unlock(conn);
+        syntra_tls_set_err(err_buf, err_cap, "TLS stream is closed");
+        return -1;
+    }
+    if (conn->handshake_done) {
+        syntra_tls_conn_unlock(conn);
+        return 0;
+    }
+    if (conn->err_clear_error) conn->err_clear_error();
+    syntra_tls_clear_sys_err();
+    int rc = conn->ssl_accept(conn->ssl);
+    if (rc == 1) {
+        conn->handshake_done = 1;
+        syntra_tls_conn_unlock(conn);
+        return 0;
+    }
+    int saved_err = syntra_tls_last_sys_err();
+    if (conn->ssl_get_error) {
+        int ssl_err = conn->ssl_get_error(conn->ssl, rc);
+        if (ssl_err == 2) {
+            syntra_tls_conn_unlock(conn);
+            return 1; /* SSL_ERROR_WANT_READ */
+        }
+        if (ssl_err == 3) {
+            syntra_tls_conn_unlock(conn);
+            return 2; /* SSL_ERROR_WANT_WRITE */
+        }
+        if (ssl_err == 5 && (syntra_tls_err_is_intr(saved_err) || syntra_tls_err_is_timeout(saved_err))) {
+            syntra_tls_conn_unlock(conn);
+            return 1;
+        }
+    }
+    syntra_tls_conn_unlock(conn);
+    syntra_tls_set_err(err_buf, err_cap, "non-blocking TLS server handshake failed");
+    return -1;
+}
+
+/* Single non-blocking SSL_read attempt:
+ *   >0 = bytes read, 0 = clean EOF, -3 = WANT_READ, -4 = WANT_WRITE, -1 = error. */
+int syntra_tls_try_read(
+    syntra_tls_conn_t* conn,
+    char* buf,
+    size_t cap,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!conn || !buf || cap == 0) return -1;
+    const size_t max_chunk = 16u * 1024u * 1024u;
+    int req_len = (cap > max_chunk) ? (int)max_chunk : (int)cap;
+    syntra_tls_conn_lock(conn);
+    if (!conn->ssl) {
+        syntra_tls_conn_unlock(conn);
+        syntra_tls_set_err(err_buf, err_cap, "TLS stream is closed");
+        return -1;
+    }
+    if (conn->err_clear_error) conn->err_clear_error();
+    syntra_tls_clear_sys_err();
+    int n = conn->ssl_read(conn->ssl, buf, req_len);
+    if (n > 0) {
+        syntra_tls_conn_unlock(conn);
+        return n;
+    }
+    int saved_err = syntra_tls_last_sys_err();
+    if (conn->ssl_get_error) {
+        int ssl_err = conn->ssl_get_error(conn->ssl, n);
+        if (ssl_err == 6) {
+            syntra_tls_conn_unlock(conn);
+            return 0; /* SSL_ERROR_ZERO_RETURN */
+        }
+        if (ssl_err == 2) {
+            syntra_tls_conn_unlock(conn);
+            return -3; /* WANT_READ */
+        }
+        if (ssl_err == 3) {
+            syntra_tls_conn_unlock(conn);
+            return -4; /* WANT_WRITE */
+        }
+        if (ssl_err == 5 && (syntra_tls_err_is_intr(saved_err) || syntra_tls_err_is_timeout(saved_err))) {
+            syntra_tls_conn_unlock(conn);
+            return -3;
+        }
+    }
+    syntra_tls_conn_unlock(conn);
+    if (n == 0 && saved_err == 0) {
+        return 0;
+    }
+    syntra_tls_set_err(err_buf, err_cap, "non-blocking TLS stream read failed");
+    return -1;
+}
+
+/* Single non-blocking SSL_write attempt:
+ *   >0 = bytes written, -3 = WANT_READ, -4 = WANT_WRITE, -1 = error. */
+int syntra_tls_try_write(
+    syntra_tls_conn_t* conn,
+    const char* buf,
+    size_t len,
+    char* err_buf,
+    size_t err_cap
+) {
+    if (!conn || !buf) return -1;
+    if (len == 0) return 0;
+    const size_t max_chunk = 16u * 1024u * 1024u;
+    int req_len = (len > max_chunk) ? (int)max_chunk : (int)len;
+    syntra_tls_conn_lock(conn);
+    if (!conn->ssl) {
+        syntra_tls_conn_unlock(conn);
+        syntra_tls_set_err(err_buf, err_cap, "TLS stream is closed");
+        return -1;
+    }
+    if (conn->err_clear_error) conn->err_clear_error();
+    syntra_tls_clear_sys_err();
+    int n = conn->ssl_write(conn->ssl, buf, req_len);
+    if (n > 0) {
+        syntra_tls_conn_unlock(conn);
+        return n;
+    }
+    int saved_err = syntra_tls_last_sys_err();
+    if (conn->ssl_get_error) {
+        int ssl_err = conn->ssl_get_error(conn->ssl, n);
+        if (ssl_err == 2) {
+            syntra_tls_conn_unlock(conn);
+            return -3; /* WANT_READ */
+        }
+        if (ssl_err == 3) {
+            syntra_tls_conn_unlock(conn);
+            return -4; /* WANT_WRITE */
+        }
+        if (ssl_err == 5 && (syntra_tls_err_is_intr(saved_err) || syntra_tls_err_is_timeout(saved_err))) {
+            syntra_tls_conn_unlock(conn);
+            return -4;
+        }
+    }
+    syntra_tls_conn_unlock(conn);
+    syntra_tls_set_err(err_buf, err_cap, "non-blocking TLS stream write failed");
+    return -1;
+}
+
 #else
 
 syntra_tls_conn_t* syntra_tls_connect_fd(
@@ -1120,6 +1336,52 @@ int syntra_tls_write(
 
 void syntra_tls_close(syntra_tls_conn_t* conn) {
     free(conn);
+}
+
+syntra_tls_conn_t* syntra_tls_accept_nb_begin(
+    syntra_tls_server_ctx_t* server_ctx,
+    intptr_t fd,
+    char* err_buf,
+    size_t err_cap
+) {
+    (void)server_ctx;
+    (void)fd;
+    syntra_tls_set_err(err_buf, err_cap, "TLS server is not supported on this target OS");
+    return NULL;
+}
+
+int syntra_tls_handshake_step(syntra_tls_conn_t* conn, char* err_buf, size_t err_cap) {
+    (void)conn;
+    syntra_tls_set_err(err_buf, err_cap, "TLS server is not supported on this target OS");
+    return -1;
+}
+
+int syntra_tls_try_read(
+    syntra_tls_conn_t* conn,
+    char* buf,
+    size_t cap,
+    char* err_buf,
+    size_t err_cap
+) {
+    (void)conn;
+    (void)buf;
+    (void)cap;
+    syntra_tls_set_err(err_buf, err_cap, "verified TLS is not supported on this target OS");
+    return -1;
+}
+
+int syntra_tls_try_write(
+    syntra_tls_conn_t* conn,
+    const char* buf,
+    size_t len,
+    char* err_buf,
+    size_t err_cap
+) {
+    (void)conn;
+    (void)buf;
+    (void)len;
+    syntra_tls_set_err(err_buf, err_cap, "verified TLS is not supported on this target OS");
+    return -1;
 }
 
 #endif

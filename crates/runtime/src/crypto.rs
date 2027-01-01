@@ -94,6 +94,41 @@ unsafe extern "C" {
         msg_len: usize,
         sig64: *const u8,
     ) -> c_int;
+    fn syntra_crypto_hmac_sha512_raw(
+        key: *const u8,
+        key_len: usize,
+        msg: *const u8,
+        msg_len: usize,
+        out64: *mut u8,
+    );
+    fn syntra_crypto_rsa_sha256_verify_raw(
+        n_bytes: *const u8,
+        n_len: usize,
+        e_bytes: *const u8,
+        e_len: usize,
+        msg: *const u8,
+        msg_len: usize,
+        sig: *const u8,
+        sig_len: usize,
+    ) -> c_int;
+    fn syntra_crypto_ecdsa_p256_public_key_raw(
+        priv32: *const u8,
+        pub_x32_out: *mut u8,
+        pub_y32_out: *mut u8,
+    ) -> c_int;
+    fn syntra_crypto_ecdsa_p256_sign_raw(
+        priv32: *const u8,
+        msg: *const u8,
+        msg_len: usize,
+        sig64_out: *mut u8,
+    ) -> c_int;
+    fn syntra_crypto_ecdsa_p256_verify_raw(
+        pub_x32: *const u8,
+        pub_y32: *const u8,
+        msg: *const u8,
+        msg_len: usize,
+        sig64: *const u8,
+    ) -> c_int;
 }
 
 pub fn zeroize_bytes(buf: &mut [u8]) {
@@ -411,4 +446,93 @@ pub fn ed25519_verify(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> Result<bool, Str
         syntra_crypto_ed25519_verify_raw(pubkey.as_ptr(), msg.as_ptr(), msg.len(), sig.as_ptr())
     };
     Ok(ok == 1)
+}
+
+pub fn hmac_sha512(key: &[u8], msg: &[u8]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    unsafe {
+        syntra_crypto_hmac_sha512_raw(
+            key.as_ptr(),
+            key.len(),
+            msg.as_ptr(),
+            msg.len(),
+            out.as_mut_ptr(),
+        );
+    }
+    out
+}
+
+pub fn rsa_sha256_verify(n_bytes: &[u8], e_bytes: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    let ok = unsafe {
+        syntra_crypto_rsa_sha256_verify_raw(
+            n_bytes.as_ptr(),
+            n_bytes.len(),
+            e_bytes.as_ptr(),
+            e_bytes.len(),
+            msg.as_ptr(),
+            msg.len(),
+            sig.as_ptr(),
+            sig.len(),
+        )
+    };
+    ok == 1
+}
+
+pub fn ecdsa_p256_public_key(priv32: &[u8]) -> Result<[u8; 64], String> {
+    if priv32.len() != 32 {
+        return Err(format!(
+            "ECDSA P-256 private key must be 32 bytes, got {}",
+            priv32.len()
+        ));
+    }
+    let mut pub64 = [0u8; 64];
+    let rc = unsafe {
+        syntra_crypto_ecdsa_p256_public_key_raw(
+            priv32.as_ptr(),
+            pub64.as_mut_ptr(),
+            pub64.as_mut_ptr().add(32),
+        )
+    };
+    if rc != 0 {
+        return Err("ECDSA P-256 private key out of range [1, n-1]".to_string());
+    }
+    Ok(pub64)
+}
+
+pub fn ecdsa_p256_sign(priv32: &[u8], msg: &[u8]) -> Result<[u8; 64], String> {
+    if priv32.len() != 32 {
+        return Err(format!(
+            "ECDSA P-256 private key must be 32 bytes, got {}",
+            priv32.len()
+        ));
+    }
+    let mut sig = [0u8; 64];
+    let rc = unsafe {
+        syntra_crypto_ecdsa_p256_sign_raw(
+            priv32.as_ptr(),
+            msg.as_ptr(),
+            msg.len(),
+            sig.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err("ECDSA P-256 signing failed".to_string());
+    }
+    Ok(sig)
+}
+
+pub fn ecdsa_p256_verify(pub_x: &[u8], pub_y: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    if pub_x.len() != 32 || pub_y.len() != 32 || sig.len() != 64 {
+        return false;
+    }
+    let ok = unsafe {
+        syntra_crypto_ecdsa_p256_verify_raw(
+            pub_x.as_ptr(),
+            pub_y.as_ptr(),
+            msg.as_ptr(),
+            msg.len(),
+            sig.as_ptr(),
+        )
+    };
+    ok == 1
 }

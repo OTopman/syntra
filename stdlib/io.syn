@@ -26,8 +26,8 @@ public func fileExists(string path): bool {
 /// try {
 ///     string content = readFile("data/input.txt");
 ///     System.println("File length: " + content.length());
-/// } catch (err) {
-///     System.println("Failed to read: " + err);
+/// } catch (IoError err) {
+///     System.println("Failed to read: " + err.message);
 /// }
 /// ```
 ///

@@ -843,7 +843,7 @@ fn test_self_hosting_for_map_and_try_catch_parity() {
         r#"
 func riskyOp(bool shouldFail): int {
     if (shouldFail) {
-        throw "boom_from_riskyOp";
+        throw new Error("boom_from_riskyOp");
     }
     return 11;
 }
@@ -889,7 +889,7 @@ func main(): int {
         riskyOp(true);
         okRes = 999;
     } catch (err) {
-        caught = err;
+        caught = err.message;
     }
     if (okRes != 11 || caught != "boom_from_riskyOp") {
         return 7;

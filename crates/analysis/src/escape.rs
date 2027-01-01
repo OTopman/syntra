@@ -349,6 +349,7 @@ impl EscapeAnalyzer {
                                     let is_safe_observer = func_name.starts_with("syntra_print")
                                         || func_name == "syntra_int_to_str"
                                         || func_name == "syntra_bool_to_str"
+                                        || func_name == "syntra_any_to_str"
                                         || func_name == "syntra_obj_set_type";
 
                                     if !is_safe_observer {

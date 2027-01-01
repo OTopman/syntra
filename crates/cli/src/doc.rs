@@ -33,7 +33,24 @@ pub struct ModuleDoc {
     pub namespaces: Vec<NamespaceDoc>,
     pub classes: Vec<ClassDoc>,
     pub interfaces: Vec<InterfaceDoc>,
+    pub enums: Vec<EnumDoc>,
     pub functions: Vec<FunctionDoc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariantDoc {
+    pub name: String,
+    pub fields: Vec<ParamDoc>,
+    pub doc: Option<ParsedDoc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDoc {
+    pub name: String,
+    pub generics: Vec<String>,
+    pub doc: Option<ParsedDoc>,
+    pub variants: Vec<EnumVariantDoc>,
+    pub methods: Vec<MethodDoc>,
 }
 
 #[derive(Debug, Clone)]
@@ -423,13 +440,32 @@ fn format_type_ref(ty: &TypeRef) -> String {
             .as_ref()
             .map(|r| format_type_ref(r))
             .unwrap_or_else(|| "void".to_string());
-        format!("func({}): {ret_str}", params_str.join(", "))
+        let fn_str = format!("({}) => {ret_str}", params_str.join(", "));
+        if ty.is_nullable && ty.postfix_mods.is_empty() {
+            format!("({fn_str})?")
+        } else {
+            fn_str
+        }
     } else if !ty.generic_args.is_empty() {
         let args_str: Vec<String> = ty.generic_args.iter().map(format_type_ref).collect();
         format!("{}<{}>", ty.name, args_str.join(", "))
     } else {
         ty.name.clone()
     };
+    if !ty.postfix_mods.is_empty() {
+        let mut out = if ty.fn_params.is_some() {
+            format!("({base})")
+        } else {
+            base
+        };
+        for m in &ty.postfix_mods {
+            match m {
+                TypePostfix::Array => out.push_str("[]"),
+                TypePostfix::Nullable => out.push('?'),
+            }
+        }
+        return out;
+    }
     let dims = if ty.array_dims > 0 {
         ty.array_dims
     } else if ty.is_array {
@@ -437,11 +473,15 @@ fn format_type_ref(ty: &TypeRef) -> String {
     } else {
         0
     };
-    if dims > 0 {
+    let mut out = if dims > 0 {
         format!("{base}{}", "[]".repeat(dims))
     } else {
         base
+    };
+    if ty.is_nullable && ty.fn_params.is_none() {
+        out.push('?');
     }
+    out
 }
 
 fn collect_namespace_items(
@@ -451,6 +491,7 @@ fn collect_namespace_items(
     namespaces: &mut Vec<NamespaceDoc>,
     classes: &mut Vec<ClassDoc>,
     interfaces: &mut Vec<InterfaceDoc>,
+    enums: &mut Vec<EnumDoc>,
 ) {
     let full_name = if prefix.is_empty() {
         ns.name.clone()
@@ -478,6 +519,11 @@ fn collect_namespace_items(
                 idoc.name = format!("{full_name}::{}", idoc.name);
                 interfaces.push(idoc);
             }
+            Item::Enum(en) => {
+                let mut edoc = extract_enum_doc(en);
+                edoc.name = format!("{full_name}::{}", edoc.name);
+                enums.push(edoc);
+            }
             Item::Namespace(nested) => {
                 collect_namespace_items(
                     &full_name,
@@ -486,6 +532,7 @@ fn collect_namespace_items(
                     namespaces,
                     classes,
                     interfaces,
+                    enums,
                 );
             }
             Item::Import(_) => {}
@@ -559,6 +606,7 @@ pub fn extract_module_doc(
     let mut namespaces = Vec::new();
     let mut classes = Vec::new();
     let mut interfaces = Vec::new();
+    let mut enums = Vec::new();
     let mut functions = Vec::new();
 
     for item in &program.items {
@@ -571,6 +619,7 @@ pub fn extract_module_doc(
                     &mut namespaces,
                     &mut classes,
                     &mut interfaces,
+                    &mut enums,
                 );
             }
             Item::Class(cls) if cls.visibility != Visibility::Private => {
@@ -578,6 +627,9 @@ pub fn extract_module_doc(
             }
             Item::Interface(iface) if iface.visibility != Visibility::Private => {
                 interfaces.push(extract_interface_doc(iface));
+            }
+            Item::Enum(en) if en.visibility != Visibility::Private => {
+                enums.push(extract_enum_doc(en));
             }
             Item::Function(func) if func.visibility != Visibility::Private => {
                 functions.push(extract_function_doc(func));
@@ -596,7 +648,68 @@ pub fn extract_module_doc(
         namespaces,
         classes,
         interfaces,
+        enums,
         functions,
+    }
+}
+
+fn extract_enum_doc(en: &EnumDecl) -> EnumDoc {
+    let parsed_doc = en.doc.as_ref().map(|d| parse_doc_comment(d));
+    let variants = en
+        .variants
+        .iter()
+        .map(|v| EnumVariantDoc {
+            name: v.name.clone(),
+            fields: v
+                .fields
+                .iter()
+                .map(|f| ParamDoc {
+                    name: f.name.clone(),
+                    ty: format_type_ref(&f.ty),
+                    description: None,
+                })
+                .collect(),
+            doc: v.doc.as_ref().map(|d| parse_doc_comment(d)),
+        })
+        .collect();
+    let methods = en
+        .methods
+        .iter()
+        .filter(|m| m.is_public)
+        .map(|m| {
+            let mdoc = m.func.doc.as_ref().map(|d| parse_doc_comment(d));
+            MethodDoc {
+                name: m.func.name.clone(),
+                is_public: m.is_public,
+                is_static: m.is_static,
+                is_override: m.is_override,
+                is_async: m.func.is_async,
+                params: m
+                    .func
+                    .params
+                    .iter()
+                    .map(|p| ParamDoc {
+                        name: p.name.clone(),
+                        ty: format_type_ref(&p.ty),
+                        description: None,
+                    })
+                    .collect(),
+                return_type: m
+                    .func
+                    .return_type
+                    .as_ref()
+                    .map(format_type_ref)
+                    .unwrap_or_else(|| "void".to_string()),
+                doc: mdoc,
+            }
+        })
+        .collect();
+    EnumDoc {
+        name: en.name.clone(),
+        generics: en.generic_params.clone(),
+        doc: parsed_doc,
+        variants,
+        methods,
     }
 }
 
@@ -1220,6 +1333,41 @@ fn format_module_markdown(doc_md: &mut String, m: &ModuleDoc) {
         }
     }
 
+    if !m.enums.is_empty() {
+        doc_md.push_str("## Enums\n\n");
+        for en in &m.enums {
+            let gen = if en.generics.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", en.generics.join(", "))
+            };
+            doc_md.push_str(&format!("### `enum {}{gen}`\n\n", en.name));
+            if let Some(d) = &en.doc {
+                doc_md.push_str(&format!("{}\n\n", d.summary));
+            }
+            if !en.variants.is_empty() {
+                doc_md.push_str("#### Variants\n\n");
+                for v in &en.variants {
+                    if v.fields.is_empty() {
+                        doc_md.push_str(&format!("- `{}`", v.name));
+                    } else {
+                        let fs: Vec<_> = v
+                            .fields
+                            .iter()
+                            .map(|f| format!("{} {}", f.ty, f.name))
+                            .collect();
+                        doc_md.push_str(&format!("- `{}({})`", v.name, fs.join(", ")));
+                    }
+                    if let Some(d) = &v.doc {
+                        doc_md.push_str(&format!(" — {}", d.summary));
+                    }
+                    doc_md.push('\n');
+                }
+                doc_md.push('\n');
+            }
+        }
+    }
+
     if !m.functions.is_empty() {
         doc_md.push_str("## Functions\n\n");
         for func in &m.functions {
@@ -1365,6 +1513,22 @@ fn build_search_index(modules: &[ModuleDoc]) -> Vec<SearchItem> {
                     iface.name
                 ),
                 description: iface
+                    .doc
+                    .as_ref()
+                    .map(|d| d.summary.chars().take(100).collect())
+                    .unwrap_or_default(),
+            });
+        }
+
+        // Enums
+        for en in &m.enums {
+            items.push(SearchItem {
+                name: en.name.clone(),
+                kind: "enum".to_string(),
+                module: m.name.clone(),
+                parent: None,
+                url: format!("{}.html#enum-{}", encode_url_component(&m.name), en.name),
+                description: en
                     .doc
                     .as_ref()
                     .map(|d| d.summary.chars().take(100).collect())
@@ -1639,6 +1803,17 @@ pub fn render_module_html(m: &ModuleDoc, all_modules: &[ModuleDoc]) -> String {
         }
         out.push_str("</ul></li>\n");
     }
+    if !m.enums.is_empty() {
+        out.push_str("<li><span class=\"toc-group\">Enums</span><ul>\n");
+        for en in &m.enums {
+            let target = escape_html(&format!("#enum-{}", en.name));
+            out.push_str(&format!(
+                "<li><a href=\"{target}\">{}</a></li>\n",
+                escape_html(&en.name)
+            ));
+        }
+        out.push_str("</ul></li>\n");
+    }
     if !m.functions.is_empty() {
         out.push_str("<li><span class=\"toc-group\">Functions</span><ul>\n");
         for f in &m.functions {
@@ -1871,6 +2046,77 @@ pub fn render_module_html(m: &ModuleDoc, all_modules: &[ModuleDoc]) -> String {
                     ));
                 }
                 out.push_str("</div>\n");
+            }
+            out.push_str("</div>\n");
+        }
+        out.push_str("</section>\n");
+    }
+
+    // Enums
+    for en in &m.enums {
+        let section_id = escape_html(&format!("enum-{}", en.name));
+        out.push_str(&format!(
+            "<section id=\"{section_id}\" class=\"api-section card-section\">\n"
+        ));
+        out.push_str("<div class=\"section-title-bar\">\n");
+        out.push_str("<span class=\"kind-tag interface\">enum</span>\n");
+        let gen = if en.generics.is_empty() {
+            String::new()
+        } else {
+            format!("&lt;{}&gt;", escape_html(&en.generics.join(", ")))
+        };
+        out.push_str(&format!("<h2>{}{gen}</h2>\n", escape_html(&en.name)));
+        out.push_str("</div>\n");
+        if let Some(d) = &en.doc {
+            out.push_str(&format!(
+                "<div class=\"doc-text\">{}</div>\n",
+                markdown_to_html(&d.summary)
+            ));
+        }
+        if !en.variants.is_empty() {
+            out.push_str("<div class=\"members-group\">\n");
+            out.push_str("<h3 class=\"members-heading\">Variants</h3>\n");
+            for v in &en.variants {
+                out.push_str("<div class=\"method-card\">\n<div class=\"method-signature\">\n");
+                if v.fields.is_empty() {
+                    out.push_str(&format!(
+                        "<span class=\"method-name\">{}</span>\n",
+                        escape_html(&v.name)
+                    ));
+                } else {
+                    let fs: Vec<_> = v
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "<span class=\"param-type\">{}</span> {}",
+                                escape_html(&f.ty),
+                                escape_html(&f.name)
+                            )
+                        })
+                        .collect();
+                    out.push_str(&format!(
+                        "<span class=\"method-name\">{}</span>({})\n",
+                        escape_html(&v.name),
+                        fs.join(", ")
+                    ));
+                }
+                out.push_str("</div>\n");
+                if let Some(d) = &v.doc {
+                    out.push_str(&format!(
+                        "<div class=\"doc-text\">{}</div>\n",
+                        markdown_to_html(&d.summary)
+                    ));
+                }
+                out.push_str("</div>\n");
+            }
+            out.push_str("</div>\n");
+        }
+        if !en.methods.is_empty() {
+            out.push_str("<div class=\"members-group\">\n");
+            out.push_str("<h3 class=\"members-heading\">Methods</h3>\n");
+            for meth in &en.methods {
+                out.push_str(&render_method_card(meth, &en.name));
             }
             out.push_str("</div>\n");
         }
@@ -2423,6 +2669,7 @@ fn get_module_meta(name: &str) -> (&'static str, &'static str) {
         "email" => ("✉️", "Email & MIME Engine"),
         "crypto" => ("🔒", "Cryptography"),
         "concurrency" => ("⚡", "Async & Threading"),
+        "event_loop" => ("⚡", "Async & Threading"),
         "http" => ("📡", "HTTP Client/Server"),
         "net" => ("🔌", "Networking & Sockets"),
         "io" => ("💾", "I/O Streams & Buffers"),

@@ -146,6 +146,16 @@ fn encode_type(enc: &mut Sha256Encoder, ty: &Type) {
         }
         Type::Unknown => enc.u8(12),
         Type::Any => enc.u8(13),
+        Type::Null => enc.u8(14),
+        Type::Never => enc.u8(15),
+        Type::Nullable(inner) => {
+            enc.u8(16);
+            encode_type(enc, inner);
+        }
+        Type::Enum(name) => {
+            enc.u8(17);
+            enc.str(name);
+        }
     }
 }
 

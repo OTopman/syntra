@@ -42,8 +42,13 @@ fn validate_native_async_task_abi(program: &Program) -> Vec<Diagnostic> {
                 check_expr_spawns(value, fn_table, diagnostics);
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
-            Stmt::Expr { expr, .. } | Stmt::Throw { expr, .. } => {
+            Stmt::Expr { expr, .. } => {
                 check_expr_spawns(expr, fn_table, diagnostics);
+            }
+            Stmt::Throw { expr, .. } => {
+                if let Some(e) = expr {
+                    check_expr_spawns(e, fn_table, diagnostics);
+                }
             }
             Stmt::Return {
                 value: Some(expr), ..
@@ -91,16 +96,41 @@ fn validate_native_async_task_abi(program: &Program) -> Vec<Diagnostic> {
             }
             Stmt::TryCatch {
                 try_block,
-                catch_block,
+                catches,
                 finally_block,
                 ..
             } => {
                 check_block_spawns(try_block, fn_table, diagnostics);
-                if let Some(cb) = catch_block {
-                    check_block_spawns(cb, fn_table, diagnostics);
+                for clause in catches {
+                    check_block_spawns(&clause.body, fn_table, diagnostics);
                 }
                 if let Some(fb) = finally_block {
                     check_block_spawns(fb, fn_table, diagnostics);
+                }
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                check_expr_spawns(scrutinee, fn_table, diagnostics);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        check_expr_spawns(g, fn_table, diagnostics);
+                    }
+                    match &arm.body {
+                        syntra_syntax::ast::MatchArmBody::Expr(e) => {
+                            check_expr_spawns(e, fn_table, diagnostics);
+                        }
+                        syntra_syntax::ast::MatchArmBody::Block {
+                            stmts, tail_expr, ..
+                        } => {
+                            for s in stmts {
+                                check_stmt_spawns(s, fn_table, diagnostics);
+                            }
+                            if let Some(t) = tail_expr {
+                                check_expr_spawns(t, fn_table, diagnostics);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -168,14 +198,24 @@ fn validate_native_async_task_abi(program: &Program) -> Vec<Diagnostic> {
                     check_expr_spawns(a, fn_table, diagnostics);
                 }
             }
-            Expr::Binary { left, right, .. } => {
+            Expr::Binary { left, right, .. } | Expr::NullCoalesce { left, right, .. } => {
                 check_expr_spawns(left, fn_table, diagnostics);
                 check_expr_spawns(right, fn_table, diagnostics);
             }
-            Expr::Await { expr, .. } | Expr::Unary { expr, .. } => {
+            Expr::Await { expr, .. }
+            | Expr::Unary { expr, .. }
+            | Expr::NonNullAssert { expr, .. } => {
                 check_expr_spawns(expr, fn_table, diagnostics);
             }
-            Expr::MemberAccess { object, .. } => check_expr_spawns(object, fn_table, diagnostics),
+            Expr::MemberAccess { object, .. } | Expr::SafeMemberAccess { object, .. } => {
+                check_expr_spawns(object, fn_table, diagnostics)
+            }
+            Expr::SafeCall { object, args, .. } => {
+                check_expr_spawns(object, fn_table, diagnostics);
+                for a in args {
+                    check_expr_spawns(a, fn_table, diagnostics);
+                }
+            }
             Expr::New { args, .. } => {
                 for a in args {
                     check_expr_spawns(a, fn_table, diagnostics);
@@ -186,9 +226,34 @@ fn validate_native_async_task_abi(program: &Program) -> Vec<Diagnostic> {
                     check_expr_spawns(e, fn_table, diagnostics);
                 }
             }
-            Expr::Index { array, index, .. } => {
+            Expr::Index { array, index, .. } | Expr::SafeIndex { array, index, .. } => {
                 check_expr_spawns(array, fn_table, diagnostics);
                 check_expr_spawns(index, fn_table, diagnostics);
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                check_expr_spawns(scrutinee, fn_table, diagnostics);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        check_expr_spawns(g, fn_table, diagnostics);
+                    }
+                    match &arm.body {
+                        syntra_syntax::ast::MatchArmBody::Expr(e) => {
+                            check_expr_spawns(e, fn_table, diagnostics);
+                        }
+                        syntra_syntax::ast::MatchArmBody::Block {
+                            stmts, tail_expr, ..
+                        } => {
+                            for s in stmts {
+                                check_stmt_spawns(s, fn_table, diagnostics);
+                            }
+                            if let Some(t) = tail_expr {
+                                check_expr_spawns(t, fn_table, diagnostics);
+                            }
+                        }
+                    }
+                }
             }
             Expr::Lambda {
                 body_expr,
@@ -206,6 +271,8 @@ fn validate_native_async_task_abi(program: &Program) -> Vec<Diagnostic> {
             | Expr::Float(_, _)
             | Expr::StringLit(_, _)
             | Expr::BoolLit(_, _)
+            | Expr::Null(_)
+            | Expr::GenericMember { .. }
             | Expr::Variable(_, _)
             | Expr::This(_)
             | Expr::Super(_) => {}
@@ -237,6 +304,11 @@ fn validate_native_async_task_abi(program: &Program) -> Vec<Diagnostic> {
                     if let ClassMember::Method(method) = member {
                         check_block_spawns(&method.func.body, &fn_table, &mut diagnostics);
                     }
+                }
+            }
+            Item::Enum(en) => {
+                for method in &en.methods {
+                    check_block_spawns(&method.func.body, &fn_table, &mut diagnostics);
                 }
             }
             Item::Import(_) | Item::Interface(_) | Item::ExternFunc(_) => {}

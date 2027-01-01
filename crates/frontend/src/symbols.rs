@@ -60,6 +60,23 @@ pub struct ClassSymbol {
 }
 
 #[derive(Debug, Clone)]
+pub struct EnumVariantSymbol {
+    pub name: String,
+    pub tag: usize,
+    pub fields: Vec<(String, Type)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumSymbol {
+    pub name: String,
+    pub generic_params: Vec<String>,
+    pub variants: Vec<EnumVariantSymbol>,
+    pub methods: HashMap<String, MethodSymbol>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct InterfaceSymbol {
     pub name: String,
     pub methods: HashMap<String, MethodSymbol>,
@@ -74,6 +91,7 @@ pub struct Scope {
 #[derive(Debug, Default)]
 pub struct SymbolTable {
     pub classes: HashMap<String, ClassSymbol>,
+    pub enums: HashMap<String, EnumSymbol>,
     pub interfaces: HashMap<String, InterfaceSymbol>,
     pub functions: HashMap<String, FunctionSymbol>,
     pub scopes: Vec<Scope>,
@@ -83,6 +101,7 @@ impl SymbolTable {
     pub fn new() -> Self {
         Self {
             classes: HashMap::new(),
+            enums: HashMap::new(),
             interfaces: HashMap::new(),
             functions: HashMap::new(),
             scopes: vec![Scope::default()],

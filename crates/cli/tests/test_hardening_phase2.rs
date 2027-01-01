@@ -475,12 +475,12 @@ class Holder {
 }
 
 class NullableBox {
-    public Holder item;
+    public Holder? item;
     new() {}
 }
 
-func readTag(Holder h): int {
-    return h.tag;
+func readTag(Holder? h): int {
+    return h!.tag;
 }
 
 func main(): int {
@@ -499,19 +499,19 @@ func main(): int {
     println(h.flag);
     println(h.tag);
 
-    // 3. Direct null field deref caught cleanly by try/catch (zero segfault!)
+    // 3. Direct null assertion trap caught cleanly by try/catch (zero segfault!)
     NullableBox nb = new NullableBox();
-    Holder empty = nb.item;
+    Holder? empty = nb.item;
     string caught1 = "none";
     try {
-        int bad = empty.tag;
+        int bad = empty!.tag;
         println(bad);
     } catch (e) {
         caught1 = "caught_direct";
     }
     println(caught1);
 
-    // 4. Null field deref inside helper caught cleanly by caller try/catch
+    // 4. Null assertion trap inside helper caught cleanly by caller try/catch
     string caught2 = "none";
     try {
         int bad2 = readTag(empty);
@@ -547,7 +547,7 @@ fn test_phase2_optimizer_soundness_escape_constfold_and_pgo_inline() {
     use syntra_sir::ir::*;
     use syntra_syntax::ast::BinaryOp;
 
-    let sp = Span { start: 0, end: 1 };
+    let sp = Span::new(0, 1);
 
     // 1. EscapeAnalyzer must mark object stored through a parameter pointer as escaping!
     {

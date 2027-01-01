@@ -237,15 +237,15 @@ public class EmailAttachment {
 
 /// Fluent builder and container for composing RFC 5322 email messages.
 public class EmailMessage {
-    public EmailAddress from;
+    public EmailAddress from = new EmailAddress();
     public EmailAddress[] to;
     public EmailAddress[] cc;
     public EmailAddress[] bcc;
-    public EmailAddress replyTo;
+    public EmailAddress replyTo = new EmailAddress();
     public string subject;
     public string text;
     public string html;
-    public Map<string, string> headers;
+    public Map<string, string> headers = new Map<string, string>();
     public EmailAttachment[] attachments;
     public string messageId;
     public string date;
@@ -1142,7 +1142,7 @@ public class EmailParser {
 
     private static func parseMultipartBodyDepth(EmailMessage msg, string body, string boundary, int depth): void {
         if (depth >= 16) {
-            throw "MIME multipart nesting depth exceeded maximum (16)";
+            throw new ValueError("MIME multipart nesting depth exceeded maximum (16)");
         }
         string marker = "--" + boundary;
         int start = body.indexOf(marker);
@@ -1168,7 +1168,7 @@ public class EmailParser {
 
     private static func parseMimePartDepth(EmailMessage msg, string partRaw, int depth): void {
         if (depth > 16) {
-            throw "MIME multipart nesting depth exceeded maximum (16)";
+            throw new ValueError("MIME multipart nesting depth exceeded maximum (16)");
         }
         int blankIdx = partRaw.indexOf("\r\n\r\n");
         int offset = 4;
@@ -1705,7 +1705,7 @@ public class SmtpTransport {
                 return;
             }
             if (code != 504) {
-                throw "SMTP authentication failed (" + code + ")";
+                throw new NetworkError("SMTP authentication failed (" + code + ")");
             }
         }
 
@@ -1713,17 +1713,17 @@ public class SmtpTransport {
         stream.write("AUTH LOGIN\r\n");
         string loginResp = SmtpTransport.readSmtpResponse(stream);
         if (SmtpTransport.replyStatusCode(loginResp) != 334) {
-            throw "SMTP AUTH LOGIN challenge rejected";
+            throw new NetworkError("SMTP AUTH LOGIN challenge rejected");
         }
         stream.write(Base64.encodeString(this.username) + "\r\n");
         string userResp = SmtpTransport.readSmtpResponse(stream);
         if (SmtpTransport.replyStatusCode(userResp) != 334) {
-            throw "SMTP AUTH LOGIN username rejected";
+            throw new NetworkError("SMTP AUTH LOGIN username rejected");
         }
         stream.write(Base64.encodeString(this.password) + "\r\n");
         string passResp = SmtpTransport.readSmtpResponse(stream);
         if (SmtpTransport.replyStatusCode(passResp) != 235) {
-            throw "SMTP AUTH LOGIN authentication failed";
+            throw new NetworkError("SMTP AUTH LOGIN authentication failed");
         }
     }
 
@@ -1736,7 +1736,7 @@ public class SmtpTransport {
 
     private func openVerifiedTlsSession(): TcpStream {
         if (this.host.length() == 0) {
-            throw "SMTP host cannot be empty";
+            throw new ValueError("SMTP host cannot be empty");
         }
         if (this.port == 465) {
             TcpStream tlsStream = this.connectImplicitTls();
@@ -1744,12 +1744,12 @@ public class SmtpTransport {
             try {
                 string greet = SmtpTransport.readSmtpResponse(tlsStream);
                 if (SmtpTransport.replyStatusCode(greet) != 220) {
-                    throw "SMTP implicit TLS greeting rejected";
+                    throw new NetworkError("SMTP implicit TLS greeting rejected");
                 }
                 tlsStream.write("EHLO localhost\r\n");
                 string ehlo = SmtpTransport.readSmtpResponse(tlsStream);
                 if (SmtpTransport.replyStatusCode(ehlo) != 250) {
-                    throw "SMTP EHLO failed over TLS";
+                    throw new NetworkError("SMTP EHLO failed over TLS");
                 }
                 this.authenticateSession(tlsStream, ehlo);
                 handedOff = true;
@@ -1766,19 +1766,19 @@ public class SmtpTransport {
         try {
             string greeting = SmtpTransport.readSmtpResponse(stream);
             if (SmtpTransport.replyStatusCode(greeting) != 220) {
-                throw "SMTP greeting rejected";
+                throw new NetworkError("SMTP greeting rejected");
             }
             stream.write("EHLO localhost\r\n");
             string caps = SmtpTransport.readSmtpResponse(stream);
             string upperCaps = caps.toUpper();
             bool hasStartTls = upperCaps.contains("250-STARTTLS") || upperCaps.contains("250 STARTTLS");
             if (SmtpTransport.replyStatusCode(caps) != 250 || hasStartTls == false) {
-                throw "SMTP server does not advertise STARTTLS; aborted before sending credentials";
+                throw new NetworkError("SMTP server does not advertise STARTTLS; aborted before sending credentials");
             }
             stream.write("STARTTLS\r\n");
             string stlsResp = SmtpTransport.readSmtpResponse(stream);
             if (SmtpTransport.replyStatusCode(stlsResp) != 220) {
-                throw "SMTP server rejected STARTTLS upgrade";
+                throw new NetworkError("SMTP server rejected STARTTLS upgrade");
             }
             if (this.caPemPath.length() > 0) {
                 stream.startTlsWithCa(this.host, this.caPemPath);
@@ -1788,7 +1788,7 @@ public class SmtpTransport {
             stream.write("EHLO localhost\r\n");
             string postEhlo = SmtpTransport.readSmtpResponse(stream);
             if (SmtpTransport.replyStatusCode(postEhlo) != 250) {
-                throw "SMTP EHLO failed after STARTTLS";
+                throw new NetworkError("SMTP EHLO failed after STARTTLS");
             }
             this.authenticateSession(stream, postEhlo);
             handedOff = true;
@@ -1977,7 +1977,7 @@ public class SmtpTransport {
                 stream.close();
             }
         } catch (err) {
-            return EmailSendResult.fail("SMTP verified TLS delivery failed: " + err, 503);
+            return EmailSendResult.fail("SMTP verified TLS delivery failed: " + err.message, 503);
         }
     }
 }

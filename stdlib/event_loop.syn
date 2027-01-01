@@ -1,0 +1,644 @@
+// Syntra Standard Library: Non-Blocking Event Loop
+// Cross-platform OS reactor (kqueue on macOS, epoll on Linux, IOCP on Windows)
+// with binary min-heap timers, bounded non-blocking write queues, and thread-safe `post()`.
+
+import "net";
+
+/// Internal registration record for a non-blocking TCP listener on an `EventLoop`.
+public class LoopListenerEntry {
+    public int token;
+    public TcpListener listener;
+    public (TcpStream) => void onAccept;
+    public bool active;
+
+    new(int tok, TcpListener l, (TcpStream) => void cb) {
+        this.token = tok;
+        this.listener = l;
+        this.onAccept = cb;
+        this.active = true;
+    }
+}
+
+/// Internal registration record for a non-blocking TCP stream on an `EventLoop`.
+public class LoopStreamEntry {
+    public int token;
+    public TcpStream stream;
+    public ((TcpStream) => void)? onReadable;
+    public ((TcpStream) => void)? onWritable;
+    public ((TcpStream) => void)? onClose;
+    public bool wantRead;
+    public bool wantWrite;
+    public int[] writeQueue;
+    public int writePos;
+    public bool active;
+
+    new(int tok, TcpStream s) {
+        this.token = tok;
+        this.stream = s;
+        this.onReadable = null;
+        this.onWritable = null;
+        this.onClose = null;
+        this.wantRead = false;
+        this.wantWrite = false;
+        this.writeQueue = [];
+        this.writePos = 0;
+        this.active = true;
+    }
+
+    public func queuedBytes(): int {
+        return this.writeQueue.length() - this.writePos;
+    }
+
+    public func compactWriteQueue(): void {
+        int total = this.writeQueue.length();
+        if (this.writePos >= total) {
+            this.writeQueue = [];
+            this.writePos = 0;
+            return;
+        }
+        if (this.writePos >= 8192 && this.writePos * 2 >= total) {
+            int[] nextBuf = [];
+            int i = this.writePos;
+            while (i < total) {
+                nextBuf.push(this.writeQueue[i]);
+                i = i + 1;
+            }
+            this.writeQueue = nextBuf;
+            this.writePos = 0;
+        }
+    }
+}
+
+/// Internal scheduled timer node stored in `EventLoop`'s binary min-heap.
+public class LoopTimer {
+    public int id;
+    public int fireAtMs;
+    public int intervalMs;
+    public () => void callback;
+
+    new(int timerId, int atMs, int repeatMs, () => void cb) {
+        this.id = timerId;
+        this.fireAtMs = atMs;
+        this.intervalMs = repeatMs;
+        this.callback = cb;
+    }
+}
+
+/// Production-grade single-threaded non-blocking I/O event loop backed by OS `IoPoller`
+/// (`kqueue` on macOS/BSD, `epoll` on Linux, `iocp` on Windows).
+///
+/// Supports tens of thousands of simultaneous non-blocking TCP streams, bounded
+/// outbound write queues with automatic `WRITE` readiness drain, O(log N) min-heap
+/// timers (`setTimeout` / `setInterval`), and thread-safe cross-thread `post()`.
+public class EventLoop {
+    public IoPoller poller;
+    public int maxWriteQueueBytes;
+    public AtomicInt stopFlag;
+
+    private int nextToken;
+    private int nextTimerId;
+    private Map<string, LoopListenerEntry> listeners;
+    private Map<string, LoopStreamEntry> streams;
+    private LoopTimer[] timerHeap;
+    private int timerHeapLen;
+    private Map<string, bool> cancelledTimers;
+    private Mutex postLock;
+    private (() => void)[] postQueue;
+
+    new() {
+        this.poller = new IoPoller();
+        this.maxWriteQueueBytes = 4194304;
+        this.stopFlag = new AtomicInt(0);
+        this.nextToken = 1;
+        this.nextTimerId = 1;
+        this.listeners = new Map<string, LoopListenerEntry>();
+        this.streams = new Map<string, LoopStreamEntry>();
+        this.timerHeap = [];
+        this.timerHeapLen = 0;
+        this.cancelledTimers = new Map<string, bool>();
+        this.postLock = new Mutex();
+        this.postQueue = [];
+    }
+
+    /// Returns the active kernel event backend: `"kqueue"`, `"epoll"`, or `"iocp"`.
+    public func backend(): string {
+        return this.poller.backend();
+    }
+
+    /// Encodes a Syntra UTF-8 string into raw octet values (`0..255`).
+    public static func encodeUtf8(string text): int[] {
+        int[] out = [];
+        int len = text.length();
+        int i = 0;
+        while (i < len) {
+            int cp = text.charCodeAt(i);
+            if (cp < 128) {
+                out.push(cp);
+            } else if (cp < 2048) {
+                out.push(192 | (cp >> 6));
+                out.push(128 | (cp & 63));
+            } else if (cp < 65536) {
+                out.push(224 | (cp >> 12));
+                out.push(128 | ((cp >> 6) & 63));
+                out.push(128 | (cp & 63));
+            } else {
+                out.push(240 | (cp >> 18));
+                out.push(128 | ((cp >> 12) & 63));
+                out.push(128 | ((cp >> 6) & 63));
+                out.push(128 | (cp & 63));
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    /// Returns the current number of active streams registered on this event loop.
+    public func streamCount(): int {
+        return this.streams.size();
+    }
+
+    /// Registers a `TcpListener` in non-blocking mode and invokes `handler` for every accepted client.
+    /// Returns the integer registration token.
+    public func onAccept(TcpListener listener, (TcpStream) => void handler): int {
+        listener.setNonBlocking(true);
+        int tok = this.nextToken;
+        this.nextToken = this.nextToken + 1;
+        LoopListenerEntry entry = new LoopListenerEntry(tok, listener, handler);
+        this.listeners.set("" + tok, entry);
+        this.poller.registerListener(listener, tok, IoEvents.READ());
+        return tok;
+    }
+
+    private func findStreamEntry(TcpStream stream): LoopStreamEntry? {
+        string[] keys = this.streams.keys();
+        int i = 0;
+        while (i < keys.length()) {
+            LoopStreamEntry entry = this.streams.get(keys[i]);
+            if (entry.active && entry.stream == stream) {
+                return entry;
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    private func syncStreamInterest(LoopStreamEntry entry): void {
+        if (entry.active == false) {
+            return;
+        }
+        int mask = 0;
+        if (entry.wantRead) {
+            mask = mask | IoEvents.READ();
+        }
+        if (entry.wantWrite || entry.queuedBytes() > 0) {
+            mask = mask | IoEvents.WRITE();
+        }
+        if (mask == 0) {
+            mask = IoEvents.READ();
+        }
+        this.poller.modifyStream(entry.stream, entry.token, mask);
+    }
+
+    /// Registers (or updates) a non-blocking read handler for `stream`. Returns its token.
+    public func onReadable(TcpStream stream, (TcpStream) => void handler): int {
+        LoopStreamEntry? existing = this.findStreamEntry(stream);
+        if (existing != null) {
+            existing.onReadable = handler;
+            existing.wantRead = true;
+            this.syncStreamInterest(existing);
+            return existing.token;
+        }
+        stream.setNonBlocking(true);
+        int tok = this.nextToken;
+        this.nextToken = this.nextToken + 1;
+        LoopStreamEntry entry = new LoopStreamEntry(tok, stream);
+        entry.onReadable = handler;
+        entry.wantRead = true;
+        this.streams.set("" + tok, entry);
+        this.poller.registerStream(stream, tok, IoEvents.READ());
+        return tok;
+    }
+
+    /// Registers (or updates) a non-blocking write-readiness handler for `stream`. Returns its token.
+    public func onWritable(TcpStream stream, (TcpStream) => void handler): int {
+        LoopStreamEntry? existing = this.findStreamEntry(stream);
+        if (existing != null) {
+            existing.onWritable = handler;
+            existing.wantWrite = true;
+            this.syncStreamInterest(existing);
+            return existing.token;
+        }
+        stream.setNonBlocking(true);
+        int tok = this.nextToken;
+        this.nextToken = this.nextToken + 1;
+        LoopStreamEntry entry = new LoopStreamEntry(tok, stream);
+        entry.onWritable = handler;
+        entry.wantWrite = true;
+        this.streams.set("" + tok, entry);
+        this.poller.registerStream(stream, tok, IoEvents.WRITE());
+        return tok;
+    }
+
+    /// Updates read/write readiness interest flags for an already-registered stream token.
+    public func setInterest(int token, bool readable, bool writable): void {
+        string key = "" + token;
+        if (this.streams.has(key) == false) {
+            return;
+        }
+        LoopStreamEntry entry = this.streams.get(key);
+        entry.wantRead = readable;
+        entry.wantWrite = writable;
+        this.syncStreamInterest(entry);
+    }
+
+    /// Enqueues raw bytes for non-blocking write on a stream by its token (O(1) lookup).
+    /// Attempts an immediate non-blocking write first; buffers any unsent tail for `WRITABLE` drain.
+    public func writeToken(int token, int[] data): bool {
+        if (data.length() == 0) {
+            return true;
+        }
+        string key = "" + token;
+        if (this.streams.has(key) == false) {
+            return false;
+        }
+        LoopStreamEntry entry = this.streams.get(key);
+        if (entry.active == false) {
+            return false;
+        }
+        int startIdx = 0;
+        if (entry.queuedBytes() == 0) {
+            int written = 0;
+            try {
+                written = entry.stream.tryWriteBytes(data, 0, data.length());
+            } catch (e) {
+                this.removeToken(token);
+                return false;
+            }
+            if (written >= data.length()) {
+                return true;
+            }
+            startIdx = written;
+        }
+        int remaining = data.length() - startIdx;
+        if (entry.queuedBytes() + remaining > this.maxWriteQueueBytes) {
+            return false;
+        }
+        int i = startIdx;
+        while (i < data.length()) {
+            entry.writeQueue.push(data[i] & 255);
+            i = i + 1;
+        }
+        this.syncStreamInterest(entry);
+        return true;
+    }
+
+    /// Enqueues raw bytes for non-blocking write on `stream`.
+    public func writeAsync(TcpStream stream, int[] data): bool {
+        LoopStreamEntry? entry = this.findStreamEntry(stream);
+        if (entry == null) {
+            return false;
+        }
+        return this.writeToken(entry.token, data);
+    }
+
+    /// Enqueues a UTF-8 string for non-blocking write on `stream`.
+    public func writeStringAsync(TcpStream stream, string text): bool {
+        return this.writeAsync(stream, EventLoop.encodeUtf8(text));
+    }
+
+    /// Deregisters a listener from the OS poller by token.
+    public func removeListenerToken(int token): void {
+        string key = "" + token;
+        if (this.listeners.has(key)) {
+            LoopListenerEntry entry = this.listeners.get(key);
+            entry.active = false;
+            this.listeners.delete(key);
+            this.poller.deregisterListener(entry.listener);
+        }
+    }
+
+    /// Deregisters `listener` from the OS poller (call before `listener.close()`).
+    public func removeListener(TcpListener listener): void {
+        string[] keys = this.listeners.keys();
+        int i = 0;
+        while (i < keys.length()) {
+            LoopListenerEntry entry = this.listeners.get(keys[i]);
+            if (entry.listener == listener) {
+                this.removeListenerToken(entry.token);
+                return;
+            }
+            i = i + 1;
+        }
+    }
+
+    /// Deregisters a stream from the OS poller by token (O(1)).
+    public func removeToken(int token): void {
+        string key = "" + token;
+        if (this.streams.has(key)) {
+            LoopStreamEntry entry = this.streams.get(key);
+            entry.active = false;
+            entry.writeQueue = [];
+            entry.writePos = 0;
+            this.streams.delete(key);
+            this.poller.deregisterStream(entry.stream);
+        }
+    }
+
+    /// Deregisters `stream` from the OS poller (call before `stream.close()`).
+    public func removeStream(TcpStream stream): void {
+        LoopStreamEntry? entry = this.findStreamEntry(stream);
+        if (entry != null) {
+            this.removeToken(entry.token);
+        }
+    }
+
+    private func heapPush(LoopTimer node): void {
+        if (this.timerHeapLen < this.timerHeap.length()) {
+            this.timerHeap[this.timerHeapLen] = node;
+        } else {
+            this.timerHeap.push(node);
+        }
+        int idx = this.timerHeapLen;
+        this.timerHeapLen = this.timerHeapLen + 1;
+        while (idx > 0) {
+            int parent = (idx - 1) / 2;
+            if (this.timerHeap[idx].fireAtMs < this.timerHeap[parent].fireAtMs) {
+                LoopTimer tmp = this.timerHeap[parent];
+                this.timerHeap[parent] = this.timerHeap[idx];
+                this.timerHeap[idx] = tmp;
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    private func heapPop(): LoopTimer? {
+        int n = this.timerHeapLen;
+        if (n == 0) {
+            return null;
+        }
+        LoopTimer root = this.timerHeap[0];
+        LoopTimer last = this.timerHeap[n - 1];
+        this.timerHeapLen = n - 1;
+        int newLen = this.timerHeapLen;
+        if (newLen > 0) {
+            this.timerHeap[0] = last;
+            int idx = 0;
+            while (true) {
+                int left = idx * 2 + 1;
+                int right = idx * 2 + 2;
+                int smallest = idx;
+                if (left < newLen && this.timerHeap[left].fireAtMs < this.timerHeap[smallest].fireAtMs) {
+                    smallest = left;
+                }
+                if (right < newLen && this.timerHeap[right].fireAtMs < this.timerHeap[smallest].fireAtMs) {
+                    smallest = right;
+                }
+                if (smallest != idx) {
+                    LoopTimer tmp = this.timerHeap[idx];
+                    this.timerHeap[idx] = this.timerHeap[smallest];
+                    this.timerHeap[smallest] = tmp;
+                    idx = smallest;
+                } else {
+                    break;
+                }
+            }
+        }
+        return root;
+    }
+
+    /// Schedules a one-shot callback after `delayMs` milliseconds. Returns timer ID.
+    public func setTimeout(int delayMs, () => void cb): int {
+        int d = delayMs;
+        if (d < 0) {
+            d = 0;
+        }
+        int tid = this.nextTimerId;
+        this.nextTimerId = this.nextTimerId + 1;
+        this.heapPush(new LoopTimer(tid, System.monotonicMs() + d, 0, cb));
+        return tid;
+    }
+
+    /// Schedules a repeating callback every `intervalMs` milliseconds. Returns timer ID.
+    public func setInterval(int intervalMs, () => void cb): int {
+        int iv = intervalMs;
+        if (iv < 1) {
+            iv = 1;
+        }
+        int tid = this.nextTimerId;
+        this.nextTimerId = this.nextTimerId + 1;
+        this.heapPush(new LoopTimer(tid, System.monotonicMs() + iv, iv, cb));
+        return tid;
+    }
+
+    /// Cancels a pending `setTimeout` or `setInterval` timer by ID.
+    public func clearTimer(int timerId): void {
+        this.cancelledTimers.set("" + timerId, true);
+    }
+
+    /// Thread-safely queues a callback to execute on the event-loop thread and wakes `poll()`.
+    public func post(() => void cb): void {
+        this.postLock.lock();
+        try {
+            this.postQueue.push(cb);
+        } finally {
+            this.postLock.unlock();
+        }
+        this.poller.wake();
+    }
+
+    /// Requests the event loop to stop cleanly and wakes any blocked `poll()` immediately.
+    public func stop(): void {
+        this.stopFlag.store(1);
+        this.poller.wake();
+    }
+
+    private func drainPosted(): int {
+        (() => void)[] batch = [];
+        this.postLock.lock();
+        try {
+            if (this.postQueue.length() > 0) {
+                batch = this.postQueue;
+                this.postQueue = [];
+            }
+        } finally {
+            this.postLock.unlock();
+        }
+        int i = 0;
+        while (i < batch.length()) {
+            () => void fnCb = batch[i];
+            fnCb();
+            i = i + 1;
+        }
+        return batch.length();
+    }
+
+    private func drainDueTimers(): int {
+        int fired = 0;
+        int now = System.monotonicMs();
+        while (this.timerHeapLen > 0) {
+            LoopTimer top = this.timerHeap[0];
+            string tKey = "" + top.id;
+            if (this.cancelledTimers.has(tKey)) {
+                this.heapPop();
+                this.cancelledTimers.delete(tKey);
+                continue;
+            }
+            if (top.fireAtMs > now) {
+                break;
+            }
+            LoopTimer? due = this.heapPop();
+            if (due == null) {
+                break;
+            }
+            fired = fired + 1;
+            () => void cb = due.callback;
+            cb();
+            if (due.intervalMs > 0 && this.cancelledTimers.has(tKey) == false && this.stopFlag.load() == 0) {
+                this.heapPush(new LoopTimer(due.id, System.monotonicMs() + due.intervalMs, due.intervalMs, due.callback));
+            }
+        }
+        return fired;
+    }
+
+    private func computePollTimeout(int maxTimeoutMs): int {
+        int result = maxTimeoutMs;
+        while (this.timerHeapLen > 0) {
+            string tKey = "" + this.timerHeap[0].id;
+            if (this.cancelledTimers.has(tKey)) {
+                this.heapPop();
+                this.cancelledTimers.delete(tKey);
+            } else {
+                int delta = this.timerHeap[0].fireAtMs - System.monotonicMs();
+                if (delta < 0) {
+                    delta = 0;
+                }
+                if (result < 0 || delta < result) {
+                    result = delta;
+                }
+                break;
+            }
+        }
+        return result;
+    }
+
+    private func flushStreamWrites(LoopStreamEntry entry): void {
+        while (entry.active && entry.queuedBytes() > 0) {
+            int rem = entry.queuedBytes();
+            int written = 0;
+            try {
+                written = entry.stream.tryWriteBytes(entry.writeQueue, entry.writePos, rem);
+            } catch (e) {
+                this.removeToken(entry.token);
+                entry.stream.close();
+                return;
+            }
+            if (written <= 0) {
+                break;
+            }
+            entry.writePos = entry.writePos + written;
+            entry.compactWriteQueue();
+        }
+        if (entry.active && entry.queuedBytes() == 0) {
+            this.syncStreamInterest(entry);
+        }
+    }
+
+    /// Executes one non-blocking reactor tick (posted tasks, due timers, and one OS `poll()`).
+    /// Returns the total number of events, posted callbacks, and timers processed.
+    public func runOnce(int maxTimeoutMs): int {
+        int handled = 0;
+        handled = handled + this.drainPosted();
+        handled = handled + this.drainDueTimers();
+        if (this.stopFlag.load() != 0) {
+            return handled;
+        }
+        int waitMs = this.computePollTimeout(maxTimeoutMs);
+        int[] packed = this.poller.poll(512, waitMs);
+        int count = packed.length() / 2;
+        int i = 0;
+        while (i < count) {
+            int tok = packed[i * 2];
+            int flags = packed[i * 2 + 1];
+            handled = handled + 1;
+            if ((flags & IoEvents.WAKE()) != 0) {
+                i = i + 1;
+                continue;
+            }
+            string key = "" + tok;
+            if (this.listeners.has(key)) {
+                LoopListenerEntry lEntry = this.listeners.get(key);
+                while (lEntry.active && this.stopFlag.load() == 0) {
+                    TcpStream? accepted = null;
+                    try {
+                        accepted = lEntry.listener.tryAccept();
+                    } catch (e) {
+                        break;
+                    }
+                    if (accepted == null) {
+                        break;
+                    }
+                    (TcpStream) => void acceptCb = lEntry.onAccept;
+                    acceptCb(accepted);
+                }
+            } else if (this.streams.has(key)) {
+                LoopStreamEntry sEntry = this.streams.get(key);
+                if (sEntry.active && (flags & IoEvents.WRITE()) != 0) {
+                    if (sEntry.queuedBytes() > 0) {
+                        this.flushStreamWrites(sEntry);
+                    }
+                    if (sEntry.active && sEntry.onWritable != null) {
+                        (TcpStream) => void wCb = sEntry.onWritable!;
+                        wCb(sEntry.stream);
+                    }
+                }
+                if (sEntry.active && ((flags & IoEvents.READ()) != 0 || (flags & IoEvents.CLOSED()) != 0 || (flags & IoEvents.ERROR()) != 0)) {
+                    if (sEntry.onReadable != null) {
+                        (TcpStream) => void rCb = sEntry.onReadable!;
+                        rCb(sEntry.stream);
+                    } else if ((flags & (IoEvents.CLOSED() | IoEvents.ERROR())) != 0) {
+                        this.removeToken(sEntry.token);
+                        sEntry.stream.close();
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        handled = handled + this.drainPosted();
+        handled = handled + this.drainDueTimers();
+        return handled;
+    }
+
+    /// Runs the event loop continuously until `stop()` or `Signal.shouldShutdown()`.
+    public func run(): void {
+        try {
+            while (this.stopFlag.load() == 0 && Signal.shouldShutdown() == false) {
+                this.runOnce(250);
+            }
+        } finally {
+            this.close();
+        }
+    }
+
+    /// Releases the underlying OS `IoPoller` and clears active registrations.
+    public func close(): void {
+        string[] sKeys = this.streams.keys();
+        int i = 0;
+        while (i < sKeys.length()) {
+            LoopStreamEntry se = this.streams.get(sKeys[i]);
+            this.poller.deregisterStream(se.stream);
+            i = i + 1;
+        }
+        this.streams.clear();
+        string[] lKeys = this.listeners.keys();
+        int j = 0;
+        while (j < lKeys.length()) {
+            LoopListenerEntry le = this.listeners.get(lKeys[j]);
+            this.poller.deregisterListener(le.listener);
+            j = j + 1;
+        }
+        this.listeners.clear();
+        this.poller.close();
+    }
+}

@@ -79,7 +79,7 @@ public func bindTls(string host, int port, string certPemPath, string keyPemPath
 /// Explicitly fail-closed legacy reactor entry point.
 ///
 /// Always returns an error because the raw C reactor lacks user handler dispatch.
-/// Use `App.listenConcurrent` or `App.listenTlsConcurrent` for production servers.
+/// Use `App.listenAsync`, `App.listenTlsAsync`, `App.listenConcurrent`, or `EventLoop` instead.
 ///
 /// @param port Port number.
 /// @param workers Number of worker threads.
@@ -88,4 +88,41 @@ public func bindTls(string host, int port, string certPemPath, string keyPemPath
 /// @since v0.1.0
 public func serveHttpReactor(int port, int workers): int {
     return TcpListener.serveReactor(port, workers);
+}
+
+/// Bitmask constants for `IoPoller` interest masks and returned readiness event flags.
+public class IoEvents {
+    /// Socket is ready for non-blocking accept or read.
+    public static func READ(): int {
+        return 1;
+    }
+
+    /// Socket is ready for non-blocking write.
+    public static func WRITE(): int {
+        return 2;
+    }
+
+    /// Peer closed its half of the connection (EOF / HUP).
+    public static func CLOSED(): int {
+        return 4;
+    }
+
+    /// Socket error condition reported by OS kernel.
+    public static func ERROR(): int {
+        return 8;
+    }
+
+    /// Cross-thread wakeup triggered via `IoPoller.wake()`.
+    public static func WAKE(): int {
+        return 16;
+    }
+}
+
+/// Creates a new cross-platform OS I/O event multiplexer (`kqueue` / `epoll` / `iocp`).
+///
+/// @return A new `IoPoller` instance.
+/// @throws NetworkError If kernel poller initialization fails.
+/// @since v1.1.0
+public func createPoller(): IoPoller {
+    return new IoPoller();
 }

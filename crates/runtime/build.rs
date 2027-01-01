@@ -85,6 +85,7 @@ fn main() {
     compile_c_archive(&out_dir, "native/syntra_ffi.c", "syntra_ffi", &target);
     compile_c_archive(&out_dir, "native/syntra_db.c", "syntra_db", &target);
     compile_c_archive(&out_dir, "native/syntra_crypto.c", "syntra_crypto", &target);
+    compile_c_archive(&out_dir, "native/syntra_io.c", "syntra_io", &target);
 
     if target.contains("linux") {
         println!("cargo:rustc-link-lib=dl");

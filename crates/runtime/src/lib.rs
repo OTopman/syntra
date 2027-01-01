@@ -17,6 +17,7 @@ pub mod deopt;
 pub mod eval;
 pub mod ffi;
 pub mod guards;
+pub mod io_poll;
 pub mod jit;
 pub mod profile;
 pub mod sar;
@@ -283,9 +284,9 @@ mod tests {
             string caught = "";
             int finally_ran = 0;
             try {
-                throw "error 101";
+                throw new Error("error 101");
             } catch (err) {
-                caught = err;
+                caught = err.message;
             } finally {
                 finally_ran = 1;
             }
@@ -426,7 +427,7 @@ mod tests {
     fn test_async_and_spawn_task_errors_reach_await_catch_blocks() {
         let src = r#"
         async fn fail_async(): int {
-            throw "async failure";
+            throw new Error("async failure");
         }
 
         func main(): int {
@@ -434,17 +435,17 @@ mod tests {
             try {
                 await fail_async();
             } catch (err) {
-                async_error = err;
+                async_error = err.message;
             }
 
             Task spawned = Task.spawn(() => {
-                throw "spawn failure";
+                throw new Error("spawn failure");
             });
             string spawn_error = "";
             try {
                 await spawned;
             } catch (err) {
-                spawn_error = err;
+                spawn_error = err.message;
             }
 
             if (async_error.contains("async failure") && spawn_error.contains("spawn failure")) {
@@ -458,7 +459,7 @@ mod tests {
 
         let uncaught_src = r#"
         async fn fail_async(): int {
-            throw "uncaught async failure";
+            throw new Error("uncaught async failure");
         }
         func main(): int {
             return await fail_async();
@@ -745,7 +746,7 @@ func main(): int {
             try {
                 Node n2 = a.alloc(new Node(8));
             } catch (e) {
-                overflow_caught = e.contains("Arena capacity exceeded");
+                overflow_caught = e.message.contains("Arena capacity exceeded");
             }
 
             a.reset();
@@ -757,7 +758,7 @@ func main(): int {
             try {
                 Node n4 = a.alloc(new Node(10));
             } catch (e) {
-                destroyed_caught = e.contains("destroyed Arena");
+                destroyed_caught = e.message.contains("destroyed Arena");
             }
 
             if (zero_rejected && used_one == 64 && overflow_caught && after_reset == 0 && n3.v == 9 && destroyed_caught) {
@@ -1089,5 +1090,317 @@ func main(): int {
         let compiled = crate::jit::try_compile_function(fn_decl)
             .expect("Cranelift JIT must compile conditionless for-loop without verifier panic");
         assert_eq!(compiled.execute(&[Value::Int(5)]), Some(Value::Int(5)));
+    }
+
+    #[test]
+    fn test_structured_exceptions_hierarchy_rethrow_stack_and_cause() {
+        let src = r#"
+        class AppError extends Error {
+            public int status;
+            new(string message, int status) {
+                super(message);
+                this.status = status;
+            }
+        }
+
+        class NotFoundError extends AppError {
+            public string resource;
+            new(string resource) {
+                super("missing " + resource, 404);
+                this.resource = resource;
+            }
+        }
+
+        func leaf(): void {
+            Error root = new IoError("disk sector unreadable").withCode("E_DISK");
+            NotFoundError nf = new NotFoundError("user/42");
+            nf.withCode("E_NOT_FOUND").withCause(root);
+            throw nf;
+        }
+
+        func middle(): void {
+            try {
+                leaf();
+            } catch (NotFoundError e) {
+                throw;
+            }
+        }
+
+        func main(): int {
+            int score = 0;
+            try {
+                middle();
+            } catch (NotFoundError nf) {
+                if (nf.name == "NotFoundError") { score = score + 1; }
+                if (nf.message == "missing user/42") { score = score + 2; }
+                if (nf.status == 404 && nf.resource == "user/42") { score = score + 4; }
+                if (nf.code == "E_NOT_FOUND") { score = score + 8; }
+                if (nf.hasCause() && nf.cause?.name == "IoError" && nf.cause?.code == "E_DISK") { score = score + 16; }
+                if (nf.frames.length() >= 3 && nf.frames[0].function == "leaf" && nf.frames[0].toString().contains("at leaf (structured_test.syn:")) { score = score + 32; }
+                if (nf.stack.contains("at leaf") && nf.stack.contains("at middle") && nf.stack.contains("at main")) { score = score + 64; }
+                if (nf.toString().contains("NotFoundError [E_NOT_FOUND]: missing user/42")) { score = score + 128; }
+            } catch (AppError ae) {
+                score = -100;
+            } catch (e) {
+                score = -200;
+            }
+
+            try {
+                int z = 0;
+                int x = 10 / z;
+            } catch (DivisionByZeroError dz) {
+                if (dz.name == "DivisionByZeroError") { score = score + 256; }
+            }
+
+            try {
+                int[] arr = [1, 2];
+                int bad = arr[5];
+            } catch (IndexOutOfBoundsError ioob) {
+                if (ioob.name == "IndexOutOfBoundsError") { score = score + 512; }
+            }
+
+            return score;
+        }
+        "#;
+        let mut prog =
+            syntra_syntax::parse_with_file_id(src, 0).expect("parse structured error test");
+        prog.source_files
+            .push(syntra_diagnostics::SourceFileEntry::new(
+                "structured_test.syn",
+                src,
+            ));
+        assert_eq!(
+            run(&prog).expect("structured error test run"),
+            Value::Int(1023)
+        );
+
+        // Verify unhandled crash formatting with Caused by + source file/line resolution + cycle guard
+        let crash_src = r#"
+        func deep(): void {
+            Error a = new IoError("connection refused").withCode("ECONNREFUSED");
+            Error b = Error.wrap("failed to load config", a);
+            throw b;
+        }
+        func main(): void {
+            deep();
+        }
+        "#;
+        let mut crash_prog =
+            syntra_syntax::parse_with_file_id(crash_src, 0).expect("parse crash test");
+        crash_prog
+            .source_files
+            .push(syntra_diagnostics::SourceFileEntry::new(
+                "crash_demo.syn",
+                crash_src,
+            ));
+        let err = run(&crash_prog).expect_err("must propagate unhandled error");
+        let rendered = err.format_with_sources(&crash_prog.source_files);
+        assert!(
+            rendered.contains("Unhandled Error: failed to load config"),
+            "got: {rendered}"
+        );
+        assert!(
+            rendered.contains("at deep (crash_demo.syn:"),
+            "got: {rendered}"
+        );
+        assert!(
+            rendered.contains("at main (crash_demo.syn:"),
+            "got: {rendered}"
+        );
+        assert!(
+            rendered.contains("Caused by: IoError [ECONNREFUSED]: connection refused"),
+            "got: {rendered}"
+        );
+
+        // Verify cyclic cause chain terminates safely without infinite recursion
+        let cycle_src = r#"
+        func main(): int {
+            Error a = new Error("first");
+            Error b = new Error("second").withCause(a);
+            a.withCause(b);
+            string s = a.toString();
+            if (s.contains("first") && s.contains("second") && s.contains("[circular cause]")) {
+                return 1;
+            }
+            return 0;
+        }
+        "#;
+        let cycle_prog = syntra_syntax::parse(cycle_src).expect("parse cycle test");
+        assert_eq!(
+            run(&cycle_prog).expect("cycle test must not hang"),
+            Value::Int(1)
+        );
+    }
+
+    #[test]
+    fn test_null_safety_primitive_nullable_enums_and_match_runtime() {
+        let src = r#"
+        class Box {
+            public int count;
+            public Box? next;
+            new(int c, Box? n) {
+                this.count = c;
+                this.next = n;
+            }
+            public func add(int d): int {
+                this.count = this.count + d;
+                return this.count;
+            }
+        }
+
+        enum Role {
+            Rider,
+            Driver,
+            Admin,
+        }
+
+        enum RideState {
+            Requested(string pickup),
+            Assigned(int driverId, int eta),
+            Cancelled(string reason),
+
+            public func isTerminal(): bool {
+                return match (this) {
+                    RideState.Cancelled(_) => true,
+                    _ => false,
+                };
+            }
+        }
+
+        enum Result<T, E> {
+            Ok(T value),
+            Err(E error),
+        }
+
+        enum Tree {
+            Leaf(int v),
+            Node(Tree left, Tree right),
+
+            public func sum(): int {
+                return match (this) {
+                    Tree.Leaf(v) => v,
+                    Tree.Node(l, r) => l.sum() + r.sum(),
+                };
+            }
+        }
+
+        func earlyFromMatch(int? x): int {
+            int val = match (x) {
+                null => return -42,
+                n => n * 2,
+            };
+            return val + 1;
+        }
+
+        func main(): int {
+            int score = 0;
+
+            // 1. Primitive nullability keeps 0 / 0.0 / false distinct from null
+            int? zero = 0;
+            int? missingInt = null;
+            float? zeroF = 0.0;
+            bool? falseB = false;
+            if ((zero ?? 99) == 0 && (missingInt ?? 99) == 99) { score = score + 1; }
+            if ((zeroF ?? 3.5) == 0.0 && (falseB ?? true) == false) { score = score + 2; }
+            if (zero != null && missingInt == null && zero == 0) { score = score + 4; }
+
+            // 2. Short-circuiting ?. / ?[ / ??
+            Box? nilBox = null;
+            Box counter = new Box(0, null);
+            int? skippedCall = nilBox?.add(counter.add(10));
+            int? coalSkipped = zero ?? counter.add(20);
+            int[]? nilArr = null;
+            int? skippedIdx = nilArr?[counter.add(30)];
+            if (skippedCall == null && coalSkipped == 0 && skippedIdx == null && counter.count == 0) {
+                score = score + 8;
+            }
+
+            // 3. Chained ?. and ! throwing NullReferenceError
+            Box b2 = new Box(7, null);
+            Box? b1 = new Box(3, b2);
+            if ((b1?.next?.count ?? -1) == 7) { score = score + 16; }
+            bool caughtNull = false;
+            try {
+                Box boom = nilBox!;
+                println(boom.count);
+            } catch (NullReferenceError nre) {
+                if (nre.name == "NullReferenceError" && nre.stack.contains("at main")) {
+                    caughtNull = true;
+                }
+            }
+            if (caughtNull) { score = score + 32; }
+
+            // 4. Null-safe built-in helpers + Error.cause == null
+            Map<string, int> m = new Map<string, int>();
+            m.set("k", 0);
+            int[] nums = [10, 20];
+            int[] empty = [];
+            Error plainErr = new Error("e");
+            if (m.getOrNull("k") == 0 && m.getOrNull("missing") == null &&
+                nums.getOrNull(1) == 20 && nums.getOrNull(9) == null &&
+                nums.firstOrNull() == 10 && nums.lastOrNull() == 20 &&
+                empty.firstOrNull() == null && empty.lastOrNull() == null &&
+                System.getEnvOrNull("__SYNTRA_DEFINITELY_UNSET_VAR_999__") == null &&
+                plainErr.cause == null) {
+                score = score + 64;
+            }
+
+            // 5. Enums, generic Result<T, E>, recursive Tree, structural == and toString
+            Role r = Role.Admin;
+            RideState st1 = RideState.Assigned(42, 180);
+            RideState st2 = RideState.Assigned(42, 180);
+            RideState st3 = RideState.Cancelled("weather");
+            Result<int, string> ok = Result<int, string>.Ok(200);
+            Result<int, string> err = Result<int, string>.Err("fail");
+            Tree tree = Tree.Node(Tree.Leaf(10), Tree.Node(Tree.Leaf(20), Tree.Leaf(12)));
+            if (r == Role.Admin && r != Role.Rider && st1 == st2 && st1 != st3 &&
+                st1.isTerminal() == false && st3.isTerminal() == true &&
+                r.toString() == "Role.Admin" &&
+                st1.toString() == "RideState.Assigned(42, 180)" &&
+                tree.sum() == 42) {
+                score = score + 128;
+            }
+
+            // 6. Exhaustive match: guards, or-patterns, block tail exprs, early return, loop break
+            int m1 = match (st1) {
+                RideState.Requested(_) => 0,
+                RideState.Assigned(id, eta) if eta > 100 => {
+                    int bonus = id + eta;
+                    bonus
+                }
+                RideState.Assigned(_, _) | RideState.Cancelled(_) => -1,
+            };
+            int m2 = match (ok) {
+                Result.Ok(v) => v,
+                Result.Err(_) => 0,
+            };
+            int m3 = match (err) {
+                Result.Ok(_) => 0,
+                Result.Err(msg) => msg.length(),
+            };
+            int early1 = earlyFromMatch(null);
+            int early2 = earlyFromMatch(5);
+            int loopSum = 0;
+            int i = 0;
+            while (i < 5) {
+                int step = match (i) {
+                    3 => { break; },
+                    n => n,
+                };
+                loopSum = loopSum + step;
+                i = i + 1;
+            }
+            if (m1 == 222 && m2 == 200 && m3 == 4 && early1 == -42 && early2 == 11 && loopSum == 3) {
+                score = score + 256;
+            }
+
+            return score;
+        }
+        "#;
+        let prog = syntra_syntax::parse(src).expect("parse Phase 3 runtime test");
+        assert_eq!(
+            run(&prog).expect("Phase 3 runtime test must run"),
+            Value::Int(511)
+        );
     }
 }

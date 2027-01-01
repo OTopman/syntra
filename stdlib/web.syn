@@ -5,6 +5,8 @@
 import "http";
 import "json";
 import "crypto";
+import "net";
+import "event_loop";
 
 /// Outcome of RFC 3986 / RFC 3629 UTF-8 percent-decoding on a URL component.
 public class UrlDecodeResult {
@@ -185,16 +187,26 @@ public class UrlCodec {
 /// HTTP execution context encapsulating the incoming client request and outgoing response.
 public class Context {
     /// The incoming parsed HTTP client request.
-    public HttpRequest req;
+    public HttpRequest req = new HttpRequest();
 
     /// The outgoing HTTP response being assembled.
-    public HttpResponse res;
+    public HttpResponse res = new HttpResponse();
 
     /// Extracted path parameters matching dynamic pattern segments (e.g. `":id"`).
-    public Map<string, string> params;
+    public Map<string, string> params = new Map<string, string>();
 
     /// Parsed query string key-value pairs (e.g. `"?page=1&limit=20"`).
-    public Map<string, string> queryParams;
+    public Map<string, string> queryParams = new Map<string, string>();
+
+    /// Matched route template pattern (e.g. `"/rides/:id"`, `"/docs"`, or `"_unmatched"`).
+    /// Safe for bounded-cardinality Prometheus labels and OTel span names (never contains query secrets).
+    public string routePattern = "";
+
+    /// Per-request metadata bag for middleware/observability state (isolated from URL `params`).
+    public Map<string, string> locals = new Map<string, string>();
+
+    /// Populated with the exception message when a route handler throws an unhandled error.
+    public string errorMessage = "";
 
     /// Flag indicating whether a terminal response has already been committed to the context.
     public bool isHandled;
@@ -348,7 +360,7 @@ public class Context {
 /// and clean RFC 6455 Close handshakes.
 public class WebSocket {
     /// Underlying TCP/TLS network socket stream.
-    public TcpStream stream;
+    public TcpStream? stream;
 
     /// Boolean flag indicating whether the socket handshake completed and remains open.
     public bool isOpen;
@@ -381,7 +393,7 @@ public class WebSocket {
 
     private func ensureCarryBytes(int needed): bool {
         while (this.pendingCarry.length() - this.pendingCarryPos < needed) {
-            int[] chunk = this.stream.readBytes(65536);
+            int[] chunk = this.stream!.readBytes(65536);
             if (chunk.length() == 0) {
                 return false;
             }
@@ -422,17 +434,17 @@ public class WebSocket {
             bool fin = (b0 & 128) != 0;
             if ((b0 & 112) != 0) {
                 this.closeWithCode(1002, "");
-                throw "WebSocket RSV bits require an unnegotiated extension";
+                throw new NetworkError("WebSocket RSV bits require an unnegotiated extension");
             }
             int opcode = b0 & 15;
             bool masked = (b1 & 128) != 0;
             if (expectMasked && masked == false) {
                 this.closeWithCode(1002, "");
-                throw "incoming client WebSocket frames must be masked";
+                throw new NetworkError("incoming client WebSocket frames must be masked");
             }
             if (expectMasked == false && masked) {
                 this.closeWithCode(1002, "");
-                throw "incoming server WebSocket frames must not be masked";
+                throw new NetworkError("incoming server WebSocket frames must not be masked");
             }
             int payloadLen = b1 & 127;
             if (payloadLen == 126) {
@@ -446,7 +458,7 @@ public class WebSocket {
                 this.pendingCarryPos = this.pendingCarryPos + 2;
                 if (payloadLen < 126) {
                     this.closeWithCode(1002, "");
-                    throw "non-canonical WebSocket payload length";
+                    throw new NetworkError("non-canonical WebSocket payload length");
                 }
             } else if (payloadLen == 127) {
                 if (this.ensureCarryBytes(8) == false) {
@@ -457,7 +469,7 @@ public class WebSocket {
                 int e0 = this.pendingCarry[this.pendingCarryPos] & 255;
                 if ((e0 & 128) != 0) {
                     this.closeWithCode(1002, "");
-                    throw "invalid or non-canonical 64-bit WebSocket payload length";
+                    throw new NetworkError("invalid or non-canonical 64-bit WebSocket payload length");
                 }
                 payloadLen = 0;
                 int ei = 0;
@@ -465,7 +477,7 @@ public class WebSocket {
                     int eb = this.pendingCarry[this.pendingCarryPos + ei] & 255;
                     if (payloadLen > maxMsgSize) {
                         this.closeWithCode(1009, "");
-                        throw "WebSocket frame exceeds the configured size limit";
+                        throw new NetworkError("WebSocket frame exceeds the configured size limit");
                     }
                     payloadLen = payloadLen * 256 + eb;
                     ei = ei + 1;
@@ -473,26 +485,26 @@ public class WebSocket {
                 this.pendingCarryPos = this.pendingCarryPos + 8;
                 if (payloadLen < 65536) {
                     this.closeWithCode(1002, "");
-                    throw "invalid or non-canonical 64-bit WebSocket payload length";
+                    throw new NetworkError("invalid or non-canonical 64-bit WebSocket payload length");
                 }
             }
 
             if (payloadLen > maxMsgSize) {
                 this.closeWithCode(1009, "");
-                throw "WebSocket frame exceeds the configured size limit";
+                throw new NetworkError("WebSocket frame exceeds the configured size limit");
             }
             bool isControl = (opcode & 8) != 0;
             if (isControl && (fin == false || payloadLen > 125)) {
                 this.closeWithCode(1002, "");
-                throw "WebSocket control frames must be final and at most 125 bytes";
+                throw new NetworkError("WebSocket control frames must be final and at most 125 bytes");
             }
             if (opcode != 0 && opcode != 1 && opcode != 2 && opcode != 8 && opcode != 9 && opcode != 10) {
                 this.closeWithCode(1002, "");
-                throw "unknown WebSocket opcode";
+                throw new NetworkError("unknown WebSocket opcode");
             }
             if (opcode == 8 && payloadLen == 1) {
                 this.closeWithCode(1002, "");
-                throw "WebSocket close payload cannot contain a single byte";
+                throw new NetworkError("WebSocket close payload cannot contain a single byte");
             }
 
             int[] mask = [0, 0, 0, 0];
@@ -538,16 +550,16 @@ public class WebSocket {
                 controlFrames = controlFrames + 1;
                 if (controlFrames > 16) {
                     this.closeWithCode(1002, "");
-                    throw "too many consecutive WebSocket control frames";
+                    throw new NetworkError("too many consecutive WebSocket control frames");
                 }
-                this.stream.writeWsPong(HttpCodec.decodeUtf8Bytes(payload, 0, payload.length()));
+                this.stream!.writeWsPong(HttpCodec.decodeUtf8Bytes(payload, 0, payload.length()));
                 continue;
             }
             if (opcode == 10) {
                 controlFrames = controlFrames + 1;
                 if (controlFrames > 16) {
                     this.closeWithCode(1002, "");
-                    throw "too many consecutive WebSocket control frames";
+                    throw new NetworkError("too many consecutive WebSocket control frames");
                 }
                 continue;
             }
@@ -557,7 +569,7 @@ public class WebSocket {
                     closeCode = ((payload[0] & 255) << 8) | (payload[1] & 255);
                     if (HttpCodec.isValidUtf8Bytes(payload, 2, payload.length()) == false) {
                         this.closeWithCode(1002, "");
-                        throw "WebSocket close reason is not valid UTF-8";
+                        throw new NetworkError("WebSocket close reason is not valid UTF-8");
                     }
                 }
                 this.closeWithCode(closeCode, "");
@@ -570,16 +582,16 @@ public class WebSocket {
             if (opcode == 1 || opcode == 2) {
                 if (hasFrag) {
                     this.closeWithCode(1002, "");
-                    throw "new WebSocket data frame arrived before fragmented message completed";
+                    throw new NetworkError("new WebSocket data frame arrived before fragmented message completed");
                 }
                 if ((expectBinary && opcode != 2) || (expectBinary == false && opcode != 1)) {
                     this.closeWithCode(1002, "");
-                    throw "WebSocket frame opcode mismatch";
+                    throw new NetworkError("WebSocket frame opcode mismatch");
                 }
                 if (fin) {
                     if (expectBinary == false && HttpCodec.isValidUtf8Bytes(payload, 0, payload.length()) == false) {
                         this.closeWithCode(1002, "");
-                        throw "WebSocket text message is not valid UTF-8";
+                        throw new NetworkError("WebSocket text message is not valid UTF-8");
                     }
                     this.compactCarryIfConsumed();
                     return payload;
@@ -591,13 +603,13 @@ public class WebSocket {
             } else {
                 if (hasFrag == false) {
                     this.closeWithCode(1002, "");
-                    throw "WebSocket continuation frame has no initial data frame";
+                    throw new NetworkError("WebSocket continuation frame has no initial data frame");
                 }
                 if (payload.length() == 0 && fin == false) {
                     emptyContFrames = emptyContFrames + 1;
                     if (emptyContFrames > 64) {
                         this.closeWithCode(1002, "");
-                        throw "too many consecutive empty WebSocket continuation frames";
+                        throw new NetworkError("too many consecutive empty WebSocket continuation frames");
                     }
                 } else {
                     emptyContFrames = 0;
@@ -605,11 +617,11 @@ public class WebSocket {
                 totalFragFrames = totalFragFrames + 1;
                 if (totalFragFrames > 1024) {
                     this.closeWithCode(1002, "");
-                    throw "WebSocket message exceeds maximum fragment count";
+                    throw new NetworkError("WebSocket message exceeds maximum fragment count");
                 }
                 if (fragBuf.length() + payload.length() > maxMsgSize) {
                     this.closeWithCode(1009, "");
-                    throw "fragmented WebSocket message exceeds size limit";
+                    throw new NetworkError("fragmented WebSocket message exceeds size limit");
                 }
                 int pi = 0;
                 while (pi < payload.length()) {
@@ -619,7 +631,7 @@ public class WebSocket {
                 if (fin) {
                     if (expectBinary == false && HttpCodec.isValidUtf8Bytes(fragBuf, 0, fragBuf.length()) == false) {
                         this.closeWithCode(1002, "");
-                        throw "WebSocket text message is not valid UTF-8";
+                        throw new NetworkError("WebSocket text message is not valid UTF-8");
                     }
                     this.compactCarryIfConsumed();
                     return fragBuf;
@@ -632,28 +644,28 @@ public class WebSocket {
     /// Transmits an unmasked text frame from server to client.
     public func send(string msg): void {
         if (this.isOpen) {
-            this.stream.writeWsFrame(msg);
+            this.stream!.writeWsFrame(msg);
         }
     }
 
     /// Transmits a masked RFC 6455 text frame from client to server.
     public func sendAsClient(string msg): void {
         if (this.isOpen) {
-            this.stream.writeWsClientFrame(msg);
+            this.stream!.writeWsClientFrame(msg);
         }
     }
 
     /// Transmits an unmasked binary frame (opcode 0x02) from server to client.
     public func sendBytes(int[] data): void {
         if (this.isOpen) {
-            this.stream.writeWsBinaryFrame(data);
+            this.stream!.writeWsBinaryFrame(data);
         }
     }
 
     /// Transmits a masked binary frame (opcode 0x02) from client to server.
     public func sendBytesAsClient(int[] data): void {
         if (this.isOpen) {
-            this.stream.writeWsClientBinaryFrame(data);
+            this.stream!.writeWsClientBinaryFrame(data);
         }
     }
 
@@ -666,7 +678,7 @@ public class WebSocket {
                     return "";
                 }
                 if (HttpCodec.isValidUtf8Bytes(payload, 0, payload.length()) == false) {
-                    throw "WebSocket text message is not valid UTF-8";
+                    throw new NetworkError("WebSocket text message is not valid UTF-8");
                 }
                 int[] zeroCheck = payload;
                 int zi = 0;
@@ -685,7 +697,7 @@ public class WebSocket {
                 }
                 return HttpCodec.decodeUtf8Bytes(payload, 0, payload.length());
             }
-            return this.stream.readWsFrame();
+            return this.stream!.readWsFrame();
         }
         return "";
     }
@@ -693,7 +705,7 @@ public class WebSocket {
     /// Blocks until it reads and decodes the next incoming text message from a server (unmasked).
     public func readAsClient(): string {
         if (this.isOpen) {
-            return this.stream.readWsClientFrame();
+            return this.stream!.readWsClientFrame();
         }
         return "";
     }
@@ -704,7 +716,7 @@ public class WebSocket {
             if (this.pendingCarryPos < this.pendingCarry.length()) {
                 return this.readBufferedMessage(true, true);
             }
-            return this.stream.readWsBinaryFrame();
+            return this.stream!.readWsBinaryFrame();
         }
         return [];
     }
@@ -712,7 +724,7 @@ public class WebSocket {
     /// Blocks until it reads and decodes the next incoming binary message from a server (unmasked).
     public func readBytesAsClient(): int[] {
         if (this.isOpen) {
-            return this.stream.readWsClientBinaryFrame();
+            return this.stream!.readWsClientBinaryFrame();
         }
         return [];
     }
@@ -728,14 +740,14 @@ public class WebSocket {
     /// Sends an RFC 6455 Ping control frame (<= 125 bytes).
     public func ping(string payload): void {
         if (this.isOpen) {
-            this.stream.writeWsPing(payload);
+            this.stream!.writeWsPing(payload);
         }
     }
 
     /// Sends an RFC 6455 Pong control frame (<= 125 bytes).
     public func pong(string payload): void {
         if (this.isOpen) {
-            this.stream.writeWsPong(payload);
+            this.stream!.writeWsPong(payload);
         }
     }
 
@@ -744,11 +756,11 @@ public class WebSocket {
         if (this.isOpen) {
             this.isOpen = false;
             try {
-                this.stream.writeWsClose(code, reason);
+                this.stream!.writeWsClose(code, reason);
             } catch (e) {
                 // Best-effort close frame before releasing socket
             }
-            this.stream.close();
+            this.stream?.close();
         }
     }
 
@@ -759,16 +771,21 @@ public class WebSocket {
 }
 
 /// Thread-safe central registry and broadcast hub for active WebSocket connections.
+/// Supports both synchronous `WebSocket` and non-blocking event-loop `AsyncWebSocket`.
 /// Uses an internal `Mutex` for map mutations and snapshots recipients before network I/O
-/// so locks are never held across blocking socket writes.
+/// so locks are never held across socket writes.
 public class WebSocketHub {
-    /// Active client connections indexed by their unique session ID.
+    /// Active synchronous client connections indexed by their unique session ID.
     public Map<string, WebSocket> clients;
+
+    /// Active non-blocking event-loop WebSocket connections indexed by session ID.
+    public Map<string, AsyncWebSocket> asyncClients;
 
     private Mutex lock;
 
     new() {
         this.clients = new Map<string, WebSocket>();
+        this.asyncClients = new Map<string, AsyncWebSocket>();
         this.lock = new Mutex();
     }
 
@@ -852,6 +869,980 @@ public class WebSocketHub {
             this.lock.unlock();
         }
     }
+
+    /// Registers a non-blocking `AsyncWebSocket` connection in this hub.
+    public func registerAsync(AsyncWebSocket ws): void {
+        this.lock.lock();
+        try {
+            this.asyncClients.set(ws.id, ws);
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    /// Removes a non-blocking `AsyncWebSocket` connection from this hub.
+    public func unregisterAsync(AsyncWebSocket ws): void {
+        this.lock.lock();
+        try {
+            this.asyncClients.delete(ws.id);
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    /// Sends a text message to a single connected `AsyncWebSocket` by session ID.
+    /// Safe to call from any thread (including HTTP worker routes).
+    public func sendToAsync(string id, string message): bool {
+        AsyncWebSocket? target = null;
+        this.lock.lock();
+        try {
+            if (this.asyncClients.has(id)) {
+                target = this.asyncClients.get(id);
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        if (target == null || target.isOpen == false) {
+            return false;
+        }
+        return target.send(message);
+    }
+
+    /// Encodes the RFC 6455 text frame once and non-blockingly fans out to all open async clients.
+    /// Returns the number of clients that accepted the frame into their outbound queue.
+    public func broadcastAsync(string message): int {
+        int[] frame = AsyncWsCodec.encodeText(message);
+        AsyncWebSocket[] snapshot = [];
+        this.lock.lock();
+        try {
+            string[] keys = this.asyncClients.keys();
+            int i = 0;
+            while (i < keys.length()) {
+                AsyncWebSocket ws = this.asyncClients.get(keys[i]);
+                if (ws.isOpen) {
+                    snapshot.push(ws);
+                }
+                i = i + 1;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        int sent = 0;
+        int s = 0;
+        while (s < snapshot.length()) {
+            if (snapshot[s].enqueueEncodedFrame(frame)) {
+                sent = sent + 1;
+            }
+            s = s + 1;
+        }
+        return sent;
+    }
+
+    /// Encodes the RFC 6455 binary frame once and non-blockingly fans out to all open async clients.
+    public func broadcastBytesAsync(int[] data): int {
+        int[] frame = AsyncWsCodec.encodeBinary(data);
+        AsyncWebSocket[] snapshot = [];
+        this.lock.lock();
+        try {
+            string[] keys = this.asyncClients.keys();
+            int i = 0;
+            while (i < keys.length()) {
+                AsyncWebSocket ws = this.asyncClients.get(keys[i]);
+                if (ws.isOpen) {
+                    snapshot.push(ws);
+                }
+                i = i + 1;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        int sent = 0;
+        int s = 0;
+        while (s < snapshot.length()) {
+            if (snapshot[s].enqueueEncodedFrame(frame)) {
+                sent = sent + 1;
+            }
+            s = s + 1;
+        }
+        return sent;
+    }
+
+    /// Returns the number of registered non-blocking `AsyncWebSocket` connections.
+    public func asyncCount(): int {
+        this.lock.lock();
+        try {
+            return this.asyncClients.size();
+        } finally {
+            this.lock.unlock();
+        }
+    }
+}
+
+/// Pure non-blocking RFC 6455 server-to-client WebSocket frame encoder.
+public class AsyncWsCodec {
+    public static func encodeFrame(int opcode, int[] payload): int[] {
+        int len = payload.length();
+        int[] out = [];
+        out.push(128 | (opcode & 15));
+        if (len <= 125) {
+            out.push(len);
+        } else if (len <= 65535) {
+            out.push(126);
+            out.push((len >> 8) & 255);
+            out.push(len & 255);
+        } else {
+            out.push(127);
+            out.push(0);
+            out.push(0);
+            out.push(0);
+            out.push(0);
+            out.push((len >> 24) & 255);
+            out.push((len >> 16) & 255);
+            out.push((len >> 8) & 255);
+            out.push(len & 255);
+        }
+        int i = 0;
+        while (i < len) {
+            out.push(payload[i] & 255);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public static func encodeText(string msg): int[] {
+        return AsyncWsCodec.encodeFrame(1, EventLoop.encodeUtf8(msg));
+    }
+
+    public static func encodeBinary(int[] data): int[] {
+        return AsyncWsCodec.encodeFrame(2, data);
+    }
+
+    public static func encodePing(string payload): int[] {
+        int[] bytes = EventLoop.encodeUtf8(payload);
+        if (bytes.length() > 125) {
+            int[] clipped = [];
+            int i = 0;
+            while (i < 125) {
+                clipped.push(bytes[i]);
+                i = i + 1;
+            }
+            bytes = clipped;
+        }
+        return AsyncWsCodec.encodeFrame(9, bytes);
+    }
+
+    public static func encodePong(int[] payload): int[] {
+        int[] clipped = payload;
+        if (payload.length() > 125) {
+            clipped = [];
+            int i = 0;
+            while (i < 125) {
+                clipped.push(payload[i] & 255);
+                i = i + 1;
+            }
+        }
+        return AsyncWsCodec.encodeFrame(10, clipped);
+    }
+
+    public static func encodeClose(int code, string reason): int[] {
+        int c = code;
+        if (c < 1000 || c > 4999) {
+            c = 1000;
+        }
+        int[] reasonBytes = EventLoop.encodeUtf8(reason);
+        int rLen = reasonBytes.length();
+        if (rLen > 123) {
+            rLen = 123;
+        }
+        int[] body = [(c >> 8) & 255, c & 255];
+        int i = 0;
+        while (i < rLen) {
+            body.push(reasonBytes[i] & 255);
+            i = i + 1;
+        }
+        return AsyncWsCodec.encodeFrame(8, body);
+    }
+
+    public static func isValidCloseCode(int status): bool {
+        if (status >= 1000 && status <= 1014 && status != 1004 && status != 1005 && status != 1006) {
+            return true;
+        }
+        return status >= 3000 && status <= 4999;
+    }
+}
+
+/// Fluent callback bundle for event-driven non-blocking WebSockets (`App.wsAsync`).
+public class WsCallbacks {
+    public ((AsyncWebSocket) => void)? onOpenCb;
+    public ((AsyncWebSocket, string) => void)? onMessageCb;
+    public ((AsyncWebSocket, int[]) => void)? onBinaryCb;
+    public ((AsyncWebSocket, int, string) => void)? onCloseCb;
+    public ((AsyncWebSocket, string) => void)? onErrorCb;
+
+    new() {
+        this.onOpenCb = null;
+        this.onMessageCb = null;
+        this.onBinaryCb = null;
+        this.onCloseCb = null;
+        this.onErrorCb = null;
+    }
+
+    public func onOpen((AsyncWebSocket) => void cb): WsCallbacks {
+        this.onOpenCb = cb;
+        return this;
+    }
+
+    public func onMessage((AsyncWebSocket, string) => void cb): WsCallbacks {
+        this.onMessageCb = cb;
+        return this;
+    }
+
+    public func onBinary((AsyncWebSocket, int[]) => void cb): WsCallbacks {
+        this.onBinaryCb = cb;
+        return this;
+    }
+
+    public func onClose((AsyncWebSocket, int, string) => void cb): WsCallbacks {
+        this.onCloseCb = cb;
+        return this;
+    }
+
+    public func onError((AsyncWebSocket, string) => void cb): WsCallbacks {
+        this.onErrorCb = cb;
+        return this;
+    }
+}
+
+/// Thread-safe event-loop wakeup coordinator shared between the I/O reactor and worker threads.
+public class AsyncReactorState {
+    public IoPoller poller;
+    private Mutex dirtyLock;
+    private int[] dirtyTokens;
+
+    new(IoPoller p) {
+        this.poller = p;
+        this.dirtyLock = new Mutex();
+        this.dirtyTokens = [];
+    }
+
+    public func markDirty(int token): void {
+        this.dirtyLock.lock();
+        try {
+            this.dirtyTokens.push(token);
+        } finally {
+            this.dirtyLock.unlock();
+        }
+        this.poller.wake();
+    }
+
+    public func takeDirty(): int[] {
+        int[] out = [];
+        this.dirtyLock.lock();
+        try {
+            if (this.dirtyTokens.length() > 0) {
+                out = this.dirtyTokens;
+                this.dirtyTokens = [];
+            }
+        } finally {
+            this.dirtyLock.unlock();
+        }
+        return out;
+    }
+}
+
+/// Non-blocking RFC 6455 WebSocket connection managed by `App.listenAsync` / `App.listenTlsAsync`.
+/// Holds zero OS worker threads while open; all outbound methods enqueue frames thread-safely
+/// and wake the OS event loop immediately.
+public class AsyncWebSocket {
+    public string id;
+    public string path;
+    public bool isOpen;
+    public Map<string, string> attributes;
+    public Map<string, string> headers;
+    public Map<string, string> queryParams;
+    private AsyncConn conn;
+
+    new(AsyncConn c, string wsId, string wsPath, Map<string, string> reqHeaders, Map<string, string> reqQuery) {
+        this.conn = c;
+        this.id = wsId;
+        this.path = wsPath;
+        this.isOpen = true;
+        this.attributes = new Map<string, string>();
+        this.headers = reqHeaders;
+        this.queryParams = reqQuery;
+    }
+
+    /// Case-insensitive lookup for an HTTP upgrade request header.
+    public func header(string name): string {
+        string target = name.toLower();
+        string[] keys = this.headers.keys();
+        int i = 0;
+        while (i < keys.length()) {
+            if (keys[i].toLower() == target) {
+                return this.headers.get(keys[i]);
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+
+    /// Looks up a decoded query parameter from the WebSocket upgrade URI.
+    public func query(string name): string {
+        if (this.queryParams.has(name)) {
+            return this.queryParams.get(name);
+        }
+        return "";
+    }
+
+    /// Enqueues pre-encoded RFC 6455 wire bytes onto the connection's non-blocking write queue.
+    public func enqueueEncodedFrame(int[] wireBytes): bool {
+        if (this.isOpen == false) {
+            return false;
+        }
+        return this.conn.enqueueBytes(wireBytes, false);
+    }
+
+    /// Non-blockingly queues a UTF-8 text frame and wakes the event loop.
+    public func send(string msg): bool {
+        if (this.isOpen == false) {
+            return false;
+        }
+        return this.conn.enqueueBytes(AsyncWsCodec.encodeText(msg), false);
+    }
+
+    /// Non-blockingly queues a binary frame and wakes the event loop.
+    public func sendBytes(int[] data): bool {
+        if (this.isOpen == false) {
+            return false;
+        }
+        return this.conn.enqueueBytes(AsyncWsCodec.encodeBinary(data), false);
+    }
+
+    /// Non-blockingly queues an RFC 6455 Ping control frame.
+    public func ping(string payload): bool {
+        if (this.isOpen == false) {
+            return false;
+        }
+        return this.conn.enqueueBytes(AsyncWsCodec.encodePing(payload), false);
+    }
+
+    /// Non-blockingly queues an RFC 6455 Pong control frame.
+    public func pong(string payload): bool {
+        if (this.isOpen == false) {
+            return false;
+        }
+        return this.conn.enqueueBytes(AsyncWsCodec.encodePong(EventLoop.encodeUtf8(payload)), false);
+    }
+
+    /// Queues an RFC 6455 Close frame and marks the connection to close once drained.
+    public func closeWithCode(int code, string reason): void {
+        if (this.isOpen) {
+            this.isOpen = false;
+            this.conn.enqueueBytes(AsyncWsCodec.encodeClose(code, reason), true);
+        }
+    }
+
+    /// Gracefully closes this WebSocket with status `1000 Normal Closure`.
+    public func close(): void {
+        this.closeWithCode(1000, "");
+    }
+
+    /// Returns the number of outbound bytes currently queued for this socket.
+    public func queuedBytes(): int {
+        return this.conn.queuedBytes();
+    }
+}
+
+/// Incremental non-blocking RFC 6455 server-side frame decoder.
+/// Handles arbitrary TCP packet splits, coalesced frames, multi-frame fragmentation,
+/// mandatory client masking, strict UTF-8, auto-Pong, and protocol-error close codes.
+public class AsyncWsDecoder {
+    public int[] buf;
+    public int pos;
+    public bool hasFrag;
+    public int fragOpcode;
+    public int[] fragBuf;
+    public int fragCount;
+    public int emptyContCount;
+    public int controlCount;
+    public bool failed;
+    public int closeCode;
+    public string closeReason;
+    public string errorMessage;
+
+    new() {
+        this.buf = [];
+        this.pos = 0;
+        this.hasFrag = false;
+        this.fragOpcode = 0;
+        this.fragBuf = [];
+        this.fragCount = 0;
+        this.emptyContCount = 0;
+        this.controlCount = 0;
+        this.failed = false;
+        this.closeCode = 0;
+        this.closeReason = "";
+        this.errorMessage = "";
+    }
+
+    public func append(int[] chunk): void {
+        if (this.failed) {
+            return;
+        }
+        int cLen = chunk.length();
+        if (this.buf.length() + cLen > 16777216) {
+            // Force-compact consumed prefix before checking 16 MiB native array ceiling
+            if (this.pos > 0) {
+                if (this.pos >= this.buf.length()) {
+                    this.buf = [];
+                    this.pos = 0;
+                } else {
+                    int[] next = [];
+                    int j = this.pos;
+                    while (j < this.buf.length()) {
+                        next.push(this.buf[j]);
+                        j = j + 1;
+                    }
+                    this.buf = next;
+                    this.pos = 0;
+                }
+            }
+            if (this.buf.length() + cLen > 16777216) {
+                this.failed = true;
+                this.closeCode = 1009;
+                this.errorMessage = "WebSocket frame buffer exceeds 16 MiB size limit";
+                return;
+            }
+        }
+        int i = 0;
+        while (i < cLen) {
+            this.buf.push(chunk[i] & 255);
+            i = i + 1;
+        }
+    }
+
+    private func compact(): void {
+        int total = this.buf.length();
+        if (this.pos >= total) {
+            this.buf = [];
+            this.pos = 0;
+            return;
+        }
+        if (this.pos >= 8192 && this.pos * 2 >= total) {
+            int[] next = [];
+            int i = this.pos;
+            while (i < total) {
+                next.push(this.buf[i]);
+                i = i + 1;
+            }
+            this.buf = next;
+            this.pos = 0;
+        }
+    }
+
+    /// Processes all complete RFC 6455 frames currently buffered, invoking `cbs` directly.
+    /// Returns `true` if the connection remains open, or `false` if a Close frame or error occurred.
+    public func pump(AsyncWebSocket ws, WsCallbacks cbs): bool {
+        int maxMsgSize = 16777216;
+        while (this.failed == false && ws.isOpen) {
+            int avail = this.buf.length() - this.pos;
+            if (avail < 2) {
+                this.compact();
+                return true;
+            }
+            int p = this.pos;
+            int b0 = this.buf[p] & 255;
+            int b1 = this.buf[p + 1] & 255;
+            int headerLen = 2;
+
+            bool fin = (b0 & 128) != 0;
+            if ((b0 & 112) != 0) {
+                this.failed = true;
+                this.closeCode = 1002;
+                this.errorMessage = "WebSocket RSV bits require an unnegotiated extension";
+                return false;
+            }
+            int opcode = b0 & 15;
+            bool masked = (b1 & 128) != 0;
+            if (masked == false) {
+                this.failed = true;
+                this.closeCode = 1002;
+                this.errorMessage = "incoming client WebSocket frames must be masked";
+                return false;
+            }
+            int payloadLen = b1 & 127;
+            if (payloadLen == 126) {
+                if (avail < headerLen + 2) {
+                    this.compact();
+                    return true;
+                }
+                payloadLen = ((this.buf[p + headerLen] & 255) << 8) | (this.buf[p + headerLen + 1] & 255);
+                headerLen = headerLen + 2;
+                if (payloadLen < 126) {
+                    this.failed = true;
+                    this.closeCode = 1002;
+                    this.errorMessage = "non-canonical WebSocket 16-bit payload length";
+                    return false;
+                }
+            } else if (payloadLen == 127) {
+                if (avail < headerLen + 8) {
+                    this.compact();
+                    return true;
+                }
+                int e0 = this.buf[p + headerLen] & 255;
+                if ((e0 & 128) != 0) {
+                    this.failed = true;
+                    this.closeCode = 1002;
+                    this.errorMessage = "invalid 64-bit WebSocket payload length";
+                    return false;
+                }
+                payloadLen = 0;
+                int ei = 0;
+                while (ei < 8) {
+                    int eb = this.buf[p + headerLen + ei] & 255;
+                    if (payloadLen > maxMsgSize) {
+                        this.failed = true;
+                        this.closeCode = 1009;
+                        this.errorMessage = "WebSocket frame exceeds 16 MiB size limit";
+                        return false;
+                    }
+                    payloadLen = payloadLen * 256 + eb;
+                    ei = ei + 1;
+                }
+                headerLen = headerLen + 8;
+                if (payloadLen < 65536) {
+                    this.failed = true;
+                    this.closeCode = 1002;
+                    this.errorMessage = "non-canonical WebSocket 64-bit payload length";
+                    return false;
+                }
+            }
+
+            if (payloadLen > maxMsgSize) {
+                this.failed = true;
+                this.closeCode = 1009;
+                this.errorMessage = "WebSocket frame exceeds 16 MiB size limit";
+                return false;
+            }
+            bool isControl = (opcode & 8) != 0;
+            if (isControl && (fin == false || payloadLen > 125)) {
+                this.failed = true;
+                this.closeCode = 1002;
+                this.errorMessage = "WebSocket control frames must be final and <= 125 bytes";
+                return false;
+            }
+            if (opcode != 0 && opcode != 1 && opcode != 2 && opcode != 8 && opcode != 9 && opcode != 10) {
+                this.failed = true;
+                this.closeCode = 1002;
+                this.errorMessage = "unknown WebSocket opcode";
+                return false;
+            }
+            if (opcode == 8 && payloadLen == 1) {
+                this.failed = true;
+                this.closeCode = 1002;
+                this.errorMessage = "WebSocket close frame cannot have 1-byte payload";
+                return false;
+            }
+
+            int totalFrameLen = headerLen + 4 + payloadLen;
+            if (avail < totalFrameLen) {
+                this.compact();
+                return true;
+            }
+
+            int m0 = this.buf[p + headerLen] & 255;
+            int m1 = this.buf[p + headerLen + 1] & 255;
+            int m2 = this.buf[p + headerLen + 2] & 255;
+            int m3 = this.buf[p + headerLen + 3] & 255;
+            int dataStart = p + headerLen + 4;
+            int[] payload = [];
+            int k = 0;
+            while (k < payloadLen) {
+                int rawB = this.buf[dataStart + k] & 255;
+                int km = k & 3;
+                if (km == 0) {
+                    payload.push(rawB ^ m0);
+                } else if (km == 1) {
+                    payload.push(rawB ^ m1);
+                } else if (km == 2) {
+                    payload.push(rawB ^ m2);
+                } else {
+                    payload.push(rawB ^ m3);
+                }
+                k = k + 1;
+            }
+            this.pos = p + totalFrameLen;
+
+            if (opcode == 9) {
+                this.controlCount = this.controlCount + 1;
+                if (this.controlCount > 16) {
+                    this.failed = true;
+                    this.closeCode = 1002;
+                    this.errorMessage = "too many consecutive WebSocket control frames";
+                    return false;
+                }
+                ws.enqueueEncodedFrame(AsyncWsCodec.encodePong(payload));
+                continue;
+            }
+            if (opcode == 10) {
+                this.controlCount = this.controlCount + 1;
+                if (this.controlCount > 16) {
+                    this.failed = true;
+                    this.closeCode = 1002;
+                    this.errorMessage = "too many consecutive WebSocket control frames";
+                    return false;
+                }
+                continue;
+            }
+            if (opcode == 8) {
+                int code = 1000;
+                string reason = "";
+                if (payload.length() >= 2) {
+                    code = ((payload[0] & 255) << 8) | (payload[1] & 255);
+                    if (AsyncWsCodec.isValidCloseCode(code) == false) {
+                        this.failed = true;
+                        this.closeCode = 1002;
+                        this.errorMessage = "invalid WebSocket close status code";
+                        return false;
+                    }
+                    if (payload.length() > 2) {
+                        if (HttpCodec.isValidUtf8Bytes(payload, 2, payload.length()) == false) {
+                            this.failed = true;
+                            this.closeCode = 1002;
+                            this.errorMessage = "WebSocket close reason is not valid UTF-8";
+                            return false;
+                        }
+                        reason = HttpCodec.decodeUtf8Bytes(payload, 2, payload.length());
+                    }
+                }
+                this.closeCode = code;
+                this.closeReason = reason;
+                ws.closeWithCode(code, "");
+                this.compact();
+                return false;
+            }
+
+            this.controlCount = 0;
+            if (opcode == 1 || opcode == 2) {
+                if (this.hasFrag) {
+                    this.failed = true;
+                    this.closeCode = 1002;
+                    this.errorMessage = "new WebSocket data frame arrived before fragmented message finished";
+                    return false;
+                }
+                if (fin) {
+                    if (opcode == 1) {
+                        if (HttpCodec.isValidUtf8Bytes(payload, 0, payload.length()) == false) {
+                            this.failed = true;
+                            this.closeCode = 1007;
+                            this.errorMessage = "WebSocket text frame is not valid UTF-8";
+                            return false;
+                        }
+                        if (cbs.onMessageCb != null) {
+                            (AsyncWebSocket, string) => void msgCb = cbs.onMessageCb!;
+                            try {
+                                msgCb(ws, HttpCodec.decodeUtf8Bytes(payload, 0, payload.length()));
+                            } catch (cbErr) {
+                                println("Unhandled async WebSocket onMessage error: " + cbErr.message);
+                            }
+                        }
+                    } else if (cbs.onBinaryCb != null) {
+                        (AsyncWebSocket, int[]) => void binCb = cbs.onBinaryCb!;
+                        try {
+                            binCb(ws, payload);
+                        } catch (cbErr) {
+                            println("Unhandled async WebSocket onBinary error: " + cbErr.message);
+                        }
+                    }
+                } else {
+                    this.hasFrag = true;
+                    this.fragOpcode = opcode;
+                    this.fragBuf = payload;
+                    this.fragCount = 1;
+                    this.emptyContCount = 0;
+                }
+            } else {
+                // Continuation frame (opcode 0)
+                if (this.hasFrag == false) {
+                    this.failed = true;
+                    this.closeCode = 1002;
+                    this.errorMessage = "WebSocket continuation frame without initial data frame";
+                    return false;
+                }
+                if (payload.length() == 0 && fin == false) {
+                    this.emptyContCount = this.emptyContCount + 1;
+                    if (this.emptyContCount > 64) {
+                        this.failed = true;
+                        this.closeCode = 1002;
+                        this.errorMessage = "too many consecutive empty WebSocket continuation frames";
+                        return false;
+                    }
+                } else {
+                    this.emptyContCount = 0;
+                }
+                this.fragCount = this.fragCount + 1;
+                if (this.fragCount > 1024) {
+                    this.failed = true;
+                    this.closeCode = 1002;
+                    this.errorMessage = "WebSocket message exceeds maximum fragment count";
+                    return false;
+                }
+                if (this.fragBuf.length() + payload.length() > maxMsgSize) {
+                    this.failed = true;
+                    this.closeCode = 1009;
+                    this.errorMessage = "fragmented WebSocket message exceeds 16 MiB size limit";
+                    return false;
+                }
+                int fi = 0;
+                while (fi < payload.length()) {
+                    this.fragBuf.push(payload[fi]);
+                    fi = fi + 1;
+                }
+                if (fin) {
+                    int finishedOp = this.fragOpcode;
+                    int[] fullMsg = this.fragBuf;
+                    this.hasFrag = false;
+                    this.fragOpcode = 0;
+                    this.fragBuf = [];
+                    this.fragCount = 0;
+                    if (finishedOp == 1) {
+                        if (HttpCodec.isValidUtf8Bytes(fullMsg, 0, fullMsg.length()) == false) {
+                            this.failed = true;
+                            this.closeCode = 1007;
+                            this.errorMessage = "fragmented WebSocket text is not valid UTF-8";
+                            return false;
+                        }
+                        if (cbs.onMessageCb != null) {
+                            (AsyncWebSocket, string) => void msgCb = cbs.onMessageCb!;
+                            try {
+                                msgCb(ws, HttpCodec.decodeUtf8Bytes(fullMsg, 0, fullMsg.length()));
+                            } catch (cbErr) {
+                                println("Unhandled async WebSocket onMessage error: " + cbErr.message);
+                            }
+                        }
+                    } else if (cbs.onBinaryCb != null) {
+                        (AsyncWebSocket, int[]) => void binCb = cbs.onBinaryCb!;
+                        try {
+                            binCb(ws, fullMsg);
+                        } catch (cbErr) {
+                            println("Unhandled async WebSocket onBinary error: " + cbErr.message);
+                        }
+                    }
+                }
+            }
+        }
+        this.compact();
+        return this.failed == false && ws.isOpen;
+    }
+}
+
+/// Per-connection non-blocking state machine driven by `App.listenAsync` / `App.listenTlsAsync`.
+/// States: 0 = TLS_HANDSHAKE, 1 = HTTP_HEADERS, 2 = HTTP_BODY, 3 = HTTP_DISPATCHING,
+///         4 = HTTP_WRITING, 5 = WS_OPEN, 6 = CLOSING.
+public class AsyncConn {
+    public int token;
+    public TcpStream stream;
+    public AsyncReactorState reactor;
+    public int state;
+    public bool isTls;
+    public int createdAtMs;
+    public int lastActivityMs;
+    public int requestStartedMs;
+    public int reqCount;
+    public int maxWriteQueueBytes;
+    public int currentInterest;
+
+    public int[] inBuf;
+    public HttpRequest currentReq;
+    public ChunkedBytesDecoder? chunkedDec;
+    public int[] bodyBuf;
+    public int[] carryBuf;
+    public bool keepAlivePending;
+
+    public AsyncWebSocket? ws;
+    public WsCallbacks? wsCallbacks;
+    public AsyncWsDecoder? wsDecoder;
+    public bool wsCloseNotified;
+
+    private Mutex outLock;
+    private int[] pendingOutBuf;
+    private int[] activeOutBuf;
+    private int activeOutPos;
+    private AtomicInt queuedByteCount;
+    public bool closeAfterWrite;
+    public bool httpResponseReady;
+    public bool closed;
+
+    new(int tok, TcpStream s, AsyncReactorState r, bool tls, int maxQueueBytes) {
+        int now = System.monotonicMs();
+        this.token = tok;
+        this.stream = s;
+        this.reactor = r;
+        if (tls) {
+            this.state = 0;
+        } else {
+            this.state = 1;
+        }
+        this.isTls = tls;
+        this.createdAtMs = now;
+        this.lastActivityMs = now;
+        this.requestStartedMs = now;
+        this.reqCount = 0;
+        this.maxWriteQueueBytes = maxQueueBytes;
+        this.currentInterest = IoEvents.READ();
+        this.inBuf = [];
+        this.currentReq = new HttpRequest();
+        this.chunkedDec = null;
+        this.bodyBuf = [];
+        this.carryBuf = [];
+        this.keepAlivePending = false;
+        this.ws = null;
+        this.wsCallbacks = null;
+        this.wsDecoder = null;
+        this.wsCloseNotified = false;
+        this.outLock = new Mutex();
+        this.pendingOutBuf = [];
+        this.activeOutBuf = [];
+        this.activeOutPos = 0;
+        this.queuedByteCount = new AtomicInt(0);
+        this.closeAfterWrite = false;
+        this.httpResponseReady = false;
+        this.closed = false;
+    }
+
+    public func queuedBytes(): int {
+        int v = this.queuedByteCount.load();
+        if (v < 0) {
+            return 0;
+        }
+        return v;
+    }
+
+    public func enqueueBytes(int[] data, bool closeWhenDone): bool {
+        bool ok = false;
+        this.outLock.lock();
+        try {
+            if (this.closed == false) {
+                int queued = this.queuedByteCount.load();
+                if (queued + data.length() <= this.maxWriteQueueBytes) {
+                    int i = 0;
+                    while (i < data.length()) {
+                        this.pendingOutBuf.push(data[i] & 255);
+                        i = i + 1;
+                    }
+                    this.queuedByteCount.fetchAdd(data.length());
+                    if (closeWhenDone) {
+                        this.closeAfterWrite = true;
+                    }
+                    ok = true;
+                }
+            }
+        } finally {
+            this.outLock.unlock();
+        }
+        if (ok) {
+            this.reactor.markDirty(this.token);
+        }
+        return ok;
+    }
+
+    public func enqueueHttpResponse(int[] data, bool keepAlive): void {
+        bool ok = false;
+        this.outLock.lock();
+        try {
+            if (this.closed == false) {
+                int i = 0;
+                while (i < data.length()) {
+                    this.pendingOutBuf.push(data[i] & 255);
+                    i = i + 1;
+                }
+                this.queuedByteCount.fetchAdd(data.length());
+                this.keepAlivePending = keepAlive;
+                this.closeAfterWrite = keepAlive == false;
+                this.httpResponseReady = true;
+                ok = true;
+            }
+        } finally {
+            this.outLock.unlock();
+        }
+        if (ok) {
+            this.reactor.markDirty(this.token);
+        }
+    }
+
+    public func takePendingHttpReady(): bool {
+        this.outLock.lock();
+        try {
+            if (this.httpResponseReady) {
+                this.httpResponseReady = false;
+                return true;
+            }
+            return false;
+        } finally {
+            this.outLock.unlock();
+        }
+    }
+
+    /// Drains outbound bytes exclusively on the event-loop thread using double-buffered
+    /// handoff so worker threads never mutate an array while `tryWriteBytes` reads it.
+    /// Returns: 0 = queue empty, 1 = more bytes pending (arm WRITE), -1 = write error.
+    public func flushOutboundOnLoop(): int {
+        while (true) {
+            int rem = this.activeOutBuf.length() - this.activeOutPos;
+            if (rem <= 0) {
+                this.activeOutBuf = [];
+                this.activeOutPos = 0;
+                int[] swapped = [];
+                this.outLock.lock();
+                try {
+                    if (this.pendingOutBuf.length() > 0) {
+                        swapped = this.pendingOutBuf;
+                        this.pendingOutBuf = [];
+                    }
+                } finally {
+                    this.outLock.unlock();
+                }
+                if (swapped.length() == 0) {
+                    return 0;
+                }
+                this.activeOutBuf = swapped;
+                this.activeOutPos = 0;
+                rem = swapped.length();
+            }
+
+            int toWrite = rem;
+            if (toWrite > 65536) {
+                toWrite = 65536;
+            }
+            int written = 0;
+            try {
+                written = this.stream.tryWriteBytes(this.activeOutBuf, this.activeOutPos, toWrite);
+            } catch (e) {
+                return -1;
+            }
+            if (written <= 0) {
+                return 1;
+            }
+
+            this.lastActivityMs = System.monotonicMs();
+            this.activeOutPos = this.activeOutPos + written;
+            this.queuedByteCount.fetchSub(written);
+        }
+        return 0;
+    }
+
+    public func markClosed(): void {
+        this.outLock.lock();
+        try {
+            this.closed = true;
+            this.pendingOutBuf = [];
+            this.queuedByteCount.store(0);
+        } finally {
+            this.outLock.unlock();
+        }
+        this.activeOutBuf = [];
+        this.activeOutPos = 0;
+    }
 }
 
 /// Routing entry binding an HTTP verb, path pattern, handler closure, and OpenAPI metadata.
@@ -866,7 +1857,7 @@ public class Route {
     public int staticPrefixLen;
     public int firstDynamicSeg;
     public bool isWildcard;
-    public (Context) => void handler;
+    public (Context) => void handler = (Context _ctx) => {};
     public string routeTag;
     public string routeSummary;
     public string routeDescription;
@@ -876,6 +1867,7 @@ public class Route {
     public string responseSchemaName;
     public string responseSchemaJson;
     public string responseDescription;
+    public string securityScheme;
     public ((Context) => void)[] middlewaresList;
 
     public func with((Context) => void m): Route {
@@ -923,6 +1915,24 @@ public class Route {
         this.responseDescription = desc;
         return this;
     }
+
+    /// Requires a named OpenAPI security scheme (e.g. `"BearerAuth"`) on this route in Swagger UI.
+    public func security(string schemeName): Route {
+        this.securityScheme = schemeName;
+        return this;
+    }
+
+    /// Shorthand requiring `"BearerAuth"` (JWT Bearer) on this route in Swagger UI.
+    public func bearerAuth(): Route {
+        this.securityScheme = "BearerAuth";
+        return this;
+    }
+
+    /// Marks this route as publicly accessible (no Authorize lock icon in Swagger UI even when app-level auth is enabled).
+    public func publicRoute(): Route {
+        this.securityScheme = "__none__";
+        return this;
+    }
 }
 
 /// Fixed-segment-count bucket of dynamic routes for O(1) bucket lookup.
@@ -953,7 +1963,9 @@ public class RadixNode {
         this.paramName = "";
         this.paramChildBox = [];
         this.hasWildcard = false;
+        this.wildcardRoute = new Route();
         this.hasLeaf = false;
+        this.leafRoute = new Route();
     }
 }
 
@@ -1698,16 +2710,47 @@ public class OpenApiGenerator {
     }
 
     public static func generate(App app): string {
+        string apiTitle = app.openApiTitle;
+        if (apiTitle.length() == 0) {
+            apiTitle = "Syntra Web API";
+        }
+        string apiVersion = app.openApiVersion;
+        if (apiVersion.length() == 0) {
+            apiVersion = "1.0.0";
+        }
+        string apiDesc = app.openApiDescription;
+        if (apiDesc.length() == 0) {
+            apiDesc = "High-performance REST API built with Syntra";
+        }
+
         string[] out = [
             "{\n",
             "  \"openapi\": \"3.0.3\",\n",
             "  \"info\": {\n",
-            "    \"title\": \"Syntra Web API\",\n",
-            "    \"version\": \"1.0.0\",\n",
-            "    \"description\": \"High-performance REST API built with Syntra\"\n",
-            "  },\n",
-            "  \"paths\": {\n"
+            "    \"title\": \"", OpenApiGenerator.escapeJson(apiTitle), "\",\n",
+            "    \"version\": \"", OpenApiGenerator.escapeJson(apiVersion), "\",\n",
+            "    \"description\": \"", OpenApiGenerator.escapeJson(apiDesc), "\"\n",
+            "  },\n"
         ];
+
+        if (app.defaultSecuritySchemes.length() > 0) {
+            out.push("  \"security\": [\n");
+            int ds = 0;
+            while (ds < app.defaultSecuritySchemes.length()) {
+                out.push("    { \"");
+                out.push(OpenApiGenerator.escapeJson(app.defaultSecuritySchemes[ds]));
+                out.push("\": [] }");
+                if (ds + 1 < app.defaultSecuritySchemes.length()) {
+                    out.push(",\n");
+                } else {
+                    out.push("\n");
+                }
+                ds = ds + 1;
+            }
+            out.push("  ],\n");
+        }
+
+        out.push("  \"paths\": {\n");
 
         Map<string, string> schemaCollector = new Map<string, string>();
         Map<string, string> pathOps = new Map<string, string>();
@@ -1763,6 +2806,13 @@ public class OpenApiGenerator {
                 op.push("        \"description\": \"");
                 op.push(OpenApiGenerator.escapeJson(r.routeDescription));
                 op.push("\",\n");
+            }
+            if (r.securityScheme == "__none__") {
+                op.push("        \"security\": [],\n");
+            } else if (r.securityScheme.length() > 0) {
+                op.push("        \"security\": [{ \"");
+                op.push(OpenApiGenerator.escapeJson(r.securityScheme));
+                op.push("\": [] }],\n");
             }
 
             string[] pathParts = r.path.split("/");
@@ -1866,6 +2916,27 @@ public class OpenApiGenerator {
 
         out.push("  },\n");
         out.push("  \"components\": {\n");
+
+        string[] secKeys = app.securitySchemes.keys();
+        if (secKeys.length() > 0) {
+            out.push("    \"securitySchemes\": {\n");
+            int sk = 0;
+            while (sk < secKeys.length()) {
+                string secName = secKeys[sk];
+                out.push("      \"");
+                out.push(OpenApiGenerator.escapeJson(secName));
+                out.push("\": ");
+                out.push(app.securitySchemes.get(secName));
+                if (sk + 1 < secKeys.length()) {
+                    out.push(",\n");
+                } else {
+                    out.push("\n");
+                }
+                sk = sk + 1;
+            }
+            out.push("    },\n");
+        }
+
         out.push("    \"schemas\": {\n");
 
         string[] schemaKeys = schemaCollector.keys();
@@ -1948,6 +3019,7 @@ public class SwaggerUi {
             "        url: '", safeUrl, "',\n",
             "        dom_id: '#swagger-ui',\n",
             "        deepLinking: true,\n",
+            "        persistAuthorization: true,\n",
             "        presets: [\n",
             "          SwaggerUIBundle.presets.apis,\n",
             "          SwaggerUIBundle.SwaggerUIStandalonePreset\n",
@@ -1985,14 +3057,32 @@ public class App {
     public string swaggerPath;
     public bool openApiEnabled;
     public bool swaggerEnabled;
+    public string openApiTitle;
+    public string openApiVersion;
+    public string openApiDescription;
+    public Map<string, string> securitySchemes;
+    public string[] defaultSecuritySchemes;
+    public bool silentStartup;
     public ((Context) => void)[] globalMiddlewares;
+    public ((Context) => void)[] afterMiddlewares;
+    public bool protectDocsWithMiddleware;
     public Map<string, (WebSocket) => void> wsRoutes;
+    public Map<string, WsCallbacks> wsAsyncRoutes;
 
     /// Maximum simultaneous in-flight connections before shedding load (default: 4096).
     public int maxConnections;
 
+    /// Maximum outbound write buffer per async connection in bytes (default: 4 MiB).
+    public int maxWriteQueueBytes;
+
+    /// Idle keep-alive timeout for async HTTP connections in milliseconds (default: 30000 ms).
+    public int keepAliveTimeoutMs;
+
     /// Atomic count of currently active connections.
     public AtomicInt activeConnections;
+
+    /// Atomic bound listening port (populated before entering `listenAsync` loop; useful with port 0).
+    public AtomicInt boundPort;
 
     /// Atomic shutdown flag toggled by `stop()` or `Signal.shouldShutdown()`.
     public AtomicInt shutdownFlag;
@@ -2000,23 +3090,47 @@ public class App {
     /// WebSocket idle read timeout in milliseconds (`0` = no short HTTP idle timeout).
     public int wsIdleTimeoutMs;
 
+    private Mutex pollerLock;
+    private IoPoller? activePoller;
+
     new() {
         this.router = new Router();
         this.openApiPath = "/openapi.json";
         this.swaggerPath = "/docs";
         this.openApiEnabled = false;
         this.swaggerEnabled = false;
+        this.openApiTitle = "Syntra Web API";
+        this.openApiVersion = "1.0.0";
+        this.openApiDescription = "High-performance REST API built with Syntra";
+        this.securitySchemes = new Map<string, string>();
+        this.defaultSecuritySchemes = [];
+        this.silentStartup = false;
         this.globalMiddlewares = [];
+        this.afterMiddlewares = [];
+        this.protectDocsWithMiddleware = false;
         this.wsRoutes = new Map<string, (WebSocket) => void>();
+        this.wsAsyncRoutes = new Map<string, WsCallbacks>();
         this.maxConnections = 4096;
+        this.maxWriteQueueBytes = 4194304;
+        this.keepAliveTimeoutMs = 30000;
         this.activeConnections = new AtomicInt(0);
+        this.boundPort = new AtomicInt(0);
         this.shutdownFlag = new AtomicInt(0);
         this.wsIdleTimeoutMs = 0;
+        this.pollerLock = new Mutex();
+        this.activePoller = null;
     }
 
-    /// Requests graceful shutdown of any running `listen*` loop on this `App`.
+    /// Requests graceful shutdown of any running `listen*` loop on this `App`
+    /// and immediately wakes any active non-blocking event loop.
     public func stop(): void {
         this.shutdownFlag.store(1);
+        this.pollerLock.lock();
+        try {
+            this.activePoller?.wake();
+        } finally {
+            this.pollerLock.unlock();
+        }
     }
 
     /// Returns true if `stop()` was called or an OS termination signal was received.
@@ -2027,6 +3141,25 @@ public class App {
     public func use((Context) => void middleware): App {
         this.globalMiddlewares.push(middleware);
         return this;
+    }
+
+    /// Registers a post-response hook executed deterministically after every handled HTTP request
+    /// (including 400/404, middleware short-circuits, and handler exceptions).
+    public func after((Context) => void hook): App {
+        this.afterMiddlewares.push(hook);
+        return this;
+    }
+
+    private func runAfterHooks(Context ctx): void {
+        int a = 0;
+        while (a < this.afterMiddlewares.length()) {
+            (Context) => void hook = this.afterMiddlewares[a];
+            try {
+                hook(ctx);
+            } catch (e) {
+            }
+            a = a + 1;
+        }
     }
 
     public func enableOpenApi(string path): App {
@@ -2042,6 +3175,51 @@ public class App {
             this.openApiPath = "/openapi.json";
             this.openApiEnabled = true;
         }
+        return this;
+    }
+
+    /// Sets OpenAPI / Swagger UI title, version, and description metadata.
+    public func setApiInfo(string title, string version, string description): App {
+        this.openApiTitle = title;
+        this.openApiVersion = version;
+        this.openApiDescription = description;
+        return this;
+    }
+
+    /// Registers an HTTP Bearer (e.g. JWT) OpenAPI security scheme so Swagger UI shows the Authorize button.
+    public func addBearerAuth(string schemeName, string bearerFormat): App {
+        string fmt = bearerFormat;
+        if (fmt.length() == 0) {
+            fmt = "JWT";
+        }
+        this.securitySchemes.set(
+            schemeName,
+            "{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":\"" + OpenApiGenerator.escapeJson(fmt) + "\"}"
+        );
+        this.defaultSecuritySchemes.push(schemeName);
+        return this;
+    }
+
+    /// Registers an API-Key header OpenAPI security scheme so Swagger UI shows the Authorize button.
+    public func addApiKeyAuth(string schemeName, string headerName): App {
+        this.securitySchemes.set(
+            schemeName,
+            "{\"type\":\"apiKey\",\"in\":\"header\",\"name\":\"" + OpenApiGenerator.escapeJson(headerName) + "\"}"
+        );
+        this.defaultSecuritySchemes.push(schemeName);
+        return this;
+    }
+
+    /// Registers an HTTP Basic OpenAPI security scheme so Swagger UI shows the Authorize button.
+    public func addBasicAuth(string schemeName): App {
+        this.securitySchemes.set(schemeName, "{\"type\":\"http\",\"scheme\":\"basic\"}");
+        this.defaultSecuritySchemes.push(schemeName);
+        return this;
+    }
+
+    /// Suppresses the default `Syntra Async Server (...) listening on ...` startup line (useful for internal helper servers).
+    public func quiet(): App {
+        this.silentStartup = true;
         return this;
     }
 
@@ -2075,6 +3253,13 @@ public class App {
 
     public func ws(string path, (WebSocket) => void handler): App {
         this.wsRoutes.set(path, handler);
+        return this;
+    }
+
+    /// Registers an event-driven non-blocking WebSocket route for `listenAsync` / `listenTlsAsync`.
+    /// Connections on this route hold zero OS worker threads while open.
+    public func wsAsync(string path, WsCallbacks callbacks): App {
+        this.wsAsyncRoutes.set(path, callbacks);
         return this;
     }
 
@@ -2164,16 +3349,36 @@ public class App {
                 ctx.params = new Map<string, string>();
                 ctx.queryParams = queryMap;
                 ctx.isHandled = false;
+                ctx.routePattern = path;
 
-                int g = 0;
-                while (g < this.globalMiddlewares.length()) {
-                    (Context) => void gm = this.globalMiddlewares[g];
-                    gm(ctx);
-                    if (ctx.isHandled) {
-                        server.sendResponse(client, ctx.res);
-                        return 2;
+                bool wsMiddlewareFailed = false;
+                try {
+                    int g = 0;
+                    while (g < this.globalMiddlewares.length()) {
+                        (Context) => void gm = this.globalMiddlewares[g];
+                        gm(ctx);
+                        if (ctx.isHandled) {
+                            server.sendResponse(client, ctx.res);
+                            return 2;
+                        }
+                        g = g + 1;
                     }
-                    g = g + 1;
+                    ctx.res.statusCode = 101;
+                    ctx.res.statusText = "Switching Protocols";
+                } catch (err) {
+                    wsMiddlewareFailed = true;
+                    ctx.errorMessage = err.message;
+                    ctx.res.statusCode = 500;
+                    ctx.res.statusText = "Internal Server Error";
+                    ctx.res.body = "Internal Server Error";
+                    ctx.res.bodyBytes = [];
+                    ctx.res.setHeader("Content-Type", "text/plain");
+                    server.sendResponse(client, ctx.res);
+                } finally {
+                    this.runAfterHooks(ctx);
+                }
+                if (wsMiddlewareFailed) {
+                    return 2;
                 }
 
                 string acceptKey = WebSocket.computeAcceptKey(clientKey);
@@ -2211,8 +3416,20 @@ public class App {
         return status != 0;
     }
 
-    /// Dispatches an incoming HTTP request through routing and middlewares.
+    /// Dispatches an incoming HTTP request through routing, pre-middlewares, handler, and `after` hooks.
     public func handleRequest(HttpRequest req): HttpResponse {
+        return this.handleRequestInternal(req, false);
+    }
+
+    private func handleRequestInternal(HttpRequest req, bool catchTo500): HttpResponse {
+        Context ctx = new Context();
+        ctx.req = req;
+        ctx.res = HttpResponse.ok("", "text/plain");
+        ctx.isHandled = false;
+        ctx.routePattern = "_bad_request";
+        bool isHeadReq = req.method == "HEAD";
+        ctx.res.isHeadResponse = isHeadReq;
+
         string rawPath = req.path;
         string cleanPath = rawPath;
         Map<string, string> queryMap = new Map<string, string>();
@@ -2227,40 +3444,126 @@ public class App {
                 string pair = pairs[p];
                 int eqIdx = pair.indexOf("=");
                 if (eqIdx == 0) {
-                    return HttpResponse.badRequest("Empty query parameter name in request URI");
+                    ctx.res = HttpResponse.badRequest("Empty query parameter name in request URI");
+                    ctx.res.isHeadResponse = isHeadReq;
+                    this.runAfterHooks(ctx);
+                    return ctx.res;
                 }
                 if (eqIdx > 0) {
                     UrlDecodeResult dk = UrlCodec.decodeComponent(pair.slice(0, eqIdx), true);
                     UrlDecodeResult dv = UrlCodec.decodeComponent(pair.slice(eqIdx + 1, pair.length()), true);
                     if (dk.ok == false || dv.ok == false) {
-                        return HttpResponse.badRequest("Malformed percent-encoding in query string");
+                        ctx.res = HttpResponse.badRequest("Malformed percent-encoding in query string");
+                        ctx.res.isHeadResponse = isHeadReq;
+                        this.runAfterHooks(ctx);
+                        return ctx.res;
                     }
                     queryMap.set(dk.value, dv.value);
                 } else if (pair.length() > 0) {
                     UrlDecodeResult dkOnly = UrlCodec.decodeComponent(pair, true);
                     if (dkOnly.ok == false) {
-                        return HttpResponse.badRequest("Malformed percent-encoding in query string");
+                        ctx.res = HttpResponse.badRequest("Malformed percent-encoding in query string");
+                        ctx.res.isHeadResponse = isHeadReq;
+                        this.runAfterHooks(ctx);
+                        return ctx.res;
                     }
                     queryMap.set(dkOnly.value, "true");
                 }
                 p = p + 1;
             }
         }
+        ctx.queryParams = queryMap;
 
-        if (this.openApiEnabled && cleanPath == this.openApiPath) {
-            string spec = OpenApiGenerator.generate(this);
-            return HttpResponse.ok(spec, "application/json");
+        if (this.openApiEnabled && (req.method == "GET" || isHeadReq) && cleanPath == this.openApiPath) {
+            ctx.routePattern = this.openApiPath;
+            try {
+                if (this.protectDocsWithMiddleware) {
+                    int g = 0;
+                    while (g < this.globalMiddlewares.length()) {
+                        (Context) => void gm = this.globalMiddlewares[g];
+                        gm(ctx);
+                        if (ctx.isHandled) {
+                            ctx.res.isHeadResponse = isHeadReq;
+                            return ctx.res;
+                        }
+                        g = g + 1;
+                    }
+                }
+                string spec = OpenApiGenerator.generate(this);
+                ctx.res.statusCode = 200;
+                ctx.res.statusText = "OK";
+                ctx.res.setHeader("Content-Type", "application/json");
+                ctx.res.body = spec;
+                ctx.res.bodyBytes = [];
+                ctx.res.isHeadResponse = isHeadReq;
+                return ctx.res;
+            } catch (err) {
+                ctx.errorMessage = err.message;
+                ctx.res.statusCode = 500;
+                ctx.res.statusText = "Internal Server Error";
+                ctx.res.body = "Internal Server Error";
+                ctx.res.bodyBytes = [];
+                ctx.res.setHeader("Content-Type", "text/plain");
+                ctx.res.isHeadResponse = isHeadReq;
+                if (catchTo500) {
+                    println("Unhandled exception in " + req.method + " " + req.path + ": " + err.message);
+                    return ctx.res;
+                }
+                throw err;
+            } finally {
+                this.runAfterHooks(ctx);
+            }
         }
 
-        if (this.swaggerEnabled && cleanPath == this.swaggerPath) {
-            string html = SwaggerUi.generate(this.openApiPath);
-            return HttpResponse.ok(html, "text/html; charset=utf-8");
+        if (this.swaggerEnabled && (req.method == "GET" || isHeadReq) && cleanPath == this.swaggerPath) {
+            ctx.routePattern = this.swaggerPath;
+            try {
+                if (this.protectDocsWithMiddleware) {
+                    int g = 0;
+                    while (g < this.globalMiddlewares.length()) {
+                        (Context) => void gm = this.globalMiddlewares[g];
+                        gm(ctx);
+                        if (ctx.isHandled) {
+                            ctx.res.isHeadResponse = isHeadReq;
+                            return ctx.res;
+                        }
+                        g = g + 1;
+                    }
+                }
+                string html = SwaggerUi.generate(this.openApiPath);
+                ctx.res.statusCode = 200;
+                ctx.res.statusText = "OK";
+                ctx.res.setHeader("Content-Type", "text/html; charset=utf-8");
+                ctx.res.body = html;
+                ctx.res.bodyBytes = [];
+                ctx.res.isHeadResponse = isHeadReq;
+                return ctx.res;
+            } catch (err) {
+                ctx.errorMessage = err.message;
+                ctx.res.statusCode = 500;
+                ctx.res.statusText = "Internal Server Error";
+                ctx.res.body = "Internal Server Error";
+                ctx.res.bodyBytes = [];
+                ctx.res.setHeader("Content-Type", "text/plain");
+                ctx.res.isHeadResponse = isHeadReq;
+                if (catchTo500) {
+                    println("Unhandled exception in " + req.method + " " + req.path + ": " + err.message);
+                    return ctx.res;
+                }
+                throw err;
+            } finally {
+                this.runAfterHooks(ctx);
+            }
         }
 
         Map<string, string> rawParams = new Map<string, string>();
         Route route = this.router.match(req.method, cleanPath, rawParams);
         if (route.isValid == false) {
-            return HttpResponse.notFound("Not Found: " + req.method + " " + cleanPath);
+            ctx.routePattern = "_unmatched";
+            ctx.res = HttpResponse.notFound("Not Found: " + req.method + " " + cleanPath);
+            ctx.res.isHeadResponse = isHeadReq;
+            this.runAfterHooks(ctx);
+            return ctx.res;
         }
 
         Map<string, string> decodedParams = new Map<string, string>();
@@ -2270,41 +3573,61 @@ public class App {
             string pKey = paramKeys[pk];
             UrlDecodeResult dp = UrlCodec.decodeComponent(rawParams.get(pKey), false);
             if (dp.ok == false) {
-                return HttpResponse.badRequest("Malformed percent-encoding in path parameter");
+                ctx.routePattern = "_bad_request";
+                ctx.res = HttpResponse.badRequest("Malformed percent-encoding in path parameter");
+                ctx.res.isHeadResponse = isHeadReq;
+                this.runAfterHooks(ctx);
+                return ctx.res;
             }
             decodedParams.set(pKey, dp.value);
             pk = pk + 1;
         }
 
-        Context ctx = new Context();
-        ctx.req = req;
-        ctx.res = HttpResponse.ok("", "text/plain");
         ctx.params = decodedParams;
-        ctx.queryParams = queryMap;
-        ctx.isHandled = false;
+        ctx.routePattern = route.path;
 
-        int g = 0;
-        while (g < this.globalMiddlewares.length()) {
-            (Context) => void gm = this.globalMiddlewares[g];
-            gm(ctx);
-            if (ctx.isHandled) {
+        try {
+            int g = 0;
+            while (g < this.globalMiddlewares.length()) {
+                (Context) => void gm = this.globalMiddlewares[g];
+                gm(ctx);
+                if (ctx.isHandled) {
+                    ctx.res.isHeadResponse = isHeadReq;
+                    return ctx.res;
+                }
+                g = g + 1;
+            }
+
+            int m = 0;
+            while (m < route.middlewaresList.length()) {
+                (Context) => void rm = route.middlewaresList[m];
+                rm(ctx);
+                if (ctx.isHandled) {
+                    ctx.res.isHeadResponse = isHeadReq;
+                    return ctx.res;
+                }
+                m = m + 1;
+            }
+
+            route.handler(ctx);
+            ctx.res.isHeadResponse = isHeadReq;
+            return ctx.res;
+        } catch (err) {
+            ctx.errorMessage = err.message;
+            ctx.res.statusCode = 500;
+            ctx.res.statusText = "Internal Server Error";
+            ctx.res.body = "Internal Server Error";
+            ctx.res.bodyBytes = [];
+            ctx.res.setHeader("Content-Type", "text/plain");
+            ctx.res.isHeadResponse = isHeadReq;
+            if (catchTo500) {
+                println("Unhandled exception in " + req.method + " " + req.path + ": " + err.message);
                 return ctx.res;
             }
-            g = g + 1;
+            throw err;
+        } finally {
+            this.runAfterHooks(ctx);
         }
-
-        int m = 0;
-        while (m < route.middlewaresList.length()) {
-            (Context) => void rm = route.middlewaresList[m];
-            rm(ctx);
-            if (ctx.isHandled) {
-                return ctx.res;
-            }
-            m = m + 1;
-        }
-
-        route.handler(ctx);
-        return ctx.res;
     }
 
     public func serveClient(HttpServer server, TcpStream client): void {
@@ -2469,28 +3792,14 @@ public class App {
             return new KeepAliveOutcome(false, []);
         }
 
-        HttpResponse res = new HttpResponse();
-        bool handlerThrew = false;
-        string handlerErr = "";
-        try {
-            res = this.handleRequest(req);
-        } catch (err) {
-            handlerThrew = true;
-            handlerErr = "" + err;
-        }
-        if (handlerThrew) {
-            println("Unhandled exception in " + req.method + " " + req.path + ": " + handlerErr);
+        HttpResponse res = this.handleRequestInternal(req, true);
+        if (res.statusCode >= 500) {
             try {
-                HttpResponse errRes = new HttpResponse();
-                errRes.statusCode = 500;
-                errRes.statusText = "Internal Server Error";
-                errRes.body = "Internal Server Error";
-                errRes.setHeader("Content-Type", "text/plain");
-                server.sendResponse(client, errRes);
+                server.sendResponse(client, res);
             } catch (sendErr) {
                 client.close();
             }
-            System.exit(1);
+            return new KeepAliveOutcome(false, []);
         }
         bool keepAlive = allowKeepAlive && req.isKeepAlive()
             && res.getHeader("Connection").toLower() != "close";
@@ -2692,5 +4001,856 @@ public class App {
             server.close();
             pool.shutdown();
         }
+    }
+
+    // ─── Non-Blocking Async Event Loop HTTP / HTTPS / WebSocket Engine ──────
+
+    private static func serializeHttpResponseBytes(HttpResponse res, bool keepAlive): int[] {
+        res.setKeepAlive(keepAlive);
+        bool bodylessStatus = res.isHeadResponse || res.statusCode == 204 || res.statusCode == 304 ||
+            (res.statusCode >= 100 && res.statusCode < 200);
+        if (bodylessStatus == false && res.bodyBytes.length() > 0) {
+            int[] hdr = EventLoop.encodeUtf8(res.toHttpHeaderString());
+            int i = 0;
+            while (i < res.bodyBytes.length()) {
+                hdr.push(res.bodyBytes[i] & 255);
+                i = i + 1;
+            }
+            return hdr;
+        }
+        return EventLoop.encodeUtf8(res.toHttpString());
+    }
+
+    private func handleRequestSafeForAsync(HttpRequest req): HttpResponse {
+        return this.handleRequestInternal(req, true);
+    }
+
+    private func asyncUpdateInterest(IoPoller poller, AsyncConn conn, int desired): void {
+        if (conn.closed) {
+            return;
+        }
+        if (conn.currentInterest != desired) {
+            conn.currentInterest = desired;
+            try {
+                poller.modifyStream(conn.stream, conn.token, desired);
+            } catch (e) {
+                // Socket closed concurrently
+            }
+        }
+    }
+
+    private func asyncCloseConn(IoPoller poller, Map<string, AsyncConn> conns, AsyncConn conn, int wsCode, string wsReason): void {
+        if (conn.closed) {
+            return;
+        }
+        if (conn.ws != null && conn.wsCloseNotified == false) {
+            conn.wsCloseNotified = true;
+            AsyncWebSocket wsObj = conn.ws!;
+            wsObj.isOpen = false;
+            if (conn.wsCallbacks != null) {
+                WsCallbacks cbs = conn.wsCallbacks!;
+                if (cbs.onCloseCb != null) {
+                    (AsyncWebSocket, int, string) => void closeCb = cbs.onCloseCb!;
+                    try {
+                        closeCb(wsObj, wsCode, wsReason);
+                    } catch (e) {
+                        // Do not allow user close callback error to leak FD
+                    }
+                }
+            }
+        }
+        conn.markClosed();
+        conn.state = 6;
+        conns.delete("" + conn.token);
+        poller.deregisterStream(conn.stream);
+        conn.stream.close();
+        this.activeConnections.fetchSub(1);
+    }
+
+    private func asyncSendErrorAndClose(IoPoller poller, Map<string, AsyncConn> conns, AsyncConn conn, HttpResponse errRes): void {
+        int[] wire = App.serializeHttpResponseBytes(errRes, false);
+        conn.state = 4;
+        conn.keepAlivePending = false;
+        conn.enqueueBytes(wire, true);
+        int fr = conn.flushOutboundOnLoop();
+        if (fr <= 0) {
+            this.asyncCloseConn(poller, conns, conn, 1000, "");
+        } else {
+            this.asyncUpdateInterest(poller, conn, IoEvents.WRITE());
+        }
+    }
+
+    private func asyncTryUpgradeWebSocket(
+        IoPoller poller,
+        Map<string, AsyncConn> conns,
+        AsyncConn conn,
+        HttpRequest req,
+        int[] carry
+    ): int {
+        string upgrade = req.getHeader("Upgrade").toLower();
+        string[] connectionTokens = req.getHeader("Connection").toLower().split(",");
+        bool hasUpgradeToken = false;
+        int ti = 0;
+        while (ti < connectionTokens.length()) {
+            if (HttpCodec.trimOws(connectionTokens[ti]) == "upgrade") {
+                hasUpgradeToken = true;
+            }
+            ti = ti + 1;
+        }
+        string cleanPath = this.stripQueryPath(req.path);
+        bool isAsyncWsPath = this.wsAsyncRoutes.has(cleanPath);
+        if (req.method == "GET" && req.version == "HTTP/1.1" && upgrade == "websocket" && hasUpgradeToken && req.getHeader("Sec-WebSocket-Version") == "13" && isAsyncWsPath) {
+            string clientKey = HttpCodec.trimOws(req.getHeader("Sec-WebSocket-Key"));
+            if (clientKey.length() != 24) {
+                this.asyncSendErrorAndClose(poller, conns, conn, HttpResponse.badRequest("Invalid WebSocket upgrade handshake"));
+                return 2;
+            }
+            int[] decodedKey = [];
+            try {
+                decodedKey = Base64.decode(clientKey);
+            } catch (e) {
+                this.asyncSendErrorAndClose(poller, conns, conn, HttpResponse.badRequest("Invalid WebSocket upgrade handshake"));
+                return 2;
+            }
+            if (decodedKey.length() != 16 || Base64.encode(decodedKey) != clientKey) {
+                this.asyncSendErrorAndClose(poller, conns, conn, HttpResponse.badRequest("Invalid WebSocket upgrade handshake"));
+                return 2;
+            }
+
+            Map<string, string> queryMap = new Map<string, string>();
+            string parsedPath = this.parseCleanPathAndQuery(req.path, queryMap);
+            if (parsedPath.length() == 0) {
+                this.asyncSendErrorAndClose(poller, conns, conn, HttpResponse.badRequest("Malformed percent-encoding in query string"));
+                return 2;
+            }
+
+            Context ctx = new Context();
+            ctx.req = req;
+            ctx.res = HttpResponse.ok("", "text/plain");
+            ctx.params = new Map<string, string>();
+            ctx.queryParams = queryMap;
+            ctx.isHandled = false;
+            ctx.routePattern = cleanPath;
+
+            bool asyncWsMwFailed = false;
+            try {
+                int g = 0;
+                while (g < this.globalMiddlewares.length()) {
+                    (Context) => void gm = this.globalMiddlewares[g];
+                    gm(ctx);
+                    if (ctx.isHandled) {
+                        this.asyncSendErrorAndClose(poller, conns, conn, ctx.res);
+                        return 2;
+                    }
+                    g = g + 1;
+                }
+                ctx.res.statusCode = 101;
+                ctx.res.statusText = "Switching Protocols";
+            } catch (err) {
+                asyncWsMwFailed = true;
+                ctx.errorMessage = err.message;
+                ctx.res.statusCode = 500;
+                ctx.res.statusText = "Internal Server Error";
+                ctx.res.body = "Internal Server Error";
+                ctx.res.bodyBytes = [];
+                ctx.res.setHeader("Content-Type", "text/plain");
+                this.asyncSendErrorAndClose(poller, conns, conn, ctx.res);
+            } finally {
+                this.runAfterHooks(ctx);
+            }
+            if (asyncWsMwFailed) {
+                return 2;
+            }
+
+            string acceptKey = WebSocket.computeAcceptKey(clientKey);
+            string handshake = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acceptKey + "\r\n\r\n";
+            conn.enqueueBytes(EventLoop.encodeUtf8(handshake), false);
+
+            WsCallbacks cbs = this.wsAsyncRoutes.get(cleanPath);
+            AsyncWebSocket wsObj = new AsyncWebSocket(conn, "ws_" + SecureRandom.hex(16), cleanPath, req.headers, queryMap);
+            AsyncWsDecoder dec = new AsyncWsDecoder();
+            conn.ws = wsObj;
+            conn.wsCallbacks = cbs;
+            conn.wsDecoder = dec;
+            conn.state = 5;
+            conn.lastActivityMs = System.monotonicMs();
+
+            if (cbs.onOpenCb != null) {
+                (AsyncWebSocket) => void openCb = cbs.onOpenCb!;
+                try {
+                    openCb(wsObj);
+                } catch (err) {
+                    if (cbs.onErrorCb != null) {
+                        (AsyncWebSocket, string) => void errCb = cbs.onErrorCb!;
+                        errCb(wsObj, err.message);
+                    }
+                    wsObj.closeWithCode(1011, "");
+                }
+            }
+
+            if (carry.length() > 0 && wsObj.isOpen && conn.closed == false) {
+                dec.append(carry);
+                bool stillOpen = dec.pump(wsObj, cbs);
+                if (stillOpen == false) {
+                    if (dec.failed) {
+                        if (cbs.onErrorCb != null) {
+                            (AsyncWebSocket, string) => void errCb = cbs.onErrorCb!;
+                            errCb(wsObj, dec.errorMessage);
+                        }
+                        wsObj.closeWithCode(dec.closeCode, "");
+                    }
+                }
+            }
+
+            int fr = conn.flushOutboundOnLoop();
+            if (fr < 0) {
+                this.asyncCloseConn(poller, conns, conn, 1006, "");
+            } else if (fr == 0 && conn.closeAfterWrite) {
+                int cc = 1000;
+                if (dec.closeCode > 0) {
+                    cc = dec.closeCode;
+                }
+                this.asyncCloseConn(poller, conns, conn, cc, dec.closeReason);
+            } else if (fr > 0) {
+                this.asyncUpdateInterest(poller, conn, IoEvents.READ() | IoEvents.WRITE());
+            } else {
+                this.asyncUpdateInterest(poller, conn, IoEvents.READ());
+            }
+            return 1;
+        }
+        bool hasWsHeaders = upgrade == "websocket"
+            || req.getHeader("Sec-WebSocket-Key").length() > 0
+            || req.getHeader("Sec-WebSocket-Version").length() > 0;
+        if (isAsyncWsPath && hasWsHeaders) {
+            this.asyncSendErrorAndClose(poller, conns, conn, HttpResponse.badRequest("Invalid WebSocket upgrade handshake"));
+            return 2;
+        }
+        return 0;
+    }
+
+    private func asyncDispatchCompleteRequest(
+        IoPoller poller,
+        Map<string, AsyncConn> conns,
+        ThreadPool? pool,
+        AsyncConn conn,
+        HttpRequest req,
+        int[] nextCarry
+    ): void {
+        int wsStatus = this.asyncTryUpgradeWebSocket(poller, conns, conn, req, nextCarry);
+        if (wsStatus != 0) {
+            return;
+        }
+        conn.carryBuf = nextCarry;
+        conn.reqCount = conn.reqCount + 1;
+        bool allowKeep = conn.reqCount < 1000 && this.isStopped() == false;
+        bool reqKeepAlive = allowKeep && req.isKeepAlive();
+        conn.state = 3;
+
+        if (pool != null) {
+            ThreadPool workerPool = pool;
+            bool accepted = workerPool.trySubmit(() => {
+                HttpResponse res = this.handleRequestSafeForAsync(req);
+                bool finalKeep = reqKeepAlive && res.getHeader("Connection").toLower() != "close";
+                int[] wire = App.serializeHttpResponseBytes(res, finalKeep);
+                conn.enqueueHttpResponse(wire, finalKeep);
+                return 0;
+            });
+            if (accepted == false) {
+                HttpResponse busy = new HttpResponse();
+                busy.statusCode = 503;
+                busy.statusText = "Service Unavailable";
+                busy.body = "Server Busy";
+                busy.setHeader("Content-Type", "text/plain");
+                this.asyncSendErrorAndClose(poller, conns, conn, busy);
+            }
+            return;
+        }
+
+        // Inline zero-hop dispatch (workers == 0): use enqueueHttpResponse so >4 MiB responses are never dropped
+        HttpResponse res = this.handleRequestSafeForAsync(req);
+        bool finalKeep = reqKeepAlive && res.getHeader("Connection").toLower() != "close";
+        int[] wire = App.serializeHttpResponseBytes(res, finalKeep);
+        conn.enqueueHttpResponse(wire, finalKeep);
+        conn.takePendingHttpReady();
+        conn.lastActivityMs = System.monotonicMs();
+        conn.state = 4;
+        this.asyncFlushHttpWrite(poller, conns, pool, conn);
+    }
+
+    private func asyncProcessHttpBuffers(
+        IoPoller poller,
+        Map<string, AsyncConn> conns,
+        ThreadPool? pool,
+        AsyncConn conn
+    ): void {
+        if (conn.closed) {
+            return;
+        }
+        if (conn.state == 1) {
+            int headerEnd = HttpCodec.findBytesCrlfCrlf(conn.inBuf, 0);
+            if (headerEnd < 0) {
+                if (conn.inBuf.length() > 65536) {
+                    this.asyncSendErrorAndClose(poller, conns, conn, HttpResponse.badRequest("Oversized HTTP request headers"));
+                }
+                return;
+            }
+            if (headerEnd + 4 > 65536) {
+                this.asyncSendErrorAndClose(poller, conns, conn, HttpResponse.badRequest("Oversized HTTP request headers"));
+                return;
+            }
+            int bodyStart = headerEnd + 4;
+            string headerOnly = HttpCodec.bytesToAsciiHeader(conn.inBuf, 0, bodyStart);
+            if (headerOnly.length() == 0) {
+                this.asyncSendErrorAndClose(poller, conns, conn, HttpResponse.badRequest("Malformed HTTP request headers"));
+                return;
+            }
+            HttpRequest req = HttpRequest.parse(headerOnly);
+            if (req.isValid == false) {
+                this.asyncSendErrorAndClose(poller, conns, conn, HttpResponse.badRequest("Malformed HTTP request"));
+                return;
+            }
+            int[] tail = [];
+            int ti = bodyStart;
+            while (ti < conn.inBuf.length()) {
+                tail.push(conn.inBuf[ti]);
+                ti = ti + 1;
+            }
+            conn.inBuf = [];
+            conn.currentReq = req;
+
+            if (req.isChunked) {
+                ChunkedBytesDecoder dec = new ChunkedBytesDecoder(8388608);
+                if (tail.length() > 0) {
+                    dec.feed(tail);
+                }
+                if (dec.ok == false) {
+                    this.asyncSendErrorAndClose(poller, conns, conn, HttpResponse.badRequest("Malformed chunked HTTP body"));
+                    return;
+                }
+                if (dec.complete) {
+                    req.bodyBytes = dec.decoded;
+                    req.body = HttpCodec.decodeUtf8Bytes(dec.decoded, 0, dec.decoded.length());
+                    req.isComplete = true;
+                    this.asyncDispatchCompleteRequest(poller, conns, pool, conn, req, dec.remainingBytes());
+                } else {
+                    conn.chunkedDec = dec;
+                    conn.state = 2;
+                }
+                return;
+            }
+
+            if (req.expectedBodyLength > 0) {
+                int expectedLen = req.expectedBodyLength;
+                int[] bBuf = [];
+                int[] nextCarry = [];
+                int bi = 0;
+                while (bi < tail.length()) {
+                    if (bBuf.length() < expectedLen) {
+                        bBuf.push(tail[bi]);
+                    } else {
+                        nextCarry.push(tail[bi]);
+                    }
+                    bi = bi + 1;
+                }
+                if (bBuf.length() >= expectedLen) {
+                    req.bodyBytes = bBuf;
+                    req.body = HttpCodec.decodeUtf8Bytes(bBuf, 0, bBuf.length());
+                    req.isComplete = true;
+                    this.asyncDispatchCompleteRequest(poller, conns, pool, conn, req, nextCarry);
+                } else {
+                    conn.bodyBuf = bBuf;
+                    conn.carryBuf = [];
+                    conn.chunkedDec = null;
+                    conn.state = 2;
+                }
+                return;
+            }
+
+            req.body = "";
+            req.bodyBytes = [];
+            req.isComplete = true;
+            this.asyncDispatchCompleteRequest(poller, conns, pool, conn, req, tail);
+            return;
+        }
+
+        if (conn.state == 2) {
+            HttpRequest req = conn.currentReq;
+            if (conn.chunkedDec != null) {
+                ChunkedBytesDecoder dec = conn.chunkedDec!;
+                if (dec.ok == false) {
+                    this.asyncSendErrorAndClose(poller, conns, conn, HttpResponse.badRequest("Malformed chunked HTTP body"));
+                    return;
+                }
+                if (dec.complete) {
+                    req.bodyBytes = dec.decoded;
+                    req.body = HttpCodec.decodeUtf8Bytes(dec.decoded, 0, dec.decoded.length());
+                    req.isComplete = true;
+                    int[] rem = dec.remainingBytes();
+                    conn.chunkedDec = null;
+                    this.asyncDispatchCompleteRequest(poller, conns, pool, conn, req, rem);
+                }
+                return;
+            }
+            if (conn.bodyBuf.length() >= req.expectedBodyLength) {
+                req.bodyBytes = conn.bodyBuf;
+                req.body = HttpCodec.decodeUtf8Bytes(conn.bodyBuf, 0, conn.bodyBuf.length());
+                req.isComplete = true;
+                int[] nextCarry = conn.carryBuf;
+                conn.bodyBuf = [];
+                conn.carryBuf = [];
+                this.asyncDispatchCompleteRequest(poller, conns, pool, conn, req, nextCarry);
+            }
+        }
+    }
+
+    private func asyncFlushHttpWrite(
+        IoPoller poller,
+        Map<string, AsyncConn> conns,
+        ThreadPool? pool,
+        AsyncConn conn
+    ): void {
+        if (conn.closed) {
+            return;
+        }
+        int fr = conn.flushOutboundOnLoop();
+        if (fr < 0) {
+            this.asyncCloseConn(poller, conns, conn, 1006, "");
+            return;
+        }
+        if (fr > 0) {
+            int want = IoEvents.WRITE();
+            if (conn.isTls && conn.stream.tlsPendingInterest() == 1) {
+                want = IoEvents.READ() | IoEvents.WRITE();
+            }
+            this.asyncUpdateInterest(poller, conn, want);
+            return;
+        }
+        // Outbound buffer completely drained
+        if (conn.closeAfterWrite || conn.keepAlivePending == false || this.isStopped()) {
+            this.asyncCloseConn(poller, conns, conn, 1000, "");
+            return;
+        }
+        // Recycle connection for next HTTP/1.1 Keep-Alive request
+        conn.state = 1;
+        conn.inBuf = conn.carryBuf;
+        conn.carryBuf = [];
+        conn.bodyBuf = [];
+        conn.chunkedDec = null;
+        conn.requestStartedMs = System.monotonicMs();
+        conn.lastActivityMs = conn.requestStartedMs;
+        this.asyncUpdateInterest(poller, conn, IoEvents.READ());
+        if (conn.inBuf.length() > 0) {
+            this.asyncProcessHttpBuffers(poller, conns, pool, conn);
+        }
+    }
+
+    private func asyncStepTls(IoPoller poller, Map<string, AsyncConn> conns, AsyncConn conn): void {
+        int step = 0;
+        try {
+            step = conn.stream.stepTlsHandshake();
+        } catch (e) {
+            this.asyncCloseConn(poller, conns, conn, 1006, "");
+            return;
+        }
+        conn.lastActivityMs = System.monotonicMs();
+        if (step == 0) {
+            conn.state = 1;
+            conn.requestStartedMs = conn.lastActivityMs;
+            this.asyncUpdateInterest(poller, conn, IoEvents.READ());
+        } else if (step == 2) {
+            this.asyncUpdateInterest(poller, conn, IoEvents.WRITE());
+        } else {
+            this.asyncUpdateInterest(poller, conn, IoEvents.READ());
+        }
+    }
+
+    private func asyncHandleReadable(
+        IoPoller poller,
+        Map<string, AsyncConn> conns,
+        ThreadPool? pool,
+        AsyncConn conn
+    ): void {
+        if (conn.closed) {
+            return;
+        }
+        if (conn.state == 0) {
+            this.asyncStepTls(poller, conns, conn);
+            return;
+        }
+        if (conn.state == 3 || conn.state == 4) {
+            // If TLS write needed WANT_READ, retry outbound flush on read readiness
+            if (conn.state == 4 && conn.isTls) {
+                this.asyncFlushHttpWrite(poller, conns, pool, conn);
+            }
+            return;
+        }
+
+        int reads = 0;
+        while (conn.closed == false && reads < 16) {
+            int[]? chunk = null;
+            try {
+                chunk = conn.stream.tryReadBytes(65536);
+            } catch (e) {
+                this.asyncCloseConn(poller, conns, conn, 1006, "");
+                return;
+            }
+            if (chunk == null) {
+                if (conn.isTls && conn.stream.tlsPendingInterest() == 2) {
+                    this.asyncUpdateInterest(poller, conn, IoEvents.READ() | IoEvents.WRITE());
+                }
+                break;
+            }
+            if (chunk.length() == 0) {
+                this.asyncCloseConn(poller, conns, conn, 1006, "");
+                return;
+            }
+            reads = reads + 1;
+            conn.lastActivityMs = System.monotonicMs();
+
+            if (conn.state == 5) {
+                AsyncWebSocket wsObj = conn.ws!;
+                WsCallbacks cbs = conn.wsCallbacks!;
+                AsyncWsDecoder dec = conn.wsDecoder!;
+                dec.append(chunk);
+                bool ok = dec.pump(wsObj, cbs);
+                if (ok == false) {
+                    if (dec.failed) {
+                        if (cbs.onErrorCb != null) {
+                            (AsyncWebSocket, string) => void errCb = cbs.onErrorCb!;
+                            errCb(wsObj, dec.errorMessage);
+                        }
+                        wsObj.closeWithCode(dec.closeCode, "");
+                    }
+                }
+                int fr = conn.flushOutboundOnLoop();
+                if (fr < 0) {
+                    this.asyncCloseConn(poller, conns, conn, 1006, "");
+                    return;
+                }
+                if (fr == 0 && conn.closeAfterWrite) {
+                    int cc = 1000;
+                    if (dec.closeCode > 0) {
+                        cc = dec.closeCode;
+                    }
+                    this.asyncCloseConn(poller, conns, conn, cc, dec.closeReason);
+                    return;
+                }
+                if (fr > 0) {
+                    this.asyncUpdateInterest(poller, conn, IoEvents.READ() | IoEvents.WRITE());
+                } else {
+                    this.asyncUpdateInterest(poller, conn, IoEvents.READ());
+                }
+                if (ok == false) {
+                    break;
+                }
+            } else if (conn.state == 1) {
+                if (conn.inBuf.length() == 0) {
+                    conn.requestStartedMs = conn.lastActivityMs;
+                }
+                int ci = 0;
+                while (ci < chunk.length()) {
+                    conn.inBuf.push(chunk[ci] & 255);
+                    ci = ci + 1;
+                }
+                this.asyncProcessHttpBuffers(poller, conns, pool, conn);
+                if (conn.state != 1) {
+                    break;
+                }
+            } else if (conn.state == 2) {
+                if (conn.chunkedDec != null) {
+                    ChunkedBytesDecoder dec = conn.chunkedDec!;
+                    dec.feed(chunk);
+                } else {
+                    int expectedLen = conn.currentReq.expectedBodyLength;
+                    int ci = 0;
+                    while (ci < chunk.length()) {
+                        if (conn.bodyBuf.length() < expectedLen) {
+                            conn.bodyBuf.push(chunk[ci] & 255);
+                        } else {
+                            conn.carryBuf.push(chunk[ci] & 255);
+                        }
+                        ci = ci + 1;
+                    }
+                }
+                this.asyncProcessHttpBuffers(poller, conns, pool, conn);
+                if (conn.state != 2) {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    private func asyncSweepTimeouts(IoPoller poller, Map<string, AsyncConn> conns): void {
+        int now = System.monotonicMs();
+        string[] keys = conns.keys();
+        int i = 0;
+        while (i < keys.length()) {
+            string k = keys[i];
+            if (conns.has(k)) {
+                AsyncConn conn = conns.get(k);
+                if (conn.state == 0 && now - conn.createdAtMs >= 10000) {
+                    // Slowloris TLS handshake timeout
+                    this.asyncCloseConn(poller, conns, conn, 1006, "");
+                } else if ((conn.state == 2 || (conn.state == 1 && conn.inBuf.length() > 0)) && now - conn.requestStartedMs >= 10000) {
+                    // Slowloris partial HTTP header or body timeout
+                    this.asyncCloseConn(poller, conns, conn, 1006, "");
+                } else if (conn.state == 1 && conn.inBuf.length() == 0 && this.keepAliveTimeoutMs > 0 && now - conn.lastActivityMs >= this.keepAliveTimeoutMs) {
+                    // Idle HTTP keep-alive timeout
+                    this.asyncCloseConn(poller, conns, conn, 1000, "");
+                } else if (conn.state == 4 && now - conn.lastActivityMs >= 30000) {
+                    // Slow-Read HTTP response write-stall timeout
+                    this.asyncCloseConn(poller, conns, conn, 1006, "");
+                } else if (conn.state == 5 && this.wsIdleTimeoutMs > 0 && now - conn.lastActivityMs >= this.wsIdleTimeoutMs) {
+                    // Optional WebSocket idle timeout
+                    this.asyncCloseConn(poller, conns, conn, 1001, "idle timeout");
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    private func runAsyncEventLoop(
+        string host,
+        int port,
+        bool doTls,
+        string certPemPath,
+        string keyPemPath,
+        int workers
+    ): void {
+        TcpListener? listenerOpt = null;
+        if (doTls) {
+            listenerOpt = TcpListener.bindTls(host, port, certPemPath, keyPemPath);
+        } else {
+            listenerOpt = TcpListener.bind(host, port);
+        }
+        TcpListener listener = listenerOpt!;
+        listener.setNonBlocking(true);
+        int actualPort = listener.port();
+        this.boundPort.store(actualPort);
+
+        IoPoller poller = new IoPoller();
+        this.pollerLock.lock();
+        try {
+            this.activePoller = poller;
+        } finally {
+            this.pollerLock.unlock();
+        }
+
+        ThreadPool? pool = null;
+        if (workers > 0) {
+            pool = new ThreadPool(workers);
+        }
+
+        AsyncReactorState reactor = new AsyncReactorState(poller);
+        Map<string, AsyncConn> conns = new Map<string, AsyncConn>();
+        int listenerToken = 1;
+        int nextConnToken = 2;
+        int lastSweepMs = System.monotonicMs();
+
+        poller.registerListener(listener, listenerToken, IoEvents.READ());
+        string scheme = "http";
+        if (doTls) {
+            scheme = "https";
+        }
+        if (this.silentStartup == false) {
+            println("Syntra Async Server (" + poller.backend() + ") listening on " + scheme + "://" + host + ":" + actualPort);
+        }
+
+        try {
+            while (this.isStopped() == false) {
+                int[] packed = poller.poll(512, 100);
+                int evCount = packed.length() / 2;
+                int ei = 0;
+                while (ei < evCount && this.isStopped() == false) {
+                    int tok = packed[ei * 2];
+                    int flags = packed[ei * 2 + 1];
+                    ei = ei + 1;
+                    if ((flags & IoEvents.WAKE()) != 0) {
+                        continue;
+                    }
+                    if (tok == listenerToken) {
+                        int acceptedBatch = 0;
+                        while (acceptedBatch < 256 && this.isStopped() == false) {
+                            TcpStream? client = null;
+                            try {
+                                client = listener.tryAccept();
+                            } catch (e) {
+                                break;
+                            }
+                            if (client == null) {
+                                break;
+                            }
+                            acceptedBatch = acceptedBatch + 1;
+                            int prev = this.activeConnections.fetchAdd(1);
+                            if (prev >= this.maxConnections) {
+                                this.activeConnections.fetchSub(1);
+                                client.close();
+                                continue;
+                            }
+                            int cTok = nextConnToken;
+                            nextConnToken = nextConnToken + 1;
+                            AsyncConn conn = new AsyncConn(cTok, client, reactor, doTls, this.maxWriteQueueBytes);
+                            if (doTls) {
+                                int step = 0;
+                                try {
+                                    step = client.startAcceptTls(certPemPath, keyPemPath);
+                                } catch (e) {
+                                    this.activeConnections.fetchSub(1);
+                                    client.close();
+                                    continue;
+                                }
+                                if (step == 0) {
+                                    conn.state = 1;
+                                    conn.currentInterest = IoEvents.READ();
+                                } else if (step == 2) {
+                                    conn.currentInterest = IoEvents.WRITE();
+                                } else {
+                                    conn.currentInterest = IoEvents.READ();
+                                }
+                            }
+                            conns.set("" + cTok, conn);
+                            try {
+                                poller.registerStream(client, cTok, conn.currentInterest);
+                            } catch (e) {
+                                conns.delete("" + cTok);
+                                this.activeConnections.fetchSub(1);
+                                client.close();
+                            }
+                        }
+                        continue;
+                    }
+
+                    string cKey = "" + tok;
+                    if (conns.has(cKey) == false) {
+                        continue;
+                    }
+                    AsyncConn conn = conns.get(cKey);
+                    if (conn.closed) {
+                        continue;
+                    }
+
+                    if ((flags & IoEvents.ERROR()) != 0) {
+                        this.asyncCloseConn(poller, conns, conn, 1006, "");
+                        continue;
+                    }
+
+                    try {
+                        if ((flags & IoEvents.WRITE()) != 0) {
+                            if (conn.state == 0) {
+                                this.asyncStepTls(poller, conns, conn);
+                            } else if (conn.state == 4) {
+                                this.asyncFlushHttpWrite(poller, conns, pool, conn);
+                            } else if (conn.state == 5) {
+                                int fr = conn.flushOutboundOnLoop();
+                                if (fr < 0) {
+                                    this.asyncCloseConn(poller, conns, conn, 1006, "");
+                                } else if (fr == 0) {
+                                    if (conn.closeAfterWrite) {
+                                        this.asyncCloseConn(poller, conns, conn, 1000, "");
+                                    } else {
+                                        this.asyncUpdateInterest(poller, conn, IoEvents.READ());
+                                    }
+                                }
+                            } else if (conn.isTls && (conn.state == 1 || conn.state == 2)) {
+                                // TLS read wanted write
+                                this.asyncHandleReadable(poller, conns, pool, conn);
+                            }
+                        }
+
+                        if (conn.closed == false && ((flags & IoEvents.READ()) != 0 || (flags & IoEvents.CLOSED()) != 0)) {
+                            this.asyncHandleReadable(poller, conns, pool, conn);
+                        }
+                    } catch (connErr) {
+                        println("Isolated async connection error (closing client): " + connErr.message);
+                        this.asyncCloseConn(poller, conns, conn, 1011, "internal error");
+                    }
+                }
+
+                // Drain cross-thread dirty connections (worker HTTP responses & WS broadcasts)
+                int[] dirty = reactor.takeDirty();
+                int di = 0;
+                while (di < dirty.length()) {
+                    string dk = "" + dirty[di];
+                    di = di + 1;
+                    if (conns.has(dk) == false) {
+                        continue;
+                    }
+                    AsyncConn conn = conns.get(dk);
+                    if (conn.closed) {
+                        continue;
+                    }
+                    try {
+                        if (conn.state == 3 && conn.takePendingHttpReady()) {
+                            conn.lastActivityMs = System.monotonicMs();
+                            conn.state = 4;
+                            this.asyncFlushHttpWrite(poller, conns, pool, conn);
+                        } else if (conn.state == 5) {
+                            int fr = conn.flushOutboundOnLoop();
+                            if (fr < 0) {
+                                this.asyncCloseConn(poller, conns, conn, 1006, "");
+                            } else if (fr == 0 && conn.closeAfterWrite) {
+                                this.asyncCloseConn(poller, conns, conn, 1000, "");
+                            } else if (fr > 0) {
+                                this.asyncUpdateInterest(poller, conn, IoEvents.READ() | IoEvents.WRITE());
+                            }
+                        }
+                    } catch (dirtyErr) {
+                        println("Isolated async dirty-drain error (closing client): " + dirtyErr.message);
+                        this.asyncCloseConn(poller, conns, conn, 1011, "internal error");
+                    }
+                }
+
+                int now = System.monotonicMs();
+                if (now - lastSweepMs >= 1000) {
+                    lastSweepMs = now;
+                    this.asyncSweepTimeouts(poller, conns);
+                }
+            }
+        } finally {
+            string[] remKeys = conns.keys();
+            int ri = 0;
+            while (ri < remKeys.length()) {
+                if (conns.has(remKeys[ri])) {
+                    this.asyncCloseConn(poller, conns, conns.get(remKeys[ri]), 1001, "server shutting down");
+                }
+                ri = ri + 1;
+            }
+            poller.deregisterListener(listener);
+            listener.close();
+            this.pollerLock.lock();
+            try {
+                this.activePoller = null;
+            } finally {
+                this.pollerLock.unlock();
+            }
+            poller.close();
+            if (pool != null) {
+                pool.shutdown();
+            }
+        }
+    }
+
+    /// Starts the non-blocking OS event-loop HTTP/1.1 + WebSocket server (`kqueue`/`epoll`/`iocp`)
+    /// bound to `host:port`. Pass `workers = 0` for inline route execution or `workers > 0`
+    /// to offload HTTP route handlers onto a bounded `ThreadPool` while holding 10,000+ sockets.
+    public func listenAsyncOn(string host, int port, int workers): void {
+        this.runAsyncEventLoop(host, port, false, "", "", workers);
+    }
+
+    /// Starts the non-blocking OS event-loop HTTP/1.1 + WebSocket server on `0.0.0.0:port`.
+    public func listenAsync(int port, int workers): void {
+        this.runAsyncEventLoop("0.0.0.0", port, false, "", "", workers);
+    }
+
+    /// Starts the non-blocking OS event-loop HTTPS/TLS 1.2+ + WSS server on `host:port`.
+    public func listenTlsAsyncOn(string host, int port, string certPemPath, string keyPemPath, int workers): void {
+        this.runAsyncEventLoop(host, port, true, certPemPath, keyPemPath, workers);
+    }
+
+    /// Starts the non-blocking OS event-loop HTTPS/TLS 1.2+ + WSS server on `0.0.0.0:port`.
+    public func listenTlsAsync(int port, string certPemPath, string keyPemPath, int workers): void {
+        this.runAsyncEventLoop("0.0.0.0", port, true, certPemPath, keyPemPath, workers);
     }
 }

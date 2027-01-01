@@ -276,6 +276,20 @@ impl DomainVerifier {
                         }
                     }
                 }
+                Item::Enum(en) => {
+                    for m in &en.methods {
+                        let is_prim = m
+                            .func
+                            .return_type
+                            .as_ref()
+                            .map(is_primitive_type_ref)
+                            .unwrap_or(true);
+                        self.primitive_return_methods
+                            .entry(m.func.name.clone())
+                            .and_modify(|prev| *prev = *prev && is_prim)
+                            .or_insert(is_prim);
+                    }
+                }
                 Item::Namespace(ns) => {
                     let next = match ns_prefix {
                         Some(p) => format!("{p}_{}", ns.name),
@@ -331,6 +345,11 @@ impl DomainVerifier {
                                 }
                             }
                         }
+                    }
+                }
+                Item::Enum(en) => {
+                    for m in &en.methods {
+                        self.verify_function(&m.func, true);
                     }
                 }
                 Item::Import(_) | Item::Interface(_) | Item::ExternFunc(_) => {}
@@ -755,23 +774,26 @@ impl DomainVerifier {
             }
             Stmt::TryCatch {
                 try_block,
-                catch_param,
-                catch_block,
+                catches,
                 finally_block,
                 ..
             } => {
                 let before = env.clone();
                 let mut try_env = env.clone();
                 self.verify_block(try_block, &mut try_env);
-                if let Some(cb) = catch_block {
+                if !catches.is_empty() {
                     // Any invalidation or arena taint that occurred before a throw in `try_block`
-                    // may already be in effect upon entering `catch_block`.
-                    let mut catch_env = ScopeEnv::merge_branches(&before, &try_env, &before);
-                    if let Some(cp) = catch_param {
-                        catch_env.declare(cp.clone(), VarState::Live(ValueOrigin::General));
+                    // may already be in effect upon entering any `catch` block.
+                    let mut merged = try_env.clone();
+                    for clause in catches {
+                        let mut catch_env = ScopeEnv::merge_branches(&before, &try_env, &before);
+                        if let Some(cp) = &clause.param {
+                            catch_env.declare(cp.clone(), VarState::Live(ValueOrigin::General));
+                        }
+                        self.verify_block(&clause.body, &mut catch_env);
+                        merged = ScopeEnv::merge_branches(&before, &merged, &catch_env);
                     }
-                    self.verify_block(cb, &mut catch_env);
-                    *env = ScopeEnv::merge_branches(&before, &try_env, &catch_env);
+                    *env = merged;
                 } else {
                     *env = try_env;
                 }
@@ -780,14 +802,21 @@ impl DomainVerifier {
                 }
             }
             Stmt::Throw { expr, span } => {
-                let origin = self.verify_expr(expr, env);
-                if extract_arena_origin(&origin).is_some() {
-                    self.emit(
-                        "MEM-023",
-                        "Arena-allocated reference cannot escape via 'throw' under strict memory domains",
-                        *span,
-                    );
+                if let Some(e) = expr {
+                    let origin = self.verify_expr(e, env);
+                    if extract_arena_origin(&origin).is_some() {
+                        self.emit(
+                            "MEM-023",
+                            "Arena-allocated reference cannot escape via 'throw' under strict memory domains",
+                            *span,
+                        );
+                    }
                 }
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                let _ = self.verify_match(scrutinee, arms, env);
             }
             Stmt::Expr { expr, .. } => {
                 let _ = self.verify_expr(expr, env);
@@ -801,6 +830,8 @@ impl DomainVerifier {
             | Expr::Float(_, _)
             | Expr::StringLit(_, _)
             | Expr::BoolLit(_, _)
+            | Expr::Null(_)
+            | Expr::GenericMember { .. }
             | Expr::This(_)
             | Expr::Super(_) => ValueOrigin::General,
             Expr::Variable(name, span) => match env.vars.get(name).cloned() {
@@ -824,7 +855,8 @@ impl DomainVerifier {
                 let _ = self.verify_expr(inner, env);
                 ValueOrigin::General
             }
-            Expr::MemberAccess { object, member, .. } => {
+            Expr::MemberAccess { object, member, .. }
+            | Expr::SafeMemberAccess { object, member, .. } => {
                 let obj_origin = self.verify_expr(object, env);
                 let is_prim = self.primitive_fields.get(member).copied().unwrap_or(false)
                     || matches!(member.as_str(), "length" | "len" | "size");
@@ -836,6 +868,47 @@ impl DomainVerifier {
                     ValueOrigin::General
                 }
             }
+            Expr::SafeCall {
+                object,
+                member,
+                args,
+                ..
+            } => {
+                let obj_origin = self.verify_expr(object, env);
+                let arg_origins: Vec<ValueOrigin> =
+                    args.iter().map(|a| self.verify_expr(a, env)).collect();
+                let is_prim = self
+                    .primitive_return_methods
+                    .get(member)
+                    .copied()
+                    .unwrap_or(false);
+                if is_prim {
+                    ValueOrigin::General
+                } else {
+                    combine_arena_taint(std::iter::once(&obj_origin).chain(arg_origins.iter()), env)
+                }
+            }
+            Expr::SafeIndex { array, index, .. } => {
+                let arr_origin = self.verify_expr(array, env);
+                let _ = self.verify_expr(index, env);
+                if matches!(
+                    arr_origin,
+                    ValueOrigin::ArenaAlloc { .. } | ValueOrigin::ScopedArenaAlloc { .. }
+                ) {
+                    arr_origin
+                } else {
+                    ValueOrigin::General
+                }
+            }
+            Expr::NullCoalesce { left, right, .. } => {
+                let lo = self.verify_expr(left, env);
+                let ro = self.verify_expr(right, env);
+                combine_origin(&lo, &ro, env)
+            }
+            Expr::NonNullAssert { expr: inner, .. } => self.verify_expr(inner, env),
+            Expr::Match {
+                scrutinee, arms, ..
+            } => self.verify_match(scrutinee, arms, env),
             Expr::ArrayLit { elements, .. } => {
                 let origins: Vec<ValueOrigin> = elements
                     .iter()
@@ -1230,6 +1303,73 @@ impl DomainVerifier {
         }
     }
 
+    fn bind_pattern_origins(pat: &Pattern, scrut_origin: &ValueOrigin, env: &mut ScopeEnv) {
+        match pat {
+            Pattern::Binding(name, _) => {
+                env.declare(name.clone(), VarState::Live(scrut_origin.clone()));
+            }
+            Pattern::EnumVariant { bindings, .. } => {
+                let payload_origin = extract_arena_origin(scrut_origin)
+                    .cloned()
+                    .unwrap_or(ValueOrigin::General);
+                for b in bindings {
+                    if let PatternBinding::Ident(name, _) = b {
+                        env.declare(name.clone(), VarState::Live(payload_origin.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn verify_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        env: &mut ScopeEnv,
+    ) -> ValueOrigin {
+        let scrut_origin = self.verify_expr(scrutinee, env);
+        let before = env.clone();
+        let mut merged_env: Option<ScopeEnv> = None;
+        let mut combined_result = ValueOrigin::General;
+
+        for arm in arms {
+            let mut arm_env = before.clone();
+            arm_env.scope_depth += 1;
+            for pat in &arm.patterns {
+                Self::bind_pattern_origins(pat, &scrut_origin, &mut arm_env);
+            }
+            if let Some(guard) = &arm.guard {
+                let _ = self.verify_expr(guard, &mut arm_env);
+            }
+            let arm_origin = match &arm.body {
+                MatchArmBody::Expr(e) => self.verify_expr(e, &mut arm_env),
+                MatchArmBody::Block {
+                    stmts, tail_expr, ..
+                } => {
+                    for s in stmts {
+                        self.verify_stmt(s, &mut arm_env);
+                    }
+                    if let Some(tail) = tail_expr {
+                        self.verify_expr(tail, &mut arm_env)
+                    } else {
+                        ValueOrigin::General
+                    }
+                }
+            };
+            combined_result = combine_origin(&combined_result, &arm_origin, &arm_env);
+            merged_env = Some(match merged_env {
+                None => ScopeEnv::merge_branches(&before, &arm_env, &before),
+                Some(prev) => ScopeEnv::merge_branches(&before, &prev, &arm_env),
+            });
+        }
+
+        if let Some(m) = merged_env {
+            *env = m;
+        }
+        combined_result
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn verify_lambda(
         &mut self,
@@ -1393,7 +1533,7 @@ impl DomainVerifier {
                     out.insert(name.clone());
                 }
             }
-            Expr::Binary { left, right, .. } => {
+            Expr::Binary { left, right, .. } | Expr::NullCoalesce { left, right, .. } => {
                 Self::collect_free_vars_expr(left, bound, out);
                 Self::collect_free_vars_expr(right, bound, out);
             }
@@ -1403,7 +1543,13 @@ impl DomainVerifier {
                     Self::collect_free_vars_expr(a, bound, out);
                 }
             }
-            Expr::MemberAccess { object, .. } => {
+            Expr::SafeCall { object, args, .. } => {
+                Self::collect_free_vars_expr(object, bound, out);
+                for a in args {
+                    Self::collect_free_vars_expr(a, bound, out);
+                }
+            }
+            Expr::MemberAccess { object, .. } | Expr::SafeMemberAccess { object, .. } => {
                 Self::collect_free_vars_expr(object, bound, out);
             }
             Expr::New { args, .. } | Expr::ArrayLit { elements: args, .. } => {
@@ -1411,12 +1557,20 @@ impl DomainVerifier {
                     Self::collect_free_vars_expr(a, bound, out);
                 }
             }
-            Expr::Index { array, index, .. } => {
+            Expr::Index { array, index, .. } | Expr::SafeIndex { array, index, .. } => {
                 Self::collect_free_vars_expr(array, bound, out);
                 Self::collect_free_vars_expr(index, bound, out);
             }
-            Expr::Await { expr: inner, .. } | Expr::Unary { expr: inner, .. } => {
+            Expr::Await { expr: inner, .. }
+            | Expr::Unary { expr: inner, .. }
+            | Expr::NonNullAssert { expr: inner, .. } => {
                 Self::collect_free_vars_expr(inner, bound, out)
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                Self::collect_free_vars_expr(scrutinee, bound, out);
+                Self::collect_free_vars_match_arms(arms, bound, out);
             }
             Expr::Lambda {
                 params,
@@ -1529,25 +1683,84 @@ impl DomainVerifier {
                 }
                 Stmt::TryCatch {
                     try_block,
-                    catch_param,
-                    catch_block,
+                    catches,
                     finally_block,
                     ..
                 } => {
                     Self::collect_free_vars_block(try_block, &local_bound, out);
-                    if let Some(cb) = catch_block {
+                    for clause in catches {
                         let mut sub = local_bound.clone();
-                        if let Some(cp) = catch_param {
+                        if let Some(cp) = &clause.param {
                             sub.insert(cp.clone());
                         }
-                        Self::collect_free_vars_block(cb, &sub, out);
+                        Self::collect_free_vars_block(&clause.body, &sub, out);
                     }
                     if let Some(fb) = finally_block {
                         Self::collect_free_vars_block(fb, &local_bound, out);
                     }
                 }
-                Stmt::Throw { expr, .. } | Stmt::Expr { expr, .. } => {
+                Stmt::Throw { expr, .. } => {
+                    if let Some(e) = expr {
+                        Self::collect_free_vars_expr(e, &local_bound, out);
+                    }
+                }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    Self::collect_free_vars_expr(scrutinee, &local_bound, out);
+                    Self::collect_free_vars_match_arms(arms, &local_bound, out);
+                }
+                Stmt::Expr { expr, .. } => {
                     Self::collect_free_vars_expr(expr, &local_bound, out);
+                }
+            }
+        }
+    }
+
+    fn collect_free_vars_match_arms(
+        arms: &[MatchArm],
+        bound: &HashSet<String>,
+        out: &mut HashSet<String>,
+    ) {
+        for arm in arms {
+            let mut sub_bound = bound.clone();
+            for pat in &arm.patterns {
+                match pat {
+                    Pattern::Binding(name, _) => {
+                        sub_bound.insert(name.clone());
+                    }
+                    Pattern::EnumVariant { bindings, .. } => {
+                        for b in bindings {
+                            if let PatternBinding::Ident(name, _) = b {
+                                sub_bound.insert(name.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(g) = &arm.guard {
+                Self::collect_free_vars_expr(g, &sub_bound, out);
+            }
+            match &arm.body {
+                MatchArmBody::Expr(e) => Self::collect_free_vars_expr(e, &sub_bound, out),
+                MatchArmBody::Block {
+                    stmts, tail_expr, ..
+                } => {
+                    let block = Block {
+                        statements: stmts.clone(),
+                        span: arm.span,
+                    };
+                    let mut arm_bound = sub_bound.clone();
+                    Self::collect_free_vars_block(&block, &arm_bound, out);
+                    for s in stmts {
+                        if let Stmt::VarDecl { name, .. } = s {
+                            arm_bound.insert(name.clone());
+                        }
+                    }
+                    if let Some(tail) = tail_expr {
+                        Self::collect_free_vars_expr(tail, &arm_bound, out);
+                    }
                 }
             }
         }
