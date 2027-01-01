@@ -151,13 +151,17 @@ try {
 }
 
 const repoRoot = path.resolve(__dirname, '..', '..', '..', '..');
-const realSchemaPaths = [
+const requiredSchemaPaths = [
     path.join(repoRoot, 'examples/syntraride_realtime/db/schema.kestrel'),
+    path.join(repoRoot, 'examples/weelbaro_v2/db/schema.kestrel'),
+];
+const optionalSchemaPaths = [
     path.join(repoRoot, 'packages/kestrel/tests/e2e_ride_hailing/db/schema.kestrel'),
     path.join(repoRoot, 'packages/kestrel/tests/e2e_blog/db/schema.kestrel'),
-];
+].filter((p) => fs.existsSync(p));
+const realSchemaPaths = [...requiredSchemaPaths, ...optionalSchemaPaths];
 
-// 1. All 3 real Kestrel schema files parse with ZERO diagnostics!
+// 1. All tracked (and any locally checked-out package) Kestrel schema files parse with ZERO diagnostics!
 for (const p of realSchemaPaths) {
     const src = fs.readFileSync(p, 'utf8');
     const parsed = ks.parseKestrelDocument(src);
@@ -165,7 +169,7 @@ for (const p of realSchemaPaths) {
     assert.ok(parsed.tables.length >= 4, `Expected >= 4 tables in ${p}`);
 }
 
-const rideSchema = fs.readFileSync(realSchemaPaths[0], 'utf8');
+const rideSchema = fs.readFileSync(requiredSchemaPaths[0], 'utf8');
 const labels = (items) => items.map((i) => i.label);
 
 // 2. Top-level completion suggests source & defineTable
