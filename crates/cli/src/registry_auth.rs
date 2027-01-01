@@ -238,7 +238,7 @@ impl RegistryAuthStore {
         let raw_token = format!("syn_tok_{secret_hex}");
         let salt_hex = generate_random_hex(16)?;
         let token_hash = hash_salted_token(&salt_hex, &raw_token);
-        let id = format!("tok_{}", &generate_random_hex(8)?);
+        let id = format!("tok_{}", generate_random_hex(8)?);
         let now = now_epoch_ms();
         let expires_at_ms =
             ttl_days.map(|days| now.saturating_add(days.saturating_mul(24 * 60 * 60 * 1000)));

@@ -3541,10 +3541,10 @@ fn collect_matches_in_block<'a>(
                     }
                 }
             }
-            Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::ForIn { body, .. } => {
-                if body.span.start <= offset && offset <= body.span.end {
-                    collect_matches_in_block(body, offset, out);
-                }
+            Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::ForIn { body, .. }
+                if body.span.start <= offset && offset <= body.span.end =>
+            {
+                collect_matches_in_block(body, offset, out);
             }
             _ => {}
         }

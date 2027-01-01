@@ -6822,10 +6822,8 @@ fn scan_lexical_locals_before(text: &str, offset: usize) -> (Option<String>, Vec
                     let params = std::mem::take(&mut pending_params);
                     scopes.push((cls, params));
                 }
-                '}' => {
-                    if scopes.len() > 1 {
-                        scopes.pop();
-                    }
+                '}' if scopes.len() > 1 => {
+                    scopes.pop();
                 }
                 _ => {}
             }
@@ -6947,10 +6945,10 @@ fn has_type_or_namespace_in_items(items: &[syntra_syntax::ast::Item], name: &str
             syntra_syntax::ast::Item::Class(c) if c.name == name => return true,
             syntra_syntax::ast::Item::Interface(i) if i.name == name => return true,
             syntra_syntax::ast::Item::Enum(e) if e.name == name => return true,
-            syntra_syntax::ast::Item::Namespace(ns) => {
-                if ns.name == name || has_type_or_namespace_in_items(&ns.items, name) {
-                    return true;
-                }
+            syntra_syntax::ast::Item::Namespace(ns)
+                if ns.name == name || has_type_or_namespace_in_items(&ns.items, name) =>
+            {
+                return true;
             }
             _ => {}
         }
