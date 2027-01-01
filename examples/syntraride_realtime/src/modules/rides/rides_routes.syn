@@ -1,0 +1,127 @@
+// Rides HTTP routes: thin controllers supporting BOTH JSON request bodies (Postman/REST)
+// and query parameters, delegating all business logic to RidesService.
+import "json";
+import "web";
+import "modules/auth/auth_module";
+import "modules/rides/rides_service";
+
+public custom CreateRideRequest {
+    pickup: string
+    dropoff: string
+    fareCents: int
+}
+
+public custom DispatchRideRequest {
+    driverId: string
+}
+
+public class RidesRoutes {
+    public static func register(App app, RidesService service, string defaultDriverId): void {
+        // List all rides
+        app.get("/api/rides", (Context ctx) => {
+            ctx.status(200).json(service.listRidesJson());
+        })
+        .tag("Rides")
+        .summary("List all rides")
+        .bearerAuth();
+
+        // Get a single ride by ID
+        app.get("/api/rides/:id", (Context ctx) => {
+            string rideId = ctx.param("id");
+            RideLookupOutcome outcome = service.getRide(rideId);
+            ctx.status(outcome.statusCode).json(outcome.bodyJson);
+        })
+        .tag("Rides")
+        .summary("Get ride by ID")
+        .bearerAuth();
+
+        // Create a ride (accepts JSON body `{"pickup","dropoff","fareCents"}` OR query params)
+        app.post("/api/rides", (Context ctx) => {
+            string riderId = AuthModule.currentUserId(ctx);
+            string pickup = ctx.query("pickup");
+            string dropoff = ctx.query("dropoff");
+            string fareStr = ctx.query("fare");
+            if (fareStr == "") { fareStr = ctx.query("fareCents"); }
+
+            string rawBody = ctx.body().trim();
+            if (rawBody.startsWith("{")) {
+                try {
+                    Map<string, any> body = JsonHelper.parseMap(rawBody);
+                    if (pickup == "" && body.has("pickup")) { pickup = "" + body.get("pickup"); }
+                    if (dropoff == "" && body.has("dropoff")) { dropoff = "" + body.get("dropoff"); }
+                    if (fareStr == "" && body.has("fareCents")) { fareStr = "" + body.get("fareCents"); }
+                    if (fareStr == "" && body.has("fare")) { fareStr = "" + body.get("fare"); }
+                } catch (e) {
+                    ctx.status(400).json("{\"error\":\"invalid_json_body\"}");
+                    return;
+                }
+            }
+
+            if (pickup == "") { pickup = "Airport Terminal 2"; }
+            if (dropoff == "") { dropoff = "Downtown Plaza"; }
+            int fareCents = 1500;
+            if (fareStr != "") {
+                try {
+                    fareCents = fareStr.toInt();
+                } catch (e) {
+                    ctx.status(400).json("{\"error\":\"invalid_fare\"}");
+                    return;
+                }
+            }
+            if (fareCents <= 0) {
+                ctx.status(400).json("{\"error\":\"fare_must_be_positive\"}");
+                return;
+            }
+
+            CreateRideOutcome outcome = service.createRide(riderId, pickup, dropoff, fareCents);
+            if (!outcome.allowed) {
+                ctx.status(429);
+                ctx.setHeader("Retry-After", "" + outcome.retryAfterSec);
+                ctx.json(outcome.rideJson);
+                return;
+            }
+            ctx.status(201).json(outcome.rideJson);
+        })
+        .tag("Rides")
+        .summary("Create a new ride (rate-limited + live WebSocket event)")
+        .body(CreateRideRequest)
+        .responseSimple(201, "Ride created")
+        .bearerAuth();
+
+        // Dispatch & settle a ride (accepts optional JSON body `{"driverId"}` or `?driverId=...`)
+        app.post("/api/rides/:id/dispatch", (Context ctx) => {
+            string rideId = ctx.param("id");
+            string drvId = ctx.query("driverId");
+            if (drvId == "") {
+                string rawBody = ctx.body().trim();
+                if (rawBody.startsWith("{")) {
+                    try {
+                        Map<string, any> body = JsonHelper.parseMap(rawBody);
+                        if (body.has("driverId")) { drvId = "" + body.get("driverId"); }
+                    } catch (e) {
+                        ctx.status(400).json("{\"error\":\"invalid_json_body\"}");
+                        return;
+                    }
+                }
+            }
+            if (drvId == "") { drvId = defaultDriverId; }
+
+            DispatchOutcome outcome = service.dispatchAndSettle(rideId, drvId);
+            ctx.status(outcome.statusCode).json(outcome.bodyJson);
+        })
+        .tag("Rides")
+        .summary("Dispatch driver, settle wallets atomically & upload S3 receipt")
+        .body(DispatchRideRequest)
+        .bearerAuth();
+
+        // Fetch ride summary + live S3 SigV4 presigned receipt download URL
+        app.get("/api/rides/:id/receipt", (Context ctx) => {
+            string rideId = ctx.param("id");
+            ReceiptOutcome outcome = service.getReceipt(rideId);
+            ctx.status(outcome.statusCode).json(outcome.bodyJson);
+        })
+        .tag("Rides")
+        .summary("Get ride summary and S3 SigV4 presigned receipt URL")
+        .bearerAuth();
+    }
+}

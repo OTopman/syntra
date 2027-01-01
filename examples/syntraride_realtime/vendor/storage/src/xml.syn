@@ -1,0 +1,422 @@
+// O(N) Cursor-Based XML Parser for S3 ListObjectsV2, Multipart Upload & Error Responses
+// Supports XML attributes, namespace prefixes, self-closing tags, comments, processing instructions,
+// split/mixed CDATA sections, nested same-name elements, and decimal/hex numeric entities.
+
+import "config";
+
+class XmlMatch {
+    public string text;
+    public int nextPos;
+
+    new(string t, int next) {
+        this.text = t;
+        this.nextPos = next;
+    }
+}
+
+/// O(N) pure-Syntra XML scanner for S3 responses (zero O(N^2) tail slicing, safe against CDATA/comment tag injection).
+public class S3Xml {
+    private static func hexDigit(int c): int {
+        if (c >= 48 && c <= 57) { return c - 48; }
+        if (c >= 97 && c <= 102) { return c - 87; }
+        if (c >= 65 && c <= 70) { return c - 55; }
+        return -1;
+    }
+
+    private static func isWs(int c): bool {
+        return c == 32 || c == 9 || c == 10 || c == 13;
+    }
+
+    /// Escapes special XML characters for outgoing `<CompleteMultipartUpload>` payloads.
+    public static func escape(string s): string {
+        string[] parts = [];
+        int i = 0;
+        while (i < s.length()) {
+            int c = s.charCodeAt(i);
+            if (c == 38) { parts.push("&amp;"); }
+            else if (c == 60) { parts.push("&lt;"); }
+            else if (c == 62) { parts.push("&gt;"); }
+            else if (c == 34) { parts.push("&quot;"); }
+            else if (c == 39) { parts.push("&apos;"); }
+            else { parts.push(s.charAt(i)); }
+            i = i + 1;
+        }
+        return parts.join("");
+    }
+
+    /// Decodes named XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`) AND numeric references (`&#10;`, `&#x0a;`) in O(N).
+    public static func unescape(string s): string {
+        if (s.indexOf("&") < 0) {
+            return s;
+        }
+        string[] parts = [];
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            if (s.charCodeAt(i) == 38) {
+                int semi = -1;
+                int scan = i + 1;
+                int maxScan = i + 32;
+                if (maxScan > n) { maxScan = n; }
+                while (scan < maxScan) {
+                    int sc = s.charCodeAt(scan);
+                    if (sc == 59) {
+                        semi = scan;
+                        break;
+                    }
+                    if (sc == 38 || sc == 60) {
+                        break;
+                    }
+                    scan = scan + 1;
+                }
+                if (semi > i + 1) {
+                    string ent = s.slice(i + 1, semi);
+                    if (ent == "amp") { parts.push("&"); i = semi + 1; continue; }
+                    if (ent == "lt") { parts.push("<"); i = semi + 1; continue; }
+                    if (ent == "gt") { parts.push(">"); i = semi + 1; continue; }
+                    if (ent == "quot") { parts.push("\""); i = semi + 1; continue; }
+                    if (ent == "apos") { parts.push("'"); i = semi + 1; continue; }
+                    if (ent.startsWith("#x") || ent.startsWith("#X")) {
+                        int cp = 0;
+                        bool ok = ent.length() > 2;
+                        int k = 2;
+                        while (k < ent.length()) {
+                            int hv = S3Xml.hexDigit(ent.charCodeAt(k));
+                            if (hv < 0 || cp > 1114111) { ok = false; break; }
+                            cp = cp * 16 + hv;
+                            k = k + 1;
+                        }
+                        if (ok && cp > 0 && cp <= 1114111 && (cp < 55296 || cp > 57343)) {
+                            parts.push(String.fromCharCode(cp));
+                            i = semi + 1;
+                            continue;
+                        }
+                    } else if (ent.startsWith("#")) {
+                        int cp = 0;
+                        bool ok = ent.length() > 1;
+                        int k = 1;
+                        while (k < ent.length()) {
+                            int d = ent.charCodeAt(k) - 48;
+                            if (d < 0 || d > 9 || cp > 1114111) { ok = false; break; }
+                            cp = cp * 10 + d;
+                            k = k + 1;
+                        }
+                        if (ok && cp > 0 && cp <= 1114111 && (cp < 55296 || cp > 57343)) {
+                            parts.push(String.fromCharCode(cp));
+                            i = semi + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            parts.push(s.charAt(i));
+            i = i + 1;
+        }
+        return parts.join("");
+    }
+
+    /// Skips XML comments (`<!-- ... -->`), CDATA (`<![CDATA[ ... ]]>`), processing instructions (`<? ... ?>`),
+    /// or declarations (`<! ... >`) starting at `<` (`pos`). Returns the index immediately after the construct.
+    private static func skipSpecialConstruct(string xml, int pos, int endPos): int {
+        if (pos + 4 <= endPos && xml.slice(pos, pos + 4) == "<!--") {
+            int p = pos + 4;
+            while (p + 2 < endPos) {
+                if (xml.charCodeAt(p) == 45 && xml.charCodeAt(p + 1) == 45 && xml.charCodeAt(p + 2) == 62) {
+                    return p + 3;
+                }
+                p = p + 1;
+            }
+            return endPos;
+        }
+        if (pos + 9 <= endPos && xml.slice(pos, pos + 9) == "<![CDATA[") {
+            int p = pos + 9;
+            while (p + 2 < endPos) {
+                if (xml.charCodeAt(p) == 93 && xml.charCodeAt(p + 1) == 93 && xml.charCodeAt(p + 2) == 62) {
+                    return p + 3;
+                }
+                p = p + 1;
+            }
+            return endPos;
+        }
+        if (pos + 2 <= endPos && xml.charCodeAt(pos + 1) == 63) {
+            int p = pos + 2;
+            while (p + 1 < endPos) {
+                if (xml.charCodeAt(p) == 63 && xml.charCodeAt(p + 1) == 62) {
+                    return p + 2;
+                }
+                p = p + 1;
+            }
+            return endPos;
+        }
+        int gt = pos + 2;
+        while (gt < endPos && xml.charCodeAt(gt) != 62) { gt = gt + 1; }
+        if (gt >= endPos) { return endPos; }
+        return gt + 1;
+    }
+
+    /// Decodes element text supporting split CDATA (`<![CDATA[a]]]]><![CDATA[>b]]>`),
+    /// mixed text + CDATA, comments inside text, and XML entity unescaping in O(N).
+    private static func decodeElementText(string raw): string {
+        if (raw.indexOf("<![CDATA[") < 0 && raw.indexOf("<!--") < 0) {
+            return S3Xml.unescape(raw);
+        }
+        string[] parts = [];
+        int n = raw.length();
+        int i = 0;
+        int textStart = 0;
+        while (i < n) {
+            if (raw.charCodeAt(i) == 60) {
+                if (i + 9 <= n && raw.slice(i, i + 9) == "<![CDATA[") {
+                    if (i > textStart) {
+                        parts.push(S3Xml.unescape(raw.slice(textStart, i)));
+                    }
+                    int cEnd = i + 9;
+                    int foundEnd = -1;
+                    while (cEnd + 2 < n) {
+                        if (raw.charCodeAt(cEnd) == 93 && raw.charCodeAt(cEnd + 1) == 93 && raw.charCodeAt(cEnd + 2) == 62) {
+                            foundEnd = cEnd;
+                            break;
+                        }
+                        cEnd = cEnd + 1;
+                    }
+                    if (foundEnd < 0) {
+                        parts.push(raw.slice(i + 9, n));
+                        return parts.join("");
+                    }
+                    parts.push(raw.slice(i + 9, foundEnd));
+                    i = foundEnd + 3;
+                    textStart = i;
+                    continue;
+                }
+                if (i + 4 <= n && raw.slice(i, i + 4) == "<!--") {
+                    if (i > textStart) {
+                        parts.push(S3Xml.unescape(raw.slice(textStart, i)));
+                    }
+                    i = S3Xml.skipSpecialConstruct(raw, i, n);
+                    textStart = i;
+                    continue;
+                }
+            }
+            i = i + 1;
+        }
+        if (textStart < n) {
+            parts.push(S3Xml.unescape(raw.slice(textStart, n)));
+        }
+        return parts.join("");
+    }
+
+    private static func tagNameMatches(string actual, string target): bool {
+        if (actual == target) { return true; }
+        int colon = actual.indexOf(":");
+        if (colon >= 0) {
+            return actual.slice(colon + 1, actual.length()) == target;
+        }
+        return false;
+    }
+
+    /// Advances from opening tag `<name...` to its closing `>` respecting single/double-quoted attributes.
+    private static func findTagCloseGt(string xml, int from, int endPos): int {
+        int gt = from;
+        int quote = 0;
+        while (gt < endPos) {
+            int c = xml.charCodeAt(gt);
+            if (quote != 0) {
+                if (c == quote) { quote = 0; }
+            } else {
+                if (c == 34 || c == 39) { quote = c; }
+                else if (c == 62) { return gt; }
+            }
+            gt = gt + 1;
+        }
+        return -1;
+    }
+
+    /// O(N) cursor-based element finder supporting attributes, namespaces, self-closing tags,
+    /// CDATA/comment isolation (prevents tag injection inside CDATA/comments), and same-tag nesting depth.
+    private static func findNextElement(string xml, string localTag, int startPos, int endPos): XmlMatch? {
+        int i = startPos;
+        while (i < endPos) {
+            if (xml.charCodeAt(i) != 60) {
+                i = i + 1;
+                continue;
+            }
+            if (i + 1 >= endPos) { return null; }
+            int nextCh = xml.charCodeAt(i + 1);
+            // Properly skip closing tags, comments (-->), CDATA (]]>), and processing instructions (?>)
+            if (nextCh == 33 || nextCh == 63) {
+                i = S3Xml.skipSpecialConstruct(xml, i, endPos);
+                continue;
+            }
+            if (nextCh == 47) {
+                int gt = i + 2;
+                while (gt < endPos && xml.charCodeAt(gt) != 62) { gt = gt + 1; }
+                if (gt >= endPos) { return null; }
+                i = gt + 1;
+                continue;
+            }
+            // Read opening tag name up to whitespace, '/', or '>'
+            int nameStart = i + 1;
+            int nameEnd = nameStart;
+            while (nameEnd < endPos) {
+                int c = xml.charCodeAt(nameEnd);
+                if (c == 62 || c == 47 || S3Xml.isWs(c)) {
+                    break;
+                }
+                nameEnd = nameEnd + 1;
+            }
+            string tagName = xml.slice(nameStart, nameEnd);
+            int gt = S3Xml.findTagCloseGt(xml, nameEnd, endPos);
+            if (gt < 0) { return null; }
+            bool selfClosing = gt > nameStart && xml.charCodeAt(gt - 1) == 47;
+            if (S3Xml.tagNameMatches(tagName, localTag) == false) {
+                i = gt + 1;
+                continue;
+            }
+            if (selfClosing) {
+                return new XmlMatch("", gt + 1);
+            }
+            int contentStart = gt + 1;
+            // Scan forward for matching closing tag `</...localTag>` tracking nesting depth and skipping CDATA/comments/PIs
+            int depth = 1;
+            int scan = contentStart;
+            while (scan < endPos) {
+                if (xml.charCodeAt(scan) == 60) {
+                    if (scan + 1 >= endPos) { return null; }
+                    int sc = xml.charCodeAt(scan + 1);
+                    if (sc == 33 || sc == 63) {
+                        scan = S3Xml.skipSpecialConstruct(xml, scan, endPos);
+                        continue;
+                    }
+                    if (sc == 47) {
+                        int cNameStart = scan + 2;
+                        int cNameEnd = cNameStart;
+                        while (cNameEnd < endPos) {
+                            int cc = xml.charCodeAt(cNameEnd);
+                            if (cc == 62 || S3Xml.isWs(cc)) { break; }
+                            cNameEnd = cNameEnd + 1;
+                        }
+                        string closeName = xml.slice(cNameStart, cNameEnd);
+                        int closeGt = cNameEnd;
+                        while (closeGt < endPos && xml.charCodeAt(closeGt) != 62) { closeGt = closeGt + 1; }
+                        if (closeGt >= endPos) { return null; }
+                        if (S3Xml.tagNameMatches(closeName, localTag)) {
+                            depth = depth - 1;
+                            if (depth == 0) {
+                                string inner = xml.slice(contentStart, scan);
+                                return new XmlMatch(inner, closeGt + 1);
+                            }
+                        }
+                        scan = closeGt + 1;
+                        continue;
+                    }
+                    // Nested opening tag
+                    int nStart = scan + 1;
+                    int nEnd = nStart;
+                    while (nEnd < endPos) {
+                        int nc = xml.charCodeAt(nEnd);
+                        if (nc == 62 || nc == 47 || S3Xml.isWs(nc)) { break; }
+                        nEnd = nEnd + 1;
+                    }
+                    string nestedName = xml.slice(nStart, nEnd);
+                    int nestedGt = S3Xml.findTagCloseGt(xml, nEnd, endPos);
+                    if (nestedGt < 0) { return null; }
+                    bool nestedSelfClose = nestedGt > nStart && xml.charCodeAt(nestedGt - 1) == 47;
+                    if (nestedSelfClose == false && S3Xml.tagNameMatches(nestedName, localTag)) {
+                        depth = depth + 1;
+                    }
+                    scan = nestedGt + 1;
+                    continue;
+                }
+                scan = scan + 1;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    public static func extractTagFrom(string xml, string tag, int from): string? {
+        XmlMatch? m = S3Xml.findNextElement(xml, tag, from, xml.length());
+        if (m == null) { return null; }
+        return S3Xml.decodeElementText(m.text);
+    }
+
+    /// Checks whether a top-level `<Error>` element is present (e.g. AWS S3 200 OK CompleteMultipartUpload error).
+    public static func hasErrorElement(string xml): bool {
+        return S3Xml.findNextElement(xml, "Error", 0, xml.length()) != null;
+    }
+
+    private static func parseStrictSize(string s): int {
+        if (s.length() == 0) { return 0; }
+        int acc = 0;
+        int i = 0;
+        while (i < s.length()) {
+            int d = s.charCodeAt(i) - 48;
+            if (d < 0 || d > 9 || acc > 922337203685477580 || (acc == 922337203685477580 && d > 7)) {
+                throw new S3Error(200, "MalformedXML", "Invalid numeric <Size> in S3 XML: '" + s + "'");
+            }
+            acc = acc * 10 + d;
+            i = i + 1;
+        }
+        return acc;
+    }
+
+    public static func parseErrorCode(string xml): string {
+        return S3Xml.extractTagFrom(xml, "Code", 0) ?? "S3RequestError";
+    }
+
+    public static func parseErrorMessage(string xml): string {
+        return S3Xml.extractTagFrom(xml, "Message", 0) ?? xml;
+    }
+
+    /// Parses `<InitiateMultipartUploadResult><UploadId>...</UploadId></InitiateMultipartUploadResult>`.
+    public static func parseUploadId(string xml): string {
+        string? id = S3Xml.extractTagFrom(xml, "UploadId", 0);
+        if (id == null || id.length() == 0) {
+            throw new S3Error(200, "MalformedXML", "S3 CreateMultipartUpload response missing <UploadId>");
+        }
+        return id;
+    }
+
+    /// Parses an S3 `ListObjectsV2` XML response (including `<Contents>` and `<CommonPrefixes>`) in O(N).
+    public static func parseListObjectsV2(string xml): S3ListResult {
+        XmlMatch? root = S3Xml.findNextElement(xml, "ListBucketResult", 0, xml.length());
+        if (root == null) {
+            throw new S3Error(200, "MalformedXML", "S3 ListObjectsV2 response missing <ListBucketResult>");
+        }
+        string body = root.text;
+        int n = body.length();
+        S3ObjectSummary[] items = [];
+        int cursor = 0;
+        while (cursor < n) {
+            XmlMatch? block = S3Xml.findNextElement(body, "Contents", cursor, n);
+            if (block == null) { break; }
+            string b = block.text;
+            string key = S3Xml.extractTagFrom(b, "Key", 0) ?? "";
+            string sizeStr = S3Xml.extractTagFrom(b, "Size", 0) ?? "0";
+            string etag = S3Xml.extractTagFrom(b, "ETag", 0) ?? "";
+            string lastMod = S3Xml.extractTagFrom(b, "LastModified", 0) ?? "";
+            items.push(new S3ObjectSummary(key, S3Xml.parseStrictSize(sizeStr), etag, lastMod));
+            cursor = block.nextPos;
+        }
+
+        string[] commonPrefixes = [];
+        int pCursor = 0;
+        while (pCursor < n) {
+            XmlMatch? cpBlock = S3Xml.findNextElement(body, "CommonPrefixes", pCursor, n);
+            if (cpBlock == null) { break; }
+            string? pfx = S3Xml.extractTagFrom(cpBlock.text, "Prefix", 0);
+            if (pfx != null && pfx.length() > 0) {
+                commonPrefixes.push(pfx);
+            }
+            pCursor = cpBlock.nextPos;
+        }
+
+        string truncStr = (S3Xml.extractTagFrom(body, "IsTruncated", 0) ?? "false").toLower();
+        bool truncated = truncStr == "true";
+        string? nextTok = S3Xml.extractTagFrom(body, "NextContinuationToken", 0);
+        if (nextTok != null && nextTok.length() == 0) {
+            nextTok = null;
+        }
+        return new S3ListResult(items, commonPrefixes, truncated, nextTok);
+    }
+}

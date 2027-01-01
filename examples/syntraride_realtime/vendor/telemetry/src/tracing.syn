@@ -1,0 +1,629 @@
+// Production-Hardened W3C Trace Context, Monotonic OTel Spans & Bounded OTLP/HTTP Exporter
+
+import "crypto";
+import "http";
+import "logger";
+
+/// OpenTelemetry SpanKind enum (OTLP `opentelemetry.proto.trace.v1.Span.SpanKind`).
+public enum SpanKind {
+    Internal,
+    Server,
+    Client,
+    Producer,
+    Consumer,
+
+    public func otlpCode(): int {
+        return match (this) {
+            SpanKind.Internal => 1,
+            SpanKind.Server => 2,
+            SpanKind.Client => 3,
+            SpanKind.Producer => 4,
+            SpanKind.Consumer => 5,
+        };
+    }
+}
+
+/// Outcome of an OTLP HTTP export call distinguishing retryable vs permanent 4xx poison batches.
+public enum OtlpExportStatus {
+    Success,
+    RetryTransient,
+    DropPermanent,
+}
+
+/// Strict W3C Trace Context Level 1 (`traceparent`: `00-<32lowerhex>-<16lowerhex>-<2lowerhex>` + `tracestate`).
+public class TraceContext {
+    public string traceId;
+    public string spanId;
+    public int flags;
+    public string traceState;
+
+    new(string tid, string sid, int fl, string ts) {
+        this.traceId = tid;
+        this.spanId = sid;
+        this.flags = fl & 255;
+        this.traceState = ts;
+    }
+
+    private static func isStrictLowerHex(string s): bool {
+        int i = 0;
+        while (i < s.length()) {
+            int c = s.charCodeAt(i);
+            bool ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102);
+            if (ok == false) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    private static func isAllZeros(string s): bool {
+        int i = 0;
+        while (i < s.length()) {
+            if (s.charCodeAt(i) != 48) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    /// Generates a new sampled W3C TraceContext with CSPRNG 128-bit `traceId` and 64-bit `spanId`.
+    public static func generate(): TraceContext {
+        return new TraceContext(SecureRandom.hex(16), SecureRandom.hex(8), 1, "");
+    }
+
+    /// Strictly parses a W3C Trace Context Level 1 `traceparent` header (rejects uppercase hex, extra fields on v00, version `ff`, all-zero IDs).
+    public static func parseTraceparent(string header): TraceContext? {
+        string clean = header.trim();
+        string[] parts = clean.split("-");
+        if (parts.length() < 4) {
+            return null;
+        }
+        string ver = parts[0];
+        if (ver.length() != 2 || TraceContext.isStrictLowerHex(ver) == false || ver == "ff") {
+            return null;
+        }
+        // Version "00" MUST have exactly 4 dash-separated fields per W3C Trace Context §3.2.2
+        if (ver == "00" && parts.length() != 4) {
+            return null;
+        }
+        string tid = parts[1];
+        string sid = parts[2];
+        string flStr = parts[3];
+        if (tid.length() != 32 || sid.length() != 16 || flStr.length() != 2) {
+            return null;
+        }
+        if (TraceContext.isStrictLowerHex(tid) == false
+            || TraceContext.isStrictLowerHex(sid) == false
+            || TraceContext.isStrictLowerHex(flStr) == false) {
+            return null;
+        }
+        if (TraceContext.isAllZeros(tid) || TraceContext.isAllZeros(sid)) {
+            return null;
+        }
+        int fl = (Hex.hexDigit(flStr.charCodeAt(0)) << 4) | Hex.hexDigit(flStr.charCodeAt(1));
+        return new TraceContext(tid, sid, fl, "");
+    }
+
+    public func withTraceState(string state): TraceContext {
+        this.traceState = state;
+        return this;
+    }
+
+    public func isSampled(): bool {
+        return (this.flags & 1) == 1;
+    }
+
+    public func toTraceparent(): string {
+        string hex = "0123456789abcdef";
+        string flHex = hex.charAt((this.flags >> 4) & 15) + hex.charAt(this.flags & 15);
+        return "00-" + this.traceId + "-" + this.spanId + "-" + flHex;
+    }
+
+    /// Creates a child `TraceContext` preserving `traceId`, `flags` (including unsampled `-00`), and `traceState`.
+    public func childContext(): TraceContext {
+        return new TraceContext(this.traceId, SecureRandom.hex(8), this.flags, this.traceState);
+    }
+}
+
+/// Thread-safe OpenTelemetry span using monotonic elapsed timing (immune to NTP jumps),
+/// typed attributes (`stringValue`/`intValue`/`boolValue`), `SpanKind`, and OTel-compliant `STATUS_CODE_UNSET`.
+public class Span {
+    public string name;
+    public SpanKind kind;
+    public string traceId;
+    public string spanId;
+    public string parentSpanId;
+    public int traceFlags;
+    public string traceState;
+    public int startTimeNs;
+    public int endTimeNs;
+    private int startMonoMs;
+    private int elapsedMs;
+    public bool ended;
+    public int statusCode; // 0=UNSET, 1=OK, 2=ERROR
+    public string errorMessage;
+    private Map<string, string> strAttrs;
+    private Map<string, int> intAttrs;
+    private Map<string, bool> boolAttrs;
+    private Mutex lock;
+
+    new(string spanName, SpanKind spanKind, string tid, string sid, string parentSid, int flags, string tState) {
+        this.name = spanName;
+        this.kind = spanKind;
+        this.traceId = tid;
+        this.spanId = sid;
+        this.parentSpanId = parentSid;
+        this.traceFlags = flags & 255;
+        this.traceState = tState;
+        this.startTimeNs = System.timeMs() * 1000000;
+        this.endTimeNs = this.startTimeNs;
+        this.startMonoMs = System.monotonicMs();
+        this.elapsedMs = 0;
+        this.ended = false;
+        this.statusCode = 0; // OTel spec default: STATUS_CODE_UNSET
+        this.errorMessage = "";
+        this.strAttrs = new Map<string, string>();
+        this.intAttrs = new Map<string, int>();
+        this.boolAttrs = new Map<string, bool>();
+        this.lock = new Mutex();
+    }
+
+    public func isSampled(): bool {
+        return (this.traceFlags & 1) == 1;
+    }
+
+    public func setAttr(string key, string val): Span {
+        this.lock.lock();
+        try { this.strAttrs.set(key, val); } finally { this.lock.unlock(); }
+        return this;
+    }
+
+    public func setIntAttr(string key, int val): Span {
+        this.lock.lock();
+        try { this.intAttrs.set(key, val); } finally { this.lock.unlock(); }
+        return this;
+    }
+
+    public func setBoolAttr(string key, bool val): Span {
+        this.lock.lock();
+        try { this.boolAttrs.set(key, val); } finally { this.lock.unlock(); }
+        return this;
+    }
+
+    public func setOk(): Span {
+        this.lock.lock();
+        try {
+            if (this.statusCode != 2) {
+                this.statusCode = 1;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        return this;
+    }
+
+    public func setError(string message): Span {
+        this.lock.lock();
+        try {
+            this.statusCode = 2;
+            this.errorMessage = message;
+        } finally {
+            this.lock.unlock();
+        }
+        return this;
+    }
+
+    /// Marks span ended using monotonic elapsed milliseconds (guaranteed non-negative even across NTP steps).
+    public func end(): Span {
+        this.lock.lock();
+        try {
+            if (this.ended == false) {
+                int diff = System.monotonicMs() - this.startMonoMs;
+                if (diff < 0) { diff = 0; }
+                this.elapsedMs = diff;
+                this.endTimeNs = this.startTimeNs + (diff * 1000000);
+                this.ended = true;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        return this;
+    }
+
+    public func durationMs(): int {
+        this.lock.lock();
+        try {
+            if (this.ended) {
+                return this.elapsedMs;
+            }
+            int diff = System.monotonicMs() - this.startMonoMs;
+            if (diff < 0) { return 0; }
+            return diff;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func context(): TraceContext {
+        return new TraceContext(this.traceId, this.spanId, this.traceFlags, this.traceState);
+    }
+
+    /// Serializes this span to OTLP/HTTP JSON (`opentelemetry.proto.trace.v1.Span`).
+    public func toOtlpJson(): string {
+        this.lock.lock();
+        try {
+            string[] attrParts = [];
+            string[] sks = this.strAttrs.keys();
+            int i = 0;
+            while (i < sks.length()) {
+                string k = sks[i];
+                attrParts.push("{\"key\":" + TelemetryJson.escape(k)
+                    + ",\"value\":{\"stringValue\":" + TelemetryJson.escape(this.strAttrs.get(k)) + "}}");
+                i = i + 1;
+            }
+            string[] iks = this.intAttrs.keys();
+            int j = 0;
+            while (j < iks.length()) {
+                string k = iks[j];
+                attrParts.push("{\"key\":" + TelemetryJson.escape(k)
+                    + ",\"value\":{\"intValue\":\"" + this.intAttrs.get(k) + "\"}}");
+                j = j + 1;
+            }
+            string[] bks = this.boolAttrs.keys();
+            int b = 0;
+            while (b < bks.length()) {
+                string k = bks[b];
+                string bv = "false";
+                if (this.boolAttrs.get(k)) { bv = "true"; }
+                attrParts.push("{\"key\":" + TelemetryJson.escape(k)
+                    + ",\"value\":{\"boolValue\":" + bv + "}}");
+                b = b + 1;
+            }
+
+            string parentJson = "";
+            if (this.parentSpanId.length() > 0) {
+                parentJson = ",\"parentSpanId\":" + TelemetryJson.escape(this.parentSpanId);
+            }
+            string tsJson = "";
+            if (this.traceState.length() > 0) {
+                tsJson = ",\"traceState\":" + TelemetryJson.escape(this.traceState);
+            }
+            string statusJson = "{\"code\":" + this.statusCode + "}";
+            if (this.statusCode == 2 && this.errorMessage.length() > 0) {
+                statusJson = "{\"code\":2,\"message\":" + TelemetryJson.escape(this.errorMessage) + "}";
+            }
+
+            return "{\"traceId\":" + TelemetryJson.escape(this.traceId)
+                + ",\"spanId\":" + TelemetryJson.escape(this.spanId)
+                + parentJson
+                + tsJson
+                + ",\"name\":" + TelemetryJson.escape(this.name)
+                + ",\"kind\":" + this.kind.otlpCode()
+                + ",\"startTimeUnixNano\":\"" + this.startTimeNs + "\""
+                + ",\"endTimeUnixNano\":\"" + this.endTimeNs + "\""
+                + ",\"attributes\":[" + attrParts.join(",") + "]"
+                + ",\"status\":" + statusJson + "}";
+        } finally {
+            this.lock.unlock();
+        }
+    }
+}
+
+/// OTLP/HTTP JSON Trace Exporter posting batches to `/v1/traces` with explicit TLS, timeout, and status classification.
+public class OtlpExporter {
+    public string host;
+    public int port;
+    public bool useTls;
+    public string path;
+    public string caCertPath;
+    public int ioTimeoutMs;
+    public Map<string, string> headers;
+
+    new(string h, int p, bool tls) {
+        if (h.length() == 0 || HttpCodec.isValidHeaderValue(h) == false || h.indexOf(" ") >= 0) {
+            throw new ValueError("OtlpExporter invalid host: '" + h + "'");
+        }
+        if (p < 1 || p > 65535) {
+            throw new ValueError("OtlpExporter port must be in 1..65535, got " + p);
+        }
+        this.host = h;
+        this.port = p;
+        this.useTls = tls;
+        this.path = "/v1/traces";
+        this.caCertPath = "";
+        this.ioTimeoutMs = 5000;
+        this.headers = new Map<string, string>();
+    }
+
+    public func endpointPath(string p): OtlpExporter {
+        if (HttpCodec.isValidRequestTarget(p) == false) {
+            throw new ValueError("OtlpExporter invalid endpointPath: '" + p + "'");
+        }
+        this.path = p;
+        return this;
+    }
+
+    public func header(string k, string v): OtlpExporter {
+        if (HttpCodec.isValidToken(k) == false || HttpCodec.isValidHeaderValue(v) == false) {
+            throw new ValueError("OtlpExporter invalid header: '" + k + "'");
+        }
+        this.headers.set(k, v);
+        return this;
+    }
+
+    public func caCert(string pemPath): OtlpExporter { this.caCertPath = pemPath; return this; }
+    public func timeoutMs(int ms): OtlpExporter { this.ioTimeoutMs = ms; return this; }
+
+    public static func buildPayload(string serviceName, Span[] spans): string {
+        string[] spanJsons = [];
+        int i = 0;
+        while (i < spans.length()) {
+            spanJsons.push(spans[i].toOtlpJson());
+            i = i + 1;
+        }
+        return "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":"
+            + TelemetryJson.escape(serviceName)
+            + "}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"syntra-telemetry\",\"version\":\"0.1.0\"},\"spans\":["
+            + spanJsons.join(",")
+            + "]}]}]}";
+    }
+
+    /// Exports a batch of spans, returning `Success`, `RetryTransient` (5xx/429/network), or `DropPermanent` (non-retryable 4xx / oversized / invalid config).
+    public func exportSpansClassified(string serviceName, Span[] spans): OtlpExportStatus {
+        if (spans.length() == 0) {
+            return OtlpExportStatus.Success;
+        }
+        string body = OtlpExporter.buildPayload(serviceName, spans);
+        if (body.byteLength() > 16777216) {
+            return OtlpExportStatus.DropPermanent;
+        }
+        HttpResponse? resOpt = null;
+        try {
+            resOpt = HttpClient.requestBytesWithOptions(
+                "POST",
+                this.host,
+                this.port,
+                this.useTls,
+                this.path,
+                Sha256.utf8Bytes(body),
+                "application/json",
+                this.headers,
+                this.caCertPath,
+                this.ioTimeoutMs
+            );
+        } catch (ValueError ve) {
+            return OtlpExportStatus.DropPermanent;
+        } catch (e) {
+            return OtlpExportStatus.RetryTransient;
+        }
+        HttpResponse res = resOpt!;
+        if (res.isValid == false) {
+            return OtlpExportStatus.RetryTransient;
+        }
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+            return OtlpExportStatus.Success;
+        }
+        if (res.statusCode == 429 || res.statusCode >= 500) {
+            return OtlpExportStatus.RetryTransient;
+        }
+        // Non-retryable 4xx (400, 401, 403, 413, etc.): drop poison batch instead of OOM loop!
+        return OtlpExportStatus.DropPermanent;
+    }
+
+    public func exportSpans(string serviceName, Span[] spans): bool {
+        return match (this.exportSpansClassified(serviceName, spans)) {
+            OtlpExportStatus.Success => true,
+            _ => false,
+        };
+    }
+}
+
+/// Bounded, thread-safe OpenTelemetry tracer with sampling enforcement, batch chunking,
+/// poison-batch protection, and optional periodic background flusher.
+public class Tracer {
+    public string serviceName;
+    public OtlpExporter? exporter;
+    public int maxBufferSize;
+    public int maxExportBatchSize;
+    public AtomicInt droppedSpans;
+    private Mutex lock;
+    private Span[] buffer;
+    private AtomicInt flusherStop;
+    private Task? flusherTask;
+
+    new(string service, OtlpExporter? exp) {
+        this.serviceName = service;
+        this.exporter = exp;
+        this.maxBufferSize = 4096;
+        this.maxExportBatchSize = 512;
+        this.droppedSpans = new AtomicInt(0);
+        this.lock = new Mutex();
+        this.buffer = [];
+        this.flusherStop = new AtomicInt(0);
+        this.flusherTask = null;
+    }
+
+    public func bufferCapacity(int maxSpans): Tracer {
+        if (maxSpans < 1) { this.maxBufferSize = 1; }
+        else { this.maxBufferSize = maxSpans; }
+        return this;
+    }
+
+    public func batchSize(int maxPerPost): Tracer {
+        if (maxPerPost < 1) { this.maxExportBatchSize = 1; }
+        else { this.maxExportBatchSize = maxPerPost; }
+        return this;
+    }
+
+    /// Starts a new root span with `SpanKind.Internal`.
+    public func startSpan(string name): Span {
+        return this.startSpanWithKind(name, SpanKind.Internal);
+    }
+
+    public func startSpanWithKind(string name, SpanKind kind): Span {
+        TraceContext tc = TraceContext.generate();
+        return new Span(name, kind, tc.traceId, tc.spanId, "", tc.flags, tc.traceState);
+    }
+
+    /// Starts a span linked to an optional parent `TraceContext`, preserving `flags` (including unsampled `-00`) and `traceState`.
+    public func startSpanFromContext(string name, TraceContext? parent, SpanKind kind): Span {
+        if (parent == null) {
+            return this.startSpanWithKind(name, kind);
+        }
+        TraceContext child = parent.childContext();
+        return new Span(name, kind, child.traceId, child.spanId, parent.spanId, child.flags, child.traceState);
+    }
+
+    /// Starts a child span directly beneath an existing `Span` (inheriting traceId, sampling flags, and traceState).
+    public func startChildSpan(string name, Span parent, SpanKind kind): Span {
+        return new Span(name, kind, parent.traceId, SecureRandom.hex(8), parent.spanId, parent.traceFlags, parent.traceState);
+    }
+
+    /// Ends `span` and enqueues it ONLY if sampled (`flags & 1 == 1`), enforcing bounded `maxBufferSize` (never OOMs).
+    public func finishSpan(Span span): void {
+        span.end();
+        if (span.isSampled() == false) {
+            return;
+        }
+        this.lock.lock();
+        try {
+            if (this.buffer.length() >= this.maxBufferSize) {
+                // Standard OTel BatchSpanProcessor O(1) drop-new backpressure (prevents O(N) copy storms during collector outages)
+                this.droppedSpans.fetchAdd(1);
+            } else {
+                this.buffer.push(span);
+            }
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func pendingCount(): int {
+        this.lock.lock();
+        try { return this.buffer.length(); } finally { this.lock.unlock(); }
+    }
+
+    /// Exports buffered spans in chunks of `maxExportBatchSize`.
+    /// Transient transport/5xx errors re-queue up to `maxBufferSize`; permanent 4xx errors drop poison batches cleanly.
+    public func flush(): int {
+        Span[] all = [];
+        this.lock.lock();
+        try {
+            all = this.buffer;
+            this.buffer = [];
+        } finally {
+            this.lock.unlock();
+        }
+        if (all.length() == 0) {
+            return 0;
+        }
+        OtlpExporter? exp = this.exporter;
+        if (exp == null) {
+            return all.length();
+        }
+
+        int exported = 0;
+        int off = 0;
+        Span[] retryQueue = [];
+        while (off < all.length()) {
+            int end = off + this.maxExportBatchSize;
+            if (end > all.length()) { end = all.length(); }
+            Span[] chunk = [];
+            int i = off;
+            while (i < end) { chunk.push(all[i]); i = i + 1; }
+
+            OtlpExportStatus st = exp.exportSpansClassified(this.serviceName, chunk);
+            match (st) {
+                OtlpExportStatus.Success => {
+                    exported = exported + chunk.length();
+                },
+                OtlpExportStatus.DropPermanent => {
+                    this.droppedSpans.fetchAdd(chunk.length());
+                },
+                OtlpExportStatus.RetryTransient => {
+                    int r = 0;
+                    while (r < chunk.length()) {
+                        retryQueue.push(chunk[r]);
+                        r = r + 1;
+                    }
+                },
+            }
+            off = end;
+        }
+
+        if (retryQueue.length() > 0) {
+            this.lock.lock();
+            try {
+                int r = 0;
+                while (r < retryQueue.length()) {
+                    if (this.buffer.length() < this.maxBufferSize) {
+                        this.buffer.push(retryQueue[r]);
+                    } else {
+                        this.droppedSpans.fetchAdd(1);
+                    }
+                    r = r + 1;
+                }
+            } finally {
+                this.lock.unlock();
+            }
+        }
+        return exported;
+    }
+
+    /// Starts a lightweight periodic background flusher thread (`intervalMs` >= 50ms).
+    /// Replaces any previously running flusher cleanly (zero thread leak) and wakes within <=50ms on `shutdown()`.
+    public func startBackgroundFlusher(int intervalMs): void {
+        int step = intervalMs;
+        if (step < 50) { step = 50; }
+        Task? prevTask = null;
+        this.lock.lock();
+        try {
+            if (this.flusherTask != null) {
+                this.flusherStop.store(1);
+                prevTask = this.flusherTask;
+                this.flusherTask = null;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        if (prevTask != null) {
+            prevTask.await();
+        }
+        this.lock.lock();
+        try {
+            this.flusherStop.store(0);
+            this.flusherTask = Task.spawn(() => {
+                while (this.flusherStop.load() == 0) {
+                    int slept = 0;
+                    while (slept < step && this.flusherStop.load() == 0) {
+                        int slice = step - slept;
+                        if (slice > 50) { slice = 50; }
+                        Task.sleep(slice);
+                        slept = slept + slice;
+                    }
+                    if (this.flusherStop.load() == 0 && this.pendingCount() > 0) {
+                        this.flush();
+                    }
+                }
+                return 0;
+            });
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    /// Stops any background flusher promptly and performs a final flush.
+    public func shutdown(): int {
+        Task? t = null;
+        this.lock.lock();
+        try {
+            this.flusherStop.store(1);
+            t = this.flusherTask;
+            this.flusherTask = null;
+        } finally {
+            this.lock.unlock();
+        }
+        if (t != null) {
+            t.await();
+        }
+        return this.flush();
+    }
+}

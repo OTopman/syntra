@@ -1,0 +1,487 @@
+// Kestrel Core Runtime Engine: thread-safe lazy/eager connect, per-transaction isolated scopes,
+// nested savepoints, query hooks, raw SQL, and permanent post-close guard.
+import "system";
+import "postgres";
+import "config";
+import "dialect";
+import "types";
+import "drivers/driver";
+import "drivers/sqlite_driver";
+import "drivers/postgres_driver";
+import "drivers/mysql_driver";
+
+/// Thread-safe Kestrel runtime engine wrapped by the generated `Kestrel` class (and usable standalone).
+/// Each `transaction(...)` / `transactionWith(...)` spawns an isolated child `KestrelEngine` bound
+/// exclusively to its own pinned connection (PG/MySQL) or SQLite ACID lock, eliminating cross-task
+/// wire corruption and transaction hijacking under concurrent HTTP handlers.
+public class KestrelEngine {
+    public KestrelConfig config;
+    private Mutex connLock;
+    private Mutex hookLock;
+    private SqliteDriver[] sqliteBox;
+    private PostgresDriver[] pgBox;
+    private MysqlDriver[] mysqlBox;
+    private bool connected;
+    private bool closedPermanently;
+    private bool isTxScope;
+    private bool sqliteTxOwned;
+    private PgClient? txPgClient;
+    private MysqlClient? txMysqlClient;
+    private int txDepth;
+    private int savepointSeq;
+    private ((QueryEvent) => void)[] queryHooks;
+
+    new(KestrelConfig config) {
+        this.config = config;
+        this.connLock = new Mutex();
+        this.hookLock = new Mutex();
+        this.sqliteBox = [];
+        this.pgBox = [];
+        this.mysqlBox = [];
+        this.connected = false;
+        this.closedPermanently = false;
+        this.isTxScope = false;
+        this.sqliteTxOwned = false;
+        this.txPgClient = null;
+        this.txMysqlClient = null;
+        this.txDepth = 0;
+        this.savepointSeq = 0;
+        this.queryHooks = [];
+    }
+
+    public static func fromConfig(KestrelConfig cfg): KestrelEngine {
+        return new KestrelEngine(cfg);
+    }
+
+    public static func connect(string url): KestrelEngine {
+        KestrelConfig cfg = KestrelConfig.fromUrl(url);
+        KestrelEngine eng = new KestrelEngine(cfg);
+        eng.ensureConnected();
+        return eng;
+    }
+
+    public static func memory(): KestrelEngine {
+        KestrelEngine eng = new KestrelEngine(KestrelConfig.memory());
+        eng.ensureConnected();
+        return eng;
+    }
+
+    public func isConnected(): bool {
+        this.connLock.lock();
+        try {
+            return this.connected && !this.closedPermanently;
+        } finally {
+            this.connLock.unlock();
+        }
+    }
+
+    public func dialect(): Dialect {
+        return new Dialect(this.config.dialect);
+    }
+
+    public func dialectName(): string {
+        return this.config.dialect;
+    }
+
+    public func ensureConnected(): void {
+        if (this.isTxScope) {
+            if (this.closedPermanently) {
+                throw new DatabaseError("[KESTREL_CONNECTION] Transaction handle is no longer active");
+            }
+            return;
+        }
+        this.connLock.lock();
+        try {
+            if (this.closedPermanently) {
+                throw new DatabaseError("[KESTREL_CONNECTION] Kestrel connection is closed");
+            }
+            if (this.connected) {
+                return;
+            }
+            this.config.validate();
+            if (this.config.dialect == "sqlite") {
+                this.sqliteBox.push(new SqliteDriver(this.config));
+                this.connected = true;
+                return;
+            }
+            if (this.config.dialect == "postgres") {
+                this.pgBox.push(new PostgresDriver(this.config));
+                this.connected = true;
+                return;
+            }
+            if (this.config.dialect == "mysql") {
+                this.mysqlBox.push(new MysqlDriver(this.config));
+                this.connected = true;
+                return;
+            }
+            throw new DatabaseError("[KESTREL_INVALID_CONFIG] Unsupported dialect: " + this.config.dialect);
+        } finally {
+            this.connLock.unlock();
+        }
+    }
+
+    public func onQuery((QueryEvent) => void hook): void {
+        this.hookLock.lock();
+        try {
+            this.queryHooks.push(hook);
+        } finally {
+            this.hookLock.unlock();
+        }
+    }
+
+    private func snapshotHooks(): ((QueryEvent) => void)[] {
+        ((QueryEvent) => void)[] copy = [];
+        this.hookLock.lock();
+        try {
+            int i = 0;
+            while (i < this.queryHooks.length()) {
+                copy.push(this.queryHooks[i]);
+                i = i + 1;
+            }
+        } finally {
+            this.hookLock.unlock();
+        }
+        return copy;
+    }
+
+    private func emitQueryEvent(string sql, int startMs, int rowCount): void {
+        ((QueryEvent) => void)[] hooks = this.snapshotHooks();
+        if (hooks.length() == 0) {
+            return;
+        }
+        int elapsed = System.monotonicMs() - startMs;
+        if (elapsed < 0) {
+            elapsed = 0;
+        }
+        QueryEvent ev = new QueryEvent(sql, this.config.dialect, elapsed, rowCount);
+        int i = 0;
+        int n = hooks.length();
+        while (i < n) {
+            (QueryEvent) => void cb = hooks[i];
+            cb(ev);
+            i = i + 1;
+        }
+    }
+
+    private func getSqliteDriver(): SqliteDriver {
+        this.ensureConnected();
+        if (this.isTxScope) {
+            return this.sqliteBox[0];
+        }
+        this.connLock.lock();
+        try {
+            if (this.closedPermanently || this.sqliteBox.length() == 0) {
+                throw new DatabaseError("[KESTREL_CONNECTION] Kestrel connection is closed");
+            }
+            return this.sqliteBox[0];
+        } finally {
+            this.connLock.unlock();
+        }
+    }
+
+    private func getPgDriver(): PostgresDriver {
+        this.ensureConnected();
+        if (this.isTxScope) {
+            return this.pgBox[0];
+        }
+        this.connLock.lock();
+        try {
+            if (this.closedPermanently || this.pgBox.length() == 0) {
+                throw new DatabaseError("[KESTREL_CONNECTION] Kestrel connection is closed");
+            }
+            return this.pgBox[0];
+        } finally {
+            this.connLock.unlock();
+        }
+    }
+
+    private func getMysqlDriver(): MysqlDriver {
+        this.ensureConnected();
+        if (this.isTxScope) {
+            return this.mysqlBox[0];
+        }
+        this.connLock.lock();
+        try {
+            if (this.closedPermanently || this.mysqlBox.length() == 0) {
+                throw new DatabaseError("[KESTREL_CONNECTION] Kestrel connection is closed");
+            }
+            return this.mysqlBox[0];
+        } finally {
+            this.connLock.unlock();
+        }
+    }
+
+    public func ping(): bool {
+        this.ensureConnected();
+        if (this.config.dialect == "sqlite") {
+            SqliteDriver drv = this.getSqliteDriver();
+            if (this.sqliteTxOwned) {
+                Rows r = drv.queryLocked("SELECT 1 AS ok", []);
+                return r.length() == 1 && r.at(0).getInt("ok") == 1;
+            }
+            return drv.ping();
+        }
+        if (this.config.dialect == "postgres") {
+            if (this.txPgClient != null) { return this.txPgClient!.ping(); }
+            return this.getPgDriver().ping();
+        }
+        if (this.config.dialect == "mysql") {
+            if (this.txMysqlClient != null) { return this.txMysqlClient!.ping(); }
+            return this.getMysqlDriver().ping();
+        }
+        return false;
+    }
+
+    public func query(string sql, Param[] params): Rows {
+        this.ensureConnected();
+        int t0 = System.monotonicMs();
+        Rows res = new Rows([], 0, 0);
+        if (this.config.dialect == "sqlite") {
+            SqliteDriver drv = this.getSqliteDriver();
+            if (this.sqliteTxOwned) {
+                res = drv.queryLocked(sql, params);
+            } else {
+                res = drv.query(sql, params);
+            }
+        } else if (this.config.dialect == "postgres") {
+            PostgresDriver drv = this.getPgDriver();
+            if (this.txPgClient != null) {
+                res = drv.queryOn(this.txPgClient!, sql, params);
+            } else {
+                res = drv.query(sql, params);
+            }
+        } else if (this.config.dialect == "mysql") {
+            MysqlDriver drv = this.getMysqlDriver();
+            if (this.txMysqlClient != null) {
+                res = drv.queryOn(this.txMysqlClient!, sql, params);
+            } else {
+                res = drv.query(sql, params);
+            }
+        }
+        this.emitQueryEvent(sql, t0, res.length());
+        return res;
+    }
+
+    public func execute(string sql, Param[] params): ExecResult {
+        this.ensureConnected();
+        int t0 = System.monotonicMs();
+        ExecResult res = new ExecResult(0, 0);
+        if (this.config.dialect == "sqlite") {
+            SqliteDriver drv = this.getSqliteDriver();
+            if (this.sqliteTxOwned) {
+                res = drv.executeLocked(sql, params);
+            } else {
+                res = drv.execute(sql, params);
+            }
+        } else if (this.config.dialect == "postgres") {
+            PostgresDriver drv = this.getPgDriver();
+            if (this.txPgClient != null) {
+                res = drv.executeOn(this.txPgClient!, sql, params);
+            } else {
+                res = drv.execute(sql, params);
+            }
+        } else if (this.config.dialect == "mysql") {
+            MysqlDriver drv = this.getMysqlDriver();
+            if (this.txMysqlClient != null) {
+                res = drv.executeOn(this.txMysqlClient!, sql, params);
+            } else {
+                res = drv.execute(sql, params);
+            }
+        }
+        this.emitQueryEvent(sql, t0, res.affectedRows);
+        return res;
+    }
+
+    public func execScript(string sql): void {
+        this.ensureConnected();
+        int t0 = System.monotonicMs();
+        if (this.config.dialect == "sqlite") {
+            SqliteDriver drv = this.getSqliteDriver();
+            if (this.sqliteTxOwned) {
+                drv.execScriptLocked(sql);
+            } else {
+                drv.execScript(sql);
+            }
+        } else if (this.config.dialect == "postgres") {
+            PostgresDriver drv = this.getPgDriver();
+            if (this.txPgClient != null) {
+                drv.execScriptOn(this.txPgClient!, sql);
+            } else {
+                drv.execScript(sql);
+            }
+        } else if (this.config.dialect == "mysql") {
+            MysqlDriver drv = this.getMysqlDriver();
+            if (this.txMysqlClient != null) {
+                drv.execScriptOn(this.txMysqlClient!, sql);
+            } else {
+                drv.execScript(sql);
+            }
+        }
+        this.emitQueryEvent(sql, t0, 0);
+    }
+
+    public func raw(string sql, Param[] params): Rows {
+        return this.query(sql, params);
+    }
+
+    public func execRaw(string sql, Param[] params): int {
+        return this.execute(sql, params).affectedRows;
+    }
+
+    private func createTxChild(): KestrelEngine {
+        KestrelEngine tx = new KestrelEngine(this.config);
+        this.connLock.lock();
+        try {
+            if (this.closedPermanently) {
+                throw new DatabaseError("[KESTREL_CONNECTION] Kestrel connection is closed");
+            }
+            if (this.sqliteBox.length() > 0) { tx.sqliteBox = [this.sqliteBox[0]]; }
+            if (this.pgBox.length() > 0) { tx.pgBox = [this.pgBox[0]]; }
+            if (this.mysqlBox.length() > 0) { tx.mysqlBox = [this.mysqlBox[0]]; }
+        } finally {
+            this.connLock.unlock();
+        }
+        tx.connected = true;
+        tx.isTxScope = true;
+        tx.txDepth = 1;
+        tx.queryHooks = this.snapshotHooks();
+        return tx;
+    }
+
+    /// Executes `work` inside an isolated ACID transaction (or nested SAVEPOINT if already inside a tx handle).
+    /// Passes a dedicated transaction-scoped `KestrelEngine` bound to its own pinned connection/lock!
+    public func transaction((KestrelEngine) => void work): void {
+        this.transactionWith("", work);
+    }
+
+    public func transactionWith(string isolation, (KestrelEngine) => void work): void {
+        this.ensureConnected();
+        Dialect d = this.dialect();
+
+        if (!this.isTxScope) {
+            // Top-level isolated transaction: pin a dedicated connection (PG/MySQL) or ACID txLock (SQLite)
+            KestrelEngine tx = this.createTxChild();
+            if (this.config.dialect == "sqlite") {
+                SqliteDriver drv = tx.sqliteBox[0];
+                drv.acquireTxLock();
+                tx.sqliteTxOwned = true;
+                bool committed = false;
+                try {
+                    string preIso = d.preBeginIsolationSql(isolation);
+                    if (preIso != "") { tx.execute(preIso, []); }
+                    tx.execute(d.beginSql(isolation), []);
+                    work(tx);
+                    tx.execute("COMMIT", []);
+                    committed = true;
+                } finally {
+                    if (!committed) {
+                        try { tx.execute("ROLLBACK", []); } catch (rbErr) {}
+                    }
+                    tx.closedPermanently = true;
+                    drv.releaseTxLock();
+                }
+                return;
+            }
+            if (this.config.dialect == "postgres") {
+                PostgresDriver drv = tx.pgBox[0];
+                PgClient pgConn = drv.acquireTxClient();
+                tx.txPgClient = pgConn;
+                bool committed = false;
+                try {
+                    string preIso = d.preBeginIsolationSql(isolation);
+                    if (preIso != "") { tx.execute(preIso, []); }
+                    tx.execute(d.beginSql(isolation), []);
+                    work(tx);
+                    tx.execute("COMMIT", []);
+                    committed = true;
+                } finally {
+                    if (!committed) {
+                        try { tx.execute("ROLLBACK", []); } catch (rbErr) {}
+                    }
+                    tx.closedPermanently = true;
+                    tx.txPgClient = null;
+                    drv.releaseTxClient(pgConn);
+                }
+                return;
+            }
+            if (this.config.dialect == "mysql") {
+                MysqlDriver drv = tx.mysqlBox[0];
+                MysqlClient myConn = drv.acquireTxClient();
+                tx.txMysqlClient = myConn;
+                bool committed = false;
+                bool cleanEnd = false;
+                try {
+                    // Both SET TRANSACTION ISOLATION LEVEL and START TRANSACTION run on the EXACT SAME pinned socket!
+                    string preIso = d.preBeginIsolationSql(isolation);
+                    if (preIso != "") { tx.execute(preIso, []); }
+                    tx.execute(d.beginSql(isolation), []);
+                    work(tx);
+                    tx.execute("COMMIT", []);
+                    committed = true;
+                    cleanEnd = true;
+                } finally {
+                    if (!committed) {
+                        try {
+                            tx.execute("ROLLBACK", []);
+                            cleanEnd = true;
+                        } catch (rbErr) {
+                            cleanEnd = false;
+                        }
+                    }
+                    tx.closedPermanently = true;
+                    tx.txMysqlClient = null;
+                    drv.releaseTxClient(myConn, cleanEnd && !myConn.closed);
+                }
+                return;
+            }
+            throw new DatabaseError("[KESTREL_INVALID_CONFIG] Unsupported dialect: " + this.config.dialect);
+        }
+
+        // Nested transaction on an already-pinned tx handle -> SQL SAVEPOINT
+        this.savepointSeq = this.savepointSeq + 1;
+        string sp = "kestrel_sp_" + this.savepointSeq;
+        this.execute(d.savepointSql(sp), []);
+        this.txDepth = this.txDepth + 1;
+        bool released = false;
+        try {
+            work(this);
+            this.execute(d.releaseSavepointSql(sp), []);
+            released = true;
+        } finally {
+            this.txDepth = this.txDepth - 1;
+            if (!released) {
+                try {
+                    this.execute(d.rollbackSavepointSql(sp), []);
+                    this.execute(d.releaseSavepointSql(sp), []);
+                } catch (spErr) {
+                    // Preserve the original failure
+                }
+            }
+        }
+    }
+
+    public func close(): void {
+        if (this.isTxScope) {
+            return;
+        }
+        this.connLock.lock();
+        try {
+            this.closedPermanently = true;
+            if (this.connected) {
+                if (this.config.dialect == "sqlite" && this.sqliteBox.length() > 0) {
+                    this.sqliteBox[0].close();
+                    this.sqliteBox = [];
+                } else if (this.config.dialect == "postgres" && this.pgBox.length() > 0) {
+                    this.pgBox[0].close();
+                    this.pgBox = [];
+                } else if (this.config.dialect == "mysql" && this.mysqlBox.length() > 0) {
+                    this.mysqlBox[0].close();
+                    this.mysqlBox = [];
+                }
+                this.connected = false;
+            }
+        } finally {
+            this.connLock.unlock();
+        }
+    }
+}

@@ -1,0 +1,137 @@
+// Application configuration value object for SyntraRide Real-Time.
+// Reads environment variables via `AppConfig.fromEnv()` for persistent server mode,
+// or can be constructed directly for loopback/E2E tests.
+import "system";
+
+public class AppConfig {
+    public string serviceName;
+    public string environment;
+    public string listenHost;
+    public int listenPort;
+    public int workerThreads;
+
+    // Database (SQLite WAL on disk)
+    public string dbPath;
+    public string migrationsDir;
+    public int dbBusyTimeoutMs;
+
+    // Redis
+    public string redisHost;
+    public int redisPort;
+    public int redisPoolSize;
+    public string rideEventsChannel;
+
+    // Object Storage (S3 SigV4)
+    public string s3Host;
+    public int s3Port;
+    public bool s3UseTls;
+    public string s3Region;
+    public string s3Bucket;
+    public string s3AccessKey;
+    public string s3SecretKey;
+
+    // Auth (JWT ES256 + RFC 7517 JWKS)
+    public string jwksHost;
+    public int jwksPort;
+    public string jwksPath;
+    public string jwtIssuer;
+    public string jwtAudience;
+
+    // Telemetry (OTLP)
+    public string otlpHost;
+    public int otlpPort;
+    public bool otlpUseTls;
+
+    // True when no external REDIS_HOST is configured and embedded loopback infra should boot automatically.
+    public bool useEmbeddedInfra;
+
+    new() {
+        this.serviceName = "syntraride-api";
+        this.environment = "production";
+        this.listenHost = "127.0.0.1";
+        this.listenPort = 0;
+        this.workerThreads = 2;
+
+        this.dbPath = "/tmp/syntraride_live.db";
+        this.migrationsDir = "db/migrations";
+        this.dbBusyTimeoutMs = 5000;
+
+        this.redisHost = "127.0.0.1";
+        this.redisPort = 6379;
+        this.redisPoolSize = 8;
+        this.rideEventsChannel = "rides:events";
+
+        this.s3Host = "127.0.0.1";
+        this.s3Port = 9000;
+        this.s3UseTls = false;
+        this.s3Region = "us-east-1";
+        this.s3Bucket = "syntraride-receipts";
+        this.s3AccessKey = "";
+        this.s3SecretKey = "";
+
+        this.jwksHost = "127.0.0.1";
+        this.jwksPort = 8081;
+        this.jwksPath = "/.well-known/jwks.json";
+        this.jwtIssuer = "https://auth.syntraride.app";
+        this.jwtAudience = "syntraride-api";
+
+        this.otlpHost = "127.0.0.1";
+        this.otlpPort = 4318;
+        this.otlpUseTls = false;
+
+        this.useEmbeddedInfra = true;
+    }
+
+    private static func envOr(string key, string fallback): string {
+        string v = System.getEnv(key);
+        if (v == "") {
+            return fallback;
+        }
+        return v;
+    }
+
+    private static func envIntOr(string key, int fallback): int {
+        string v = System.getEnv(key);
+        if (v == "") {
+            return fallback;
+        }
+        try {
+            return v.toInt();
+        } catch (e) {
+            return fallback;
+        }
+    }
+
+    /// Loads persistent server settings from environment variables with sensible local defaults:
+    ///   HOST=127.0.0.1, PORT=8080, WORKERS=4, DB_PATH=syntraride.db
+    /// If REDIS_HOST is unset, embedded loopback infra (Redis/S3/OTLP/JWKS) boots automatically.
+    public static func fromEnv(): AppConfig {
+        AppConfig cfg = new AppConfig();
+        cfg.environment = AppConfig.envOr("SYNTRARIDE_ENV", "development");
+        cfg.listenHost = AppConfig.envOr("HOST", "127.0.0.1");
+        cfg.listenPort = AppConfig.envIntOr("PORT", 8080);
+        cfg.workerThreads = AppConfig.envIntOr("WORKERS", 4);
+        cfg.dbPath = AppConfig.envOr("DB_PATH", "syntraride.db");
+        cfg.migrationsDir = AppConfig.envOr("MIGRATIONS_DIR", "db/migrations");
+
+        string extRedis = System.getEnv("REDIS_HOST");
+        if (extRedis != "") {
+            cfg.useEmbeddedInfra = false;
+            cfg.redisHost = extRedis;
+            cfg.redisPort = AppConfig.envIntOr("REDIS_PORT", 6379);
+            cfg.s3Host = AppConfig.envOr("S3_HOST", "127.0.0.1");
+            cfg.s3Port = AppConfig.envIntOr("S3_PORT", 9000);
+            cfg.s3Region = AppConfig.envOr("S3_REGION", "us-east-1");
+            cfg.s3Bucket = AppConfig.envOr("S3_BUCKET", "syntraride-receipts");
+            cfg.s3AccessKey = AppConfig.envOr("S3_ACCESS_KEY", "syntraride");
+            cfg.s3SecretKey = AppConfig.envOr("S3_SECRET_KEY", "syntraride123");
+            cfg.jwksHost = AppConfig.envOr("JWKS_HOST", "127.0.0.1");
+            cfg.jwksPort = AppConfig.envIntOr("JWKS_PORT", 8081);
+            cfg.otlpHost = AppConfig.envOr("OTLP_HOST", "127.0.0.1");
+            cfg.otlpPort = AppConfig.envIntOr("OTLP_PORT", 4318);
+        } else {
+            cfg.useEmbeddedInfra = true;
+        }
+        return cfg;
+    }
+}

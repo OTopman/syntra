@@ -1,0 +1,33 @@
+// Health & Prometheus metrics routes module.
+import "redis";
+import "web";
+import "generated/kestrel";
+import "modules/telemetry/telemetry_module";
+
+public class HealthRoutes {
+    public static func register(App app, Kestrel db, RedisPool redisPool, TelemetryModule telemetry): void {
+        // Health check verifying live SQLite + Redis connectivity
+        app.get("/health", (Context ctx) => {
+            bool dbOk = db.ping();
+            bool rOk = redisPool.ping() == "PONG";
+            if (dbOk && rOk) {
+                ctx.status(200).json("{\"status\":\"ok\",\"db\":\"sqlite\",\"redis\":\"pong\"}");
+            } else {
+                ctx.status(503).json("{\"status\":\"degraded\"}");
+            }
+        })
+        .tag("Health")
+        .summary("Health check (SQLite + Redis)")
+        .publicRoute();
+
+        // Live Prometheus /metrics scrape endpoint
+        app.get("/metrics", (Context ctx) => {
+            ctx.status(200);
+            ctx.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+            ctx.text(telemetry.renderPrometheus());
+        })
+        .tag("Health")
+        .summary("Prometheus metrics exposition")
+        .publicRoute();
+    }
+}

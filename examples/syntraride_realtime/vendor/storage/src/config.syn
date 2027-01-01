@@ -1,0 +1,215 @@
+// Production-Hardened Object Storage Configuration, Error & Result Types (AWS S3 / R2 / MinIO)
+
+/// Structured S3-compatible object storage error carrying HTTP status and S3 error code.
+public class S3Error extends NetworkError {
+    public int statusCode;
+    public string s3Code;
+
+    new(int status, string code, string msg) {
+        super(msg);
+        this.statusCode = status;
+        this.s3Code = code;
+    }
+}
+
+/// Configuration for AWS S3, Cloudflare R2, MinIO, or any S3-compatible endpoint.
+public class S3Config {
+    public string host;
+    public int port;
+    public bool useTls;
+    public string region;
+    public string bucket;
+    public string accessKey;
+    public string secretKey;
+    public string sessionToken;
+    public bool usePathStyle;
+    public string caCertPath;
+    public int ioTimeoutMs;
+    public int maxRetries;
+
+    /// Validates an S3 host/region/bucket/accountId segment against injection characters.
+    public static func validateSegment(string val, string label): void {
+        if (val.length() == 0) {
+            throw new ValueError("S3Config " + label + " cannot be empty");
+        }
+        int i = 0;
+        while (i < val.length()) {
+            int c = val.charCodeAt(i);
+            if (c <= 32 || c >= 127 || c == 47 || c == 63 || c == 35 || c == 64) {
+                throw new ValueError("S3Config invalid character in " + label + ": '" + val + "'");
+            }
+            i = i + 1;
+        }
+    }
+
+    /// Creates an isolated shallow clone with updated endpoint/region (for thread-safe redirects).
+    public func cloneWith(string h, int p, bool tls, string reg): S3Config {
+        S3Config c = new S3Config(h, p, tls, reg, this.bucket, this.usePathStyle);
+        c.accessKey = this.accessKey;
+        c.secretKey = this.secretKey;
+        c.sessionToken = this.sessionToken;
+        c.caCertPath = this.caCertPath;
+        c.ioTimeoutMs = this.ioTimeoutMs;
+        c.maxRetries = this.maxRetries;
+        return c;
+    }
+
+    new(string h, int p, bool tls, string reg, string bkt, bool pathStyle) {
+        S3Config.validateSegment(h, "host");
+        S3Config.validateSegment(reg, "region");
+        S3Config.validateSegment(bkt, "bucket");
+        if (p < 1 || p > 65535) {
+            throw new ValueError("S3Config port must be in 1..65535, got " + p);
+        }
+        this.host = h.toLower();
+        this.port = p;
+        this.useTls = tls;
+        this.region = reg;
+        this.bucket = bkt;
+        this.accessKey = "";
+        this.secretKey = "";
+        this.sessionToken = "";
+        this.usePathStyle = pathStyle;
+        this.caCertPath = "";
+        this.ioTimeoutMs = 30000;
+        this.maxRetries = 3;
+    }
+
+    /// Standard AWS S3 endpoint (virtual-hosted style by default; auto-selects path-style for dotted bucket names to preserve TLS wildcard validation).
+    public static func aws(string region, string bucket): S3Config {
+        S3Config.validateSegment(region, "region");
+        S3Config.validateSegment(bucket, "bucket");
+        if (bucket.indexOf(".") >= 0) {
+            return new S3Config("s3." + region + ".amazonaws.com", 443, true, region, bucket, true);
+        }
+        return new S3Config(bucket + ".s3." + region + ".amazonaws.com", 443, true, region, bucket, false);
+    }
+
+    /// Cloudflare R2 path-style endpoint (`<accountId>.r2.cloudflarestorage.com:443`, region `"auto"`).
+    public static func r2(string accountId, string bucket): S3Config {
+        S3Config.validateSegment(accountId, "accountId");
+        return new S3Config(accountId + ".r2.cloudflarestorage.com", 443, true, "auto", bucket, true);
+    }
+
+    /// S3-compatible endpoint (MinIO, LocalStack, Ceph, DigitalOcean Spaces, self-hosted).
+    public static func endpoint(string host, int port, bool useTls, string region, string bucket): S3Config {
+        return new S3Config(host, port, useTls, region, bucket, true);
+    }
+
+    public func credentials(string accessKeyId, string secretAccessKey): S3Config {
+        if (accessKeyId.length() == 0 || secretAccessKey.length() == 0) {
+            throw new ValueError("S3Config credentials accessKey and secretKey cannot be empty");
+        }
+        this.accessKey = accessKeyId;
+        this.secretKey = secretAccessKey;
+        return this;
+    }
+
+    public func token(string stsSessionToken): S3Config {
+        this.sessionToken = stsSessionToken;
+        return this;
+    }
+
+    public func pathStyle(bool enable): S3Config {
+        this.usePathStyle = enable;
+        string vhostAws = this.bucket.toLower() + ".s3." + this.region.toLower() + ".amazonaws.com";
+        string pathAws = "s3." + this.region.toLower() + ".amazonaws.com";
+        if (enable && this.host == vhostAws) {
+            this.host = pathAws;
+        } else if (enable == false && this.host == pathAws && this.bucket.indexOf(".") < 0) {
+            this.host = vhostAws;
+        }
+        return this;
+    }
+
+    public func caCert(string pemPath): S3Config {
+        this.caCertPath = pemPath;
+        return this;
+    }
+
+    public func timeoutMs(int ms): S3Config {
+        this.ioTimeoutMs = ms;
+        return this;
+    }
+
+    public func retries(int n): S3Config {
+        if (n < 0) { this.maxRetries = 0; }
+        else { this.maxRetries = n; }
+        return this;
+    }
+}
+
+/// Downloaded S3 object payload with binary-safe bytes and response metadata.
+public class S3Object {
+    public string key;
+    public int[] data;
+    public string contentType;
+    public string etag;
+    public int contentLength;
+
+    new(string k, int[] bytes, string ct, string tag) {
+        this.key = k;
+        this.data = bytes;
+        this.contentType = ct;
+        this.etag = tag;
+        this.contentLength = bytes.length();
+    }
+}
+
+/// Metadata returned by `S3Client.headObject(key)`.
+public class S3HeadInfo {
+    public string key;
+    public int contentLength;
+    public string contentType;
+    public string etag;
+    public string lastModified;
+
+    new(string k, int len, string ct, string tag, string lm) {
+        this.key = k;
+        this.contentLength = len;
+        this.contentType = ct;
+        this.etag = tag;
+        this.lastModified = lm;
+    }
+}
+
+/// Single entry returned inside `S3ListResult.objects` (`ListObjectsV2`).
+public class S3ObjectSummary {
+    public string key;
+    public int size;
+    public string etag;
+    public string lastModified;
+
+    new(string k, int sz, string tag, string lm) {
+        this.key = k;
+        this.size = sz;
+        this.etag = tag;
+        this.lastModified = lm;
+    }
+}
+
+/// Paginated response from `S3Client.listObjects(...)` (`ListObjectsV2`).
+public class S3ListResult {
+    public S3ObjectSummary[] objects;
+    public string[] commonPrefixes;
+    public bool isTruncated;
+    public string? nextContinuationToken;
+
+    new(S3ObjectSummary[] objs, string[] prefixes, bool trunc, string? nextTok) {
+        this.objects = objs;
+        this.commonPrefixes = prefixes;
+        this.isTruncated = trunc;
+        this.nextContinuationToken = nextTok;
+    }
+}
+
+/// Uploaded part metadata required for `S3Client.completeMultipartUpload(...)`.
+public class S3CompletedPart {
+    public int partNumber;
+    public string etag;
+
+    new(int num, string tag) {
+        this.partNumber = num;
+        this.etag = tag;
+    }
+}

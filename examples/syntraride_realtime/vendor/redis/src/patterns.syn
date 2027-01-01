@@ -1,0 +1,55 @@
+// Distributed Lock & Fixed-Window Rate Limiter Value Models
+
+/// Token-protected distributed lock handle acquired via `SET key token NX PX ttlMs`.
+public class RedisLock {
+    public string key;
+    public string token;
+    public int ttlMs;
+
+    new(string k, string tok, int ttl) {
+        this.key = k;
+        this.token = tok;
+        this.ttlMs = ttl;
+    }
+}
+
+/// Outcome of a Redis rate-limit check (`checkRateLimit`).
+public class RateLimitResult {
+    public bool allowed;
+    public int remaining;
+    public int limit;
+    public int retryAfterSec;
+
+    new(bool ok, int rem, int lim, int retrySec) {
+        this.allowed = ok;
+        this.remaining = rem;
+        this.limit = lim;
+        this.retryAfterSec = retrySec;
+    }
+}
+
+import "crypto";
+
+/// Decoded Redis Pub/Sub message (preserving both UTF-8 `payload` and binary-safe `payloadBytes`).
+public class RedisMessage {
+    public string kind;
+    public string channel;
+    public string pattern;
+    public string payload;
+    public int[] payloadBytes;
+
+    new(string k, string ch, string pat, string body) {
+        this.kind = k;
+        this.channel = ch;
+        this.pattern = pat;
+        this.payload = body;
+        this.payloadBytes = Sha256.utf8Bytes(body);
+    }
+
+    /// Constructs a binary-safe `RedisMessage` preserving exact raw bytes (including NUL and non-UTF8 bytes).
+    public static func fromBytes(string k, string ch, string pat, string textFallback, int[] rawBytes): RedisMessage {
+        RedisMessage m = new RedisMessage(k, ch, pat, textFallback);
+        m.payloadBytes = rawBytes;
+        return m;
+    }
+}

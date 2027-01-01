@@ -1,0 +1,9 @@
+// Package.syn - Syntra Redis Client (RESP2/RESP3, TLS, Pool, Pub/Sub, Locks, Rate Limiter)
+package Config {
+    name = "redis"
+    version = "0.1.0"
+    edition = "2026"
+
+    dependencies = [
+    ]
+}

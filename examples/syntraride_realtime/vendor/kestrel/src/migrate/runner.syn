@@ -1,0 +1,478 @@
+// Kestrel Migration Runner: `_kestrel_migrations` SHA-256 checksum drift detection,
+// `_kestrel_lock` concurrency guard, atomic migrate/rollback/status/push & directory I/O.
+import "crypto";
+import "datetime";
+import "file";
+import "string_builder";
+import "system";
+import "codec";
+import "types";
+import "client";
+import "schema/ast";
+import "schema/snapshot";
+import "migrate/diff";
+import "migrate/ddl";
+import "migrate/introspect";
+
+public class MigrationFile {
+    public string id;
+    public string name;
+    public string upSql;
+    public string downSql;
+    public string checksum;
+
+    new(string id, string name, string upSql, string downSql) {
+        this.id = id;
+        this.name = name;
+        this.upSql = upSql;
+        this.downSql = downSql;
+        this.checksum = Sha256.hash(upSql);
+    }
+}
+
+public class MigrationStatusItem {
+    public string id;
+    public string status;       // "APPLIED" | "PENDING" | "DRIFT"
+    public string appliedAt;
+
+    new(string id, string status, string appliedAt) {
+        this.id = id;
+        this.status = status;
+        this.appliedAt = appliedAt;
+    }
+}
+
+public class MigrationRunner {
+    private static func ensureMetaTables(KestrelEngine db): void {
+        string d = db.dialectName();
+        if (d == "mysql") {
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS `_kestrel_migrations` (`id` VARCHAR(128) PRIMARY KEY, `name` VARCHAR(255) NOT NULL, `checksum` VARCHAR(64) NOT NULL, `applied_at` VARCHAR(64) NOT NULL)",
+                []
+            );
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS `_kestrel_lock` (`id` INT PRIMARY KEY, `locked_at` VARCHAR(128) NOT NULL)",
+                []
+            );
+            return;
+        }
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS \"_kestrel_migrations\" (\"id\" TEXT PRIMARY KEY, \"name\" TEXT NOT NULL, \"checksum\" TEXT NOT NULL, \"applied_at\" TEXT NOT NULL)",
+            []
+        );
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS \"_kestrel_lock\" (\"id\" INTEGER PRIMARY KEY, \"locked_at\" TEXT NOT NULL)",
+            []
+        );
+    }
+
+    private static func lockTimestampPrefix(string lockedAtVal): string {
+        int pipeIdx = lockedAtVal.indexOf("|");
+        if (pipeIdx > 0) {
+            return lockedAtVal.substring(0, pipeIdx);
+        }
+        return lockedAtVal;
+    }
+
+    private static func acquireLock(KestrelEngine db): string {
+        string lockToken = KestrelCodec.nowIsoUtc() + "|" + KestrelCodec.uuidV4();
+        try {
+            db.execute(
+                "INSERT INTO _kestrel_lock (id, locked_at) VALUES (?, ?)",
+                [Param.ofInt(1), Param.ofStr(lockToken)]
+            );
+            return lockToken;
+        } catch (err) {
+            // Check if the existing lock is stale (> 5 minutes old) and reclaim atomically via compare-and-delete
+            try {
+                Rows lr = db.query("SELECT locked_at FROM _kestrel_lock WHERE id = ?", [Param.ofInt(1)]);
+                if (lr.length() > 0) {
+                    string lockedAt = lr.at(0).getString("locked_at");
+                    string lockedTs = MigrationRunner.lockTimestampPrefix(lockedAt);
+                    string cutoffIso = DateTime.fromUnixMs(System.timeMs() - 300000).toIso8601();
+                    if (lockedTs != "" && MigrationRunner.compareStrings(lockedTs, cutoffIso) < 0) {
+                        ExecResult del = db.execute(
+                            "DELETE FROM _kestrel_lock WHERE id = ? AND locked_at = ?",
+                            [Param.ofInt(1), Param.ofStr(lockedAt)]
+                        );
+                        if (del.affectedRows > 0) {
+                            string reclaimedToken = KestrelCodec.nowIsoUtc() + "|" + KestrelCodec.uuidV4();
+                            db.execute(
+                                "INSERT INTO _kestrel_lock (id, locked_at) VALUES (?, ?)",
+                                [Param.ofInt(1), Param.ofStr(reclaimedToken)]
+                            );
+                            return reclaimedToken;
+                        }
+                    }
+                }
+            } catch (reclaimErr) {
+                // Fall through to report lock held error
+            }
+            throw new DatabaseError("[KESTREL_MIGRATION_LOCK] Another Kestrel migration process holds _kestrel_lock (" + err.message + ")");
+        }
+    }
+
+    private static func releaseLock(KestrelEngine db, string lockToken): void {
+        try {
+            db.execute(
+                "DELETE FROM _kestrel_lock WHERE id = ? AND locked_at = ?",
+                [Param.ofInt(1), Param.ofStr(lockToken)]
+            );
+        } catch (err) {
+            // Best-effort lock release
+        }
+    }
+
+    /// Manually releases a stuck migration lock after verifying no other migration process is active.
+    public static func forceReleaseLock(KestrelEngine db): void {
+        MigrationRunner.ensureMetaTables(db);
+        db.execute("DELETE FROM _kestrel_lock WHERE id = ?", [Param.ofInt(1)]);
+    }
+
+    /// Executes a SQL migration batch cleanly (plus an optional atomic metadata record statement
+    /// inside the same transaction), honoring SQLite's rule that `PRAGMA foreign_keys = OFF/ON`
+    /// must run OUTSIDE an active transaction!
+    public static func execSqlBatch(KestrelEngine db, string sql): void {
+        MigrationRunner.execSqlBatchWithRecord(db, sql, "", []);
+    }
+
+    private static func execSqlBatchWithRecord(KestrelEngine db, string sql, string recordSql, Param[] recordParams): void {
+        string[] stmts = DdlEmitter.splitStatements(sql);
+        if (stmts.length() == 0 && recordSql == "") {
+            return;
+        }
+        bool toggleSqliteFk = false;
+        string[] txStmts = [];
+        int i = 0;
+        while (i < stmts.length()) {
+            string s = stmts[i].trim();
+            string up = s.toUpperCase();
+            if (db.dialectName() == "sqlite" && up == "PRAGMA FOREIGN_KEYS = OFF") {
+                toggleSqliteFk = true;
+            } else if (db.dialectName() == "sqlite" && up == "PRAGMA FOREIGN_KEYS = ON") {
+                toggleSqliteFk = true;
+            } else if (s != "") {
+                txStmts.push(s);
+            }
+            i = i + 1;
+        }
+
+        if (toggleSqliteFk) {
+            db.execute("PRAGMA foreign_keys = OFF", []);
+        }
+        try {
+            db.transaction((KestrelEngine tx) => {
+                int j = 0;
+                while (j < txStmts.length()) {
+                    tx.execute(txStmts[j], []);
+                    j = j + 1;
+                }
+                if (recordSql != "") {
+                    tx.execute(recordSql, recordParams);
+                }
+            });
+        } finally {
+            if (toggleSqliteFk) {
+                db.execute("PRAGMA foreign_keys = ON", []);
+            }
+        }
+    }
+
+    /// Verifies checksums of all previously applied migrations and applies every pending migration in order.
+    public static func applyAll(KestrelEngine db, MigrationFile[] files): string[] {
+        MigrationRunner.ensureMetaTables(db);
+        string lockToken = MigrationRunner.acquireLock(db);
+        try {
+            Rows existing = db.query("SELECT id, checksum, applied_at FROM _kestrel_migrations ORDER BY id ASC", []);
+            Map<string, string> appliedChecksums = new Map<string, string>();
+            int ei = 0;
+            while (ei < existing.length()) {
+                appliedChecksums.set(existing.at(ei).getString("id"), existing.at(ei).getString("checksum"));
+                ei = ei + 1;
+            }
+
+            string[] newlyApplied = [];
+            int fi = 0;
+            while (fi < files.length()) {
+                MigrationFile mf = files[fi];
+                if (appliedChecksums.has(mf.id)) {
+                    string recorded = appliedChecksums.get(mf.id);
+                    if (recorded != mf.checksum) {
+                        throw new DatabaseError("[KESTREL_MIGRATION_DRIFT] Applied migration '" + mf.id + "' was modified on disk! Expected SHA-256 " + recorded + ", found " + mf.checksum);
+                    }
+                    fi = fi + 1;
+                    continue;
+                }
+
+                // Execute migration DDL and record `_kestrel_migrations` row atomically in the same transaction
+                MigrationRunner.execSqlBatchWithRecord(
+                    db,
+                    mf.upSql,
+                    "INSERT INTO _kestrel_migrations (id, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
+                    [Param.ofStr(mf.id), Param.ofStr(mf.name), Param.ofStr(mf.checksum), Param.ofStr(KestrelCodec.nowIsoUtc())]
+                );
+                newlyApplied.push(mf.id);
+                fi = fi + 1;
+            }
+            return newlyApplied;
+        } finally {
+            MigrationRunner.releaseLock(db, lockToken);
+        }
+    }
+
+    /// Rolls back the most recent `steps` applied migrations using their `down.sql`.
+    public static func rollback(KestrelEngine db, MigrationFile[] files, int steps): string[] {
+        MigrationRunner.ensureMetaTables(db);
+        string lockToken = MigrationRunner.acquireLock(db);
+        try {
+            Rows applied = db.query("SELECT id FROM _kestrel_migrations ORDER BY id DESC", []);
+            Map<string, MigrationFile> byId = new Map<string, MigrationFile>();
+            int fi = 0;
+            while (fi < files.length()) {
+                byId.set(files[fi].id, files[fi]);
+                fi = fi + 1;
+            }
+
+            string[] rolledBack = [];
+            int count = 0;
+            int ai = 0;
+            while (ai < applied.length() && count < steps) {
+                string id = applied.at(ai).getString("id");
+                if (!byId.has(id)) {
+                    throw new DatabaseError("[KESTREL_MIGRATION_DRIFT] Cannot roll back '" + id + "': migration file missing from directory");
+                }
+                MigrationFile mf = byId.get(id);
+                MigrationRunner.execSqlBatchWithRecord(
+                    db,
+                    mf.downSql,
+                    "DELETE FROM _kestrel_migrations WHERE id = ?",
+                    [Param.ofStr(id)]
+                );
+                rolledBack.push(id);
+                count = count + 1;
+                ai = ai + 1;
+            }
+            return rolledBack;
+        } finally {
+            MigrationRunner.releaseLock(db, lockToken);
+        }
+    }
+
+    public static func status(KestrelEngine db, MigrationFile[] files): MigrationStatusItem[] {
+        MigrationRunner.ensureMetaTables(db);
+        Rows existing = db.query("SELECT id, checksum, applied_at FROM _kestrel_migrations ORDER BY id ASC", []);
+        Map<string, string> checksums = new Map<string, string>();
+        Map<string, string> times = new Map<string, string>();
+        int ei = 0;
+        while (ei < existing.length()) {
+            string id = existing.at(ei).getString("id");
+            checksums.set(id, existing.at(ei).getString("checksum"));
+            times.set(id, existing.at(ei).getString("applied_at"));
+            ei = ei + 1;
+        }
+
+        MigrationStatusItem[] items = [];
+        int fi = 0;
+        while (fi < files.length()) {
+            MigrationFile mf = files[fi];
+            if (checksums.has(mf.id)) {
+                string st = "APPLIED";
+                if (checksums.get(mf.id) != mf.checksum) {
+                    st = "DRIFT";
+                }
+                items.push(new MigrationStatusItem(mf.id, st, times.get(mf.id)));
+            } else {
+                items.push(new MigrationStatusItem(mf.id, "PENDING", ""));
+            }
+            fi = fi + 1;
+        }
+        return items;
+    }
+
+    /// Direct schema push for dev workflows: introspects live DB, diffs against desired schema, applies DDL.
+    public static func push(KestrelEngine db, KestrelSchema desired, bool allowDestructive): DdlPlan {
+        KestrelSchema current = SchemaIntrospector.introspect(db);
+        SchemaDiff diff = SchemaDiffer.diff(current, desired);
+        if (diff.isEmpty()) {
+            return new DdlPlan([], []);
+        }
+        DdlPlan plan = DdlEmitter.emitPlan(current, desired, diff, db.dialectName(), allowDestructive);
+        MigrationRunner.execSqlBatch(db, plan.upSql);
+        return plan;
+    }
+
+    // ── Directory-backed migration helpers for `kestrel generate` / `kestrel migrate` ──
+
+    private static func compareStrings(string a, string b): int {
+        int la = a.length();
+        int lb = b.length();
+        int n = la;
+        if (lb < n) {
+            n = lb;
+        }
+        int i = 0;
+        while (i < n) {
+            int ca = a.charCodeAt(i);
+            int cb = b.charCodeAt(i);
+            if (ca != cb) {
+                return ca - cb;
+            }
+            i = i + 1;
+        }
+        return la - lb;
+    }
+
+    private static func sortStrings(string[] arr): string[] {
+        string[] out = [];
+        int i = 0;
+        while (i < arr.length()) {
+            out.push(arr[i]);
+            i = i + 1;
+        }
+        // Simple insertion sort (small migration counts, 100% deterministic lexicographic order)
+        int a = 1;
+        while (a < out.length()) {
+            string key = out[a];
+            int b = a - 1;
+            while (b >= 0 && MigrationRunner.compareStrings(out[b], key) > 0) {
+                out[b + 1] = out[b];
+                b = b - 1;
+            }
+            out[b + 1] = key;
+            a = a + 1;
+        }
+        return out;
+    }
+
+    private static func pad4(int n): string {
+        if (n < 10) {
+            return "000" + n;
+        }
+        if (n < 100) {
+            return "00" + n;
+        }
+        if (n < 1000) {
+            return "0" + n;
+        }
+        return "" + n;
+    }
+
+    public static func loadDirectory(string migrationsDir): MigrationFile[] {
+        if (!Dir.exists(migrationsDir)) {
+            return [];
+        }
+        string[] entries = MigrationRunner.sortStrings(Dir.list(migrationsDir));
+        MigrationFile[] files = [];
+        int i = 0;
+        while (i < entries.length()) {
+            string entry = entries[i];
+            string sub = migrationsDir + "/" + entry;
+            string upPath = sub + "/up.sql";
+            string downPath = sub + "/down.sql";
+            if (File.isDir(sub) && File.exists(upPath)) {
+                string upSql = File.readText(upPath);
+                string downSql = "";
+                if (File.exists(downPath)) {
+                    downSql = File.readText(downPath);
+                }
+                files.push(new MigrationFile(entry, entry, upSql, downSql));
+            }
+            i = i + 1;
+        }
+        return files;
+    }
+
+    /// Sanitizes a migration name strictly to `[a-z0-9_]` so path traversal (`../../evil`, `/`, `.`) is impossible.
+    public static func sanitizeMigrationName(string rawName): string {
+        string snake = KestrelCodec.toSnakeCase(rawName).toLowerCase();
+        StringBuilder sb = new StringBuilder();
+        bool prevUnderscore = true;
+        int i = 0;
+        int n = snake.length();
+        while (i < n && sb.length() < 48) {
+            int c = snake.charCodeAt(i);
+            bool ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+            if (ok) {
+                sb.append(snake.charAt(i));
+                prevUnderscore = false;
+            } else if (!prevUnderscore) {
+                sb.append("_");
+                prevUnderscore = true;
+            }
+            i = i + 1;
+        }
+        string out = sb.toString();
+        while (out.endsWith("_")) {
+            out = out.substring(0, out.length() - 1);
+        }
+        if (out == "") {
+            return "migration";
+        }
+        return out;
+    }
+
+    private static func parseLeadingMigrationSeq(string folderId): int {
+        int i = 0;
+        int n = folderId.length();
+        while (i < n && folderId.charCodeAt(i) >= 48 && folderId.charCodeAt(i) <= 57) {
+            i = i + 1;
+        }
+        if (i == 0) {
+            return 0;
+        }
+        try {
+            return KestrelCodec.parseIntStrict(folderId.substring(0, i));
+        } catch (e) {
+            return 0;
+        }
+    }
+
+    /// Generates the next numbered migration directory (`NNNN_<name>/{up.sql, down.sql}`) from
+    /// `migrationsDir/snapshot.json` -> `desired`, updating `snapshot.json` on disk.
+    /// Returns the created migration folder ID, or `""` if no schema changes were detected.
+    public static func generateMigrationDir(
+        string migrationsDir,
+        string migrationName,
+        KestrelSchema desired,
+        string dialectOverride,
+        bool allowDestructive
+    ): string {
+        string dialect = desired.sourceDialect;
+        if (dialectOverride != "") {
+            dialect = dialectOverride;
+        }
+        string snapPath = migrationsDir + "/snapshot.json";
+        KestrelSchema prev = new KestrelSchema(dialect);
+        if (File.exists(snapPath)) {
+            prev = KestrelSnapshot.fromJson(File.readText(snapPath));
+        }
+        SchemaDiff diff = SchemaDiffer.diff(prev, desired);
+        if (diff.isEmpty()) {
+            return "";
+        }
+        DdlPlan plan = DdlEmitter.emitPlan(prev, desired, diff, dialect, allowDestructive);
+
+        if (!Dir.exists(migrationsDir)) {
+            Dir.create(migrationsDir);
+        }
+        MigrationFile[] existing = MigrationRunner.loadDirectory(migrationsDir);
+        int maxSeq = 0;
+        int ei = 0;
+        while (ei < existing.length()) {
+            int seq = MigrationRunner.parseLeadingMigrationSeq(existing[ei].id);
+            if (seq > maxSeq) {
+                maxSeq = seq;
+            }
+            ei = ei + 1;
+        }
+        int nextNum = maxSeq + 1;
+        string safeName = MigrationRunner.sanitizeMigrationName(migrationName);
+        string folderId = MigrationRunner.pad4(nextNum) + "_" + safeName;
+        string folderPath = migrationsDir + "/" + folderId;
+        Dir.create(folderPath);
+        File.writeText(folderPath + "/up.sql", plan.upSql);
+        File.writeText(folderPath + "/down.sql", plan.downSql);
+        File.writeText(snapPath, KestrelSnapshot.toJson(desired));
+        return folderId;
+    }
+}

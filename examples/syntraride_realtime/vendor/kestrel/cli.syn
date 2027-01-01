@@ -1,0 +1,285 @@
+// Kestrel Standalone CLI (`packages/kestrel/cli.syn`)
+// Runs via `syn run packages/kestrel/cli.syn -- <cmd>` OR compiles to a native binary:
+// `syn build --release packages/kestrel/cli.syn -o kestrel`
+//
+// Commands:
+//   kestrel validate   [--schema db/schema.kestrel] [--queries db/queries.sql]
+//   kestrel generate   --name <name> [--schema db/schema.kestrel] [--queries db/queries.sql] [--dir db/migrations] [--out src/generated/kestrel.syn] [--dialect sqlite|postgres|mysql] [--allow-destructive]
+//   kestrel client     [--schema db/schema.kestrel] [--queries db/queries.sql] [--out src/generated/kestrel.syn]
+//   kestrel migrate    --url <url> [--dir db/migrations]
+//   kestrel rollback   --url <url> [--dir db/migrations] [--steps 1]
+//   kestrel status     --url <url> [--dir db/migrations]
+//   kestrel push       --url <url> [--schema db/schema.kestrel] [--allow-destructive]
+//   kestrel introspect --url <url> [--out db/schema.kestrel]
+import "file";
+import "system";
+import "kestrel";
+
+func getFlag(string[] args, string flagName, string fallback): string {
+    int i = 0;
+    while (i < args.length()) {
+        if (args[i] == flagName && i + 1 < args.length()) {
+            return args[i + 1];
+        }
+        if (args[i].startsWith(flagName + "=")) {
+            return args[i].substring(flagName.length() + 1, args[i].length());
+        }
+        i = i + 1;
+    }
+    return fallback;
+}
+
+func hasFlag(string[] args, string flagName): bool {
+    int i = 0;
+    while (i < args.length()) {
+        if (args[i] == flagName) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+func ensureParentDirs(string filePath): void {
+    int lastSlash = KestrelCodec.lastIndexOfChar(filePath, "/");
+    if (lastSlash <= 0) {
+        return;
+    }
+    string dirPart = filePath.substring(0, lastSlash);
+    string[] parts = dirPart.split("/");
+    string cur = "";
+    int i = 0;
+    while (i < parts.length()) {
+        string seg = parts[i];
+        if (seg == "" && i == 0) {
+            cur = "/";
+        } else if (seg != "") {
+            if (cur == "" || cur == "/") {
+                cur = cur + seg;
+            } else {
+                cur = cur + "/" + seg;
+            }
+            if (!Dir.exists(cur)) {
+                Dir.create(cur);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+func loadSchemaAndQueries(string schemaPath, string queriesPath): KestrelSchema {
+    if (!File.exists(schemaPath)) {
+        throw new DatabaseError("[KESTREL_CLI] Schema file not found: " + schemaPath);
+    }
+    return SchemaValidator.parseAndValidate(File.readText(schemaPath));
+}
+
+func loadOptionalQueries(string queriesPath, KestrelSchema schema): SqlQueryDef[] {
+    if (queriesPath != "" && File.exists(queriesPath)) {
+        return SqlAnalyzer.parseAndAnalyze(File.readText(queriesPath), schema);
+    }
+    return [];
+}
+
+func printUsage(): void {
+    println("Kestrel v0.1.0 — Standalone Type-Safe Database & SQL Toolkit for Syntra");
+    println("");
+    println("Commands:");
+    println("  validate   [--schema db/schema.kestrel] [--queries db/queries.sql]");
+    println("  generate   --name <name> [--schema db/schema.kestrel] [--queries db/queries.sql] [--dir db/migrations] [--out src/generated/kestrel.syn] [--dialect sqlite|postgres|mysql] [--allow-destructive]");
+    println("  client     [--schema db/schema.kestrel] [--queries db/queries.sql] [--out src/generated/kestrel.syn]");
+    println("  migrate    --url <url> [--dir db/migrations]");
+    println("  rollback   --url <url> [--dir db/migrations] [--steps 1]");
+    println("  status     --url <url> [--dir db/migrations]");
+    println("  push       --url <url> [--schema db/schema.kestrel] [--allow-destructive]");
+    println("  introspect --url <url> [--out db/schema.kestrel]");
+}
+
+func main(): void {
+    string[] rawArgs = System.args();
+    // System.args() contains CLI arguments starting at index 0; tolerate optional leading "--" or script path.
+    int cmdIdx = 0;
+    if (cmdIdx < rawArgs.length() && (rawArgs[cmdIdx].endsWith(".syn") || rawArgs[cmdIdx].endsWith("/kestrel") || rawArgs[cmdIdx] == "kestrel")) {
+        cmdIdx = cmdIdx + 1;
+    }
+    if (cmdIdx < rawArgs.length() && rawArgs[cmdIdx] == "--") {
+        cmdIdx = cmdIdx + 1;
+    }
+    if (cmdIdx >= rawArgs.length()) {
+        printUsage();
+        return;
+    }
+
+    string cmd = rawArgs[cmdIdx];
+    string[] args = [];
+    int i = cmdIdx + 1;
+    while (i < rawArgs.length()) {
+        args.push(rawArgs[i]);
+        i = i + 1;
+    }
+
+    if (cmd == "--help" || cmd == "-h" || cmd == "help") {
+        printUsage();
+        return;
+    }
+
+    string schemaPath = getFlag(args, "--schema", "db/schema.kestrel");
+    string queriesPath = getFlag(args, "--queries", "db/queries.sql");
+    string migrationsDir = getFlag(args, "--dir", "db/migrations");
+    string outPath = getFlag(args, "--out", "src/generated/kestrel.syn");
+    bool allowDestructive = hasFlag(args, "--allow-destructive");
+
+    if (cmd == "validate" || cmd == "check") {
+        KestrelSchema schema = loadSchemaAndQueries(schemaPath, queriesPath);
+        SqlQueryDef[] queries = loadOptionalQueries(queriesPath, schema);
+        println("OK: validated " + schema.tables.length() + " table(s) (dialect=" + schema.sourceDialect + ") and " + queries.length() + " SQL query(s).");
+        return;
+    }
+
+    if (cmd == "client") {
+        KestrelSchema schema = loadSchemaAndQueries(schemaPath, queriesPath);
+        SqlQueryDef[] queries = loadOptionalQueries(queriesPath, schema);
+        string code = KestrelCodegen.generate(schema, queries);
+        ensureParentDirs(outPath);
+        File.writeText(outPath, code);
+        println("Generated typed Kestrel client -> " + outPath + " (" + schema.tables.length() + " tables, " + queries.length() + " typed SQL queries)");
+        return;
+    }
+
+    if (cmd == "generate") {
+        string migName = getFlag(args, "--name", "migration");
+        string dialectOverride = getFlag(args, "--dialect", "");
+        KestrelSchema schema = loadSchemaAndQueries(schemaPath, queriesPath);
+        SqlQueryDef[] queries = loadOptionalQueries(queriesPath, schema);
+
+        string createdFolder = MigrationRunner.generateMigrationDir(
+            migrationsDir,
+            migName,
+            schema,
+            dialectOverride,
+            allowDestructive
+        );
+        if (createdFolder == "") {
+            println("No schema changes detected since last snapshot.");
+        } else {
+            println("Generated migration -> " + migrationsDir + "/" + createdFolder + "/up.sql & down.sql");
+        }
+
+        string code = KestrelCodegen.generate(schema, queries);
+        ensureParentDirs(outPath);
+        File.writeText(outPath, code);
+        println("Generated typed Kestrel client -> " + outPath);
+        return;
+    }
+
+    if (cmd == "migrate") {
+        string url = getFlag(args, "--url", System.getEnv("DATABASE_URL"));
+        if (url == "") {
+            throw new DatabaseError("[KESTREL_CLI] Missing --url (or DATABASE_URL environment variable)");
+        }
+        MigrationFile[] files = MigrationRunner.loadDirectory(migrationsDir);
+        KestrelEngine db = KestrelEngine.connect(url);
+        try {
+            string[] applied = MigrationRunner.applyAll(db, files);
+            if (applied.length() == 0) {
+                println("Database is already up to date (" + files.length() + " migration(s) verified).");
+            } else {
+                int ai = 0;
+                while (ai < applied.length()) {
+                    println("APPLIED " + applied[ai]);
+                    ai = ai + 1;
+                }
+            }
+        } finally {
+            db.close();
+        }
+        return;
+    }
+
+    if (cmd == "rollback") {
+        string url = getFlag(args, "--url", System.getEnv("DATABASE_URL"));
+        if (url == "") {
+            throw new DatabaseError("[KESTREL_CLI] Missing --url (or DATABASE_URL environment variable)");
+        }
+        int steps = KestrelCodec.parseIntStrict(getFlag(args, "--steps", "1"));
+        MigrationFile[] files = MigrationRunner.loadDirectory(migrationsDir);
+        KestrelEngine db = KestrelEngine.connect(url);
+        try {
+            string[] rolled = MigrationRunner.rollback(db, files, steps);
+            if (rolled.length() == 0) {
+                println("No applied migrations to roll back.");
+            } else {
+                int ri = 0;
+                while (ri < rolled.length()) {
+                    println("ROLLED BACK " + rolled[ri]);
+                    ri = ri + 1;
+                }
+            }
+        } finally {
+            db.close();
+        }
+        return;
+    }
+
+    if (cmd == "status") {
+        string url = getFlag(args, "--url", System.getEnv("DATABASE_URL"));
+        if (url == "") {
+            throw new DatabaseError("[KESTREL_CLI] Missing --url (or DATABASE_URL environment variable)");
+        }
+        MigrationFile[] files = MigrationRunner.loadDirectory(migrationsDir);
+        KestrelEngine db = KestrelEngine.connect(url);
+        try {
+            MigrationStatusItem[] items = MigrationRunner.status(db, files);
+            int si = 0;
+            while (si < items.length()) {
+                MigrationStatusItem it = items[si];
+                println(it.status + "  " + it.id + "  " + it.appliedAt);
+                si = si + 1;
+            }
+        } finally {
+            db.close();
+        }
+        return;
+    }
+
+    if (cmd == "push") {
+        string url = getFlag(args, "--url", System.getEnv("DATABASE_URL"));
+        if (url == "") {
+            throw new DatabaseError("[KESTREL_CLI] Missing --url (or DATABASE_URL environment variable)");
+        }
+        KestrelSchema schema = loadSchemaAndQueries(schemaPath, queriesPath);
+        KestrelEngine db = KestrelEngine.connect(url);
+        try {
+            DdlPlan plan = MigrationRunner.push(db, schema, allowDestructive);
+            println("Pushed schema (" + plan.upStatements.length() + " DDL statement(s) applied).");
+        } finally {
+            db.close();
+        }
+        return;
+    }
+
+    if (cmd == "introspect") {
+        string url = getFlag(args, "--url", System.getEnv("DATABASE_URL"));
+        if (url == "") {
+            throw new DatabaseError("[KESTREL_CLI] Missing --url (or DATABASE_URL environment variable)");
+        }
+        string introspectOut = getFlag(args, "--out", "");
+        KestrelEngine db = KestrelEngine.connect(url);
+        try {
+            KestrelSchema introspected = SchemaIntrospector.introspect(db);
+            string rendered = SchemaIntrospector.renderSchemaKestrel(introspected);
+            if (introspectOut != "") {
+                ensureParentDirs(introspectOut);
+                File.writeText(introspectOut, rendered);
+                println("Introspected " + introspected.tables.length() + " table(s) -> " + introspectOut);
+            } else {
+                println(rendered);
+            }
+        } finally {
+            db.close();
+        }
+        return;
+    }
+
+    throw new DatabaseError("[KESTREL_CLI] Unknown command '" + cmd + "'. Run 'kestrel --help' for usage.");
+}

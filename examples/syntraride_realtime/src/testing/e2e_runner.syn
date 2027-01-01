@@ -1,0 +1,230 @@
+// End-to-end live verification suite exercising every SyntraRide module concurrently:
+//   WebSockets, Health, JWT ES256 + JWKS, Kestrel JOIN/IN/ILIKE/ACID/Triggers,
+//   Redis Locks + Lua Rate Limiting + Pub/Sub, S3 SigV4 Presigned Receipts, OTLP & Prometheus.
+import "http";
+import "kestrel";
+import "telemetry";
+import "generated/kestrel";
+import "app";
+import "modules/database/database_module";
+import "testing/assert";
+import "testing/loopback_env";
+import "testing/ws_client";
+
+public class E2ERunner {
+    public static func runLiveVerification(SyntraRideApp app, LoopbackEnv env): void {
+        assertTrue(app.database.loadedMigrations >= 1, "loaded Kestrel migration directory");
+        assertEqInt(app.database.appliedMigrations, 1, "applied 0001_init migration");
+        assertTrue(app.redisPool.ping() == "PONG", "RedisPool live PING -> PONG");
+        assertEqInt(app.auth.loadedKeyCount, 1, "fetched 1 live EC P-256 JWK from /.well-known/jwks.json");
+
+        int apiPort = app.boundPort;
+        User riderA = app.demoAccounts.riderA;
+        User riderB = app.demoAccounts.riderB;
+        User driver1 = app.demoAccounts.driver1;
+
+        // 1. Connect live RFC 6455 WebSocket client to /ws/rides
+        RealTimeWsClient wsClient = RealTimeWsClient.connect("127.0.0.1", apiPort, "/ws/rides");
+        int waitWs = 0;
+        while (app.realtime.connectedClients() < 1 && waitWs < 50) {
+            Task.sleep(10);
+            waitWs = waitWs + 1;
+        }
+        assertEqInt(app.realtime.connectedClients(), 1, "live WebSocket client registered in WebSocketHub");
+
+        // Collect 6 real-time events (4 ride.created + 2 ride.completed)
+        string[] wsEvents = [];
+        Task<int> wsReader = Task.spawn(() => {
+            int k = 0;
+            while (k < 6) {
+                wsEvents.push(wsClient.readTextFrame());
+                k = k + 1;
+            }
+            return wsEvents.length();
+        });
+
+        // 2. Unauthenticated /health succeeds (200)
+        HttpResponse healthRes = HttpClient.get("127.0.0.1", apiPort, "/health");
+        assertEqInt(healthRes.statusCode, 200, "GET /health == 200");
+        assertTrue(
+            healthRes.body.contains("\"db\":\"sqlite\"") && healthRes.body.contains("\"redis\":\"pong\""),
+            "health JSON"
+        );
+
+        // 3. JWT Auth Enforcement: missing token -> 401, tampered ES256 token -> 401
+        HttpResponse noAuth = HttpClient.get("127.0.0.1", apiPort, "/api/drivers/online");
+        assertEqInt(noAuth.statusCode, 401, "missing Bearer token -> 401");
+
+        string tokA = env.signUserToken(riderA.id, "rider", app.config);
+        string tokB = env.signUserToken(riderB.id, "rider", app.config);
+
+        string tampered = tokA.slice(0, tokA.length() - 2) + "AA";
+        if (tampered == tokA) { tampered = tokA.slice(0, tokA.length() - 2) + "BB"; }
+        Map<string, string> badHdrs = new Map<string, string>();
+        badHdrs.set("Authorization", "Bearer " + tampered);
+        HttpResponse badAuth = HttpClient.requestWithHeaders(
+            "GET", "127.0.0.1", apiPort, "/api/drivers/online", "", "", badHdrs
+        );
+        assertEqInt(badAuth.statusCode, 401, "tampered ES256 JWT -> 401");
+
+        // Valid ES256 JWT with W3C traceparent succeeds
+        TraceContext clientTrace = TraceContext.generate();
+        Map<string, string> hdrsA = new Map<string, string>();
+        hdrsA.set("Authorization", "Bearer " + tokA);
+        hdrsA.set("traceparent", clientTrace.toTraceparent());
+        Map<string, string> hdrsB = new Map<string, string>();
+        hdrsB.set("Authorization", "Bearer " + tokB);
+
+        HttpResponse drvRes = HttpClient.requestWithHeaders(
+            "GET", "127.0.0.1", apiPort, "/api/drivers/online", "", "", hdrsA
+        );
+        assertEqInt(drvRes.statusCode, 200, "valid ES256 GET /api/drivers/online == 200");
+        assertTrue(drvRes.body.contains("Kofi Mensah") && drvRes.body.contains("SYN-2026"), "Kestrel JOIN returned Kofi");
+
+        // 4. 4 concurrent POST /api/rides -> SQLite + trigger + Redis Pub/Sub -> WS push
+        Task<string> c1 = Task.spawn(() => {
+            HttpResponse r = HttpClient.requestWithHeaders(
+                "POST", "127.0.0.1", apiPort, "/api/rides?pickup=Airport&dropoff=Downtown&fare=1500", "", "application/json", hdrsA
+            );
+            assertEqInt(r.statusCode, 201, "ride 1 created");
+            return jsonField(r.body, "id");
+        });
+        Task<string> c2 = Task.spawn(() => {
+            HttpResponse r = HttpClient.requestWithHeaders(
+                "POST", "127.0.0.1", apiPort, "/api/rides?pickup=Harbor&dropoff=TechPark&fare=1200", "", "application/json", hdrsA
+            );
+            assertEqInt(r.statusCode, 201, "ride 2 created");
+            return jsonField(r.body, "id");
+        });
+        Task<string> c3 = Task.spawn(() => {
+            HttpResponse r = HttpClient.requestWithHeaders(
+                "POST", "127.0.0.1", apiPort, "/api/rides?pickup=Station&dropoff=Museum&fare=1800", "", "application/json", hdrsB
+            );
+            assertEqInt(r.statusCode, 201, "ride 3 created");
+            return jsonField(r.body, "id");
+        });
+        Task<string> c4 = Task.spawn(() => {
+            HttpResponse r = HttpClient.requestWithHeaders(
+                "POST", "127.0.0.1", apiPort, "/api/rides?pickup=AirportNorth&dropoff=Midtown&fare=900", "", "application/json", hdrsB
+            );
+            assertEqInt(r.statusCode, 201, "ride 4 created");
+            return jsonField(r.body, "id");
+        });
+        string rideId1 = c1.join();
+        string rideId2 = c2.join();
+        string rideId3 = c3.join();
+        string rideId4 = c4.join();
+        assertTrue(
+            rideId1.length() == 36 && rideId2.length() == 36 && rideId3.length() == 36 && rideId4.length() == 36,
+            "all 4 UUID rides created"
+        );
+
+        // 5. 2 concurrent dispatches racing on the SAME driver -> distributed lock + ACID wallet settlement + S3 receipt
+        Task<int> d1 = Task.spawn(() => {
+            HttpResponse r = HttpClient.requestWithHeaders(
+                "POST", "127.0.0.1", apiPort, "/api/rides/" + rideId1 + "/dispatch?driverId=" + driver1.id, "", "application/json", hdrsA
+            );
+            return r.statusCode;
+        });
+        Task<int> d2 = Task.spawn(() => {
+            HttpResponse r = HttpClient.requestWithHeaders(
+                "POST", "127.0.0.1", apiPort, "/api/rides/" + rideId3 + "/dispatch?driverId=" + driver1.id, "", "application/json", hdrsB
+            );
+            return r.statusCode;
+        });
+        assertEqInt(d1.join(), 200, "concurrent dispatch 1 == 200");
+        assertEqInt(d2.join(), 200, "concurrent dispatch 2 == 200");
+
+        // 6. Verify WebSocket client received all 6 real-time events
+        assertEqInt(wsReader.join(), 6, "live WebSocket received all 6 real-time Redis Pub/Sub events");
+        int createdWs = 0;
+        int completedWs = 0;
+        int wi = 0;
+        while (wi < wsEvents.length()) {
+            if (wsEvents[wi].contains("\"event\":\"ride.created\"")) { createdWs = createdWs + 1; }
+            if (wsEvents[wi].contains("\"event\":\"ride.completed\"")) { completedWs = completedWs + 1; }
+            wi = wi + 1;
+        }
+        assertEqInt(createdWs, 4, "4 live ride.created WS frames");
+        assertEqInt(completedWs, 2, "2 live ride.completed WS frames");
+        wsClient.close();
+
+        // 7. Fetch S3 SigV4 presigned receipt URL & download live receipt over HTTP
+        HttpResponse rcptApi = HttpClient.requestWithHeaders(
+            "GET", "127.0.0.1", apiPort, "/api/rides/" + rideId1 + "/receipt", "", "", hdrsA
+        );
+        assertEqInt(rcptApi.statusCode, 200, "GET /api/rides/:id/receipt == 200");
+        string presignedUrl = jsonField(rcptApi.body, "presignedUrl");
+        assertTrue(
+            presignedUrl.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256") && presignedUrl.contains("X-Amz-Signature="),
+            "valid SigV4 presigned URL"
+        );
+        string s3PathPrefix = "http://127.0.0.1:" + env.s3Srv.port;
+        assertTrue(presignedUrl.startsWith(s3PathPrefix), "presigned URL targets live S3 port");
+        string s3PresignPath = presignedUrl.slice(s3PathPrefix.length(), presignedUrl.length());
+        HttpResponse s3Download = HttpClient.get("127.0.0.1", env.s3Srv.port, s3PresignPath);
+        assertEqInt(s3Download.statusCode, 200, "presigned S3 GET == 200");
+        assertTrue(s3Download.body.contains(rideId1) && s3Download.body.contains("\"fareCents\":1500"), "S3 receipt exact JSON");
+        assertEqInt(env.s3Srv.objectCount(), 2, "2 receipts stored in S3");
+
+        // 8. Redis atomic Lua rate limiter rejects Rider A's 5th ride with 429
+        assertEqInt(
+            HttpClient.requestWithHeaders("POST", "127.0.0.1", apiPort, "/api/rides?pickup=X&dropoff=Y&fare=500", "", "application/json", hdrsA).statusCode,
+            201,
+            "riderA ride #3 allowed"
+        );
+        assertEqInt(
+            HttpClient.requestWithHeaders("POST", "127.0.0.1", apiPort, "/api/rides?pickup=X&dropoff=Y&fare=500", "", "application/json", hdrsA).statusCode,
+            201,
+            "riderA ride #4 allowed"
+        );
+        HttpResponse limited = HttpClient.requestWithHeaders(
+            "POST", "127.0.0.1", apiPort, "/api/rides?pickup=X&dropoff=Y&fare=500", "", "application/json", hdrsA
+        );
+        assertEqInt(limited.statusCode, 429, "riderA ride #5 rate-limited with 429");
+
+        // 9. Kestrel typed SQL queries (IN + ILIKE + COUNT/SUM)
+        ListRidesByStatusRow[] airportRides = app.database.db.listRidesByStatus(
+            [RideStatus.REQUESTED, RideStatus.COMPLETED],
+            "%airport%"
+        );
+        assertEqInt(airportRides.length(), 2, "ListRidesByStatus IN + ILIKE matched 2 airport rides");
+        CountCompletedRevenueRow rev = app.database.db.countCompletedRevenue();
+        assertEqInt(rev.rideCount, 2, "2 completed rides");
+        assertEqInt(rev.totalFareCents, 3300, "completed revenue = 1500 + 1800 = 3300 cents");
+
+        // 10. OTLP traces & live Prometheus /metrics
+        assertTrue(app.telemetry.flushTraces() >= 1, "OTLP trace export flushed >= 1 span");
+        assertTrue(env.otlpSrv.batchCount() >= 1, "live OTLP collector received trace batch");
+        string otlpData = env.otlpSrv.allPayloads();
+        assertTrue(otlpData.contains(clientTrace.traceId), "W3C traceparent trace_id propagated to OTLP");
+        assertTrue(otlpData.contains("ride.dispatch_and_settle"), "custom internal dispatch span exported to OTLP");
+
+        HttpResponse metricsRes = HttpClient.get("127.0.0.1", apiPort, "/metrics");
+        assertEqInt(metricsRes.statusCode, 200, "GET /metrics == 200");
+        assertTrue(metricsRes.body.contains("http_requests_total"), "Prometheus http_requests_total exposed");
+        assertTrue(metricsRes.body.contains("http_request_duration_ms_bucket"), "Prometheus latency histogram exposed");
+        assertTrue(metricsRes.body.contains("kestrel_queries_total"), "Prometheus kestrel_queries_total exposed");
+        assertTrue(metricsRes.body.contains("ws_events_broadcast_total"), "Prometheus ws_events_broadcast_total exposed");
+        assertTrue(app.telemetry.capturedLogs.length() >= 8, "structured JSON logs emitted");
+    }
+
+    /// Re-opens the on-disk SQLite WAL database fresh after shutdown to verify durable ACID state.
+    public static func verifyOnDiskDurability(string dbPath, DemoAccounts accounts): void {
+        Kestrel reopened = Kestrel.sqlite(dbPath).wal(true).foreignKeys(true);
+        try {
+            User rA = reopened.users.get(accounts.riderA.id);
+            User rB = reopened.users.get(accounts.riderB.id);
+            User drv = reopened.users.get(accounts.driver1.id);
+            assertEqInt(rA.walletCents, 8500, "durable riderA wallet: 10000 - 1500 = 8500");
+            assertEqInt(rB.walletCents, 6200, "durable riderB wallet: 8000 - 1800 = 6200");
+            assertEqInt(drv.walletCents, 5300, "durable driver1 wallet: 2000 + 1500 + 1800 = 5300");
+            assertEqInt(reopened.rides.count(), 6, "all 6 rides durably persisted on disk");
+            assertEqInt(reopened.auditEvents.count(), 6, "all 6 AFTER INSERT trigger audit_events persisted");
+            assertTrue(!rA.passwordHashLoaded && !rA.toJson().contains("argon2id"), ".hidden() never leaked after reopen");
+        } finally {
+            reopened.close();
+            DatabaseModule.cleanupFiles(dbPath);
+        }
+    }
+}

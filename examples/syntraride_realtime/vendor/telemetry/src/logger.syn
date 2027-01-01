@@ -1,0 +1,247 @@
+// Production-Hardened Structured RFC 8259 JSON Logger
+// Thread-safe threshold/sink/fields, shared parent-child sink serialization lock,
+// fixed-width ISO-8601 UTC milliseconds, and reserved-key anti-spoofing.
+
+import "datetime";
+
+/// Ordered structured logging severity levels.
+public enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+
+    public func rank(): int {
+        return match (this) {
+            LogLevel.Debug => 0,
+            LogLevel.Info => 1,
+            LogLevel.Warn => 2,
+            LogLevel.Error => 3,
+        };
+    }
+
+    public func label(): string {
+        return match (this) {
+            LogLevel.Debug => "debug",
+            LogLevel.Info => "info",
+            LogLevel.Warn => "warn",
+            LogLevel.Error => "error",
+        };
+    }
+}
+
+/// Shared RFC 8259 JSON string escaping & UTC timestamp formatting helper.
+public class TelemetryJson {
+    public static func escape(string s): string {
+        string[] parts = ["\""];
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            int c = s.charCodeAt(i);
+            if (c < 0) {
+                break;
+            }
+            if (c == 34) { parts.push("\\\""); }
+            else if (c == 92) { parts.push("\\\\"); }
+            else if (c == 10) { parts.push("\\n"); }
+            else if (c == 13) { parts.push("\\r"); }
+            else if (c == 9) { parts.push("\\t"); }
+            else if (c == 8) { parts.push("\\b"); }
+            else if (c == 12) { parts.push("\\f"); }
+            else if (c < 32) {
+                string hex = "0123456789abcdef";
+                parts.push("\\u00");
+                parts.push(hex.charAt((c >> 4) & 15));
+                parts.push(hex.charAt(c & 15));
+            } else {
+                parts.push(s.charAt(i));
+            }
+            i = i + 1;
+        }
+        parts.push("\"");
+        return parts.join("");
+    }
+
+    private static func pad2(int n): string {
+        if (n < 10) { return "0" + n; }
+        return "" + n;
+    }
+
+    private static func pad3(int n): string {
+        if (n < 10) { return "00" + n; }
+        if (n < 100) { return "0" + n; }
+        return "" + n;
+    }
+
+    private static func pad4(int n): string {
+        if (n < 10) { return "000" + n; }
+        if (n < 100) { return "00" + n; }
+        if (n < 1000) { return "0" + n; }
+        return "" + n;
+    }
+
+    /// Formats UTC `DateTime` with consistent fixed-width millisecond precision (`YYYY-MM-DDTHH:MM:SS.sssZ`).
+    public static func formatIso8601Ms(DateTime dt): string {
+        return TelemetryJson.pad4(dt.year)
+            + "-" + TelemetryJson.pad2(dt.month)
+            + "-" + TelemetryJson.pad2(dt.day)
+            + "T" + TelemetryJson.pad2(dt.hour)
+            + ":" + TelemetryJson.pad2(dt.minute)
+            + ":" + TelemetryJson.pad2(dt.second)
+            + "." + TelemetryJson.pad3(dt.millisecond) + "Z";
+    }
+}
+
+/// Thread-safe structured JSON logger with shared sink locking across parent & child loggers.
+public class Logger {
+    public string service;
+    private LogLevel threshold;
+    private Map<string, string> boundFields;
+    private ((string) => void)? sink;
+    private Mutex lock;
+    private Mutex sinkLock;
+
+    new(string serviceName) {
+        this.service = serviceName;
+        this.threshold = LogLevel.Info;
+        this.boundFields = new Map<string, string>();
+        this.sink = null;
+        this.lock = new Mutex();
+        this.sinkLock = new Mutex();
+    }
+
+    private static func isReservedKey(string k): bool {
+        return k == "ts" || k == "level" || k == "service" || k == "msg";
+    }
+
+    public func minLevel(LogLevel lvl): Logger {
+        this.lock.lock();
+        try {
+            this.threshold = lvl;
+        } finally {
+            this.lock.unlock();
+        }
+        return this;
+    }
+
+    public func withSink((string) => void handler): Logger {
+        this.lock.lock();
+        try {
+            this.sink = handler;
+        } finally {
+            this.lock.unlock();
+        }
+        return this;
+    }
+
+    public func withField(string key, string val): Logger {
+        if (Logger.isReservedKey(key)) {
+            return this;
+        }
+        this.lock.lock();
+        try {
+            this.boundFields.set(key, val);
+        } finally {
+            this.lock.unlock();
+        }
+        return this;
+    }
+
+    /// Creates a child logger sharing the parent's serialized sink lock and inheriting threshold, sink, and bound fields.
+    public func child(Map<string, string> extraFields): Logger {
+        Logger c = new Logger(this.service);
+        this.lock.lock();
+        try {
+            c.threshold = this.threshold;
+            c.sink = this.sink;
+            c.sinkLock = this.sinkLock;
+            string[] ks = this.boundFields.keys();
+            int i = 0;
+            while (i < ks.length()) {
+                c.boundFields.set(ks[i], this.boundFields.get(ks[i]));
+                i = i + 1;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        string[] eks = extraFields.keys();
+        int j = 0;
+        while (j < eks.length()) {
+            string k = eks[j];
+            if (Logger.isReservedKey(k) == false) {
+                c.boundFields.set(k, extraFields.get(k));
+            }
+            j = j + 1;
+        }
+        return c;
+    }
+
+    public func childWith(string key, string val): Logger {
+        Map<string, string> m = new Map<string, string>();
+        m.set(key, val);
+        return this.child(m);
+    }
+
+    public func log(LogLevel lvl, string message, Map<string, string>? fields): void {
+        ((string) => void)? activeSink = null;
+        string[] parts = [];
+
+        this.lock.lock();
+        try {
+            if (lvl.rank() < this.threshold.rank()) {
+                return;
+            }
+            activeSink = this.sink;
+            string ts = TelemetryJson.formatIso8601Ms(DateTime.nowUtc());
+            parts.push("{\"ts\":" + TelemetryJson.escape(ts));
+            parts.push("\"level\":" + TelemetryJson.escape(lvl.label()));
+            parts.push("\"service\":" + TelemetryJson.escape(this.service));
+            parts.push("\"msg\":" + TelemetryJson.escape(message));
+
+            string[] bks = this.boundFields.keys();
+            int i = 0;
+            while (i < bks.length()) {
+                string k = bks[i];
+                if (Logger.isReservedKey(k) == false && (fields == null || fields.has(k) == false)) {
+                    parts.push(TelemetryJson.escape(k) + ":" + TelemetryJson.escape(this.boundFields.get(k)));
+                }
+                i = i + 1;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+
+        if (fields != null) {
+            string[] fks = fields.keys();
+            int j = 0;
+            while (j < fks.length()) {
+                string k = fks[j];
+                if (Logger.isReservedKey(k) == false) {
+                    parts.push(TelemetryJson.escape(k) + ":" + TelemetryJson.escape(fields.get(k)));
+                }
+                j = j + 1;
+            }
+        }
+
+        string line = parts.join(",") + "}";
+        this.sinkLock.lock();
+        try {
+            if (activeSink != null) {
+                activeSink(line);
+            } else {
+                println(line);
+            }
+        } finally {
+            this.sinkLock.unlock();
+        }
+    }
+
+    public func debug(string message): void { this.log(LogLevel.Debug, message, null); }
+    public func info(string message): void { this.log(LogLevel.Info, message, null); }
+    public func warn(string message): void { this.log(LogLevel.Warn, message, null); }
+    public func error(string message): void { this.log(LogLevel.Error, message, null); }
+    public func debugWith(string message, Map<string, string> fields): void { this.log(LogLevel.Debug, message, fields); }
+    public func infoWith(string message, Map<string, string> fields): void { this.log(LogLevel.Info, message, fields); }
+    public func warnWith(string message, Map<string, string> fields): void { this.log(LogLevel.Warn, message, fields); }
+    public func errorWith(string message, Map<string, string> fields): void { this.log(LogLevel.Error, message, fields); }
+}

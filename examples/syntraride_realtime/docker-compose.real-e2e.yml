@@ -1,0 +1,57 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: syntra_e2e_postgres
+    environment:
+      POSTGRES_USER: syntra
+      POSTGRES_PASSWORD: syntra_pg_pass
+      POSTGRES_DB: syntra_test
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+    ports:
+      - "127.0.0.1:25432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U syntra -d syntra_test"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  mysql:
+    image: mysql:8.0
+    container_name: syntra_e2e_mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: syntra_root_pass
+      MYSQL_USER: syntra
+      MYSQL_PASSWORD: syntra_my_pass
+      MYSQL_DATABASE: syntra_test
+    command:
+      - --default-authentication-plugin=caching_sha2_password
+      - --log-bin-trust-function-creators=1
+    ports:
+      - "127.0.0.1:13306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-usyntra", "-psyntra_my_pass"]
+      interval: 2s
+      timeout: 5s
+      retries: 45
+
+  redis:
+    image: redis:7-alpine
+    container_name: syntra_e2e_redis
+    command: ["redis-server", "--requirepass", "syntra_redis_pass", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:16379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "syntra_redis_pass", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: syntra_e2e_minio
+    environment:
+      MINIO_ROOT_USER: syntra_minio_key
+      MINIO_ROOT_PASSWORD: syntra_minio_secret_12345
+    command: ["server", "/data"]
+    ports:
+      - "127.0.0.1:19000:9000"

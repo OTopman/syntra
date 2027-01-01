@@ -1,0 +1,585 @@
+// Production-Hardened Thread-Safe Prometheus Metrics Registry
+// Strict Prometheus name/label regex validation, `# HELP` escaping, labeled Counter/Gauge/Histogram,
+// cross-type collision rejection, bounded series cardinality cap, and spec-compliant +Inf/-Inf/NaN formatting.
+
+/// Prometheus exposition format validator and serializer.
+public class PromFormat {
+    public static func isValidMetricName(string name): bool {
+        int n = name.length();
+        if (n == 0) { return false; }
+        int c0 = name.charCodeAt(0);
+        bool ok0 = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95 || c0 == 58;
+        if (ok0 == false) { return false; }
+        int i = 1;
+        while (i < n) {
+            int c = name.charCodeAt(i);
+            bool ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 58;
+            if (ok == false) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    public static func isValidLabelName(string name): bool {
+        int n = name.length();
+        if (n == 0 || name.startsWith("__")) { return false; }
+        int c0 = name.charCodeAt(0);
+        bool ok0 = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95;
+        if (ok0 == false) { return false; }
+        int i = 1;
+        while (i < n) {
+            int c = name.charCodeAt(i);
+            bool ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+            if (ok == false) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    public static func escapeHelp(string text): string {
+        string[] out = [];
+        int i = 0;
+        while (i < text.length()) {
+            int c = text.charCodeAt(i);
+            if (c == 92) { out.push("\\\\"); }
+            else if (c == 10) { out.push("\\n"); }
+            else if (c == 13) { out.push(" "); }
+            else { out.push(text.charAt(i)); }
+            i = i + 1;
+        }
+        return out.join("");
+    }
+
+    public static func escapeLabel(string v): string {
+        string[] out = [];
+        int i = 0;
+        while (i < v.length()) {
+            int c = v.charCodeAt(i);
+            if (c == 92) { out.push("\\\\"); }
+            else if (c == 34) { out.push("\\\""); }
+            else if (c == 10) { out.push("\\n"); }
+            else if (c == 13) { out.push(" "); }
+            else { out.push(v.charAt(i)); }
+            i = i + 1;
+        }
+        return out.join("");
+    }
+
+    /// Formats a `float` according to Prometheus 0.0.4 (`+Inf`, `-Inf`, `NaN`, or decimal).
+    public static func formatFloat(float v): string {
+        if (v != v) {
+            return "NaN";
+        }
+        string raw = "" + v;
+        string lower = raw.toLower();
+        if (lower == "inf" || lower == "+inf" || lower == "infinity") {
+            return "+Inf";
+        }
+        if (lower == "-inf" || lower == "-infinity") {
+            return "-Inf";
+        }
+        return raw;
+    }
+
+    public static func compareLex(string a, string b): int {
+        int na = a.length();
+        int nb = b.length();
+        int lim = na;
+        if (nb < lim) { lim = nb; }
+        int i = 0;
+        while (i < lim) {
+            int ca = a.charCodeAt(i);
+            int cb = b.charCodeAt(i);
+            if (ca != cb) { return ca - cb; }
+            i = i + 1;
+        }
+        return na - nb;
+    }
+
+    public static func sortStrings(string[] arr): void {
+        int a = 1;
+        while (a < arr.length()) {
+            string cur = arr[a];
+            int b = a - 1;
+            while (b >= 0 && PromFormat.compareLex(arr[b], cur) > 0) {
+                arr[b + 1] = arr[b];
+                b = b - 1;
+            }
+            arr[b + 1] = cur;
+            a = a + 1;
+        }
+    }
+
+    /// Formats sorted Prometheus label pairs into inner body `k1="v1",k2="v2"` (without outer braces).
+    public static func formatLabelInner(Map<string, string>? labels): string {
+        if (labels == null) { return ""; }
+        string[] ks = labels.keys();
+        if (ks.length() == 0) { return ""; }
+        PromFormat.sortStrings(ks);
+        string[] pairs = [];
+        int i = 0;
+        while (i < ks.length()) {
+            string k = ks[i];
+            if (PromFormat.isValidLabelName(k) == false) {
+                throw new ValueError("Invalid Prometheus label name: '" + k + "'");
+            }
+            pairs.push(k + "=\"" + PromFormat.escapeLabel(labels.get(k)) + "\"");
+            i = i + 1;
+        }
+        return pairs.join(",");
+    }
+
+    public static func wrapBraces(string inner): string {
+        if (inner.length() == 0) { return ""; }
+        return "{" + inner + "}";
+    }
+}
+
+/// Thread-safe monotonically increasing Prometheus counter with bounded label cardinality.
+public class Counter {
+    public string name;
+    public string help;
+    public int maxSeries;
+    private Mutex lock;
+    private Map<string, int> series;
+
+    new(string metricName, string helpText) {
+        if (PromFormat.isValidMetricName(metricName) == false) {
+            throw new ValueError("Invalid Prometheus counter name: '" + metricName + "'");
+        }
+        this.name = metricName;
+        this.help = PromFormat.escapeHelp(helpText);
+        this.maxSeries = 10000;
+        this.lock = new Mutex();
+        this.series = new Map<string, int>();
+    }
+
+    public func inc(): void { this.add(1); }
+    public func add(int delta): void { this.addWithLabels(delta, null); }
+    public func incWithLabels(Map<string, string> labels): void { this.addWithLabels(1, labels); }
+
+    public func addWithLabels(int delta, Map<string, string>? labels): void {
+        if (delta < 0) {
+            throw new ValueError("Counter cannot be decremented by negative delta: " + delta);
+        }
+        string labelKey = PromFormat.wrapBraces(PromFormat.formatLabelInner(labels));
+        this.lock.lock();
+        try {
+            if (this.series.has(labelKey)) {
+                this.series.set(labelKey, this.series.get(labelKey) + delta);
+            } else if (this.series.size() < this.maxSeries) {
+                this.series.set(labelKey, delta);
+            }
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func value(): int { return this.valueWithLabels(null); }
+
+    public func valueWithLabels(Map<string, string>? labels): int {
+        string labelKey = PromFormat.wrapBraces(PromFormat.formatLabelInner(labels));
+        this.lock.lock();
+        try {
+            if (this.series.has(labelKey)) { return this.series.get(labelKey); }
+            return 0;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func render(): string {
+        string[] lines = [
+            "# HELP " + this.name + " " + this.help,
+            "# TYPE " + this.name + " counter"
+        ];
+        this.lock.lock();
+        try {
+            string[] ks = this.series.keys();
+            PromFormat.sortStrings(ks);
+            int i = 0;
+            while (i < ks.length()) {
+                string lk = ks[i];
+                lines.push(this.name + lk + " " + this.series.get(lk));
+                i = i + 1;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        return lines.join("\n");
+    }
+}
+
+/// Thread-safe Prometheus gauge with bounded label cardinality and `+Inf`/`-Inf`/`NaN` formatting.
+public class Gauge {
+    public string name;
+    public string help;
+    public int maxSeries;
+    private Mutex lock;
+    private Map<string, float> series;
+
+    new(string metricName, string helpText) {
+        if (PromFormat.isValidMetricName(metricName) == false) {
+            throw new ValueError("Invalid Prometheus gauge name: '" + metricName + "'");
+        }
+        this.name = metricName;
+        this.help = PromFormat.escapeHelp(helpText);
+        this.maxSeries = 10000;
+        this.lock = new Mutex();
+        this.series = new Map<string, float>();
+    }
+
+    public func set(float val): void { this.setWithLabels(val, null); }
+    public func inc(): void { this.add(1.0); }
+    public func dec(): void { this.add(-1.0); }
+    public func add(float delta): void { this.addWithLabels(delta, null); }
+
+    public func setWithLabels(float val, Map<string, string>? labels): void {
+        string labelKey = PromFormat.wrapBraces(PromFormat.formatLabelInner(labels));
+        this.lock.lock();
+        try {
+            if (this.series.has(labelKey) || this.series.size() < this.maxSeries) {
+                this.series.set(labelKey, val);
+            }
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func addWithLabels(float delta, Map<string, string>? labels): void {
+        string labelKey = PromFormat.wrapBraces(PromFormat.formatLabelInner(labels));
+        this.lock.lock();
+        try {
+            if (this.series.has(labelKey)) {
+                this.series.set(labelKey, this.series.get(labelKey) + delta);
+            } else if (this.series.size() < this.maxSeries) {
+                this.series.set(labelKey, delta);
+            }
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func value(): float { return this.valueWithLabels(null); }
+
+    public func valueWithLabels(Map<string, string>? labels): float {
+        string labelKey = PromFormat.wrapBraces(PromFormat.formatLabelInner(labels));
+        this.lock.lock();
+        try {
+            if (this.series.has(labelKey)) { return this.series.get(labelKey); }
+            return 0.0;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func render(): string {
+        string[] lines = [
+            "# HELP " + this.name + " " + this.help,
+            "# TYPE " + this.name + " gauge"
+        ];
+        this.lock.lock();
+        try {
+            string[] ks = this.series.keys();
+            PromFormat.sortStrings(ks);
+            int i = 0;
+            while (i < ks.length()) {
+                string lk = ks[i];
+                lines.push(this.name + lk + " " + PromFormat.formatFloat(this.series.get(lk)));
+                i = i + 1;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        return lines.join("\n");
+    }
+}
+
+class HistogramSeries {
+    public int[] counts;
+    public int totalCount;
+    public float totalSum;
+
+    new(int bucketLen) {
+        int[] c = [];
+        int i = 0;
+        while (i < bucketLen) { c.push(0); i = i + 1; }
+        this.counts = c;
+        this.totalCount = 0;
+        this.totalSum = 0.0;
+    }
+}
+
+/// Thread-safe labeled Prometheus cumulative histogram emitting `_bucket`, `_sum`, and `_count`.
+/// Rejects `NaN` observations and invalid/duplicate buckets to guarantee valid Prometheus scrapes.
+public class Histogram {
+    public string name;
+    public string help;
+    public float[] buckets;
+    public int maxSeries;
+    private Mutex lock;
+    private Map<string, HistogramSeries> series;
+
+    new(string metricName, string helpText, float[] upperBounds) {
+        if (PromFormat.isValidMetricName(metricName) == false) {
+            throw new ValueError("Invalid Prometheus histogram name: '" + metricName + "'");
+        }
+        float[] sorted = [];
+        int i = 0;
+        while (i < upperBounds.length()) {
+            float b = upperBounds[i];
+            if (b != b) {
+                throw new ValueError("Prometheus histogram bucket cannot be NaN");
+            }
+            string fStr = PromFormat.formatFloat(b);
+            if (fStr == "+Inf" || fStr == "-Inf") {
+                throw new ValueError("Prometheus histogram bucket cannot be +/-Inf (added automatically)");
+            }
+            sorted.push(b);
+            i = i + 1;
+        }
+        // Sort ascending & deduplicate
+        int a = 1;
+        while (a < sorted.length()) {
+            float cur = sorted[a];
+            int bIdx = a - 1;
+            while (bIdx >= 0 && sorted[bIdx] > cur) {
+                sorted[bIdx + 1] = sorted[bIdx];
+                bIdx = bIdx - 1;
+            }
+            sorted[bIdx + 1] = cur;
+            a = a + 1;
+        }
+        float[] dedup = [];
+        int di = 0;
+        while (di < sorted.length()) {
+            if (dedup.length() == 0 || sorted[di] > dedup[dedup.length() - 1]) {
+                dedup.push(sorted[di]);
+            }
+            di = di + 1;
+        }
+
+        this.name = metricName;
+        this.help = PromFormat.escapeHelp(helpText);
+        this.buckets = dedup;
+        this.maxSeries = 10000;
+        this.lock = new Mutex();
+        this.series = new Map<string, HistogramSeries>();
+    }
+
+    public func observe(float val): void {
+        this.observeWithLabels(val, null);
+    }
+
+    public func observeWithLabels(float val, Map<string, string>? labels): void {
+        // Ignore non-finite observations (NaN, +Inf, -Inf) so totalSum is never poisoned by (+Inf)+(-Inf)=NaN
+        string fv = PromFormat.formatFloat(val);
+        if (fv == "NaN" || fv == "+Inf" || fv == "-Inf") {
+            return;
+        }
+        if (labels != null && labels.has("le")) {
+            throw new ValueError("Prometheus histogram label 'le' is reserved");
+        }
+        string innerKey = PromFormat.formatLabelInner(labels);
+        this.lock.lock();
+        try {
+            HistogramSeries? sOpt = null;
+            if (this.series.has(innerKey)) {
+                sOpt = this.series.get(innerKey);
+            } else if (this.series.size() < this.maxSeries) {
+                HistogramSeries fresh = new HistogramSeries(this.buckets.length());
+                this.series.set(innerKey, fresh);
+                sOpt = fresh;
+            }
+            if (sOpt == null) { return; }
+            HistogramSeries s = sOpt;
+            int i = 0;
+            while (i < this.buckets.length()) {
+                if (val <= this.buckets[i]) {
+                    s.counts[i] = s.counts[i] + 1;
+                }
+                i = i + 1;
+            }
+            s.totalCount = s.totalCount + 1;
+            s.totalSum = s.totalSum + val;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func count(): int { return this.countWithLabels(null); }
+
+    public func countWithLabels(Map<string, string>? labels): int {
+        string innerKey = PromFormat.formatLabelInner(labels);
+        this.lock.lock();
+        try {
+            if (this.series.has(innerKey)) { return this.series.get(innerKey).totalCount; }
+            return 0;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func sum(): float { return this.sumWithLabels(null); }
+
+    public func sumWithLabels(Map<string, string>? labels): float {
+        string innerKey = PromFormat.formatLabelInner(labels);
+        this.lock.lock();
+        try {
+            if (this.series.has(innerKey)) { return this.series.get(innerKey).totalSum; }
+            return 0.0;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func render(): string {
+        string[] lines = [
+            "# HELP " + this.name + " " + this.help,
+            "# TYPE " + this.name + " histogram"
+        ];
+        this.lock.lock();
+        try {
+            string[] ks = this.series.keys();
+            PromFormat.sortStrings(ks);
+            int si = 0;
+            while (si < ks.length()) {
+                string inner = ks[si];
+                HistogramSeries s = this.series.get(inner);
+                string prefix = "";
+                if (inner.length() > 0) { prefix = inner + ","; }
+                int bi = 0;
+                while (bi < this.buckets.length()) {
+                    lines.push(this.name + "_bucket{" + prefix + "le=\"" + PromFormat.formatFloat(this.buckets[bi]) + "\"} " + s.counts[bi]);
+                    bi = bi + 1;
+                }
+                lines.push(this.name + "_bucket{" + prefix + "le=\"+Inf\"} " + s.totalCount);
+                string wrapped = PromFormat.wrapBraces(inner);
+                lines.push(this.name + "_sum" + wrapped + " " + PromFormat.formatFloat(s.totalSum));
+                lines.push(this.name + "_count" + wrapped + " " + s.totalCount);
+                si = si + 1;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        return lines.join("\n");
+    }
+}
+
+/// Thread-safe Prometheus registry enforcing unique metric & suffix names across all metric types.
+public class MetricsRegistry {
+    private Mutex lock;
+    private Counter[] counters;
+    private Gauge[] gauges;
+    private Histogram[] histograms;
+    private Map<string, Counter> counterMap;
+    private Map<string, Gauge> gaugeMap;
+    private Map<string, Histogram> histogramMap;
+    private Map<string, string> registeredTypes;
+    private Map<string, string> reservedSeriesNames;
+
+    new() {
+        this.lock = new Mutex();
+        this.counters = [];
+        this.gauges = [];
+        this.histograms = [];
+        this.counterMap = new Map<string, Counter>();
+        this.gaugeMap = new Map<string, Gauge>();
+        this.histogramMap = new Map<string, Histogram>();
+        this.registeredTypes = new Map<string, string>();
+        this.reservedSeriesNames = new Map<string, string>();
+    }
+
+    public func counter(string name, string help): Counter {
+        this.lock.lock();
+        try {
+            if (this.registeredTypes.has(name)) {
+                if (this.registeredTypes.get(name) != "counter") {
+                    throw new ValueError("Metric '" + name + "' already registered as " + this.registeredTypes.get(name));
+                }
+                return this.counterMap.get(name);
+            }
+            if (this.reservedSeriesNames.has(name)) {
+                throw new ValueError("Metric '" + name + "' collides with reserved series from " + this.reservedSeriesNames.get(name));
+            }
+            Counter c = new Counter(name, help);
+            this.counters.push(c);
+            this.counterMap.set(name, c);
+            this.registeredTypes.set(name, "counter");
+            this.reservedSeriesNames.set(name, "counter:" + name);
+            return c;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func gauge(string name, string help): Gauge {
+        this.lock.lock();
+        try {
+            if (this.registeredTypes.has(name)) {
+                if (this.registeredTypes.get(name) != "gauge") {
+                    throw new ValueError("Metric '" + name + "' already registered as " + this.registeredTypes.get(name));
+                }
+                return this.gaugeMap.get(name);
+            }
+            if (this.reservedSeriesNames.has(name)) {
+                throw new ValueError("Metric '" + name + "' collides with reserved series from " + this.reservedSeriesNames.get(name));
+            }
+            Gauge g = new Gauge(name, help);
+            this.gauges.push(g);
+            this.gaugeMap.set(name, g);
+            this.registeredTypes.set(name, "gauge");
+            this.reservedSeriesNames.set(name, "gauge:" + name);
+            return g;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func histogram(string name, string help, float[] buckets): Histogram {
+        this.lock.lock();
+        try {
+            if (this.registeredTypes.has(name)) {
+                if (this.registeredTypes.get(name) != "histogram") {
+                    throw new ValueError("Metric '" + name + "' already registered as " + this.registeredTypes.get(name));
+                }
+                return this.histogramMap.get(name);
+            }
+            string bName = name + "_bucket";
+            string sName = name + "_sum";
+            string cName = name + "_count";
+            if (this.reservedSeriesNames.has(name) || this.reservedSeriesNames.has(bName)
+                || this.reservedSeriesNames.has(sName) || this.reservedSeriesNames.has(cName)) {
+                throw new ValueError("Histogram '" + name + "' collides with an existing metric or suffix series");
+            }
+            Histogram h = new Histogram(name, help, buckets);
+            this.histograms.push(h);
+            this.histogramMap.set(name, h);
+            this.registeredTypes.set(name, "histogram");
+            this.reservedSeriesNames.set(name, "histogram:" + name);
+            this.reservedSeriesNames.set(bName, "histogram:" + name);
+            this.reservedSeriesNames.set(sName, "histogram:" + name);
+            this.reservedSeriesNames.set(cName, "histogram:" + name);
+            return h;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    /// Renders all registered metrics in valid Prometheus 0.0.4 text exposition format.
+    public func renderPrometheus(): string {
+        string[] blocks = [];
+        this.lock.lock();
+        try {
+            int i = 0;
+            while (i < this.counters.length()) { blocks.push(this.counters[i].render()); i = i + 1; }
+            int j = 0;
+            while (j < this.gauges.length()) { blocks.push(this.gauges[j].render()); j = j + 1; }
+            int k = 0;
+            while (k < this.histograms.length()) { blocks.push(this.histograms[k].render()); k = k + 1; }
+        } finally {
+            this.lock.unlock();
+        }
+        return blocks.join("\n\n") + "\n";
+    }
+}

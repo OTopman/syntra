@@ -1,0 +1,662 @@
+// Kestrel `db/queries.sql` Schema-Validated Analyzer
+// Resolves FROM/JOIN aliases against `KestrelSchema`, validates columns, infers exact SELECT
+// projection types & LEFT JOIN nullability, and infers `:param` types from SQL clauses.
+import "codec";
+import "types";
+import "schema/ast";
+import "queries/sql_parser";
+
+public class SqlTableBinding {
+    public string alias;
+    public KestrelTable table;
+    public bool isOuterJoined;
+
+    new(string alias, KestrelTable table, bool isOuterJoined) {
+        this.alias = alias;
+        this.table = table;
+        this.isOuterJoined = isOuterJoined;
+    }
+}
+
+public class SqlToken {
+    public string kind; // "WORD"|"PARAM"|"STRING"|"NUM"|"SYMBOL"
+    public string text;
+    public string upper;
+
+    new(string kind, string text) {
+        this.kind = kind;
+        this.text = text;
+        this.upper = text.toUpperCase();
+    }
+}
+
+public class SqlAnalyzer {
+    private static func isIdentChar(int c): bool {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+    }
+
+    private static func isIdentStart(int c): bool {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+    }
+
+    private static func isSqlClauseKeyword(string up): bool {
+        return up == "WHERE" || up == "ON" || up == "INNER" || up == "LEFT" || up == "RIGHT"
+            || up == "FULL" || up == "CROSS" || up == "OUTER" || up == "JOIN"
+            || up == "GROUP" || up == "ORDER" || up == "LIMIT" || up == "OFFSET"
+            || up == "HAVING" || up == "SET" || up == "VALUES" || up == "UNION"
+            || up == "FOR" || up == "RETURNING" || up == "USING" || up == "NATURAL";
+    }
+
+    /// Lightweight SQL lexer for FROM/JOIN/SELECT/WHERE analysis.
+    public static func tokenizeSql(string sql): SqlToken[] {
+        SqlToken[] toks = [];
+        int n = sql.length();
+        int i = 0;
+        while (i < n) {
+            int c = sql.charCodeAt(i);
+            int next = -1;
+            if (i + 1 < n) {
+                next = sql.charCodeAt(i + 1);
+            }
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                i = i + 1;
+                continue;
+            }
+            if (c == 45 && next == 45) {
+                while (i < n && sql.charCodeAt(i) != 10) {
+                    i = i + 1;
+                }
+                continue;
+            }
+            if (c == 47 && next == 42) {
+                i = i + 2;
+                while (i + 1 < n && !(sql.charCodeAt(i) == 42 && sql.charCodeAt(i + 1) == 47)) {
+                    i = i + 1;
+                }
+                i = i + 2;
+                continue;
+            }
+            if (c == 39) {
+                int start = i;
+                i = i + 1;
+                while (i < n) {
+                    if (sql.charCodeAt(i) == 39) {
+                        if (i + 1 < n && sql.charCodeAt(i + 1) == 39) {
+                            i = i + 2;
+                            continue;
+                        }
+                        i = i + 1;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                toks.push(new SqlToken("STRING", sql.substring(start, i)));
+                continue;
+            }
+            if (c == 34 || c == 96) {
+                int q = c;
+                i = i + 1;
+                int start = i;
+                while (i < n && sql.charCodeAt(i) != q) {
+                    i = i + 1;
+                }
+                toks.push(new SqlToken("WORD", sql.substring(start, i)));
+                if (i < n) {
+                    i = i + 1;
+                }
+                continue;
+            }
+            if (c == 58) {
+                if (next == 58) {
+                    toks.push(new SqlToken("SYMBOL", "::"));
+                    i = i + 2;
+                    continue;
+                }
+                if (next >= 0 && SqlAnalyzer.isIdentStart(next)) {
+                    int start = i + 1;
+                    int j = start;
+                    while (j < n && SqlAnalyzer.isIdentChar(sql.charCodeAt(j))) {
+                        j = j + 1;
+                    }
+                    toks.push(new SqlToken("PARAM", sql.substring(start, j)));
+                    i = j;
+                    continue;
+                }
+            }
+            if (SqlAnalyzer.isIdentStart(c)) {
+                int start = i;
+                while (i < n && SqlAnalyzer.isIdentChar(sql.charCodeAt(i))) {
+                    i = i + 1;
+                }
+                toks.push(new SqlToken("WORD", sql.substring(start, i)));
+                continue;
+            }
+            if (c >= 48 && c <= 57) {
+                int start = i;
+                while (i < n && ((sql.charCodeAt(i) >= 48 && sql.charCodeAt(i) <= 57) || sql.charCodeAt(i) == 46)) {
+                    i = i + 1;
+                }
+                toks.push(new SqlToken("NUM", sql.substring(start, i)));
+                continue;
+            }
+            // Two-char comparison symbols: !=, <>, <=, >=
+            if ((c == 33 || c == 60 || c == 62) && (next == 61 || (c == 60 && next == 62))) {
+                toks.push(new SqlToken("SYMBOL", sql.substring(i, i + 2)));
+                i = i + 2;
+                continue;
+            }
+            toks.push(new SqlToken("SYMBOL", sql.charAt(i)));
+            i = i + 1;
+        }
+        return toks;
+    }
+
+    /// Parses and analyzes a `db/queries.sql` string against a validated `KestrelSchema`.
+    public static func parseAndAnalyze(string sqlSrc, KestrelSchema schema): SqlQueryDef[] {
+        SqlQueryDef[] queries = SqlQueriesParser.parse(sqlSrc);
+        int i = 0;
+        while (i < queries.length()) {
+            SqlAnalyzer.analyzeQuery(queries[i], schema);
+            i = i + 1;
+        }
+        return queries;
+    }
+
+    public static func analyzeQuery(SqlQueryDef q, KestrelSchema schema): void {
+        // Check generated query method name does not collide with any schema table repo field on `Kestrel`
+        int ti = 0;
+        while (ti < schema.tables.length()) {
+            KestrelTable tbl = schema.tables[ti];
+            if (!tbl.isSyntheticJoinTable && KestrelCodec.toCamelCase(tbl.name) == q.methodName) {
+                throw new DatabaseError("[KESTREL_SQL_ERROR] " + q.line + ":1: Query method '" + q.methodName + "' collides with table repository field 'db." + KestrelCodec.toCamelCase(tbl.name) + "'");
+            }
+            ti = ti + 1;
+        }
+
+        SqlToken[] toks = SqlAnalyzer.tokenizeSql(q.rawSql);
+        SqlTableBinding[] bindings = SqlAnalyzer.extractTableBindings(toks, schema);
+
+        // 1. Infer parameter types from SQL context (unless overridden by `-- param:`)
+        SqlAnalyzer.inferParamTypes(q, toks, bindings);
+
+        // 2. Infer SELECT return columns for `:one`, `:one?`, `:many`
+        if (q.cardinality == "one" || q.cardinality == "one?" || q.cardinality == "many") {
+            if (q.returnHints.length() > 0) {
+                q.returns = q.returnHints;
+            } else {
+                q.returns = SqlAnalyzer.inferSelectReturns(q, toks, bindings);
+            }
+            if (q.returns.length() == 0) {
+                throw new DatabaseError("[KESTREL_SQL_ERROR] " + q.line + ":1: Query '" + q.name + "' (:" + q.cardinality + ") returned no detectable SELECT columns; add '-- returns: <col> <type>' hints if using non-standard SQL");
+            }
+            Map<string, bool> seenRetFields = new Map<string, bool>();
+            int ri = 0;
+            while (ri < q.returns.length()) {
+                string rf = q.returns[ri].fieldName;
+                if (!KestrelCodec.isValidIdentifier(rf) || KestrelCodec.isReservedSyntraKeyword(rf)) {
+                    throw new DatabaseError("[KESTREL_SQL_ERROR] " + q.line + ":1: Return column '" + q.returns[ri].sqlName + "' maps to invalid/reserved Syntra identifier '" + rf + "'");
+                }
+                if (seenRetFields.has(rf)) {
+                    throw new DatabaseError("[KESTREL_SQL_ERROR] " + q.line + ":1: Duplicate return field '" + rf + "' in query '" + q.name + "' (add distinct AS aliases)");
+                }
+                seenRetFields.set(rf, true);
+                ri = ri + 1;
+            }
+        }
+    }
+
+    private static func extractTableBindings(SqlToken[] toks, KestrelSchema schema): SqlTableBinding[] {
+        SqlTableBinding[] bindings = [];
+        int n = toks.length();
+        int i = 0;
+        while (i < n) {
+            string up = toks[i].upper;
+            bool isTarget = false;
+            bool isOuter = false;
+
+            if (toks[i].kind == "WORD" && (up == "FROM" || up == "UPDATE" || up == "INTO")) {
+                isTarget = true;
+            } else if (toks[i].kind == "WORD" && up == "JOIN") {
+                isTarget = true;
+                if (i >= 1 && (toks[i - 1].upper == "LEFT" || toks[i - 1].upper == "RIGHT" || toks[i - 1].upper == "FULL")) {
+                    isOuter = true;
+                } else if (i >= 2 && toks[i - 1].upper == "OUTER" && (toks[i - 2].upper == "LEFT" || toks[i - 2].upper == "RIGHT" || toks[i - 2].upper == "FULL")) {
+                    isOuter = true;
+                }
+            }
+
+            if (isTarget && i + 1 < n && toks[i + 1].kind == "WORD") {
+                string tblName = toks[i + 1].text;
+                Maybe<KestrelTable> tblOpt = schema.findTable(tblName);
+                if (tblOpt.hasValue()) {
+                    KestrelTable tbl = tblOpt.unwrap();
+                    string alias = tbl.dbName;
+                    int nextIdx = i + 2;
+                    if (nextIdx < n && toks[nextIdx].kind == "WORD" && toks[nextIdx].upper == "AS") {
+                        nextIdx = nextIdx + 1;
+                    }
+                    if (nextIdx < n && toks[nextIdx].kind == "WORD" && !SqlAnalyzer.isSqlClauseKeyword(toks[nextIdx].upper)) {
+                        alias = toks[nextIdx].text;
+                    }
+                    bindings.push(new SqlTableBinding(alias, tbl, isOuter));
+                }
+            }
+            i = i + 1;
+        }
+        return bindings;
+    }
+
+    private static func findBinding(SqlTableBinding[] bindings, string aliasOrTable): Maybe<SqlTableBinding> {
+        Maybe<SqlTableBinding> res = new Maybe<SqlTableBinding>();
+        int i = 0;
+        while (i < bindings.length()) {
+            SqlTableBinding b = bindings[i];
+            if (b.alias == aliasOrTable || b.table.name == aliasOrTable || b.table.dbName == aliasOrTable) {
+                res.set(b);
+                return res;
+            }
+            i = i + 1;
+        }
+        return res;
+    }
+
+    private static func resolveColumn(SqlTableBinding[] bindings, string qual, string colName, int line, string qName): Maybe<SqlReturnCol> {
+        Maybe<SqlReturnCol> res = new Maybe<SqlReturnCol>();
+        if (qual != "") {
+            Maybe<SqlTableBinding> bOpt = SqlAnalyzer.findBinding(bindings, qual);
+            if (bOpt.isEmpty()) {
+                return res;
+            }
+            SqlTableBinding b = bOpt.unwrap();
+            Maybe<KestrelColumn> cOpt = b.table.findColumnByDbName(colName);
+            if (cOpt.isEmpty()) {
+                cOpt = b.table.findColumnByField(colName);
+            }
+            if (cOpt.isEmpty()) {
+                throw new DatabaseError("[KESTREL_SQL_ERROR] " + line + ":1: Unknown column '" + qual + "." + colName + "' in query '" + qName + "' (table '" + b.table.dbName + "')");
+            }
+            KestrelColumn col = cOpt.unwrap();
+            bool nullable = col.isNullable() || b.isOuterJoined;
+            res.set(new SqlReturnCol(col.columnName, col.fieldName, col.syntraType(), nullable));
+            return res;
+        }
+
+        // Unqualified column search across bound tables
+        SqlReturnCol[] matches = [];
+        int i = 0;
+        while (i < bindings.length()) {
+            SqlTableBinding b = bindings[i];
+            Maybe<KestrelColumn> cOpt = b.table.findColumnByDbName(colName);
+            if (cOpt.isEmpty()) {
+                cOpt = b.table.findColumnByField(colName);
+            }
+            if (cOpt.hasValue()) {
+                KestrelColumn col = cOpt.unwrap();
+                bool nullable = col.isNullable() || b.isOuterJoined;
+                matches.push(new SqlReturnCol(col.columnName, col.fieldName, col.syntraType(), nullable));
+            }
+            i = i + 1;
+        }
+        if (matches.length() == 1) {
+            res.set(matches[0]);
+            return res;
+        }
+        if (matches.length() > 1) {
+            throw new DatabaseError("[KESTREL_SQL_ERROR] " + line + ":1: Ambiguous column '" + colName + "' in query '" + qName + "'; qualify with a table alias");
+        }
+        if (bindings.length() > 0) {
+            throw new DatabaseError("[KESTREL_SQL_ERROR] " + line + ":1: Unknown column '" + colName + "' in query '" + qName + "'");
+        }
+        return res;
+    }
+
+    private static func elemTypeFromSyntraType(string st): string {
+        if (st == "int[]") {
+            return "bytes";
+        }
+        return st;
+    }
+
+    private static func inferParamTypes(SqlQueryDef q, SqlToken[] toks, SqlTableBinding[] bindings): void {
+        int n = toks.length();
+        int i = 0;
+        while (i < n) {
+            if (toks[i].kind != "PARAM") {
+                i = i + 1;
+                continue;
+            }
+            string pName = toks[i].text;
+            int pIdx = q.findParam(pName);
+            if (pIdx < 0 || q.params[pIdx].hasExplicitType) {
+                i = i + 1;
+                continue;
+            }
+
+            // 1. LIMIT :p / OFFSET :p -> int
+            if (i >= 1 && toks[i - 1].kind == "WORD" && (toks[i - 1].upper == "LIMIT" || toks[i - 1].upper == "OFFSET")) {
+                q.params[pIdx].elemType = "int";
+                i = i + 1;
+                continue;
+            }
+
+            // 2. LIKE :p / ILIKE :p -> string
+            if (i >= 1 && toks[i - 1].kind == "WORD" && (toks[i - 1].upper == "LIKE" || toks[i - 1].upper == "ILIKE")) {
+                q.params[pIdx].elemType = "string";
+                i = i + 1;
+                continue;
+            }
+
+            // 3. `col [NOT] IN (:p)` -> look left past `(`, `IN`, and optional `NOT`
+            if (i >= 3 && toks[i - 1].text == "(" && toks[i - 2].upper == "IN") {
+                int colEnd = i - 3;
+                if (colEnd >= 1 && toks[colEnd].kind == "WORD" && toks[colEnd].upper == "NOT") {
+                    colEnd = colEnd - 1;
+                }
+                if (colEnd >= 0 && toks[colEnd].kind == "WORD") {
+                    string colName = toks[colEnd].text;
+                    string qual = "";
+                    if (colEnd >= 2 && toks[colEnd - 1].text == "." && toks[colEnd - 2].kind == "WORD") {
+                        qual = toks[colEnd - 2].text;
+                    }
+                    Maybe<SqlReturnCol> resolved = SqlAnalyzer.tryResolveColumnQuiet(bindings, qual, colName);
+                    if (resolved.hasValue()) {
+                        q.params[pIdx].elemType = SqlAnalyzer.elemTypeFromSyntraType(resolved.unwrap().syntraType);
+                    }
+                }
+                i = i + 1;
+                continue;
+            }
+
+            // 4. `col <op> :p` where <op> is `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`
+            if (i >= 2 && toks[i - 1].kind == "SYMBOL") {
+                string op = toks[i - 1].text;
+                if (op == "=" || op == "!=" || op == "<>" || op == "<" || op == "<=" || op == ">" || op == ">=") {
+                    int colEnd = i - 2;
+                    if (toks[colEnd].kind == "WORD") {
+                        string colName = toks[colEnd].text;
+                        string qual = "";
+                        if (colEnd >= 2 && toks[colEnd - 1].text == "." && toks[colEnd - 2].kind == "WORD") {
+                            qual = toks[colEnd - 2].text;
+                        }
+                        Maybe<SqlReturnCol> resolved = SqlAnalyzer.tryResolveColumnQuiet(bindings, qual, colName);
+                        if (resolved.hasValue()) {
+                            q.params[pIdx].elemType = SqlAnalyzer.elemTypeFromSyntraType(resolved.unwrap().syntraType);
+                        }
+                    }
+                }
+            }
+
+            i = i + 1;
+        }
+    }
+
+    private static func tryResolveColumnQuiet(SqlTableBinding[] bindings, string qual, string colName): Maybe<SqlReturnCol> {
+        Maybe<SqlReturnCol> res = new Maybe<SqlReturnCol>();
+        if (qual != "") {
+            Maybe<SqlTableBinding> bOpt = SqlAnalyzer.findBinding(bindings, qual);
+            if (bOpt.isEmpty()) {
+                return res;
+            }
+            SqlTableBinding b = bOpt.unwrap();
+            Maybe<KestrelColumn> cOpt = b.table.findColumnByDbName(colName);
+            if (cOpt.isEmpty()) {
+                cOpt = b.table.findColumnByField(colName);
+            }
+            if (cOpt.hasValue()) {
+                KestrelColumn col = cOpt.unwrap();
+                res.set(new SqlReturnCol(col.columnName, col.fieldName, col.syntraType(), col.isNullable()));
+            }
+            return res;
+        }
+        int i = 0;
+        while (i < bindings.length()) {
+            SqlTableBinding b = bindings[i];
+            Maybe<KestrelColumn> cOpt = b.table.findColumnByDbName(colName);
+            if (cOpt.isEmpty()) {
+                cOpt = b.table.findColumnByField(colName);
+            }
+            if (cOpt.hasValue()) {
+                KestrelColumn col = cOpt.unwrap();
+                res.set(new SqlReturnCol(col.columnName, col.fieldName, col.syntraType(), col.isNullable()));
+                return res;
+            }
+            i = i + 1;
+        }
+        return res;
+    }
+
+    private static func inferSelectReturns(SqlQueryDef q, SqlToken[] toks, SqlTableBinding[] bindings): SqlReturnCol[] {
+        // Locate main top-level SELECT ... FROM (handles leading WITH cte AS (...) SELECT ...)
+        int n = toks.length();
+        int depth = 0;
+        int selStart = -1;
+        int fromIdx = -1;
+        int i = 0;
+        while (i < n) {
+            if (toks[i].text == "(") {
+                depth = depth + 1;
+            } else if (toks[i].text == ")") {
+                if (depth > 0) {
+                    depth = depth - 1;
+                }
+            } else if (depth == 0 && toks[i].kind == "WORD") {
+                if (toks[i].upper == "SELECT" && selStart < 0) {
+                    selStart = i + 1;
+                    if (selStart < n && toks[selStart].kind == "WORD" && (toks[selStart].upper == "DISTINCT" || toks[selStart].upper == "ALL")) {
+                        selStart = selStart + 1;
+                    }
+                } else if (selStart >= 0 && toks[i].upper == "FROM") {
+                    fromIdx = i;
+                    break;
+                }
+            }
+            i = i + 1;
+        }
+
+        if (selStart < 0) {
+            return [];
+        }
+        int selEnd = fromIdx;
+        if (selEnd < 0) {
+            selEnd = n;
+        }
+
+        // Split top-level SELECT item slices on commas at depth == 0
+        SqlReturnCol[] out = [];
+        int itemStart = selStart;
+        depth = 0;
+        int k = selStart;
+        while (k <= selEnd) {
+            bool isSplit = (k == selEnd);
+            if (k < selEnd) {
+                if (toks[k].text == "(") {
+                    depth = depth + 1;
+                } else if (toks[k].text == ")") {
+                    if (depth > 0) {
+                        depth = depth - 1;
+                    }
+                } else if (depth == 0 && toks[k].text == ",") {
+                    isSplit = true;
+                }
+            }
+            if (isSplit) {
+                if (k > itemStart) {
+                    SqlAnalyzer.analyzeSelectItem(q, toks, itemStart, k, bindings, out);
+                }
+                itemStart = k + 1;
+            }
+            k = k + 1;
+        }
+
+        // Deduplicate generated field names safely if two joined tables return the same column name without alias
+        Map<string, int> fieldCounts = new Map<string, int>();
+        int oi = 0;
+        while (oi < out.length()) {
+            string fName = out[oi].fieldName;
+            if (fieldCounts.has(fName)) {
+                int cnt = fieldCounts.get(fName) + 1;
+                fieldCounts.set(fName, cnt);
+                out[oi].fieldName = fName + cnt;
+            } else {
+                fieldCounts.set(fName, 1);
+            }
+            oi = oi + 1;
+        }
+
+        return out;
+    }
+
+    private static func analyzeSelectItem(
+        SqlQueryDef q,
+        SqlToken[] toks,
+        int start,
+        int end,
+        SqlTableBinding[] bindings,
+        SqlReturnCol[] out
+    ): void {
+        // 1. Check `*` or `alias.*`
+        if (end - start == 1 && toks[start].text == "*") {
+            int bi = 0;
+            while (bi < bindings.length()) {
+                SqlTableBinding b = bindings[bi];
+                int ci = 0;
+                while (ci < b.table.columns.length()) {
+                    KestrelColumn c = b.table.columns[ci];
+                    out.push(new SqlReturnCol(c.columnName, c.fieldName, c.syntraType(), c.isNullable() || b.isOuterJoined));
+                    ci = ci + 1;
+                }
+                bi = bi + 1;
+            }
+            return;
+        }
+        if (end - start == 3 && toks[start].kind == "WORD" && toks[start + 1].text == "." && toks[start + 2].text == "*") {
+            Maybe<SqlTableBinding> bOpt = SqlAnalyzer.findBinding(bindings, toks[start].text);
+            if (bOpt.hasValue()) {
+                SqlTableBinding b = bOpt.unwrap();
+                int ci = 0;
+                while (ci < b.table.columns.length()) {
+                    KestrelColumn c = b.table.columns[ci];
+                    out.push(new SqlReturnCol(c.columnName, c.fieldName, c.syntraType(), c.isNullable() || b.isOuterJoined));
+                    ci = ci + 1;
+                }
+                return;
+            }
+        }
+
+        // 2. Check trailing `AS alias` (or bare trailing alias word after `)` or column)
+        string explicitAlias = "";
+        int exprEnd = end;
+        if (end - start >= 3 && toks[end - 2].kind == "WORD" && toks[end - 2].upper == "AS" && toks[end - 1].kind == "WORD") {
+            explicitAlias = toks[end - 1].text;
+            exprEnd = end - 2;
+        } else if (end - start >= 2 && toks[end - 1].kind == "WORD" && toks[end - 2].text == ")") {
+            explicitAlias = toks[end - 1].text;
+            exprEnd = end - 1;
+        }
+
+        // 3. Direct column reference: `col` or `alias.col`
+        if (exprEnd - start == 1 && toks[start].kind == "WORD") {
+            Maybe<SqlReturnCol> resolved = SqlAnalyzer.resolveColumn(bindings, "", toks[start].text, q.line, q.name);
+            if (resolved.hasValue()) {
+                SqlReturnCol rc = resolved.unwrap();
+                if (explicitAlias != "") {
+                    rc.sqlName = explicitAlias;
+                    rc.fieldName = KestrelCodec.toCamelCase(explicitAlias);
+                }
+                out.push(rc);
+                return;
+            }
+            string colName = toks[start].text;
+            if (explicitAlias != "") {
+                colName = explicitAlias;
+            }
+            out.push(new SqlReturnCol(colName, KestrelCodec.toCamelCase(colName), "string", false));
+            return;
+        }
+
+        if (exprEnd - start == 3 && toks[start].kind == "WORD" && toks[start + 1].text == "." && toks[start + 2].kind == "WORD") {
+            Maybe<SqlReturnCol> resolved = SqlAnalyzer.resolveColumn(bindings, toks[start].text, toks[start + 2].text, q.line, q.name);
+            if (resolved.hasValue()) {
+                SqlReturnCol rc = resolved.unwrap();
+                if (explicitAlias != "") {
+                    rc.sqlName = explicitAlias;
+                    rc.fieldName = KestrelCodec.toCamelCase(explicitAlias);
+                }
+                out.push(rc);
+                return;
+            }
+            string colName = toks[start + 2].text;
+            if (explicitAlias != "") {
+                colName = explicitAlias;
+            }
+            out.push(new SqlReturnCol(colName, KestrelCodec.toCamelCase(colName), "string", false));
+            return;
+        }
+
+        // 4. Function / Aggregate expression: COUNT(...), SUM(...), AVG(...), MIN(...), MAX(...), COALESCE(...), EXISTS(...)
+        string outSqlName = explicitAlias;
+        if (outSqlName == "") {
+            outSqlName = "col_" + out.length();
+        }
+        string outFieldName = KestrelCodec.toCamelCase(outSqlName);
+        string inferredType = "string";
+        bool inferredNull = false;
+
+        if (toks[start].kind == "WORD" && start + 1 < exprEnd && toks[start + 1].text == "(") {
+            string fnUpper = toks[start].upper;
+            if (fnUpper == "COUNT") {
+                inferredType = "int";
+                inferredNull = false;
+            } else if (fnUpper == "AVG") {
+                inferredType = "float";
+                inferredNull = true;
+            } else if (fnUpper == "EXISTS") {
+                inferredType = "bool";
+                inferredNull = false;
+            } else if (fnUpper == "SUM" || fnUpper == "MIN" || fnUpper == "MAX" || fnUpper == "COALESCE") {
+                // Inspect first inner column argument to inherit exact type
+                Maybe<SqlReturnCol> inner = SqlAnalyzer.findFirstInnerColumn(toks, start + 2, exprEnd, bindings);
+                if (inner.hasValue()) {
+                    inferredType = inner.unwrap().syntraType;
+                } else if (fnUpper == "SUM") {
+                    inferredType = "int";
+                }
+                if (fnUpper == "COALESCE") {
+                    inferredNull = false;
+                } else {
+                    // SQL SUM / MIN / MAX evaluate to NULL on empty groups or all-NULL inputs
+                    inferredNull = true;
+                }
+            } else if (fnUpper == "LOWER" || fnUpper == "UPPER" || fnUpper == "TRIM" || fnUpper == "SUBSTR" || fnUpper == "CONCAT") {
+                inferredType = "string";
+                inferredNull = false;
+            }
+        }
+
+        out.push(new SqlReturnCol(outSqlName, outFieldName, inferredType, inferredNull));
+    }
+
+    private static func findFirstInnerColumn(SqlToken[] toks, int start, int end, SqlTableBinding[] bindings): Maybe<SqlReturnCol> {
+        int i = start;
+        while (i < end) {
+            if (toks[i].kind == "WORD") {
+                if (i + 2 < end && toks[i + 1].text == "." && toks[i + 2].kind == "WORD") {
+                    Maybe<SqlReturnCol> r = SqlAnalyzer.tryResolveColumnQuiet(bindings, toks[i].text, toks[i + 2].text);
+                    if (r.hasValue()) {
+                        return r;
+                    }
+                    i = i + 3;
+                    continue;
+                }
+                if (toks[i].upper != "DISTINCT" && toks[i].upper != "ALL") {
+                    Maybe<SqlReturnCol> r = SqlAnalyzer.tryResolveColumnQuiet(bindings, "", toks[i].text);
+                    if (r.hasValue()) {
+                        return r;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        return new Maybe<SqlReturnCol>();
+    }
+}

@@ -1,0 +1,117 @@
+// FIPS 180-4 SHA-1 implementation in pure Syntra for MySQL `mysql_native_password` authentication.
+// Note: SHA-1 is used strictly for MySQL wire protocol compatibility; never for password storage.
+import "crypto";
+
+class Sha1 {
+    private static func rotl32(int x, int n): int {
+        int u = x & 4294967295;
+        return ((u << n) | (u >> (32 - n))) & 4294967295;
+    }
+
+    public static func digest(int[] data): int[] {
+        int origLen = data.length();
+        int bitLen = origLen * 8;
+
+        int[] msg = [];
+        int i = 0;
+        while (i < origLen) {
+            msg.push(data[i] & 255);
+            i = i + 1;
+        }
+        msg.push(128);
+        while ((msg.length() % 64) != 56) {
+            msg.push(0);
+        }
+
+        // Append 64-bit big-endian bit length
+        int shift = 56;
+        while (shift >= 0) {
+            msg.push((bitLen >> shift) & 255);
+            shift = shift - 8;
+        }
+
+        int h0 = 1732584193;  // 0x67452301
+        int h1 = 4023233417;  // 0xEFCDAB89
+        int h2 = 2562383102;  // 0x98BADCFE
+        int h3 = 271733878;   // 0x10325476
+        int h4 = 3285377520;  // 0xC3D2E1F0
+
+        int total = msg.length();
+        int chunkStart = 0;
+        while (chunkStart < total) {
+            int[] w = [];
+            int t = 0;
+            while (t < 16) {
+                int off = chunkStart + t * 4;
+                int word = ((msg[off] & 255) << 24)
+                    | ((msg[off + 1] & 255) << 16)
+                    | ((msg[off + 2] & 255) << 8)
+                    | (msg[off + 3] & 255);
+                w.push(word & 4294967295);
+                t = t + 1;
+            }
+            while (t < 80) {
+                int val = w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16];
+                w.push(Sha1.rotl32(val, 1));
+                t = t + 1;
+            }
+
+            int a = h0;
+            int b = h1;
+            int c = h2;
+            int d = h3;
+            int e = h4;
+
+            t = 0;
+            while (t < 80) {
+                int f = 0;
+                int k = 0;
+                if (t < 20) {
+                    f = ((b & c) | (((~b) & 4294967295) & d)) & 4294967295;
+                    k = 1518500249; // 0x5A827999
+                } else if (t < 40) {
+                    f = (b ^ c ^ d) & 4294967295;
+                    k = 1859775393; // 0x6ED9EBA1
+                } else if (t < 60) {
+                    f = ((b & c) | (b & d) | (c & d)) & 4294967295;
+                    k = 2400959708; // 0x8F1BBCDC
+                } else {
+                    f = (b ^ c ^ d) & 4294967295;
+                    k = 3395469782; // 0xCA62C1D6
+                }
+                int temp = (Sha1.rotl32(a, 5) + f + e + k + w[t]) & 4294967295;
+                e = d;
+                d = c;
+                c = Sha1.rotl32(b, 30);
+                b = a;
+                a = temp;
+                t = t + 1;
+            }
+
+            h0 = (h0 + a) & 4294967295;
+            h1 = (h1 + b) & 4294967295;
+            h2 = (h2 + c) & 4294967295;
+            h3 = (h3 + d) & 4294967295;
+            h4 = (h4 + e) & 4294967295;
+
+            chunkStart = chunkStart + 64;
+        }
+
+        int[] out = [];
+        int[] hs = [h0, h1, h2, h3, h4];
+        int hi = 0;
+        while (hi < 5) {
+            int hv = hs[hi];
+            out.push((hv >> 24) & 255);
+            out.push((hv >> 16) & 255);
+            out.push((hv >> 8) & 255);
+            out.push(hv & 255);
+            hi = hi + 1;
+        }
+        return out;
+    }
+
+    public static func hash(string input): string {
+        return Hex.encode(Sha1.digest(Sha256.utf8Bytes(input)));
+    }
+}

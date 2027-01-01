@@ -1,0 +1,520 @@
+// Kestrel `.kestrel` Schema Recursive-Descent Parser
+// Parses `source('sqlite'|'postgres'|'mysql')`, bare `defineTable('name', { col.*, rel.* }, (t) => [...]/{...})[.table('db_name')]`.
+import "codec";
+import "schema/ast";
+import "schema/lexer";
+
+public class SchemaParser {
+    private SchemaToken[] tokens;
+    private int pos;
+
+    new(SchemaToken[] tokens) {
+        this.tokens = tokens;
+        this.pos = 0;
+    }
+
+    public static func parse(string src): KestrelSchema {
+        SchemaToken[] toks = SchemaLexer.tokenize(src);
+        SchemaParser p = new SchemaParser(toks);
+        return p.parseDocument();
+    }
+
+    private func cur(): SchemaToken {
+        return this.tokens[this.pos];
+    }
+
+    private func peek(int offset): SchemaToken {
+        int idx = this.pos + offset;
+        if (idx >= this.tokens.length()) {
+            return this.tokens[this.tokens.length() - 1];
+        }
+        return this.tokens[idx];
+    }
+
+    private func advance(): SchemaToken {
+        SchemaToken t = this.tokens[this.pos];
+        if (this.pos + 1 < this.tokens.length()) {
+            this.pos = this.pos + 1;
+        }
+        return t;
+    }
+
+    private func failAt(SchemaToken tok, string msg): void {
+        throw new DatabaseError("[KESTREL_SCHEMA_ERROR] " + tok.line + ":" + tok.col + ": " + msg);
+    }
+
+    private func expect(string kind, string label): SchemaToken {
+        SchemaToken t = this.cur();
+        if (t.kind != kind) {
+            this.failAt(t, "Expected " + label + ", found '" + t.text + "' (" + t.kind + ")");
+        }
+        return this.advance();
+    }
+
+    private func matchKind(string kind): bool {
+        if (this.cur().kind == kind) {
+            this.advance();
+            return true;
+        }
+        return false;
+    }
+
+    private func matchIdent(string word): bool {
+        if (this.cur().kind == "IDENT" && this.cur().text == word) {
+            this.advance();
+            return true;
+        }
+        return false;
+    }
+
+    private func parseDocument(): KestrelSchema {
+        string dialect = "sqlite";
+        bool sawSource = false;
+        KestrelTable[] tables = [];
+
+        while (this.cur().kind != "EOF") {
+            if (this.matchKind("SEMI")) {
+                continue;
+            }
+            SchemaToken t = this.cur();
+            if (t.kind == "IDENT" && (t.text == "source" || t.text == "datasource")) {
+                if (sawSource) {
+                    this.failAt(t, "Duplicate source(...) declaration");
+                }
+                this.advance();
+                this.expect("LPAREN", "'(' after source");
+                SchemaToken dTok = this.expect("STRING", "dialect string ('sqlite', 'postgres', or 'mysql')");
+                dialect = dTok.text.toLowerCase();
+                this.expect("RPAREN", "')' after source dialect");
+                this.matchKind("SEMI");
+                sawSource = true;
+                continue;
+            }
+
+            // Optional `export const x = defineTable(...)` or `const x = defineTable(...)` tolerance
+            if (t.kind == "IDENT" && t.text == "export") {
+                this.advance();
+            }
+            if (this.cur().kind == "IDENT" && this.cur().text == "const") {
+                this.advance();
+                this.expect("IDENT", "table binding identifier");
+                this.expect("EQ", "'='");
+            }
+
+            if (this.cur().kind == "IDENT" && this.cur().text == "defineTable") {
+                KestrelTable tbl = this.parseDefineTable();
+                tables.push(tbl);
+                this.matchKind("SEMI");
+                continue;
+            }
+
+            this.failAt(this.cur(), "Expected source(...) or defineTable(...), found '" + this.cur().text + "'");
+        }
+
+        KestrelSchema schema = new KestrelSchema(dialect);
+        schema.tables = tables;
+        return schema;
+    }
+
+    private func parseDefineTable(): KestrelTable {
+        SchemaToken dtTok = this.expect("IDENT", "'defineTable'");
+        this.expect("LPAREN", "'(' after defineTable");
+        SchemaToken nameTok = this.expect("STRING", "table name string");
+        KestrelTable tbl = new KestrelTable(nameTok.text, dtTok.line, dtTok.col);
+
+        this.expect("COMMA", "',' after table name");
+        this.expect("LBRACE", "'{' to start table columns and relations");
+
+        while (this.cur().kind != "RBRACE" && this.cur().kind != "EOF") {
+            SchemaToken fieldTok = this.expect("IDENT", "column or relation field name");
+            this.expect("COLON", "':' after field '" + fieldTok.text + "'");
+            SchemaToken rootTok = this.expect("IDENT", "'col' or 'rel'");
+            this.expect("DOT", "'.' after '" + rootTok.text + "'");
+
+            if (rootTok.text == "col") {
+                KestrelColumn col = this.parseColumnDef(fieldTok.text, fieldTok.line, fieldTok.col);
+                tbl.columns.push(col);
+            } else if (rootTok.text == "rel") {
+                KestrelRelation rel = this.parseRelationDef(fieldTok.text, fieldTok.line, fieldTok.col);
+                tbl.relations.push(rel);
+            } else {
+                this.failAt(rootTok, "Expected 'col.<type>()' or 'rel.<kind>()', found '" + rootTok.text + "'");
+            }
+
+            if (!this.matchKind("COMMA")) {
+                if (this.cur().kind != "RBRACE") {
+                    this.failAt(this.cur(), "Expected ',' or '}' after field '" + fieldTok.text + "'");
+                }
+            }
+        }
+        this.expect("RBRACE", "'}' closing table body");
+
+        // Optional 3rd argument: `(t) => [ ... ]` or `(t) => ({ ... })`
+        if (this.matchKind("COMMA")) {
+            if (this.cur().kind != "RPAREN") {
+                this.parseTableRulesCallback(tbl);
+                this.matchKind("COMMA");
+            }
+        }
+        this.expect("RPAREN", "')' closing defineTable(...)");
+
+        // Optional `.table('legacy_db_name')` chain on defineTable(...)
+        while (this.matchKind("DOT")) {
+            SchemaToken mTok = this.expect("IDENT", "table modifier method");
+            if (mTok.text == "table") {
+                this.expect("LPAREN", "'(' after .table");
+                SchemaToken dbNameTok = this.expect("STRING", "physical SQL table name string");
+                tbl.dbName = dbNameTok.text;
+                this.expect("RPAREN", "')' after .table(...)");
+            } else {
+                this.failAt(mTok, "Unknown table modifier '." + mTok.text + "()' (supported: .table('name'))");
+            }
+        }
+
+        return tbl;
+    }
+
+    private func parseColumnDef(string fieldName, int line, int col): KestrelColumn {
+        SchemaToken typeTok = this.expect("IDENT", "column type after 'col.'");
+        string kind = typeTok.text;
+        this.expect("LPAREN", "'(' after col." + kind);
+
+        KestrelColumn c = new KestrelColumn(fieldName, kind, line, col);
+        if (kind == "varchar") {
+            SchemaToken lenTok = this.expect("INT", "positive integer length for col.varchar(n)");
+            c.length = KestrelCodec.parseIntStrict(lenTok.text);
+        } else if (kind == "enum") {
+            this.expect("LBRACKET", "'[' starting enum values");
+            while (this.cur().kind != "RBRACKET" && this.cur().kind != "EOF") {
+                SchemaToken valTok = this.expect("STRING", "enum string value");
+                c.enumValues.push(valTok.text);
+                if (!this.matchKind("COMMA")) {
+                    break;
+                }
+            }
+            this.expect("RBRACKET", "']' ending enum values");
+        } else if (kind == "uuid" || kind == "text" || kind == "int" || kind == "bigint" || kind == "float" || kind == "boolean" || kind == "timestamp" || kind == "json" || kind == "bytes") {
+            // 0-argument column types
+        } else {
+            this.failAt(typeTok, "Unknown column type 'col." + kind + "()'");
+        }
+        this.expect("RPAREN", "')' closing col." + kind + "(...)");
+
+        // Parse fluent column modifiers
+        while (this.matchKind("DOT")) {
+            SchemaToken modTok = this.expect("IDENT", "column modifier after '.'");
+            string mod = modTok.text;
+            this.expect("LPAREN", "'(' after ." + mod);
+
+            if (mod == "primaryKey") {
+                c.isPrimaryKey = true;
+                c.isNotNull = true;
+            } else if (mod == "autoIncrement") {
+                c.isAutoIncrement = true;
+            } else if (mod == "defaultRandom") {
+                c.isDefaultRandom = true;
+                c.hasDefault = true;
+                c.defaultKind = "random";
+            } else if (mod == "notNull") {
+                c.isNotNull = true;
+            } else if (mod == "unique") {
+                c.isUnique = true;
+            } else if (mod == "hidden") {
+                c.isHidden = true;
+            } else if (mod == "softDelete") {
+                c.isSoftDelete = true;
+            } else if (mod == "defaultNow") {
+                c.isDefaultNow = true;
+                c.hasDefault = true;
+                c.defaultKind = "now";
+            } else if (mod == "onUpdateNow") {
+                c.isOnUpdateNow = true;
+            } else if (mod == "column") {
+                SchemaToken cnTok = this.expect("STRING", "SQL column name string");
+                c.columnName = cnTok.text;
+                c.explicitColumnName = true;
+            } else if (mod == "default") {
+                SchemaToken vTok = this.cur();
+                if (vTok.kind == "STRING") {
+                    this.advance();
+                    c.hasDefault = true;
+                    c.defaultKind = "string";
+                    c.defaultValue = vTok.text;
+                } else if (vTok.kind == "INT") {
+                    this.advance();
+                    c.hasDefault = true;
+                    c.defaultKind = "int";
+                    c.defaultValue = vTok.text;
+                } else if (vTok.kind == "FLOAT") {
+                    this.advance();
+                    c.hasDefault = true;
+                    c.defaultKind = "float";
+                    c.defaultValue = vTok.text;
+                } else if (vTok.kind == "IDENT" && (vTok.text == "true" || vTok.text == "false")) {
+                    this.advance();
+                    c.hasDefault = true;
+                    c.defaultKind = "bool";
+                    c.defaultValue = vTok.text;
+                } else {
+                    this.failAt(vTok, "Invalid default literal '" + vTok.text + "' (expected string, int, float, or bool)");
+                }
+            } else if (mod == "references") {
+                // `() => targetTable.targetField` plus optional `, { onDelete: 'cascade', onUpdate: 'restrict' }`
+                this.expect("LPAREN", "'(' in () => table.field");
+                this.expect("RPAREN", "')' in () => table.field");
+                this.expect("ARROW", "'=>' in () => table.field");
+                SchemaToken refTblTok = this.expect("IDENT", "target table name");
+                this.expect("DOT", "'.' between table and field");
+                SchemaToken refFieldTok = this.expect("IDENT", "target column field name");
+                KestrelForeignKey fk = new KestrelForeignKey(refTblTok.text, refFieldTok.text);
+
+                if (this.matchKind("COMMA")) {
+                    this.expect("LBRACE", "'{' starting reference options");
+                    while (this.cur().kind != "RBRACE" && this.cur().kind != "EOF") {
+                        SchemaToken optKey = this.expect("IDENT", "reference option key ('onDelete' or 'onUpdate')");
+                        this.expect("COLON", "':' after option key");
+                        SchemaToken optVal = this.expect("STRING", "referential action string");
+                        string normAction = SchemaParser.normalizeFkAction(optVal.text, optVal);
+                        if (optKey.text == "onDelete") {
+                            fk.onDelete = normAction;
+                        } else if (optKey.text == "onUpdate") {
+                            fk.onUpdate = normAction;
+                        } else {
+                            this.failAt(optKey, "Unknown reference option '" + optKey.text + "' (expected 'onDelete' or 'onUpdate')");
+                        }
+                        if (!this.matchKind("COMMA")) {
+                            break;
+                        }
+                    }
+                    this.expect("RBRACE", "'}' ending reference options");
+                }
+                c.setFk(fk);
+            } else {
+                this.failAt(modTok, "Unknown column modifier '." + mod + "()'");
+            }
+
+            this.expect("RPAREN", "')' closing ." + mod + "(...)");
+        }
+
+        return c;
+    }
+
+    private static func normalizeFkAction(string raw, SchemaToken tok): string {
+        string up = raw.trim().toUpperCase();
+        if (up == "CASCADE") {
+            return "CASCADE";
+        }
+        if (up == "SET NULL" || up == "SET_NULL" || up == "SETNULL") {
+            return "SET NULL";
+        }
+        if (up == "RESTRICT") {
+            return "RESTRICT";
+        }
+        if (up == "NO ACTION" || up == "NO_ACTION" || up == "NOACTION") {
+            return "NO ACTION";
+        }
+        throw new DatabaseError("[KESTREL_SCHEMA_ERROR] " + tok.line + ":" + tok.col + ": Unknown foreign key action '" + raw + "' (expected 'cascade', 'set null', 'restrict', or 'no action')");
+    }
+
+    private func parseRelationDef(string fieldName, int line, int col): KestrelRelation {
+        SchemaToken kindTok = this.expect("IDENT", "relation kind after 'rel.'");
+        string kind = kindTok.text;
+        if (kind != "hasOne" && kind != "hasMany" && kind != "belongsTo" && kind != "manyToMany") {
+            this.failAt(kindTok, "Unknown relation kind 'rel." + kind + "()' (expected hasOne, hasMany, belongsTo, or manyToMany)");
+        }
+        this.expect("LPAREN", "'(' after rel." + kind);
+        this.expect("LPAREN", "'(' in () => target");
+        this.expect("RPAREN", "')' in () => target");
+        this.expect("ARROW", "'=>' in () => target");
+        SchemaToken targetTblTok = this.expect("IDENT", "target table name");
+        KestrelRelation rel = new KestrelRelation(fieldName, kind, targetTblTok.text, line, col);
+
+        if (this.matchKind("DOT")) {
+            SchemaToken tfTok = this.expect("IDENT", "target foreign key field name");
+            rel.targetField = tfTok.text;
+        }
+
+        if (this.matchKind("COMMA")) {
+            this.expect("LBRACE", "'{' starting relation options");
+            while (this.cur().kind != "RBRACE" && this.cur().kind != "EOF") {
+                SchemaToken optKey = this.expect("IDENT", "relation option key");
+                this.expect("COLON", "':' after relation option key");
+                if (optKey.text == "foreignKey") {
+                    if (this.cur().kind == "STRING") {
+                        rel.foreignKey = this.advance().text;
+                    } else {
+                        // Also allow `posts.authorId` identifier form
+                        SchemaToken id1 = this.expect("IDENT", "foreign key field");
+                        if (this.matchKind("DOT")) {
+                            SchemaToken id2 = this.expect("IDENT", "foreign key field");
+                            rel.foreignKey = id2.text;
+                        } else {
+                            rel.foreignKey = id1.text;
+                        }
+                    }
+                } else if (optKey.text == "through") {
+                    SchemaToken thrTok = this.expect("STRING", "through join table name string");
+                    rel.throughTable = thrTok.text;
+                } else {
+                    this.failAt(optKey, "Unknown relation option '" + optKey.text + "'");
+                }
+                if (!this.matchKind("COMMA")) {
+                    break;
+                }
+            }
+            this.expect("RBRACE", "'}' ending relation options");
+        }
+
+        this.expect("RPAREN", "')' closing rel." + kind + "(...)");
+        return rel;
+    }
+
+    private func parseTableRulesCallback(KestrelTable tbl): void {
+        this.expect("LPAREN", "'(' for table rules callback (t) => ...");
+        SchemaToken paramTok = this.expect("IDENT", "callback parameter name (e.g. 't')");
+        string paramName = paramTok.text;
+        this.expect("RPAREN", "')' after callback parameter");
+        this.expect("ARROW", "'=>' after (" + paramName + ")");
+
+        bool wrappedParen = this.matchKind("LPAREN");
+        if (this.matchKind("LBRACKET")) {
+            // Array form: `(t) => [ t.index(...), t.trigger(...) ]`
+            while (this.cur().kind != "RBRACKET" && this.cur().kind != "EOF") {
+                this.parseTableRuleExpr(tbl, paramName);
+                if (!this.matchKind("COMMA")) {
+                    break;
+                }
+            }
+            this.expect("RBRACKET", "']' closing table rules array");
+        } else if (this.matchKind("LBRACE")) {
+            // Object form: `(t) => ({ authorIdx: t.index(...) })`
+            while (this.cur().kind != "RBRACE" && this.cur().kind != "EOF") {
+                this.expect("IDENT", "rule key name");
+                this.expect("COLON", "':' after rule key");
+                this.parseTableRuleExpr(tbl, paramName);
+                if (!this.matchKind("COMMA")) {
+                    break;
+                }
+            }
+            this.expect("RBRACE", "'}' closing table rules object");
+        } else {
+            this.failAt(this.cur(), "Expected '[' or '({' after '(" + paramName + ") =>'");
+        }
+        if (wrappedParen) {
+            this.expect("RPAREN", "')' closing wrapped table rules object");
+        }
+    }
+
+    private func parseTableRuleExpr(KestrelTable tbl, string paramName): void {
+        SchemaToken pTok = this.expect("IDENT", "'" + paramName + "'");
+        if (pTok.text != paramName) {
+            this.failAt(pTok, "Expected callback parameter '" + paramName + "', found '" + pTok.text + "'");
+        }
+        this.expect("DOT", "'.' after '" + paramName + "'");
+        SchemaToken ruleTok = this.expect("IDENT", "table rule ('index', 'unique', 'primaryKey', 'check', or 'trigger')");
+
+        if (ruleTok.text == "index" || ruleTok.text == "unique") {
+            bool isUnique = (ruleTok.text == "unique");
+            this.expect("LPAREN", "'(' after " + ruleTok.text);
+            SchemaToken idxNameTok = this.expect("STRING", "index name string");
+            this.expect("RPAREN", "')' after index name");
+            this.expect("DOT", "'.on(...)' after " + ruleTok.text);
+            SchemaToken onTok = this.expect("IDENT", "'on'");
+            if (onTok.text != "on") {
+                this.failAt(onTok, "Expected '.on(...)' on index definition");
+            }
+            this.expect("LPAREN", "'(' after .on");
+            KestrelIndex idx = new KestrelIndex(idxNameTok.text, isUnique, ruleTok.line, ruleTok.col);
+            while (this.cur().kind != "RPAREN" && this.cur().kind != "EOF") {
+                SchemaToken colRef = this.parseTableColRef(paramName);
+                string dir = "ASC";
+                if (this.matchKind("DOT")) {
+                    SchemaToken dirTok = this.expect("IDENT", "'asc' or 'desc'");
+                    this.expect("LPAREN", "'(' after ." + dirTok.text);
+                    this.expect("RPAREN", "')' after ." + dirTok.text);
+                    if (dirTok.text == "desc") {
+                        dir = "DESC";
+                    } else if (dirTok.text == "asc") {
+                        dir = "ASC";
+                    } else {
+                        this.failAt(dirTok, "Expected '.asc()' or '.desc()', found '." + dirTok.text + "()'");
+                    }
+                }
+                idx.fields.push(colRef.text);
+                idx.directions.push(dir);
+                if (!this.matchKind("COMMA")) {
+                    break;
+                }
+            }
+            this.expect("RPAREN", "')' closing .on(...)");
+            tbl.indexes.push(idx);
+            return;
+        }
+
+        if (ruleTok.text == "primaryKey") {
+            this.expect("LPAREN", "'(' after primaryKey");
+            while (this.cur().kind != "RPAREN" && this.cur().kind != "EOF") {
+                SchemaToken colRef = this.parseTableColRef(paramName);
+                tbl.compositePrimaryKeyFields.push(colRef.text);
+                if (!this.matchKind("COMMA")) {
+                    break;
+                }
+            }
+            this.expect("RPAREN", "')' closing primaryKey(...)");
+            return;
+        }
+
+        if (ruleTok.text == "check") {
+            this.expect("LPAREN", "'(' after check");
+            SchemaToken chkName = this.expect("STRING", "check constraint name");
+            this.expect("COMMA", "',' between check name and SQL expression");
+            SchemaToken chkSql = this.expect("STRING", "check SQL expression string");
+            this.expect("RPAREN", "')' closing check(...)");
+            tbl.checks.push(new KestrelCheck(chkName.text, chkSql.text, ruleTok.line, ruleTok.col));
+            return;
+        }
+
+        if (ruleTok.text == "trigger") {
+            this.expect("LPAREN", "'(' after trigger");
+            SchemaToken trgName = this.expect("STRING", "trigger name");
+            this.expect("RPAREN", "')' after trigger name");
+            this.expect("DOT", "trigger event method after trigger(...)");
+            SchemaToken evTok = this.expect("IDENT", "trigger timing method");
+            string timing = "";
+            if (evTok.text == "afterInsert") {
+                timing = "AFTER INSERT";
+            } else if (evTok.text == "afterUpdate") {
+                timing = "AFTER UPDATE";
+            } else if (evTok.text == "beforeUpdate") {
+                timing = "BEFORE UPDATE";
+            } else if (evTok.text == "afterDelete") {
+                timing = "AFTER DELETE";
+            } else if (evTok.text == "beforeInsert") {
+                timing = "BEFORE INSERT";
+            } else if (evTok.text == "beforeDelete") {
+                timing = "BEFORE DELETE";
+            } else {
+                this.failAt(evTok, "Unknown trigger timing '." + evTok.text + "()' (expected afterInsert, afterUpdate, beforeUpdate, afterDelete, beforeInsert, or beforeDelete)");
+            }
+            this.expect("LPAREN", "'(' after ." + evTok.text);
+            SchemaToken bodyTok = this.expect("STRING", "trigger SQL body string");
+            this.expect("RPAREN", "')' closing trigger body");
+            tbl.triggers.push(new KestrelTrigger(trgName.text, timing, bodyTok.text, ruleTok.line, ruleTok.col));
+            return;
+        }
+
+        this.failAt(ruleTok, "Unknown table rule '" + ruleTok.text + "'");
+    }
+
+    private func parseTableColRef(string paramName): SchemaToken {
+        if (this.cur().kind == "STRING") {
+            return this.advance();
+        }
+        SchemaToken pTok = this.expect("IDENT", "'" + paramName + ".<field>'");
+        if (pTok.text != paramName) {
+            this.failAt(pTok, "Expected '" + paramName + ".<field>', found '" + pTok.text + "'");
+        }
+        this.expect("DOT", "'.' after '" + paramName + "'");
+        return this.expect("IDENT", "column field name");
+    }
+}

@@ -1,0 +1,658 @@
+// Kestrel Deterministic Canonical Schema Snapshot Serializer & Pure-Syntra Recursive JSON Parser
+// Used by `kestrel generate` and `kestrel push` to diff previous and desired schema snapshots cleanly.
+import "string_builder";
+import "codec";
+import "schema/ast";
+
+/// Minimal recursive-descent JSON reader for nested Kestrel snapshot files.
+public class SnapshotJsonReader {
+    private string src;
+    private int len;
+    private int pos;
+
+    new(string src) {
+        this.src = src;
+        this.len = src.length();
+        this.pos = 0;
+    }
+
+    public func skipWs(): void {
+        while (this.pos < this.len) {
+            int c = this.src.charCodeAt(this.pos);
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                this.pos = this.pos + 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    public func peek(): int {
+        this.skipWs();
+        if (this.pos >= this.len) {
+            return -1;
+        }
+        return this.src.charCodeAt(this.pos);
+    }
+
+    public func expectChar(int code, string label): void {
+        this.skipWs();
+        if (this.pos >= this.len || this.src.charCodeAt(this.pos) != code) {
+            throw new DatabaseError("[KESTREL_SCHEMA_ERROR] Malformed snapshot JSON: expected " + label + " at offset " + this.pos);
+        }
+        this.pos = this.pos + 1;
+    }
+
+    public func readString(): string {
+        this.expectChar(34, "'\"'");
+        StringBuilder sb = new StringBuilder();
+        while (this.pos < this.len) {
+            int c = this.src.charCodeAt(this.pos);
+            this.pos = this.pos + 1;
+            if (c == 34) {
+                return sb.toString();
+            }
+            if (c == 92) {
+                if (this.pos >= this.len) {
+                    throw new DatabaseError("[KESTREL_SCHEMA_ERROR] Unterminated escape in snapshot JSON");
+                }
+                int esc = this.src.charCodeAt(this.pos);
+                this.pos = this.pos + 1;
+                if (esc == 34) {
+                    sb.append("\"");
+                } else if (esc == 92) {
+                    sb.append("\\");
+                } else if (esc == 47) {
+                    sb.append("/");
+                } else if (esc == 110) {
+                    sb.append("\n");
+                } else if (esc == 114) {
+                    sb.append("\r");
+                } else if (esc == 116) {
+                    sb.append("\t");
+                } else if (esc == 98) {
+                    sb.append(String.fromCharCode(8));
+                } else if (esc == 102) {
+                    sb.append(String.fromCharCode(12));
+                } else if (esc == 117) {
+                    if (this.pos + 4 > this.len) {
+                        throw new DatabaseError("[KESTREL_SCHEMA_ERROR] Truncated \\uXXXX escape in snapshot JSON at offset " + this.pos);
+                    }
+                    int h0 = KestrelCodec.hexNibble(this.src.charCodeAt(this.pos));
+                    int h1 = KestrelCodec.hexNibble(this.src.charCodeAt(this.pos + 1));
+                    int h2 = KestrelCodec.hexNibble(this.src.charCodeAt(this.pos + 2));
+                    int h3 = KestrelCodec.hexNibble(this.src.charCodeAt(this.pos + 3));
+                    if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) {
+                        throw new DatabaseError("[KESTREL_SCHEMA_ERROR] Invalid \\uXXXX hex escape in snapshot JSON at offset " + this.pos);
+                    }
+                    int cp = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
+                    sb.append(String.fromCharCode(cp));
+                    this.pos = this.pos + 4;
+                } else {
+                    sb.append(String.fromCharCode(esc));
+                }
+            } else {
+                sb.append(this.src.charAt(this.pos - 1));
+            }
+        }
+        throw new DatabaseError("[KESTREL_SCHEMA_ERROR] Unterminated string in snapshot JSON");
+    }
+
+    public func readInt(): int {
+        this.skipWs();
+        int start = this.pos;
+        if (this.pos < this.len && this.src.charCodeAt(this.pos) == 45) {
+            this.pos = this.pos + 1;
+        }
+        while (this.pos < this.len && this.src.charCodeAt(this.pos) >= 48 && this.src.charCodeAt(this.pos) <= 57) {
+            this.pos = this.pos + 1;
+        }
+        return KestrelCodec.parseIntStrict(this.src.substring(start, this.pos));
+    }
+
+    public func readBool(): bool {
+        this.skipWs();
+        if (this.pos + 4 <= this.len && this.src.substring(this.pos, this.pos + 4) == "true") {
+            this.pos = this.pos + 4;
+            return true;
+        }
+        if (this.pos + 5 <= this.len && this.src.substring(this.pos, this.pos + 5) == "false") {
+            this.pos = this.pos + 5;
+            return false;
+        }
+        throw new DatabaseError("[KESTREL_SCHEMA_ERROR] Expected boolean in snapshot JSON at offset " + this.pos);
+    }
+
+    public func readStringArray(): string[] {
+        string[] out = [];
+        this.expectChar(91, "'['");
+        if (this.peek() != 93) {
+            while (true) {
+                out.push(this.readString());
+                if (this.peek() == 44) {
+                    this.expectChar(44, "','");
+                } else {
+                    break;
+                }
+            }
+        }
+        this.expectChar(93, "']'");
+        return out;
+    }
+
+    public func skipValue(): void {
+        this.skipValueDepth(0);
+    }
+
+    private func skipValueDepth(int depth): void {
+        if (depth > 64) {
+            throw new DatabaseError("[KESTREL_SCHEMA_ERROR] Snapshot JSON nesting depth exceeds limit (64)");
+        }
+        int c = this.peek();
+        if (c == 34) {
+            this.readString();
+        } else if (c == 123) {
+            this.expectChar(123, "'{'");
+            if (this.peek() != 125) {
+                while (true) {
+                    this.readString();
+                    this.expectChar(58, "':'");
+                    this.skipValueDepth(depth + 1);
+                    if (this.peek() == 44) {
+                        this.expectChar(44, "','");
+                    } else {
+                        break;
+                    }
+                }
+            }
+            this.expectChar(125, "'}'");
+        } else if (c == 91) {
+            this.expectChar(91, "'['");
+            if (this.peek() != 93) {
+                while (true) {
+                    this.skipValueDepth(depth + 1);
+                    if (this.peek() == 44) {
+                        this.expectChar(44, "','");
+                    } else {
+                        break;
+                    }
+                }
+            }
+            this.expectChar(93, "']'");
+        } else if (c == 116) {
+            if (this.pos + 4 > this.len || this.src.substring(this.pos, this.pos + 4) != "true") {
+                throw new DatabaseError("[KESTREL_SCHEMA_ERROR] Invalid literal in snapshot JSON at offset " + this.pos);
+            }
+            this.pos = this.pos + 4;
+        } else if (c == 102) {
+            if (this.pos + 5 > this.len || this.src.substring(this.pos, this.pos + 5) != "false") {
+                throw new DatabaseError("[KESTREL_SCHEMA_ERROR] Invalid literal in snapshot JSON at offset " + this.pos);
+            }
+            this.pos = this.pos + 5;
+        } else if (c == 110) {
+            if (this.pos + 4 > this.len || this.src.substring(this.pos, this.pos + 4) != "null") {
+                throw new DatabaseError("[KESTREL_SCHEMA_ERROR] Invalid literal in snapshot JSON at offset " + this.pos);
+            }
+            this.pos = this.pos + 4;
+        } else if (c == 45 || (c >= 48 && c <= 57)) {
+            while (this.pos < this.len) {
+                int ch = this.src.charCodeAt(this.pos);
+                if (ch == 44 || ch == 125 || ch == 93 || ch == 32 || ch == 10 || ch == 13 || ch == 9) {
+                    break;
+                }
+                this.pos = this.pos + 1;
+            }
+        } else {
+            throw new DatabaseError("[KESTREL_SCHEMA_ERROR] Unexpected token in snapshot JSON at offset " + this.pos);
+        }
+    }
+}
+
+public class KestrelSnapshot {
+    private static func appendStrArr(StringBuilder sb, string[] arr): void {
+        sb.append("[");
+        int i = 0;
+        while (i < arr.length()) {
+            if (i > 0) {
+                sb.append(",");
+            }
+            sb.append(KestrelCodec.jsonString(arr[i]));
+            i = i + 1;
+        }
+        sb.append("]");
+    }
+
+    private static func boolStr(bool b): string {
+        if (b) {
+            return "true";
+        }
+        return "false";
+    }
+
+    /// Serializes a validated `KestrelSchema` into deterministic canonical JSON.
+    public static func toJson(KestrelSchema schema): string {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\n");
+        sb.append("  \"version\": 1,\n");
+        sb.append("  \"sourceDialect\": " + KestrelCodec.jsonString(schema.sourceDialect) + ",\n");
+        sb.append("  \"tables\": [\n");
+        int ti = 0;
+        while (ti < schema.tables.length()) {
+            KestrelTable t = schema.tables[ti];
+            sb.append("    {\n");
+            sb.append("      \"name\": " + KestrelCodec.jsonString(t.name) + ",\n");
+            sb.append("      \"dbName\": " + KestrelCodec.jsonString(t.dbName) + ",\n");
+            sb.append("      \"modelName\": " + KestrelCodec.jsonString(t.modelName) + ",\n");
+            sb.append("      \"isSyntheticJoinTable\": " + KestrelSnapshot.boolStr(t.isSyntheticJoinTable) + ",\n");
+            sb.append("      \"compositePrimaryKeyFields\": ");
+            KestrelSnapshot.appendStrArr(sb, t.compositePrimaryKeyFields);
+            sb.append(",\n");
+            sb.append("      \"compositePrimaryKeyCols\": ");
+            KestrelSnapshot.appendStrArr(sb, t.compositePrimaryKeyCols);
+            sb.append(",\n");
+
+            // Columns
+            sb.append("      \"columns\": [\n");
+            int ci = 0;
+            while (ci < t.columns.length()) {
+                KestrelColumn c = t.columns[ci];
+                sb.append("        {");
+                sb.append("\"fieldName\":" + KestrelCodec.jsonString(c.fieldName));
+                sb.append(",\"columnName\":" + KestrelCodec.jsonString(c.columnName));
+                sb.append(",\"kind\":" + KestrelCodec.jsonString(c.kind));
+                sb.append(",\"length\":" + c.length);
+                sb.append(",\"enumValues\":");
+                KestrelSnapshot.appendStrArr(sb, c.enumValues);
+                sb.append(",\"enumTypeName\":" + KestrelCodec.jsonString(c.enumTypeName));
+                sb.append(",\"isPrimaryKey\":" + KestrelSnapshot.boolStr(c.isPrimaryKey));
+                sb.append(",\"isAutoIncrement\":" + KestrelSnapshot.boolStr(c.isAutoIncrement));
+                sb.append(",\"isDefaultRandom\":" + KestrelSnapshot.boolStr(c.isDefaultRandom));
+                sb.append(",\"isNotNull\":" + KestrelSnapshot.boolStr(c.isNotNull));
+                sb.append(",\"isUnique\":" + KestrelSnapshot.boolStr(c.isUnique));
+                sb.append(",\"isHidden\":" + KestrelSnapshot.boolStr(c.isHidden));
+                sb.append(",\"isSoftDelete\":" + KestrelSnapshot.boolStr(c.isSoftDelete));
+                sb.append(",\"isDefaultNow\":" + KestrelSnapshot.boolStr(c.isDefaultNow));
+                sb.append(",\"isOnUpdateNow\":" + KestrelSnapshot.boolStr(c.isOnUpdateNow));
+                sb.append(",\"hasDefault\":" + KestrelSnapshot.boolStr(c.hasDefault));
+                sb.append(",\"defaultKind\":" + KestrelCodec.jsonString(c.defaultKind));
+                sb.append(",\"defaultValue\":" + KestrelCodec.jsonString(c.defaultValue));
+                sb.append(",\"hasFk\":" + KestrelSnapshot.boolStr(c.hasFk));
+                if (c.hasFk) {
+                    KestrelForeignKey fk = c.getFk();
+                    sb.append(",\"fk\":{");
+                    sb.append("\"targetTable\":" + KestrelCodec.jsonString(fk.targetTable));
+                    sb.append(",\"targetField\":" + KestrelCodec.jsonString(fk.targetField));
+                    sb.append(",\"targetColumn\":" + KestrelCodec.jsonString(fk.targetColumn));
+                    sb.append(",\"onDelete\":" + KestrelCodec.jsonString(fk.onDelete));
+                    sb.append(",\"onUpdate\":" + KestrelCodec.jsonString(fk.onUpdate));
+                    sb.append("}");
+                }
+                sb.append("}");
+                if (ci + 1 < t.columns.length()) {
+                    sb.append(",");
+                }
+                sb.append("\n");
+                ci = ci + 1;
+            }
+            sb.append("      ],\n");
+
+            // Indexes
+            sb.append("      \"indexes\": [\n");
+            int ii = 0;
+            while (ii < t.indexes.length()) {
+                KestrelIndex idx = t.indexes[ii];
+                sb.append("        {");
+                sb.append("\"name\":" + KestrelCodec.jsonString(idx.name));
+                sb.append(",\"isUnique\":" + KestrelSnapshot.boolStr(idx.isUnique));
+                sb.append(",\"fields\":");
+                KestrelSnapshot.appendStrArr(sb, idx.fields);
+                sb.append(",\"columns\":");
+                KestrelSnapshot.appendStrArr(sb, idx.columns);
+                sb.append(",\"directions\":");
+                KestrelSnapshot.appendStrArr(sb, idx.directions);
+                sb.append("}");
+                if (ii + 1 < t.indexes.length()) {
+                    sb.append(",");
+                }
+                sb.append("\n");
+                ii = ii + 1;
+            }
+            sb.append("      ],\n");
+
+            // Checks
+            sb.append("      \"checks\": [\n");
+            int chi = 0;
+            while (chi < t.checks.length()) {
+                KestrelCheck chk = t.checks[chi];
+                sb.append("        {\"name\":" + KestrelCodec.jsonString(chk.name) + ",\"expression\":" + KestrelCodec.jsonString(chk.expression) + "}");
+                if (chi + 1 < t.checks.length()) {
+                    sb.append(",");
+                }
+                sb.append("\n");
+                chi = chi + 1;
+            }
+            sb.append("      ],\n");
+
+            // Triggers
+            sb.append("      \"triggers\": [\n");
+            int tri = 0;
+            while (tri < t.triggers.length()) {
+                KestrelTrigger trg = t.triggers[tri];
+                sb.append("        {\"name\":" + KestrelCodec.jsonString(trg.name) + ",\"timing\":" + KestrelCodec.jsonString(trg.timing) + ",\"bodySql\":" + KestrelCodec.jsonString(trg.bodySql) + "}");
+                if (tri + 1 < t.triggers.length()) {
+                    sb.append(",");
+                }
+                sb.append("\n");
+                tri = tri + 1;
+            }
+            sb.append("      ]\n");
+
+            sb.append("    }");
+            if (ti + 1 < schema.tables.length()) {
+                sb.append(",");
+            }
+            sb.append("\n");
+            ti = ti + 1;
+        }
+        sb.append("  ]\n");
+        sb.append("}\n");
+        return sb.toString();
+    }
+
+    private static func readFk(SnapshotJsonReader r): KestrelForeignKey {
+        KestrelForeignKey fk = new KestrelForeignKey("", "");
+        r.expectChar(123, "'{'");
+        if (r.peek() != 125) {
+            while (true) {
+                string key = r.readString();
+                r.expectChar(58, "':'");
+                if (key == "targetTable") {
+                    fk.targetTable = r.readString();
+                } else if (key == "targetField") {
+                    fk.targetField = r.readString();
+                } else if (key == "targetColumn") {
+                    fk.targetColumn = r.readString();
+                } else if (key == "onDelete") {
+                    fk.onDelete = r.readString();
+                } else if (key == "onUpdate") {
+                    fk.onUpdate = r.readString();
+                } else {
+                    r.skipValue();
+                }
+                if (r.peek() == 44) {
+                    r.expectChar(44, "','");
+                } else {
+                    break;
+                }
+            }
+        }
+        r.expectChar(125, "'}'");
+        return fk;
+    }
+
+    private static func readColumn(SnapshotJsonReader r): KestrelColumn {
+        KestrelColumn c = new KestrelColumn("", "text", 0, 0);
+        r.expectChar(123, "'{'");
+        if (r.peek() != 125) {
+            while (true) {
+                string key = r.readString();
+                r.expectChar(58, "':'");
+                if (key == "fieldName") {
+                    c.fieldName = r.readString();
+                } else if (key == "columnName") {
+                    c.columnName = r.readString();
+                } else if (key == "kind") {
+                    c.kind = r.readString();
+                } else if (key == "length") {
+                    c.length = r.readInt();
+                } else if (key == "enumValues") {
+                    c.enumValues = r.readStringArray();
+                } else if (key == "enumTypeName") {
+                    c.enumTypeName = r.readString();
+                } else if (key == "isPrimaryKey") {
+                    c.isPrimaryKey = r.readBool();
+                } else if (key == "isAutoIncrement") {
+                    c.isAutoIncrement = r.readBool();
+                } else if (key == "isDefaultRandom") {
+                    c.isDefaultRandom = r.readBool();
+                } else if (key == "isNotNull") {
+                    c.isNotNull = r.readBool();
+                } else if (key == "isUnique") {
+                    c.isUnique = r.readBool();
+                } else if (key == "isHidden") {
+                    c.isHidden = r.readBool();
+                } else if (key == "isSoftDelete") {
+                    c.isSoftDelete = r.readBool();
+                } else if (key == "isDefaultNow") {
+                    c.isDefaultNow = r.readBool();
+                } else if (key == "isOnUpdateNow") {
+                    c.isOnUpdateNow = r.readBool();
+                } else if (key == "hasDefault") {
+                    c.hasDefault = r.readBool();
+                } else if (key == "defaultKind") {
+                    c.defaultKind = r.readString();
+                } else if (key == "defaultValue") {
+                    c.defaultValue = r.readString();
+                } else if (key == "hasFk") {
+                    c.hasFk = r.readBool();
+                } else if (key == "fk") {
+                    c.setFk(KestrelSnapshot.readFk(r));
+                } else {
+                    r.skipValue();
+                }
+                if (r.peek() == 44) {
+                    r.expectChar(44, "','");
+                } else {
+                    break;
+                }
+            }
+        }
+        r.expectChar(125, "'}'");
+        return c;
+    }
+
+    private static func readIndex(SnapshotJsonReader r): KestrelIndex {
+        KestrelIndex idx = new KestrelIndex("", false, 0, 0);
+        r.expectChar(123, "'{'");
+        if (r.peek() != 125) {
+            while (true) {
+                string key = r.readString();
+                r.expectChar(58, "':'");
+                if (key == "name") {
+                    idx.name = r.readString();
+                } else if (key == "isUnique") {
+                    idx.isUnique = r.readBool();
+                } else if (key == "fields") {
+                    idx.fields = r.readStringArray();
+                } else if (key == "columns") {
+                    idx.columns = r.readStringArray();
+                } else if (key == "directions") {
+                    idx.directions = r.readStringArray();
+                } else {
+                    r.skipValue();
+                }
+                if (r.peek() == 44) {
+                    r.expectChar(44, "','");
+                } else {
+                    break;
+                }
+            }
+        }
+        r.expectChar(125, "'}'");
+        return idx;
+    }
+
+    private static func readCheck(SnapshotJsonReader r): KestrelCheck {
+        KestrelCheck chk = new KestrelCheck("", "", 0, 0);
+        r.expectChar(123, "'{'");
+        if (r.peek() != 125) {
+            while (true) {
+                string key = r.readString();
+                r.expectChar(58, "':'");
+                if (key == "name") {
+                    chk.name = r.readString();
+                } else if (key == "expression") {
+                    chk.expression = r.readString();
+                } else {
+                    r.skipValue();
+                }
+                if (r.peek() == 44) {
+                    r.expectChar(44, "','");
+                } else {
+                    break;
+                }
+            }
+        }
+        r.expectChar(125, "'}'");
+        return chk;
+    }
+
+    private static func readTrigger(SnapshotJsonReader r): KestrelTrigger {
+        KestrelTrigger trg = new KestrelTrigger("", "", "", 0, 0);
+        r.expectChar(123, "'{'");
+        if (r.peek() != 125) {
+            while (true) {
+                string key = r.readString();
+                r.expectChar(58, "':'");
+                if (key == "name") {
+                    trg.name = r.readString();
+                } else if (key == "timing") {
+                    trg.timing = r.readString();
+                } else if (key == "bodySql") {
+                    trg.bodySql = r.readString();
+                } else {
+                    r.skipValue();
+                }
+                if (r.peek() == 44) {
+                    r.expectChar(44, "','");
+                } else {
+                    break;
+                }
+            }
+        }
+        r.expectChar(125, "'}'");
+        return trg;
+    }
+
+    private static func readTable(SnapshotJsonReader r): KestrelTable {
+        KestrelTable t = new KestrelTable("tmp", 0, 0);
+        r.expectChar(123, "'{'");
+        if (r.peek() != 125) {
+            while (true) {
+                string key = r.readString();
+                r.expectChar(58, "':'");
+                if (key == "name") {
+                    t.name = r.readString();
+                } else if (key == "dbName") {
+                    t.dbName = r.readString();
+                } else if (key == "modelName") {
+                    t.modelName = r.readString();
+                } else if (key == "isSyntheticJoinTable") {
+                    t.isSyntheticJoinTable = r.readBool();
+                } else if (key == "compositePrimaryKeyFields") {
+                    t.compositePrimaryKeyFields = r.readStringArray();
+                } else if (key == "compositePrimaryKeyCols") {
+                    t.compositePrimaryKeyCols = r.readStringArray();
+                } else if (key == "columns") {
+                    r.expectChar(91, "'['");
+                    if (r.peek() != 93) {
+                        while (true) {
+                            t.columns.push(KestrelSnapshot.readColumn(r));
+                            if (r.peek() == 44) {
+                                r.expectChar(44, "','");
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    r.expectChar(93, "']'");
+                } else if (key == "indexes") {
+                    r.expectChar(91, "'['");
+                    if (r.peek() != 93) {
+                        while (true) {
+                            t.indexes.push(KestrelSnapshot.readIndex(r));
+                            if (r.peek() == 44) {
+                                r.expectChar(44, "','");
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    r.expectChar(93, "']'");
+                } else if (key == "checks") {
+                    r.expectChar(91, "'['");
+                    if (r.peek() != 93) {
+                        while (true) {
+                            t.checks.push(KestrelSnapshot.readCheck(r));
+                            if (r.peek() == 44) {
+                                r.expectChar(44, "','");
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    r.expectChar(93, "']'");
+                } else if (key == "triggers") {
+                    r.expectChar(91, "'['");
+                    if (r.peek() != 93) {
+                        while (true) {
+                            t.triggers.push(KestrelSnapshot.readTrigger(r));
+                            if (r.peek() == 44) {
+                                r.expectChar(44, "','");
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    r.expectChar(93, "']'");
+                } else {
+                    r.skipValue();
+                }
+                if (r.peek() == 44) {
+                    r.expectChar(44, "','");
+                } else {
+                    break;
+                }
+            }
+        }
+        r.expectChar(125, "'}'");
+        return t;
+    }
+
+    public static func fromJson(string json): KestrelSchema {
+        SnapshotJsonReader r = new SnapshotJsonReader(json);
+        KestrelSchema s = new KestrelSchema("sqlite");
+        r.expectChar(123, "'{'");
+        if (r.peek() != 125) {
+            while (true) {
+                string key = r.readString();
+                r.expectChar(58, "':'");
+                if (key == "sourceDialect") {
+                    s.sourceDialect = r.readString();
+                } else if (key == "tables") {
+                    r.expectChar(91, "'['");
+                    if (r.peek() != 93) {
+                        while (true) {
+                            s.tables.push(KestrelSnapshot.readTable(r));
+                            if (r.peek() == 44) {
+                                r.expectChar(44, "','");
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    r.expectChar(93, "']'");
+                } else {
+                    r.skipValue();
+                }
+                if (r.peek() == 44) {
+                    r.expectChar(44, "','");
+                } else {
+                    break;
+                }
+            }
+        }
+        r.expectChar(125, "'}'");
+        return s;
+    }
+}

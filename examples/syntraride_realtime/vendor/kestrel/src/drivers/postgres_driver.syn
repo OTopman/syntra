@@ -1,0 +1,179 @@
+// Kestrel PostgreSQL Driver — thread-safe bounded PgPool, per-transaction pinned clients,
+// OID-0 coercion, NULL fidelity, timeouts, and Simple Query multi-statement `execScript`.
+import "postgres";
+import "config";
+import "dialect";
+import "types";
+import "drivers/driver";
+
+public class PostgresDriver implements DbDriver {
+    private PgPool? pool;
+    private Dialect dialect;
+    private bool isClosed;
+
+    new(KestrelConfig cfg) {
+        this.dialect = Dialect.postgres();
+        PgPool p = new PgPool(cfg.host, cfg.port, cfg.user, cfg.password, cfg.database, cfg.poolSize)
+            .withTimeouts(cfg.connectTimeoutMs, cfg.queryTimeoutMs);
+        if (cfg.useTls) {
+            p.withTls(cfg.caCertPath);
+        }
+        this.pool = p;
+        this.isClosed = false;
+        // Eagerly validate connectivity and warm 1 pooled connection
+        PgClient initial = p.acquire();
+        p.release(initial);
+    }
+
+    private func ensureOpen(): void {
+        if (this.isClosed) {
+            throw new DatabaseError("[KESTREL_CONNECTION] PostgreSQL connection is closed");
+        }
+    }
+
+    private static func toPgParams(Param[] params): PgParam[] {
+        PgParam[] out = [];
+        int i = 0;
+        int n = params.length();
+        while (i < n) {
+            Param p = params[i];
+            if (p.kind == "null") {
+                out.push(PgParam.ofNull());
+            } else if (p.kind == "int") {
+                out.push(PgParam.ofInt(p.intVal));
+            } else if (p.kind == "float") {
+                out.push(PgParam.ofFloat(p.floatVal));
+            } else if (p.kind == "bool") {
+                out.push(PgParam.ofBool(p.boolVal));
+            } else if (p.kind == "bytes") {
+                out.push(PgParam.ofBytes(p.bytesVal));
+            } else {
+                // OID 0 (UNSPECIFIED, matching libpq/pgx/node-postgres) lets PostgreSQL infer
+                // TEXT, VARCHAR, UUID, JSONB, TIMESTAMPTZ, NUMERIC, and ENUM cleanly for both
+                // `Param.ofStr(...)` and `Param.ofAutoText(...)` without 42804 text-vs-uuid errors.
+                PgParam inferred = new PgParam("text", 0, 0);
+                inferred.textVal = p.strVal;
+                out.push(inferred);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    private static func rowsFromPgResult(PgResult res): Rows {
+        Row[] outRows = [];
+        int r = 0;
+        int rowCount = res.rows.length();
+        while (r < rowCount) {
+            Map<string, string> rawRow = res.rows[r];
+            Row row = new Row();
+            int c = 0;
+            int colCount = res.columns.length();
+            while (c < colCount) {
+                string colName = res.columns[c];
+                if (res.isNull(r, colName)) {
+                    row.setNull(colName);
+                } else {
+                    row.setString(colName, rawRow.get(colName));
+                }
+                c = c + 1;
+            }
+            outRows.push(row);
+            r = r + 1;
+        }
+        return new Rows(outRows, res.rowCount, 0);
+    }
+
+    public func dialectName(): string {
+        return "postgres";
+    }
+
+    /// Acquires a dedicated `PgClient` from the pool for an isolated transaction scope.
+    public func acquireTxClient(): PgClient {
+        this.ensureOpen();
+        return this.pool!.acquire();
+    }
+
+    /// Releases a transaction-scoped `PgClient` back to the pool (rolling back / discarding if unhealthy).
+    public func releaseTxClient(PgClient client): void {
+        this.pool!.release(client);
+    }
+
+    public func ping(): bool {
+        if (this.isClosed) {
+            return false;
+        }
+        PgClient c = this.pool!.acquire();
+        try {
+            return c.ping();
+        } finally {
+            this.pool!.release(c);
+        }
+    }
+
+    public func queryOn(PgClient client, string sql, Param[] params): Rows {
+        this.ensureOpen();
+        string pgSql = sql;
+        if (params.length() > 0) {
+            pgSql = this.dialect.rewritePlaceholders(sql);
+        }
+        PgParam[] pgParams = PostgresDriver.toPgParams(params);
+        PgResult res = client.queryTyped(pgSql, pgParams);
+        return PostgresDriver.rowsFromPgResult(res);
+    }
+
+    public func executeOn(PgClient client, string sql, Param[] params): ExecResult {
+        this.ensureOpen();
+        string pgSql = sql;
+        if (params.length() > 0) {
+            pgSql = this.dialect.rewritePlaceholders(sql);
+        }
+        PgParam[] pgParams = PostgresDriver.toPgParams(params);
+        int affected = client.executeTyped(pgSql, pgParams);
+        return new ExecResult(affected, 0);
+    }
+
+    public func execScriptOn(PgClient client, string sql): void {
+        this.ensureOpen();
+        client.execSimple(sql);
+    }
+
+    public func query(string sql, Param[] params): Rows {
+        this.ensureOpen();
+        PgClient c = this.pool!.acquire();
+        try {
+            return this.queryOn(c, sql, params);
+        } finally {
+            this.pool!.release(c);
+        }
+    }
+
+    public func execute(string sql, Param[] params): ExecResult {
+        this.ensureOpen();
+        PgClient c = this.pool!.acquire();
+        try {
+            return this.executeOn(c, sql, params);
+        } finally {
+            this.pool!.release(c);
+        }
+    }
+
+    public func execScript(string sql): void {
+        this.ensureOpen();
+        PgClient c = this.pool!.acquire();
+        try {
+            this.execScriptOn(c, sql);
+        } finally {
+            this.pool!.release(c);
+        }
+    }
+
+    public func close(): void {
+        if (!this.isClosed) {
+            this.isClosed = true;
+            if (this.pool != null) {
+                this.pool!.closeAll();
+            }
+        }
+    }
+}

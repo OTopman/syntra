@@ -1,0 +1,38 @@
+// Drivers module: queries online drivers via Kestrel typed SQL JOIN and registers HTTP routes.
+import "string_builder";
+import "web";
+import "generated/kestrel";
+
+public class DriversModule {
+    private Kestrel db;
+
+    new(Kestrel database) {
+        this.db = database;
+    }
+
+    public func listOnlineDriversJson(float minRating, int maxResults): string {
+        FindOnlineDriversRow[] drivers = this.db.findOnlineDrivers(minRating, maxResults);
+        StringBuilder sb = new StringBuilder();
+        sb.append("[");
+        int i = 0;
+        while (i < drivers.length()) {
+            if (i > 0) {
+                sb.append(",");
+            }
+            sb.append(drivers[i].toJson());
+            i = i + 1;
+        }
+        sb.append("]");
+        return sb.toString();
+    }
+
+    public func registerRoutes(App app): void {
+        DriversModule self = this;
+        app.get("/api/drivers/online", (Context ctx) => {
+            ctx.status(200).json(self.listOnlineDriversJson(4.5, 10));
+        })
+        .tag("Drivers")
+        .summary("List online top-rated drivers")
+        .bearerAuth();
+    }
+}

@@ -1,0 +1,717 @@
+// Kestrel Database Introspector: reverse-engineers live SQLite, PostgreSQL, or MySQL databases
+// into a `KestrelSchema` AST AND renders clean idiomatic `db/schema.kestrel` source!
+import "string_builder";
+import "codec";
+import "types";
+import "client";
+import "schema/ast";
+
+public class SchemaIntrospector {
+    private static func mapSqlTypeToKestrel(string rawSqlType): string {
+        string up = rawSqlType.trim().toUpperCase();
+        if (up.contains("UUID") || up == "CHAR(36)") {
+            return "uuid";
+        }
+        if (up.contains("BIGINT") || up.contains("BIGSERIAL")) {
+            return "bigint";
+        }
+        if (up.contains("BOOL") || up == "TINYINT(1)") {
+            return "boolean";
+        }
+        if (up.contains("INT")) {
+            return "int";
+        }
+        if (up.contains("REAL") || up.contains("DOUBLE") || up.contains("FLOAT") || up.contains("NUMERIC") || up.contains("DECIMAL")) {
+            return "float";
+        }
+        if (up.contains("BLOB") || up.contains("BYTEA") || up.contains("BINARY")) {
+            return "bytes";
+        }
+        if (up.contains("TIMESTAMP") || up.contains("DATETIME")) {
+            return "timestamp";
+        }
+        if (up.contains("JSON")) {
+            return "json";
+        }
+        if (up == "CHARACTER VARYING" || up.startsWith("VARCHAR(") || up.startsWith("CHARACTER VARYING(")) {
+            return "varchar";
+        }
+        return "text";
+    }
+
+    private static func escapeDoubleQuoted(string ident): string {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        int n = ident.length();
+        while (i < n) {
+            if (ident.charAt(i) == "\"") {
+                sb.append("\"\"");
+            } else {
+                sb.append(ident.charAt(i));
+            }
+            i = i + 1;
+        }
+        return sb.toString();
+    }
+
+    /// Escapes a string for safe inclusion inside single-quoted `.kestrel` DSL literals.
+    private static func escapeSingleQuoted(string s): string {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            int c = s.charCodeAt(i);
+            if (c == 92) {
+                sb.append("\\\\");
+            } else if (c == 39) {
+                sb.append("\\'");
+            } else if (c == 10) {
+                sb.append("\\n");
+            } else if (c == 13) {
+                sb.append("\\r");
+            } else if (c == 9) {
+                sb.append("\\t");
+            } else {
+                sb.append(s.charAt(i));
+            }
+            i = i + 1;
+        }
+        return sb.toString();
+    }
+
+    private static func extractVarcharLen(string rawSqlType): int {
+        int lp = rawSqlType.indexOf("(");
+        int rp = rawSqlType.indexOf(")");
+        if (lp >= 0 && rp > lp + 1) {
+            string inside = rawSqlType.substring(lp + 1, rp).trim();
+            try {
+                return KestrelCodec.parseIntStrict(inside);
+            } catch (e) {
+                return 255;
+            }
+        }
+        return 255;
+    }
+
+    private static func isInternalTable(string name): bool {
+        return name.startsWith("sqlite_")
+            || name.startsWith("_kestrel_")
+            || name.startsWith("__kestrel_");
+    }
+
+    /// Introspects a live database into a `KestrelSchema` AST.
+    public static func introspect(KestrelEngine db): KestrelSchema {
+        string d = db.dialectName();
+        if (d == "sqlite") {
+            return SchemaIntrospector.introspectSqlite(db);
+        }
+        if (d == "postgres") {
+            return SchemaIntrospector.introspectPostgres(db);
+        }
+        return SchemaIntrospector.introspectMysql(db);
+    }
+
+    private static func introspectSqlite(KestrelEngine db): KestrelSchema {
+        KestrelSchema schema = new KestrelSchema("sqlite");
+        Rows tblRows = db.query(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name ASC",
+            []
+        );
+
+        int ti = 0;
+        while (ti < tblRows.length()) {
+            string tName = tblRows.at(ti).getString("name");
+            string createSql = tblRows.at(ti).getStringOr("sql", "");
+            if (SchemaIntrospector.isInternalTable(tName)) {
+                ti = ti + 1;
+                continue;
+            }
+            KestrelTable tbl = new KestrelTable(tName, 1, 1);
+
+            // 1. Columns via PRAGMA table_info (double-quote escaped against SQL injection)
+            string safeTbl = SchemaIntrospector.escapeDoubleQuoted(tName);
+            Rows colRows = db.query("PRAGMA table_info(\"" + safeTbl + "\")", []);
+            int pkCount = 0;
+            int ci = 0;
+            while (ci < colRows.length()) {
+                if (colRows.at(ci).getInt("pk") > 0) {
+                    pkCount = pkCount + 1;
+                }
+                ci = ci + 1;
+            }
+
+            int[] compPkOrds = [];
+            string[] compPkFields = [];
+            string[] compPkCols = [];
+            ci = 0;
+            while (ci < colRows.length()) {
+                Row cr = colRows.at(ci);
+                string colName = cr.getString("name");
+                string sqlType = cr.getStringOr("type", "TEXT");
+                bool notNull = cr.getInt("notnull") != 0;
+                int pkOrd = cr.getInt("pk");
+
+                string kind = SchemaIntrospector.mapSqlTypeToKestrel(sqlType);
+                KestrelColumn col = new KestrelColumn(KestrelCodec.toCamelCase(colName), kind, 1, 1);
+                col.columnName = colName;
+                if (kind == "varchar") {
+                    col.length = SchemaIntrospector.extractVarcharLen(sqlType);
+                }
+                if (pkOrd > 0) {
+                    if (pkCount == 1) {
+                        col.isPrimaryKey = true;
+                        col.isNotNull = true;
+                        if (createSql.toUpperCase().contains("AUTOINCREMENT")) {
+                            col.isAutoIncrement = true;
+                        }
+                    } else {
+                        col.isNotNull = true;
+                        compPkOrds.push(pkOrd);
+                        compPkFields.push(col.fieldName);
+                        compPkCols.push(col.columnName);
+                    }
+                } else {
+                    col.isNotNull = notNull;
+                }
+
+                if (!cr.isNull("dflt_value")) {
+                    string defRaw = cr.getString("dflt_value").trim();
+                    if (defRaw.contains("strftime") || defRaw.toUpperCase().contains("CURRENT_TIMESTAMP")) {
+                        col.isDefaultNow = true;
+                        col.hasDefault = true;
+                        col.defaultKind = "now";
+                    } else if (defRaw.startsWith("'") && defRaw.endsWith("'") && defRaw.length() >= 2) {
+                        col.hasDefault = true;
+                        col.defaultKind = "string";
+                        col.defaultValue = defRaw.substring(1, defRaw.length() - 1);
+                    } else if (col.kind == "boolean") {
+                        col.hasDefault = true;
+                        col.defaultKind = "bool";
+                        if (defRaw == "1" || defRaw.toUpperCase() == "TRUE") {
+                            col.defaultValue = "true";
+                        } else {
+                            col.defaultValue = "false";
+                        }
+                    } else if (col.kind == "int" || col.kind == "bigint") {
+                        col.hasDefault = true;
+                        col.defaultKind = "int";
+                        col.defaultValue = defRaw;
+                    } else if (col.kind == "float") {
+                        col.hasDefault = true;
+                        col.defaultKind = "float";
+                        col.defaultValue = defRaw;
+                    }
+                }
+
+                tbl.columns.push(col);
+                ci = ci + 1;
+            }
+            // Sort composite primary key columns by PRAGMA table_info `pk` ordinal (1, 2, ...)
+            int cpa = 1;
+            while (cpa < compPkOrds.length()) {
+                int ko = compPkOrds[cpa];
+                string kf = compPkFields[cpa];
+                string kc = compPkCols[cpa];
+                int cpb = cpa - 1;
+                while (cpb >= 0 && compPkOrds[cpb] > ko) {
+                    compPkOrds[cpb + 1] = compPkOrds[cpb];
+                    compPkFields[cpb + 1] = compPkFields[cpb];
+                    compPkCols[cpb + 1] = compPkCols[cpb];
+                    cpb = cpb - 1;
+                }
+                compPkOrds[cpb + 1] = ko;
+                compPkFields[cpb + 1] = kf;
+                compPkCols[cpb + 1] = kc;
+                cpa = cpa + 1;
+            }
+            int cpi = 0;
+            while (cpi < compPkCols.length()) {
+                tbl.compositePrimaryKeyFields.push(compPkFields[cpi]);
+                tbl.compositePrimaryKeyCols.push(compPkCols[cpi]);
+                cpi = cpi + 1;
+            }
+
+            // 2. Foreign keys via PRAGMA foreign_key_list
+            Rows fkRows = db.query("PRAGMA foreign_key_list(\"" + safeTbl + "\")", []);
+            int fi = 0;
+            while (fi < fkRows.length()) {
+                Row fr = fkRows.at(fi);
+                string fromCol = fr.getString("from");
+                string toTable = fr.getString("table");
+                string toCol = fr.getString("to");
+                string onDel = fr.getStringOr("on_delete", "");
+                string onUpd = fr.getStringOr("on_update", "");
+                Maybe<KestrelColumn> mc = tbl.findColumnByDbName(fromCol);
+                if (mc.hasValue()) {
+                    KestrelForeignKey fk = new KestrelForeignKey(toTable, KestrelCodec.toCamelCase(toCol));
+                    fk.targetColumn = toCol;
+                    if (onDel != "" && onDel != "NO ACTION") {
+                        fk.onDelete = onDel;
+                    }
+                    if (onUpd != "" && onUpd != "NO ACTION") {
+                        fk.onUpdate = onUpd;
+                    }
+                    mc.unwrap().setFk(fk);
+                }
+                fi = fi + 1;
+            }
+
+            // 3. Indexes via PRAGMA index_list + PRAGMA index_info
+            Rows idxList = db.query("PRAGMA index_list(\"" + safeTbl + "\")", []);
+            int ii = 0;
+            while (ii < idxList.length()) {
+                Row ir = idxList.at(ii);
+                string idxName = ir.getString("name");
+                bool isUniq = ir.getInt("unique") != 0;
+                string origin = ir.getStringOr("origin", "c");
+                Rows idxCols = db.query("PRAGMA index_info(\"" + SchemaIntrospector.escapeDoubleQuoted(idxName) + "\")", []);
+                if (origin == "u" && isUniq && idxCols.length() == 1) {
+                    // Single-column UNIQUE constraint on table definition
+                    string uCol = idxCols.at(0).getString("name");
+                    Maybe<KestrelColumn> mc = tbl.findColumnByDbName(uCol);
+                    if (mc.hasValue()) {
+                        mc.unwrap().isUnique = true;
+                    }
+                } else if (origin == "c" && !idxName.startsWith("sqlite_autoindex_")) {
+                    KestrelIndex idx = new KestrelIndex(idxName, isUniq, 1, 1);
+                    int k = 0;
+                    while (k < idxCols.length()) {
+                        string ic = idxCols.at(k).getString("name");
+                        idx.columns.push(ic);
+                        idx.fields.push(KestrelCodec.toCamelCase(ic));
+                        idx.directions.push("ASC");
+                        k = k + 1;
+                    }
+                    tbl.indexes.push(idx);
+                }
+                ii = ii + 1;
+            }
+
+            schema.tables.push(tbl);
+            ti = ti + 1;
+        }
+        return schema;
+    }
+
+    private static func introspectPostgres(KestrelEngine db): KestrelSchema {
+        KestrelSchema schema = new KestrelSchema("postgres");
+        Rows tblRows = db.query(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name ASC",
+            []
+        );
+        int ti = 0;
+        while (ti < tblRows.length()) {
+            string tName = tblRows.at(ti).getString("table_name");
+            if (SchemaIntrospector.isInternalTable(tName)) {
+                ti = ti + 1;
+                continue;
+            }
+            KestrelTable tbl = new KestrelTable(tName, 1, 1);
+            Rows colRows = db.query(
+                "SELECT column_name, data_type, character_maximum_length, is_nullable, column_default FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ? ORDER BY ordinal_position ASC",
+                [Param.ofStr(tName)]
+            );
+            int ci = 0;
+            while (ci < colRows.length()) {
+                Row cr = colRows.at(ci);
+                string colName = cr.getString("column_name");
+                string dt = cr.getString("data_type");
+                string kind = SchemaIntrospector.mapSqlTypeToKestrel(dt);
+                KestrelColumn col = new KestrelColumn(KestrelCodec.toCamelCase(colName), kind, 1, 1);
+                col.columnName = colName;
+                if (kind == "varchar" && !cr.isNull("character_maximum_length")) {
+                    col.length = cr.getInt("character_maximum_length");
+                }
+                col.isNotNull = (cr.getString("is_nullable") == "NO");
+                if (!cr.isNull("column_default")) {
+                    string def = cr.getString("column_default");
+                    if (def.contains("nextval(")) {
+                        col.isAutoIncrement = true;
+                    } else if (def.contains("gen_random_uuid")) {
+                        col.isDefaultRandom = true;
+                        col.hasDefault = true;
+                        col.defaultKind = "random";
+                    } else if (def.toUpperCase().contains("CURRENT_TIMESTAMP")) {
+                        col.isDefaultNow = true;
+                        col.hasDefault = true;
+                        col.defaultKind = "now";
+                    }
+                }
+                tbl.columns.push(col);
+                ci = ci + 1;
+            }
+
+            // Primary key columns (scoped by table_schema AND table_name to avoid cross-table constraint name collisions)
+            Rows pkRows = db.query(
+                "SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.table_schema = 'public' AND tc.table_name = ? AND tc.constraint_type = 'PRIMARY KEY' ORDER BY kcu.ordinal_position ASC",
+                [Param.ofStr(tName)]
+            );
+            if (pkRows.length() == 1) {
+                Maybe<KestrelColumn> mc = tbl.findColumnByDbName(pkRows.at(0).getString("column_name"));
+                if (mc.hasValue()) {
+                    mc.unwrap().isPrimaryKey = true;
+                }
+            } else if (pkRows.length() > 1) {
+                int pi = 0;
+                while (pi < pkRows.length()) {
+                    string pc = pkRows.at(pi).getString("column_name");
+                    tbl.compositePrimaryKeyCols.push(pc);
+                    tbl.compositePrimaryKeyFields.push(KestrelCodec.toCamelCase(pc));
+                    pi = pi + 1;
+                }
+            }
+
+            // Single-column UNIQUE constraints only (composite UNIQUE constraints are captured in pg_index below)
+            try {
+                Rows uqRows = db.query(
+                    "SELECT MIN(kcu.column_name) AS column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name WHERE tc.table_schema = 'public' AND tc.table_name = ? AND tc.constraint_type = 'UNIQUE' GROUP BY tc.constraint_name HAVING COUNT(*) = 1",
+                    [Param.ofStr(tName)]
+                );
+                int ui = 0;
+                while (ui < uqRows.length()) {
+                    Maybe<KestrelColumn> mc = tbl.findColumnByDbName(uqRows.at(ui).getString("column_name"));
+                    if (mc.hasValue()) {
+                        mc.unwrap().isUnique = true;
+                    }
+                    ui = ui + 1;
+                }
+            } catch (e) {}
+
+            // Foreign keys
+            try {
+                Rows fkRows = db.query(
+                    "SELECT kcu.column_name, ccu.table_name AS ref_table, ccu.column_name AS ref_col, rc.delete_rule, rc.update_rule FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name JOIN information_schema.constraint_column_usage ccu ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema LEFT JOIN information_schema.referential_constraints rc ON tc.constraint_name = rc.constraint_name AND tc.table_schema = rc.constraint_schema WHERE tc.table_schema = 'public' AND tc.table_name = ? AND tc.constraint_type = 'FOREIGN KEY'",
+                    [Param.ofStr(tName)]
+                );
+                int fi = 0;
+                while (fi < fkRows.length()) {
+                    Row fr = fkRows.at(fi);
+                    string fromCol = fr.getString("column_name");
+                    string toTable = fr.getString("ref_table");
+                    string toCol = fr.getString("ref_col");
+                    string onDel = fr.getStringOr("delete_rule", "");
+                    string onUpd = fr.getStringOr("update_rule", "");
+                    Maybe<KestrelColumn> mc = tbl.findColumnByDbName(fromCol);
+                    if (mc.hasValue()) {
+                        KestrelForeignKey fk = new KestrelForeignKey(toTable, KestrelCodec.toCamelCase(toCol));
+                        fk.targetColumn = toCol;
+                        if (onDel != "" && onDel != "NO ACTION") { fk.onDelete = onDel; }
+                        if (onUpd != "" && onUpd != "NO ACTION") { fk.onUpdate = onUpd; }
+                        mc.unwrap().setFk(fk);
+                    }
+                    fi = fi + 1;
+                }
+            } catch (e) {}
+
+            // Non-PRIMARY indexes (including composite UNIQUE indexes/constraints) via pg_catalog
+            try {
+                Rows idxRows = db.query(
+                    "SELECT i.relname AS index_name, ix.indisunique AS is_unique, a.attname AS column_name FROM pg_class t JOIN pg_namespace ns ON ns.oid = t.relnamespace JOIN pg_index ix ON t.oid = ix.indrelid JOIN pg_class i ON i.oid = ix.indexrelid JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS ord(attnum, n) ON TRUE JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ord.attnum WHERE ns.nspname = 'public' AND t.relname = ? AND NOT ix.indisprimary ORDER BY i.relname ASC, ord.n ASC",
+                    [Param.ofStr(tName)]
+                );
+                Map<string, KestrelIndex> pgIdxByName = new Map<string, KestrelIndex>();
+                string[] pgIdxOrder = [];
+                int ii = 0;
+                while (ii < idxRows.length()) {
+                    Row ir = idxRows.at(ii);
+                    string idxName = ir.getString("index_name");
+                    bool isUniq = ir.getBool("is_unique");
+                    string colName = ir.getString("column_name");
+                    if (!pgIdxByName.has(idxName)) {
+                        pgIdxByName.set(idxName, new KestrelIndex(idxName, isUniq, 1, 1));
+                        pgIdxOrder.push(idxName);
+                    }
+                    KestrelIndex idx = pgIdxByName.get(idxName);
+                    idx.columns.push(colName);
+                    idx.fields.push(KestrelCodec.toCamelCase(colName));
+                    idx.directions.push("ASC");
+                    ii = ii + 1;
+                }
+                int oi = 0;
+                while (oi < pgIdxOrder.length()) {
+                    KestrelIndex idx = pgIdxByName.get(pgIdxOrder[oi]);
+                    if (!(idx.isUnique && idx.columns.length() == 1 && tbl.findColumnByDbName(idx.columns[0]).hasValue() && tbl.findColumnByDbName(idx.columns[0]).unwrap().isUnique)) {
+                        tbl.indexes.push(idx);
+                    }
+                    oi = oi + 1;
+                }
+            } catch (e) {}
+
+            schema.tables.push(tbl);
+            ti = ti + 1;
+        }
+        return schema;
+    }
+
+    private static func introspectMysql(KestrelEngine db): KestrelSchema {
+        KestrelSchema schema = new KestrelSchema("mysql");
+        Rows tblRows = db.query(
+            "SELECT table_name AS table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name ASC",
+            []
+        );
+        int ti = 0;
+        while (ti < tblRows.length()) {
+            string tName = tblRows.at(ti).getString("table_name");
+            if (SchemaIntrospector.isInternalTable(tName)) {
+                ti = ti + 1;
+                continue;
+            }
+            KestrelTable tbl = new KestrelTable(tName, 1, 1);
+            Rows colRows = db.query(
+                "SELECT column_name AS column_name, CAST(column_type AS CHAR) AS column_type, is_nullable AS is_nullable, column_key AS column_key, extra AS extra FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? ORDER BY ordinal_position ASC",
+                [Param.ofStr(tName)]
+            );
+            string[] fallbackPkCols = [];
+            int ci = 0;
+            while (ci < colRows.length()) {
+                Row cr = colRows.at(ci);
+                string colName = cr.getString("column_name");
+                string ct = cr.getString("column_type");
+                string kind = SchemaIntrospector.mapSqlTypeToKestrel(ct);
+                KestrelColumn col = new KestrelColumn(KestrelCodec.toCamelCase(colName), kind, 1, 1);
+                col.columnName = colName;
+                if (kind == "varchar") {
+                    col.length = SchemaIntrospector.extractVarcharLen(ct);
+                }
+                col.isNotNull = (cr.getString("is_nullable") == "NO");
+                string ck = cr.getStringOr("column_key", "");
+                if (ck == "PRI") {
+                    fallbackPkCols.push(colName);
+                } else if (ck == "UNI") {
+                    col.isUnique = true;
+                }
+                if (cr.getStringOr("extra", "").toLowerCase().contains("auto_increment")) {
+                    col.isAutoIncrement = true;
+                }
+                tbl.columns.push(col);
+                ci = ci + 1;
+            }
+
+            // Read PRIMARY key columns in exact `seq_in_index` order so composite PKs preserve column order
+            string[] pkCols = [];
+            try {
+                Rows pkRows = db.query(
+                    "SELECT column_name AS column_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = 'PRIMARY' ORDER BY seq_in_index ASC",
+                    [Param.ofStr(tName)]
+                );
+                int pki = 0;
+                while (pki < pkRows.length()) {
+                    pkCols.push(pkRows.at(pki).getString("column_name"));
+                    pki = pki + 1;
+                }
+            } catch (e) {}
+            if (pkCols.length() == 0) {
+                pkCols = fallbackPkCols;
+            }
+            if (pkCols.length() == 1) {
+                Maybe<KestrelColumn> mc = tbl.findColumnByDbName(pkCols[0]);
+                if (mc.hasValue()) {
+                    mc.unwrap().isPrimaryKey = true;
+                    mc.unwrap().isNotNull = true;
+                }
+            } else if (pkCols.length() > 1) {
+                int pi = 0;
+                while (pi < pkCols.length()) {
+                    tbl.compositePrimaryKeyCols.push(pkCols[pi]);
+                    tbl.compositePrimaryKeyFields.push(KestrelCodec.toCamelCase(pkCols[pi]));
+                    pi = pi + 1;
+                }
+            }
+
+            // Foreign keys
+            try {
+                Rows fkRows = db.query(
+                    "SELECT kcu.column_name AS column_name, kcu.referenced_table_name AS referenced_table_name, kcu.referenced_column_name AS referenced_column_name, rc.delete_rule AS delete_rule, rc.update_rule AS update_rule FROM information_schema.key_column_usage kcu LEFT JOIN information_schema.referential_constraints rc ON kcu.constraint_name = rc.constraint_name AND kcu.table_schema = rc.constraint_schema AND kcu.table_name = rc.table_name WHERE kcu.table_schema = DATABASE() AND kcu.table_name = ? AND kcu.referenced_table_name IS NOT NULL",
+                    [Param.ofStr(tName)]
+                );
+                int fi = 0;
+                while (fi < fkRows.length()) {
+                    Row fr = fkRows.at(fi);
+                    string fromCol = fr.getString("column_name");
+                    string toTable = fr.getString("referenced_table_name");
+                    string toCol = fr.getString("referenced_column_name");
+                    string onDel = fr.getStringOr("delete_rule", "");
+                    string onUpd = fr.getStringOr("update_rule", "");
+                    Maybe<KestrelColumn> mc = tbl.findColumnByDbName(fromCol);
+                    if (mc.hasValue()) {
+                        KestrelForeignKey fk = new KestrelForeignKey(toTable, KestrelCodec.toCamelCase(toCol));
+                        fk.targetColumn = toCol;
+                        if (onDel != "" && onDel != "NO ACTION" && onDel != "RESTRICT") { fk.onDelete = onDel; }
+                        if (onUpd != "" && onUpd != "NO ACTION" && onUpd != "RESTRICT") { fk.onUpdate = onUpd; }
+                        mc.unwrap().setFk(fk);
+                    }
+                    fi = fi + 1;
+                }
+            } catch (e) {}
+
+            // Non-PRIMARY indexes
+            try {
+                Rows idxRows = db.query(
+                    "SELECT index_name AS index_name, non_unique AS non_unique, column_name AS column_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name <> 'PRIMARY' ORDER BY index_name ASC, seq_in_index ASC",
+                    [Param.ofStr(tName)]
+                );
+                Map<string, KestrelIndex> idxByName = new Map<string, KestrelIndex>();
+                string[] idxOrder = [];
+                int ii = 0;
+                while (ii < idxRows.length()) {
+                    Row ir = idxRows.at(ii);
+                    string idxName = ir.getString("index_name");
+                    bool isUniq = ir.getInt("non_unique") == 0;
+                    string colName = ir.getString("column_name");
+                    if (!idxByName.has(idxName)) {
+                        idxByName.set(idxName, new KestrelIndex(idxName, isUniq, 1, 1));
+                        idxOrder.push(idxName);
+                    }
+                    KestrelIndex idx = idxByName.get(idxName);
+                    idx.columns.push(colName);
+                    idx.fields.push(KestrelCodec.toCamelCase(colName));
+                    idx.directions.push("ASC");
+                    ii = ii + 1;
+                }
+                int oi = 0;
+                while (oi < idxOrder.length()) {
+                    KestrelIndex idx = idxByName.get(idxOrder[oi]);
+                    if (!(idx.isUnique && idx.columns.length() == 1 && tbl.findColumnByDbName(idx.columns[0]).hasValue() && tbl.findColumnByDbName(idx.columns[0]).unwrap().isUnique)) {
+                        tbl.indexes.push(idx);
+                    }
+                    oi = oi + 1;
+                }
+            } catch (e) {}
+
+            schema.tables.push(tbl);
+            ti = ti + 1;
+        }
+        return schema;
+    }
+
+    /// Renders a `KestrelSchema` AST into clean, idiomatic `db/schema.kestrel` source code.
+    public static func renderSchemaKestrel(KestrelSchema schema): string {
+        StringBuilder sb = new StringBuilder();
+        sb.append("// Generated by `kestrel introspect`\n");
+        sb.append("source('" + SchemaIntrospector.escapeSingleQuoted(schema.sourceDialect) + "');\n\n");
+
+        int ti = 0;
+        while (ti < schema.tables.length()) {
+            KestrelTable t = schema.tables[ti];
+            sb.append("defineTable('" + SchemaIntrospector.escapeSingleQuoted(t.name) + "', {\n");
+            int ci = 0;
+            while (ci < t.columns.length()) {
+                KestrelColumn c = t.columns[ci];
+                sb.append("    " + c.fieldName + ": col.");
+                if (c.kind == "varchar") {
+                    int len = c.length;
+                    if (len <= 0) {
+                        len = 255;
+                    }
+                    sb.append("varchar(" + len + ")");
+                } else if (c.kind == "enum") {
+                    string[] quoted = [];
+                    int ei = 0;
+                    while (ei < c.enumValues.length()) {
+                        quoted.push("'" + SchemaIntrospector.escapeSingleQuoted(c.enumValues[ei]) + "'");
+                        ei = ei + 1;
+                    }
+                    sb.append("enum([" + quoted.join(", ") + "])");
+                } else {
+                    sb.append(c.kind + "()");
+                }
+                if (c.isPrimaryKey) {
+                    sb.append(".primaryKey()");
+                }
+                if (c.isAutoIncrement) {
+                    sb.append(".autoIncrement()");
+                }
+                if (c.isDefaultRandom) {
+                    sb.append(".defaultRandom()");
+                }
+                if (c.isNotNull && !c.isPrimaryKey) {
+                    sb.append(".notNull()");
+                }
+                if (c.isUnique) {
+                    sb.append(".unique()");
+                }
+                if (c.isDefaultNow) {
+                    sb.append(".defaultNow()");
+                } else if (c.hasDefault && c.defaultKind != "random") {
+                    if (c.defaultKind == "string") {
+                        sb.append(".default('" + SchemaIntrospector.escapeSingleQuoted(c.defaultValue) + "')");
+                    } else {
+                        sb.append(".default(" + c.defaultValue + ")");
+                    }
+                }
+                if (c.isOnUpdateNow) {
+                    sb.append(".onUpdateNow()");
+                }
+                if (c.isHidden) {
+                    sb.append(".hidden()");
+                }
+                if (c.isSoftDelete) {
+                    sb.append(".softDelete()");
+                }
+                if (c.columnName != KestrelCodec.toSnakeCase(c.fieldName)) {
+                    sb.append(".column('" + SchemaIntrospector.escapeSingleQuoted(c.columnName) + "')");
+                }
+                if (c.hasFk) {
+                    KestrelForeignKey fk = c.getFk();
+                    sb.append(".references(() => " + fk.targetTable + "." + fk.targetField);
+                    if (fk.onDelete != "" || fk.onUpdate != "") {
+                        string[] opts = [];
+                        if (fk.onDelete != "") {
+                            opts.push("onDelete: '" + SchemaIntrospector.escapeSingleQuoted(fk.onDelete.toLowerCase()) + "'");
+                        }
+                        if (fk.onUpdate != "") {
+                            opts.push("onUpdate: '" + SchemaIntrospector.escapeSingleQuoted(fk.onUpdate.toLowerCase()) + "'");
+                        }
+                        sb.append(", { " + opts.join(", ") + " }");
+                    }
+                    sb.append(")");
+                }
+                sb.append(",\n");
+                ci = ci + 1;
+            }
+            sb.append("}");
+
+            bool hasRules = t.indexes.length() > 0 || t.compositePrimaryKeyFields.length() > 0 || t.checks.length() > 0 || t.triggers.length() > 0;
+            if (hasRules) {
+                sb.append(", (t) => [\n");
+                if (t.compositePrimaryKeyFields.length() > 0) {
+                    string[] pkRefs = [];
+                    int pi = 0;
+                    while (pi < t.compositePrimaryKeyFields.length()) {
+                        pkRefs.push("t." + t.compositePrimaryKeyFields[pi]);
+                        pi = pi + 1;
+                    }
+                    sb.append("    t.primaryKey(" + pkRefs.join(", ") + "),\n");
+                }
+                int ii = 0;
+                while (ii < t.indexes.length()) {
+                    KestrelIndex idx = t.indexes[ii];
+                    string ruleKind = "index";
+                    if (idx.isUnique) {
+                        ruleKind = "unique";
+                    }
+                    string[] cols = [];
+                    int k = 0;
+                    while (k < idx.fields.length()) {
+                        string ref = "t." + idx.fields[k];
+                        if (k < idx.directions.length() && idx.directions[k] == "DESC") {
+                            ref = ref + ".desc()";
+                        }
+                        cols.push(ref);
+                        k = k + 1;
+                    }
+                    sb.append("    t." + ruleKind + "('" + SchemaIntrospector.escapeSingleQuoted(idx.name) + "').on(" + cols.join(", ") + "),\n");
+                    ii = ii + 1;
+                }
+                sb.append("]");
+            }
+            sb.append(")");
+            if (t.dbName != t.name) {
+                sb.append(".table('" + SchemaIntrospector.escapeSingleQuoted(t.dbName) + "')");
+            }
+            sb.append(";\n\n");
+            ti = ti + 1;
+        }
+        return sb.toString();
+    }
+}

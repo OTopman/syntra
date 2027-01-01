@@ -1,0 +1,245 @@
+// Production-Hardened `web.App` HTTP Observability Middleware (Pre + Post Handler Wrapping)
+// Captures real route handler latency (monotonic ms), HTTP status codes (200/400/404/500),
+// handler error spans, bounded `ctx.routePattern` (zero query-string secret leakage / cardinality DoS),
+// W3C traceparent + tracestate propagation, and labeled Prometheus Counter + Histogram.
+
+import "web";
+import "logger";
+import "tracing";
+import "metrics";
+
+/// Holds active in-flight HTTP server spans between `app.use(...)` and `app.after(...)`.
+class InFlightTelemetry {
+    private Mutex lock;
+    private AtomicInt nextReqId;
+    private Map<string, Span> spans;
+
+    new() {
+        this.lock = new Mutex();
+        this.nextReqId = new AtomicInt(1);
+        this.spans = new Map<string, Span>();
+    }
+
+    public func put(Span s): string {
+        string id = "" + this.nextReqId.fetchAdd(1);
+        this.lock.lock();
+        try {
+            this.spans.set(id, s);
+        } finally {
+            this.lock.unlock();
+        }
+        return id;
+    }
+
+    public func take(string id): Span? {
+        this.lock.lock();
+        try {
+            if (this.spans.has(id)) {
+                Span s = this.spans.get(id);
+                this.spans.delete(id);
+                return s;
+            }
+            return null;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+}
+
+/// Drop-in HTTP observability instrumentation for Syntra `web.App`.
+public class TelemetryMiddleware {
+    private static func intToFloat(int n): float {
+        // Exact conversion for non-negative elapsed milliseconds
+        if (n <= 0) { return 0.0; }
+        float acc = 0.0;
+        float place = 1.0;
+        int v = n;
+        while (v > 0) {
+            int d = v % 10;
+            float df = 0.0;
+            if (d == 1) { df = 1.0; }
+            else if (d == 2) { df = 2.0; }
+            else if (d == 3) { df = 3.0; }
+            else if (d == 4) { df = 4.0; }
+            else if (d == 5) { df = 5.0; }
+            else if (d == 6) { df = 6.0; }
+            else if (d == 7) { df = 7.0; }
+            else if (d == 8) { df = 8.0; }
+            else if (d == 9) { df = 9.0; }
+            acc = acc + (df * place);
+            place = place * 10.0;
+            v = v / 10;
+        }
+        return acc;
+    }
+
+    private static func boundedRoute(Context ctx): string {
+        if (ctx.routePattern.length() > 0) {
+            return ctx.routePattern;
+        }
+        return "_unmatched";
+    }
+
+    /// Bounds HTTP method label cardinality to standard RFC 9110 verbs (prevents Prometheus series DoS via random methods).
+    private static func boundedMethod(string method): string {
+        if (method == "GET" || method == "POST" || method == "PUT" || method == "PATCH"
+            || method == "DELETE" || method == "HEAD" || method == "OPTIONS"
+            || method == "TRACE" || method == "CONNECT") {
+            return method;
+        }
+        return "_OTHER";
+    }
+
+    /// Installs full pre-handler (`app.use`) AND post-handler (`app.after`) observability on `app`:
+    /// - Extracts/propagates W3C `traceparent` (respecting `-00` unsampled flag!) and `tracestate`
+    /// - Wraps route handler execution so `Span` records real latency, real HTTP status code, and 5xx/exception errors
+    /// - Uses bounded `ctx.routePattern` (never raw URL or query strings) in metrics, spans, and logs
+    /// - Records `http_requests_total{method,route,status}` and `http_request_duration_ms{method,route}`
+    public static func install(App app, Logger logger, Tracer tracer, MetricsRegistry metrics): void {
+        InFlightTelemetry flight = new InFlightTelemetry();
+        Counter reqCounter = metrics.counter("http_requests_total", "Total HTTP requests handled");
+        Histogram reqLatency = metrics.histogram(
+            "http_request_duration_ms",
+            "HTTP request latency in milliseconds",
+            [1.0, 5.0, 25.0, 100.0, 250.0, 1000.0, 5000.0]
+        );
+
+        app.use((Context ctx) => {
+            string incomingTp = ctx.header("traceparent");
+            string incomingTs = ctx.header("tracestate");
+            TraceContext? parentOpt = null;
+            if (incomingTp.length() > 0) {
+                parentOpt = TraceContext.parseTraceparent(incomingTp);
+                if (parentOpt != null && incomingTs.length() > 0) {
+                    parentOpt.withTraceState(incomingTs);
+                }
+            }
+            string route = TelemetryMiddleware.boundedRoute(ctx);
+            string method = TelemetryMiddleware.boundedMethod(ctx.req.method);
+            Span span = tracer.startSpanFromContext(method + " " + route, parentOpt, SpanKind.Server);
+            span.setAttr("http.request.method", method);
+            span.setAttr("http.route", route);
+
+            TraceContext activeCtx = span.context();
+            string reqId = flight.put(span);
+            ctx.locals.set("_tel_req_id", reqId);
+            ctx.locals.set("_trace_id", activeCtx.traceId);
+            ctx.locals.set("_span_id", activeCtx.spanId);
+            ctx.locals.set("_trace_flags", "" + activeCtx.flags);
+            if (activeCtx.traceState.length() > 0) {
+                ctx.locals.set("_tracestate", activeCtx.traceState);
+            }
+            ctx.setHeader("traceresponse", activeCtx.toTraceparent());
+        });
+
+        app.after((Context ctx) => {
+            string route = TelemetryMiddleware.boundedRoute(ctx);
+            string method = TelemetryMiddleware.boundedMethod(ctx.req.method);
+            int status = ctx.res.statusCode;
+            Span? spanOpt = null;
+            if (ctx.locals.has("_tel_req_id")) {
+                spanOpt = flight.take(ctx.locals.get("_tel_req_id"));
+            }
+
+            int durMs = 0;
+            string tid = "";
+            string sid = "";
+            if (spanOpt != null) {
+                Span span = spanOpt;
+                span.setIntAttr("http.response.status_code", status);
+                if (ctx.errorMessage.length() > 0) {
+                    span.setError(ctx.errorMessage);
+                } else if (status >= 500) {
+                    span.setError("HTTP " + status);
+                }
+                tracer.finishSpan(span);
+                durMs = span.durationMs();
+                tid = span.traceId;
+                sid = span.spanId;
+            } else {
+                // Early 400/404 response returned before `app.use` ran — still record metric, header & structured log!
+                string incomingTp = ctx.header("traceparent");
+                string incomingTs = ctx.header("tracestate");
+                TraceContext? parentOpt = null;
+                if (incomingTp.length() > 0) {
+                    parentOpt = TraceContext.parseTraceparent(incomingTp);
+                    if (parentOpt != null && incomingTs.length() > 0) {
+                        parentOpt.withTraceState(incomingTs);
+                    }
+                }
+                Span earlySpan = tracer.startSpanFromContext(method + " " + route, parentOpt, SpanKind.Server);
+                earlySpan.setAttr("http.request.method", method);
+                earlySpan.setAttr("http.route", route);
+                earlySpan.setIntAttr("http.response.status_code", status);
+                if (ctx.errorMessage.length() > 0) {
+                    earlySpan.setError(ctx.errorMessage);
+                } else if (status >= 500) {
+                    earlySpan.setError("HTTP " + status);
+                }
+                ctx.setHeader("traceresponse", earlySpan.context().toTraceparent());
+                tracer.finishSpan(earlySpan);
+                tid = earlySpan.traceId;
+                sid = earlySpan.spanId;
+            }
+
+            Map<string, string> counterLabels = new Map<string, string>();
+            counterLabels.set("method", method);
+            counterLabels.set("route", route);
+            counterLabels.set("status", "" + status);
+            reqCounter.incWithLabels(counterLabels);
+
+            Map<string, string> histLabels = new Map<string, string>();
+            histLabels.set("method", method);
+            histLabels.set("route", route);
+            reqLatency.observeWithLabels(TelemetryMiddleware.intToFloat(durMs), histLabels);
+
+            Map<string, string> logFields = new Map<string, string>();
+            logFields.set("method", method);
+            logFields.set("route", route);
+            logFields.set("status", "" + status);
+            logFields.set("duration_ms", "" + durMs);
+            logFields.set("trace_id", tid);
+            logFields.set("span_id", sid);
+            if (ctx.errorMessage.length() > 0) {
+                logFields.set("error", ctx.errorMessage);
+            }
+            if (status >= 500 || ctx.errorMessage.length() > 0) {
+                logger.errorWith("http_request", logFields);
+            } else if (status >= 400) {
+                logger.warnWith("http_request", logFields);
+            } else {
+                logger.infoWith("http_request", logFields);
+            }
+        });
+    }
+
+    /// Reads the active W3C trace ID attached to `ctx.locals`.
+    public static func traceId(Context ctx): string {
+        if (ctx.locals.has("_trace_id")) { return ctx.locals.get("_trace_id"); }
+        return "";
+    }
+
+    /// Reads the active W3C span ID attached to `ctx.locals`.
+    public static func spanId(Context ctx): string {
+        if (ctx.locals.has("_span_id")) { return ctx.locals.get("_span_id"); }
+        return "";
+    }
+
+    /// Reads the active W3C `tracestate` header attached to `ctx.locals`.
+    public static func traceState(Context ctx): string {
+        if (ctx.locals.has("_tracestate")) { return ctx.locals.get("_tracestate"); }
+        return "";
+    }
+
+    /// Returns a child `TraceContext` for propagating trace context to downstream HTTP/DB calls.
+    public static func childTraceContext(Context ctx): TraceContext? {
+        if (ctx.locals.has("_trace_id") == false || ctx.locals.has("_span_id") == false) {
+            return null;
+        }
+        int fl = 1;
+        if (ctx.locals.has("_trace_flags")) { fl = ctx.locals.get("_trace_flags").toInt(); }
+        string ts = "";
+        if (ctx.locals.has("_tracestate")) { ts = ctx.locals.get("_tracestate"); }
+        return new TraceContext(ctx.locals.get("_trace_id"), ctx.locals.get("_span_id"), fl, ts).childContext();
+    }
+}

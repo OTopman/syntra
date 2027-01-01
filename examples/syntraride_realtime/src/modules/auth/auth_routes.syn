@@ -1,0 +1,74 @@
+// Auth HTTP routes:
+//   - GET  /api/me          (JWT-protected profile & live wallet balance)
+//   - POST /api/auth/token  (optional dev/embedded token issuer for Postman & curl testing)
+import "json";
+import "web";
+import "generated/kestrel";
+import "modules/auth/auth_module";
+
+public custom TokenRequest {
+    email: string
+}
+
+public class AuthRoutes {
+    /// Registers authenticated user profile route (`GET /api/me`).
+    public static func registerProfile(App app, Kestrel db): void {
+        app.get("/api/me", (Context ctx) => {
+            string userId = AuthModule.currentUserId(ctx);
+            Maybe<User> userOpt = db.users.find(userId);
+            if (userOpt.isEmpty()) {
+                ctx.status(404).json("{\"error\":\"user_not_found\"}");
+                return;
+            }
+            ctx.status(200).json(userOpt.unwrap().toJson());
+        })
+        .tag("Auth")
+        .summary("Get current authenticated user profile & wallet")
+        .bearerAuth();
+    }
+
+    /// Registers `POST /api/auth/token` for issuing live ES256 JWTs for seeded users in local/dev mode.
+    /// Accepts `?email=ada@syntraride.app` or JSON body `{"email":"ada@syntraride.app"}`.
+    public static func registerDevTokenEndpoint(
+        App app,
+        Kestrel db,
+        (string, string) => string signTokenFn
+    ): void {
+        app.post("/api/auth/token", (Context ctx) => {
+            string email = ctx.query("email");
+            if (email == "") {
+                string rawBody = ctx.body().trim();
+                if (rawBody.startsWith("{")) {
+                    try {
+                        Map<string, any> body = JsonHelper.parseMap(rawBody);
+                        if (body.has("email")) {
+                            email = "" + body.get("email");
+                        }
+                    } catch (e) {
+                        ctx.status(400).json("{\"error\":\"invalid_json_body\"}");
+                        return;
+                    }
+                }
+            }
+            if (email == "") {
+                email = "ada@syntraride.app";
+            }
+
+            Maybe<User> userOpt = db.users.findByEmail(email);
+            if (userOpt.isEmpty()) {
+                ctx.status(404).json("{\"error\":\"user_not_found\",\"hint\":\"try ada@syntraride.app, grace@syntraride.app, or kofi@syntraride.app\"}");
+                return;
+            }
+            User user = userOpt.unwrap();
+            string token = signTokenFn(user.id, user.role);
+            ctx.status(200).json(
+                "{\"token\":\"" + token + "\",\"tokenType\":\"Bearer\",\"expiresIn\":3600,\"user\":" + user.toJson() + "}"
+            );
+        })
+        .tag("Auth")
+        .summary("Issue a live ES256 Bearer JWT (dev/demo users)")
+        .description("Pass ada@syntraride.app, grace@syntraride.app, or kofi@syntraride.app, then paste the returned token into the Swagger UI Authorize button.")
+        .body(TokenRequest)
+        .publicRoute();
+    }
+}

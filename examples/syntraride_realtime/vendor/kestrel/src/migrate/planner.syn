@@ -1,0 +1,127 @@
+// Kestrel Migration Planner: Kahn's Topological FK Sorter & Destructive Change Safety Gate
+import "schema/ast";
+import "migrate/diff";
+
+public class MigrationPlanner {
+    /// Orders tables using Kahn's topological sort so referenced parent tables are created
+    /// BEFORE referencing child tables (ignoring self-references).
+    public static func topoSortTables(KestrelTable[] tables, KestrelSchema fullSchema): KestrelTable[] {
+        int n = tables.length();
+        if (n <= 1) {
+            return tables;
+        }
+
+        // Map table logical name & dbName -> index inside `tables`
+        Map<string, int> idxByName = new Map<string, int>();
+        int i = 0;
+        while (i < n) {
+            idxByName.set(tables[i].name, i);
+            idxByName.set(tables[i].dbName, i);
+            i = i + 1;
+        }
+
+        // Build adjacency lists (parent -> children) and in-degree counts
+        int[] inDegree = [];
+        int[][] children = [];
+        i = 0;
+        while (i < n) {
+            inDegree.push(0);
+            children.push([]);
+            i = i + 1;
+        }
+
+        i = 0;
+        while (i < n) {
+            KestrelTable child = tables[i];
+            Map<string, bool> seenParents = new Map<string, bool>();
+            int ci = 0;
+            while (ci < child.columns.length()) {
+                KestrelColumn col = child.columns[ci];
+                if (col.hasFk) {
+                    string target = col.getFk().targetTable;
+                    if (idxByName.has(target)) {
+                        int parentIdx = idxByName.get(target);
+                        if (parentIdx != i) {
+                            string edgeKey = "" + parentIdx + "->" + i;
+                            if (!seenParents.has(edgeKey)) {
+                                seenParents.set(edgeKey, true);
+                                children[parentIdx].push(i);
+                                inDegree[i] = inDegree[i] + 1;
+                            }
+                        }
+                    }
+                }
+                ci = ci + 1;
+            }
+            i = i + 1;
+        }
+
+        // Kahn's queue (pick lowest-index zero-in-degree node deterministically)
+        bool[] emitted = [];
+        i = 0;
+        while (i < n) {
+            emitted.push(false);
+            i = i + 1;
+        }
+
+        KestrelTable[] sorted = [];
+        int step = 0;
+        while (step < n) {
+            int pick = -1;
+            int k = 0;
+            while (k < n) {
+                if (!emitted[k] && inDegree[k] == 0) {
+                    pick = k;
+                    break;
+                }
+                k = k + 1;
+            }
+            if (pick < 0) {
+                // Mutual FK cycle fallback: pick lowest-index remaining table deterministically
+                k = 0;
+                while (k < n) {
+                    if (!emitted[k]) {
+                        pick = k;
+                        break;
+                    }
+                    k = k + 1;
+                }
+            }
+            emitted[pick] = true;
+            sorted.push(tables[pick]);
+            int[] ch = children[pick];
+            int j = 0;
+            while (j < ch.length()) {
+                int targetChild = ch[j];
+                if (inDegree[targetChild] > 0) {
+                    inDegree[targetChild] = inDegree[targetChild] - 1;
+                }
+                j = j + 1;
+            }
+            step = step + 1;
+        }
+
+        return sorted;
+    }
+
+    public static func reverseTables(KestrelTable[] tables): KestrelTable[] {
+        KestrelTable[] out = [];
+        int i = tables.length() - 1;
+        while (i >= 0) {
+            out.push(tables[i]);
+            i = i - 1;
+        }
+        return out;
+    }
+
+    /// Blocks destructive DDL operations unless `--allow-destructive` is explicitly enabled.
+    public static func enforceDestructiveGate(SchemaDiff diff, bool allowDestructive): void {
+        if (allowDestructive) {
+            return;
+        }
+        string[] reasons = diff.destructiveReasons();
+        if (reasons.length() > 0) {
+            throw new DatabaseError("[KESTREL_DESTRUCTIVE_CHANGE] Refusing destructive migration without --allow-destructive: " + reasons.join("; "));
+        }
+    }
+}

@@ -1,0 +1,145 @@
+// SyntraRideApp composition root: wires all infrastructure and domain modules together
+// and manages the async non-blocking HTTP + WebSocket server lifecycle.
+import "redis";
+import "storage";
+import "web";
+import "generated/kestrel";
+import "config";
+import "modules/auth/auth_module";
+import "modules/auth/auth_routes";
+import "modules/database/database_module";
+import "modules/drivers/drivers_module";
+import "modules/health/health_routes";
+import "modules/realtime/realtime_module";
+import "modules/rides/rides_routes";
+import "modules/rides/rides_service";
+import "modules/telemetry/telemetry_module";
+
+public class SyntraRideApp {
+    public AppConfig config;
+    public DatabaseModule database;
+    public TelemetryModule telemetry;
+    public RedisPool redisPool;
+    public RealtimeModule realtime;
+    public S3Client storage;
+    public AuthModule auth;
+    public DriversModule drivers;
+    public RidesService ridesService;
+    public DemoAccounts demoAccounts;
+    public App webApp;
+    public int boundPort;
+    private Task<int>? serverTask;
+
+    new(AppConfig cfg, bool resetDb) {
+        this.config = cfg;
+        this.boundPort = 0;
+        this.serverTask = null;
+
+        // 1. Database + migrations
+        this.database = new DatabaseModule(cfg, resetDb);
+
+        // 2. Telemetry (logger, OTLP tracer, Prometheus metrics, DB query instrumentation)
+        this.telemetry = new TelemetryModule(cfg);
+        this.telemetry.instrumentDatabase(this.database.db);
+
+        // 3. Redis pool + live Pub/Sub -> WebSocketHub bridge
+        RedisConfig rCfg = RedisConfig.tcp(cfg.redisHost, cfg.redisPort).poolSize(cfg.redisPoolSize);
+        this.redisPool = RedisPool.connect(rCfg);
+        this.realtime = new RealtimeModule(cfg, this.redisPool, this.telemetry.wsEventsCounter);
+
+        // 4. S3 SigV4 object storage client
+        this.storage = new S3Client(
+            S3Config.endpoint(cfg.s3Host, cfg.s3Port, cfg.s3UseTls, cfg.s3Region, cfg.s3Bucket)
+                .credentials(cfg.s3AccessKey, cfg.s3SecretKey)
+                .pathStyle(true)
+                .retries(1)
+        );
+
+        // 5. JWT ES256 + live JWKS auth module
+        this.auth = new AuthModule(cfg); 
+
+        // 6. Idempotently seed demo accounts (riders & driver)
+        this.demoAccounts = this.database.seedDemoAccounts();
+
+        // 7. Domain modules & services
+        this.drivers = new DriversModule(this.database.db);
+        this.ridesService = new RidesService(
+            this.database.db,
+            this.redisPool,
+            this.storage,
+            this.telemetry.tracer,
+            this.realtime
+        );
+
+        
+
+        // 8. Wire HTTP middleware, Swagger UI + BearerAuth, WebSocket endpoint, and modular route groups
+        this.webApp = new App();
+        this.webApp
+            .setApiInfo(
+                "SyntraRide Real-Time API",
+                "1.0.0",
+                "Full-stack Syntra ride-hailing API powered by Kestrel ORM, Redis locks/rate-limiting/PubSub, ES256 JWT + JWKS, S3 SigV4 receipts, and OpenTelemetry."
+            )
+            .addBearerAuth("BearerAuth", "JWT")
+            .enableSwagger("/docs");
+        this.telemetry.installMiddleware(this.webApp);
+        this.auth.installMiddleware(this.webApp);
+        this.realtime.registerRoutes(this.webApp);
+        HealthRoutes.register(this.webApp, this.database.db, this.redisPool, this.telemetry);
+        AuthRoutes.registerProfile(this.webApp, this.database.db);
+        this.drivers.registerRoutes(this.webApp);
+        RidesRoutes.register(this.webApp, this.ridesService, this.demoAccounts.driver1.id);
+    }
+
+    /// Exposes `POST /api/auth/token` in local/embedded dev mode so Postman and curl clients
+    /// can mint live ES256 JWTs for seeded users without an external identity provider.
+    public func enableDevTokenIssuer((string, string) => string signTokenFn): void {
+        AuthRoutes.registerDevTokenEndpoint(this.webApp, this.database.db, signTokenFn);
+    }
+
+    /// Starts the non-blocking async event-loop server in the background and returns the bound port.
+    /// Useful for E2E tests or embedding alongside background workers.
+    public func startAsync(): int {
+        App server = this.webApp;
+        string host = this.config.listenHost;
+        int port = this.config.listenPort;
+        int workers = this.config.workerThreads;
+
+        this.serverTask = Task.spawn(() => {
+            server.listenAsyncOn(host, port, workers);
+            return 0;
+        });
+
+        while (this.webApp.boundPort.load() == 0) {
+            Task.sleep(10);
+        }
+        this.boundPort = this.webApp.boundPort.load();
+        return this.boundPort;
+    }
+
+    /// Runs the non-blocking async event-loop server on the foreground thread until stopped (Ctrl+C).
+    public func startBlocking(): void {
+        this.telemetry.startBackgroundFlusher(1000);
+        this.boundPort = this.config.listenPort;
+        this.webApp.listenAsyncOn(
+            this.config.listenHost,
+            this.config.listenPort,
+            this.config.workerThreads
+        );
+    }
+
+    /// Gracefully stops HTTP/WS server, Pub/Sub bridge, Redis pool, OTLP tracer, and SQLite DB.
+    public func stop(): void {
+        this.webApp.stop();
+        if (this.serverTask != null) {
+            Task<int> t = this.serverTask!;
+            t.join();
+            this.serverTask = null;
+        }
+        this.realtime.shutdown();
+        this.redisPool.close();
+        this.telemetry.shutdown();
+        this.database.close();
+    }
+}

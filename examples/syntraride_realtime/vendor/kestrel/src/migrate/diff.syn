@@ -1,0 +1,431 @@
+// Kestrel Schema Differ: computes exact table, column, FK, index, check & trigger diffs
+import "schema/ast";
+
+public class ColumnDiff {
+    public KestrelColumn oldCol;
+    public KestrelColumn newCol;
+    public bool isDestructive;
+    public string reason;
+
+    new(KestrelColumn oldCol, KestrelColumn newCol, bool isDestructive, string reason) {
+        this.oldCol = oldCol;
+        this.newCol = newCol;
+        this.isDestructive = isDestructive;
+        this.reason = reason;
+    }
+}
+
+public class TableDiff {
+    public KestrelTable oldTable;
+    public KestrelTable newTable;
+    public KestrelColumn[] addedColumns;
+    public KestrelColumn[] droppedColumns;
+    public ColumnDiff[] alteredColumns;
+    public KestrelIndex[] addedIndexes;
+    public KestrelIndex[] droppedIndexes;
+    public KestrelCheck[] addedChecks;
+    public KestrelCheck[] droppedChecks;
+    public KestrelTrigger[] addedTriggers;
+    public KestrelTrigger[] droppedTriggers;
+    public bool pkChanged;
+
+    new(KestrelTable oldTable, KestrelTable newTable) {
+        this.oldTable = oldTable;
+        this.newTable = newTable;
+        this.addedColumns = [];
+        this.droppedColumns = [];
+        this.alteredColumns = [];
+        this.addedIndexes = [];
+        this.droppedIndexes = [];
+        this.addedChecks = [];
+        this.droppedChecks = [];
+        this.addedTriggers = [];
+        this.droppedTriggers = [];
+        this.pkChanged = false;
+    }
+
+    public func hasChanges(): bool {
+        return this.addedColumns.length() > 0
+            || this.droppedColumns.length() > 0
+            || this.alteredColumns.length() > 0
+            || this.addedIndexes.length() > 0
+            || this.droppedIndexes.length() > 0
+            || this.addedChecks.length() > 0
+            || this.droppedChecks.length() > 0
+            || this.addedTriggers.length() > 0
+            || this.droppedTriggers.length() > 0
+            || this.pkChanged;
+    }
+
+    /// Returns true if SQLite requires a 12-step safe table rebuild for this alteration.
+    public func requiresSqliteRebuild(): bool {
+        if (this.droppedColumns.length() > 0 || this.alteredColumns.length() > 0 || this.pkChanged) {
+            return true;
+        }
+        if (this.addedChecks.length() > 0 || this.droppedChecks.length() > 0) {
+            return true;
+        }
+        int i = 0;
+        while (i < this.addedColumns.length()) {
+            KestrelColumn c = this.addedColumns[i];
+            // SQLite ALTER TABLE ADD COLUMN cannot add UNIQUE, PRIMARY KEY, or NOT NULL without constant default
+            if (c.isPrimaryKey || c.isUnique || c.hasFk) {
+                return true;
+            }
+            if (c.isNotNull && (!c.hasDefault || c.defaultKind == "now" || c.defaultKind == "random")) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+public class SchemaDiff {
+    public KestrelTable[] addedTables;
+    public KestrelTable[] droppedTables;
+    public TableDiff[] alteredTables;
+
+    new() {
+        this.addedTables = [];
+        this.droppedTables = [];
+        this.alteredTables = [];
+    }
+
+    public func isEmpty(): bool {
+        return this.addedTables.length() == 0
+            && this.droppedTables.length() == 0
+            && this.alteredTables.length() == 0;
+    }
+
+    public func destructiveReasons(): string[] {
+        string[] reasons = [];
+        int i = 0;
+        while (i < this.droppedTables.length()) {
+            reasons.push("DROP TABLE " + this.droppedTables[i].dbName);
+            i = i + 1;
+        }
+        int j = 0;
+        while (j < this.alteredTables.length()) {
+            TableDiff td = this.alteredTables[j];
+            int dc = 0;
+            while (dc < td.droppedColumns.length()) {
+                reasons.push("DROP COLUMN " + td.oldTable.dbName + "." + td.droppedColumns[dc].columnName);
+                dc = dc + 1;
+            }
+            int ac = 0;
+            while (ac < td.alteredColumns.length()) {
+                if (td.alteredColumns[ac].isDestructive) {
+                    reasons.push("ALTER COLUMN " + td.newTable.dbName + "." + td.alteredColumns[ac].newCol.columnName + " (" + td.alteredColumns[ac].reason + ")");
+                }
+                ac = ac + 1;
+            }
+            j = j + 1;
+        }
+        return reasons;
+    }
+
+    public func hasDestructiveChanges(): bool {
+        return this.destructiveReasons().length() > 0;
+    }
+}
+
+public class SchemaDiffer {
+    private static func strArrEqual(string[] a, string[] b): bool {
+        if (a.length() != b.length()) {
+            return false;
+        }
+        int i = 0;
+        while (i < a.length()) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    private static func fkEqual(KestrelColumn a, KestrelColumn b): bool {
+        if (a.hasFk != b.hasFk) {
+            return false;
+        }
+        if (!a.hasFk) {
+            return true;
+        }
+        KestrelForeignKey fa = a.getFk();
+        KestrelForeignKey fb = b.getFk();
+        return fa.targetTable == fb.targetTable
+            && fa.targetColumn == fb.targetColumn
+            && fa.onDelete == fb.onDelete
+            && fa.onUpdate == fb.onUpdate;
+    }
+
+    private static func columnSignatureChanged(KestrelColumn a, KestrelColumn b): string {
+        if (a.kind != b.kind) {
+            return "type changed from " + a.kind + " to " + b.kind;
+        }
+        if (a.length != b.length) {
+            return "length changed from " + a.length + " to " + b.length;
+        }
+        if (!SchemaDiffer.strArrEqual(a.enumValues, b.enumValues)) {
+            return "enum values changed";
+        }
+        if (a.isPrimaryKey != b.isPrimaryKey || a.isAutoIncrement != b.isAutoIncrement) {
+            return "primary key / autoIncrement changed";
+        }
+        if (a.isNotNull != b.isNotNull) {
+            return "nullability changed";
+        }
+        if (a.isUnique != b.isUnique) {
+            return "uniqueness changed";
+        }
+        if (a.hasDefault != b.hasDefault || a.defaultKind != b.defaultKind || a.defaultValue != b.defaultValue) {
+            return "default value changed";
+        }
+        if (a.isOnUpdateNow != b.isOnUpdateNow) {
+            return "onUpdateNow trigger changed";
+        }
+        if (!SchemaDiffer.fkEqual(a, b)) {
+            return "foreign key changed";
+        }
+        return "";
+    }
+
+    private static func isAlterDestructive(KestrelColumn a, KestrelColumn b): bool {
+        if (a.kind != b.kind) {
+            // Widening int -> bigint or varchar -> text is safe; other type changes risk truncation
+            if (a.kind == "int" && b.kind == "bigint") {
+                return false;
+            }
+            if (a.kind == "varchar" && b.kind == "text") {
+                return false;
+            }
+            return true;
+        }
+        if (a.kind == "varchar" && b.length < a.length) {
+            return true;
+        }
+        // Removing an enum value is destructive
+        if (a.kind == "enum") {
+            int i = 0;
+            while (i < a.enumValues.length()) {
+                bool stillPresent = false;
+                int j = 0;
+                while (j < b.enumValues.length()) {
+                    if (a.enumValues[i] == b.enumValues[j]) {
+                        stillPresent = true;
+                        break;
+                    }
+                    j = j + 1;
+                }
+                if (!stillPresent) {
+                    return true;
+                }
+                i = i + 1;
+            }
+        }
+        return false;
+    }
+
+    private static func indexEqual(KestrelIndex a, KestrelIndex b): bool {
+        return a.name == b.name
+            && a.isUnique == b.isUnique
+            && SchemaDiffer.strArrEqual(a.columns, b.columns)
+            && SchemaDiffer.strArrEqual(a.directions, b.directions);
+    }
+
+    private static func findIndex(KestrelIndex[] arr, string name): int {
+        int i = 0;
+        while (i < arr.length()) {
+            if (arr[i].name == name) {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    private static func findCheck(KestrelCheck[] arr, string name): int {
+        int i = 0;
+        while (i < arr.length()) {
+            if (arr[i].name == name) {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    private static func findTrigger(KestrelTrigger[] arr, string name): int {
+        int i = 0;
+        while (i < arr.length()) {
+            if (arr[i].name == name) {
+                return i;
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    private static func findTableByDbName(KestrelSchema s, string dbName): Maybe<KestrelTable> {
+        Maybe<KestrelTable> res = new Maybe<KestrelTable>();
+        int i = 0;
+        while (i < s.tables.length()) {
+            if (s.tables[i].dbName == dbName) {
+                res.set(s.tables[i]);
+                return res;
+            }
+            i = i + 1;
+        }
+        return res;
+    }
+
+    /// Computes the exact structural delta transforming `oldSchema` into `newSchema`.
+    public static func diff(KestrelSchema oldSchema, KestrelSchema newSchema): SchemaDiff {
+        SchemaDiff d = new SchemaDiff();
+
+        // 1. Added & altered tables
+        int ni = 0;
+        while (ni < newSchema.tables.length()) {
+            KestrelTable nt = newSchema.tables[ni];
+            Maybe<KestrelTable> oldOpt = SchemaDiffer.findTableByDbName(oldSchema, nt.dbName);
+            if (oldOpt.isEmpty()) {
+                d.addedTables.push(nt);
+            } else {
+                KestrelTable ot = oldOpt.unwrap();
+                TableDiff td = SchemaDiffer.diffTable(ot, nt);
+                if (td.hasChanges()) {
+                    d.alteredTables.push(td);
+                }
+            }
+            ni = ni + 1;
+        }
+
+        // 2. Dropped tables
+        int oi = 0;
+        while (oi < oldSchema.tables.length()) {
+            KestrelTable ot = oldSchema.tables[oi];
+            if (SchemaDiffer.findTableByDbName(newSchema, ot.dbName).isEmpty()) {
+                d.droppedTables.push(ot);
+            }
+            oi = oi + 1;
+        }
+
+        return d;
+    }
+
+    private static func diffTable(KestrelTable ot, KestrelTable nt): TableDiff {
+        TableDiff td = new TableDiff(ot, nt);
+
+        KestrelColumn[] oldPkCols = ot.primaryKeyColumns();
+        KestrelColumn[] newPkCols = nt.primaryKeyColumns();
+        string[] oldPkNames = [];
+        int opi = 0;
+        while (opi < oldPkCols.length()) {
+            oldPkNames.push(oldPkCols[opi].columnName);
+            opi = opi + 1;
+        }
+        string[] newPkNames = [];
+        int npi = 0;
+        while (npi < newPkCols.length()) {
+            newPkNames.push(newPkCols[npi].columnName);
+            npi = npi + 1;
+        }
+        if (!SchemaDiffer.strArrEqual(oldPkNames, newPkNames)) {
+            td.pkChanged = true;
+        }
+
+        // Columns: added & altered
+        int ni = 0;
+        while (ni < nt.columns.length()) {
+            KestrelColumn nc = nt.columns[ni];
+            Maybe<KestrelColumn> ocOpt = ot.findColumnByDbName(nc.columnName);
+            if (ocOpt.isEmpty()) {
+                td.addedColumns.push(nc);
+            } else {
+                KestrelColumn oc = ocOpt.unwrap();
+                string reason = SchemaDiffer.columnSignatureChanged(oc, nc);
+                if (reason != "") {
+                    bool dest = SchemaDiffer.isAlterDestructive(oc, nc);
+                    td.alteredColumns.push(new ColumnDiff(oc, nc, dest, reason));
+                }
+            }
+            ni = ni + 1;
+        }
+
+        // Columns: dropped
+        int oi = 0;
+        while (oi < ot.columns.length()) {
+            KestrelColumn oc = ot.columns[oi];
+            if (nt.findColumnByDbName(oc.columnName).isEmpty()) {
+                td.droppedColumns.push(oc);
+            }
+            oi = oi + 1;
+        }
+
+        // Indexes
+        int i = 0;
+        while (i < nt.indexes.length()) {
+            KestrelIndex nIdx = nt.indexes[i];
+            int oldPos = SchemaDiffer.findIndex(ot.indexes, nIdx.name);
+            if (oldPos < 0) {
+                td.addedIndexes.push(nIdx);
+            } else if (!SchemaDiffer.indexEqual(ot.indexes[oldPos], nIdx)) {
+                td.droppedIndexes.push(ot.indexes[oldPos]);
+                td.addedIndexes.push(nIdx);
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < ot.indexes.length()) {
+            if (SchemaDiffer.findIndex(nt.indexes, ot.indexes[i].name) < 0) {
+                td.droppedIndexes.push(ot.indexes[i]);
+            }
+            i = i + 1;
+        }
+
+        // Checks
+        i = 0;
+        while (i < nt.checks.length()) {
+            KestrelCheck nChk = nt.checks[i];
+            int oldPos = SchemaDiffer.findCheck(ot.checks, nChk.name);
+            if (oldPos < 0) {
+                td.addedChecks.push(nChk);
+            } else if (ot.checks[oldPos].expression != nChk.expression) {
+                td.droppedChecks.push(ot.checks[oldPos]);
+                td.addedChecks.push(nChk);
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < ot.checks.length()) {
+            if (SchemaDiffer.findCheck(nt.checks, ot.checks[i].name) < 0) {
+                td.droppedChecks.push(ot.checks[i]);
+            }
+            i = i + 1;
+        }
+
+        // Triggers
+        i = 0;
+        while (i < nt.triggers.length()) {
+            KestrelTrigger nTrg = nt.triggers[i];
+            int oldPos = SchemaDiffer.findTrigger(ot.triggers, nTrg.name);
+            if (oldPos < 0) {
+                td.addedTriggers.push(nTrg);
+            } else if (ot.triggers[oldPos].timing != nTrg.timing || ot.triggers[oldPos].bodySql != nTrg.bodySql) {
+                td.droppedTriggers.push(ot.triggers[oldPos]);
+                td.addedTriggers.push(nTrg);
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while (i < ot.triggers.length()) {
+            if (SchemaDiffer.findTrigger(nt.triggers, ot.triggers[i].name) < 0) {
+                td.droppedTriggers.push(ot.triggers[i]);
+            }
+            i = i + 1;
+        }
+
+        return td;
+    }
+}

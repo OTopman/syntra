@@ -1,0 +1,411 @@
+// Kestrel Dialect Abstraction: SQLite3, PostgreSQL, and MySQL / MariaDB
+import "codec";
+import "string_builder";
+import "types";
+
+public class Dialect {
+    public string name; // "sqlite" | "postgres" | "mysql"
+
+    new(string name) {
+        if (name != "sqlite" && name != "postgres" && name != "mysql") {
+            throw new DatabaseError("[KESTREL_INVALID_CONFIG] Unsupported SQL dialect: '" + name + "'");
+        }
+        this.name = name;
+    }
+
+    public static func sqlite(): Dialect {
+        return new Dialect("sqlite");
+    }
+
+    public static func postgres(): Dialect {
+        return new Dialect("postgres");
+    }
+
+    public static func mysql(): Dialect {
+        return new Dialect("mysql");
+    }
+
+    public func isSqlite(): bool {
+        return this.name == "sqlite";
+    }
+
+    public func isPostgres(): bool {
+        return this.name == "postgres";
+    }
+
+    public func isMysql(): bool {
+        return this.name == "mysql";
+    }
+
+    /// Validates and quotes a SQL identifier (`"col"` for SQLite/PG, `` `col` `` for MySQL).
+    public func quoteIdent(string ident): string {
+        if (!KestrelCodec.isValidIdentifier(ident)) {
+            throw new DatabaseError("[KESTREL_QUERY_ERROR] Invalid SQL identifier: '" + ident + "'");
+        }
+        if (this.name == "mysql") {
+            return "`" + ident + "`";
+        }
+        return "\"" + ident + "\"";
+    }
+
+    public func quoteTableCol(string table, string col): string {
+        return this.quoteIdent(table) + "." + this.quoteIdent(col);
+    }
+
+    /// Returns a 1-based positional bind placeholder (`?` for SQLite/MySQL, `$1` for PostgreSQL).
+    public func placeholder(int oneBasedIndex): string {
+        if (this.name == "postgres") {
+            return "$" + oneBasedIndex;
+        }
+        return "?";
+    }
+
+    private static func isIdentChar(int c): bool {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+    }
+
+    private static func isIdentStart(int c): bool {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+    }
+
+    /// Detects a PostgreSQL dollar-quote delimiter (`$$` or `$tag$`) starting at `pos`.
+    /// Returns the delimiter string (e.g. `$$` or `$body$`) or `""` if not a valid dollar-quote.
+    public static func matchDollarQuoteTag(string sql, int pos): string {
+        int n = sql.length();
+        if (pos >= n || sql.charCodeAt(pos) != 36) {
+            return "";
+        }
+        if (pos + 1 < n && sql.charCodeAt(pos + 1) == 36) {
+            return "$$";
+        }
+        if (pos + 2 < n && Dialect.isIdentStart(sql.charCodeAt(pos + 1))) {
+            int j = pos + 2;
+            while (j < n && Dialect.isIdentChar(sql.charCodeAt(j))) {
+                j = j + 1;
+            }
+            if (j < n && sql.charCodeAt(j) == 36) {
+                return sql.substring(pos, j + 1);
+            }
+        }
+        return "";
+    }
+
+    /// Returns true if `sql` already uses PostgreSQL `$1..$N` placeholders outside strings/comments/dollar-quotes.
+    private static func hasPgDollarParams(string sql): bool {
+        int i = 0;
+        int n = sql.length();
+        bool inSingle = false;
+        bool inEscapeSingle = false;
+        bool inDouble = false;
+        bool inBacktick = false;
+        bool inLineComment = false;
+        bool inBlockComment = false;
+        string dollarTag = "";
+
+        while (i < n) {
+            int c = sql.charCodeAt(i);
+            int next = -1;
+            if (i + 1 < n) { next = sql.charCodeAt(i + 1); }
+
+            if (inLineComment) {
+                if (c == 10) { inLineComment = false; }
+                i = i + 1;
+                continue;
+            }
+            if (inBlockComment) {
+                if (c == 42 && next == 47) { inBlockComment = false; i = i + 2; continue; }
+                i = i + 1;
+                continue;
+            }
+            if (dollarTag != "") {
+                int tl = dollarTag.length();
+                if (c == 36 && i + tl <= n && sql.substring(i, i + tl) == dollarTag) {
+                    dollarTag = "";
+                    i = i + tl;
+                    continue;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inSingle) {
+                if (inEscapeSingle && c == 92 && i + 1 < n) { i = i + 2; continue; }
+                if (c == 39) {
+                    if (next == 39) { i = i + 2; continue; }
+                    inSingle = false;
+                    inEscapeSingle = false;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inDouble) {
+                if (c == 34) {
+                    if (next == 34) { i = i + 2; continue; }
+                    inDouble = false;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inBacktick) {
+                if (c == 96) {
+                    if (next == 96) { i = i + 2; continue; }
+                    inBacktick = false;
+                }
+                i = i + 1;
+                continue;
+            }
+
+            if (c == 45 && next == 45) { inLineComment = true; i = i + 2; continue; }
+            if (c == 47 && next == 42) { inBlockComment = true; i = i + 2; continue; }
+            if ((c == 69 || c == 101) && next == 39 && (i == 0 || !Dialect.isIdentChar(sql.charCodeAt(i - 1)))) {
+                inSingle = true;
+                inEscapeSingle = true;
+                i = i + 2;
+                continue;
+            }
+            if (c == 39) { inSingle = true; inEscapeSingle = false; i = i + 1; continue; }
+            if (c == 34) { inDouble = true; i = i + 1; continue; }
+            if (c == 96) { inBacktick = true; i = i + 1; continue; }
+            if (c == 36) {
+                string tag = Dialect.matchDollarQuoteTag(sql, i);
+                if (tag != "") {
+                    dollarTag = tag;
+                    i = i + tag.length();
+                    continue;
+                }
+                if (next >= 49 && next <= 57) {
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    /// Rewrites `?` bind placeholders into `$1, $2, ...` for PostgreSQL while skipping
+    /// single-quoted strings (`'...'` & `E'...'`), double-quoted/backtick identifiers,
+    /// `--` line comments, `/* */` blocks, `$$`/`$tag$` dollar-quotes, JSONB `?|`/`?&` operators,
+    /// and SQL that already carries `$1..$N` placeholders.
+    public func rewritePlaceholders(string sql): string {
+        if (this.name != "postgres") {
+            return sql;
+        }
+        if (Dialect.hasPgDollarParams(sql)) {
+            return sql;
+        }
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        int n = sql.length();
+        int paramIdx = 1;
+        bool inSingle = false;
+        bool inEscapeSingle = false;
+        bool inDouble = false;
+        bool inBacktick = false;
+        bool inLineComment = false;
+        bool inBlockComment = false;
+        string dollarTag = "";
+
+        while (i < n) {
+            int c = sql.charCodeAt(i);
+            int next = -1;
+            if (i + 1 < n) { next = sql.charCodeAt(i + 1); }
+
+            if (inLineComment) {
+                sb.append(sql.charAt(i));
+                if (c == 10) { inLineComment = false; }
+                i = i + 1;
+                continue;
+            }
+            if (inBlockComment) {
+                sb.append(sql.charAt(i));
+                if (c == 42 && next == 47) {
+                    sb.append("/");
+                    inBlockComment = false;
+                    i = i + 2;
+                    continue;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (dollarTag != "") {
+                int tl = dollarTag.length();
+                if (c == 36 && i + tl <= n && sql.substring(i, i + tl) == dollarTag) {
+                    sb.append(dollarTag);
+                    dollarTag = "";
+                    i = i + tl;
+                    continue;
+                }
+                sb.append(sql.charAt(i));
+                i = i + 1;
+                continue;
+            }
+            if (inSingle) {
+                if (inEscapeSingle && c == 92 && i + 1 < n) {
+                    sb.append(sql.substring(i, i + 2));
+                    i = i + 2;
+                    continue;
+                }
+                sb.append(sql.charAt(i));
+                if (c == 39) {
+                    if (next == 39) {
+                        sb.append("'");
+                        i = i + 2;
+                        continue;
+                    }
+                    inSingle = false;
+                    inEscapeSingle = false;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inDouble) {
+                sb.append(sql.charAt(i));
+                if (c == 34) {
+                    if (next == 34) {
+                        sb.append("\"");
+                        i = i + 2;
+                        continue;
+                    }
+                    inDouble = false;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inBacktick) {
+                sb.append(sql.charAt(i));
+                if (c == 96) {
+                    if (next == 96) {
+                        sb.append("`");
+                        i = i + 2;
+                        continue;
+                    }
+                    inBacktick = false;
+                }
+                i = i + 1;
+                continue;
+            }
+
+            if (c == 45 && next == 45) {
+                inLineComment = true;
+                sb.append("--");
+                i = i + 2;
+                continue;
+            }
+            if (c == 47 && next == 42) {
+                inBlockComment = true;
+                sb.append("/*");
+                i = i + 2;
+                continue;
+            }
+            if ((c == 69 || c == 101) && next == 39 && (i == 0 || !Dialect.isIdentChar(sql.charCodeAt(i - 1)))) {
+                inSingle = true;
+                inEscapeSingle = true;
+                sb.append(sql.substring(i, i + 2));
+                i = i + 2;
+                continue;
+            }
+            if (c == 39) {
+                inSingle = true;
+                inEscapeSingle = false;
+                sb.append("'");
+                i = i + 1;
+                continue;
+            }
+            if (c == 34) {
+                inDouble = true;
+                sb.append("\"");
+                i = i + 1;
+                continue;
+            }
+            if (c == 96) {
+                inBacktick = true;
+                sb.append("`");
+                i = i + 1;
+                continue;
+            }
+            if (c == 36) {
+                string tag = Dialect.matchDollarQuoteTag(sql, i);
+                if (tag != "") {
+                    dollarTag = tag;
+                    sb.append(tag);
+                    i = i + tag.length();
+                    continue;
+                }
+            }
+            if (c == 63) {
+                // Preserve PostgreSQL JSONB `?|` and `?&` operators and escaped `??` literal operator
+                if (next == 124 || next == 38) {
+                    sb.append(sql.substring(i, i + 2));
+                    i = i + 2;
+                    continue;
+                }
+                if (next == 63) {
+                    sb.append("?");
+                    i = i + 2;
+                    continue;
+                }
+                sb.append("$" + paramIdx);
+                paramIdx = paramIdx + 1;
+                i = i + 1;
+                continue;
+            }
+            sb.append(sql.charAt(i));
+            i = i + 1;
+        }
+        return sb.toString();
+    }
+
+    public func supportsReturning(): bool {
+        return this.name == "sqlite" || this.name == "postgres";
+    }
+
+    public func beginSql(string isolation): string {
+        if (this.name == "sqlite") {
+            if (isolation == Isolation.EXCLUSIVE) {
+                return "BEGIN EXCLUSIVE";
+            }
+            return "BEGIN IMMEDIATE";
+        }
+        if (this.name == "postgres") {
+            if (isolation == Isolation.SERIALIZABLE) {
+                return "BEGIN ISOLATION LEVEL SERIALIZABLE";
+            }
+            if (isolation == Isolation.REPEATABLE_READ) {
+                return "BEGIN ISOLATION LEVEL REPEATABLE READ";
+            }
+            if (isolation == Isolation.READ_COMMITTED) {
+                return "BEGIN ISOLATION LEVEL READ COMMITTED";
+            }
+            return "BEGIN";
+        }
+        // MySQL / MariaDB
+        return "START TRANSACTION";
+    }
+
+    public func preBeginIsolationSql(string isolation): string {
+        if (this.name != "mysql") {
+            return "";
+        }
+        if (isolation == Isolation.SERIALIZABLE) {
+            return "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE";
+        }
+        if (isolation == Isolation.REPEATABLE_READ) {
+            return "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ";
+        }
+        if (isolation == Isolation.READ_COMMITTED) {
+            return "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+        }
+        return "";
+    }
+
+    public func savepointSql(string spName): string {
+        return "SAVEPOINT " + this.quoteIdent(spName);
+    }
+
+    public func releaseSavepointSql(string spName): string {
+        return "RELEASE SAVEPOINT " + this.quoteIdent(spName);
+    }
+
+    public func rollbackSavepointSql(string spName): string {
+        return "ROLLBACK TO SAVEPOINT " + this.quoteIdent(spName);
+    }
+}

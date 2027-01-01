@@ -1,0 +1,91 @@
+// Loopback environment harness: starts real wire-protocol loopback servers
+// (Redis RESP2, S3 SigV4, OTLP collector, RFC 7517 JWKS) and wires them into AppConfig.
+import "crypto";
+import "jwt";
+import "system";
+import "config";
+import "live_backends";
+
+public class LoopbackEnv {
+    public int[] ecPriv;
+    public string keyId;
+    public LiveRedisServer redisSrv;
+    public LiveS3Server s3Srv;
+    public LiveOtlpCollector otlpSrv;
+    public LiveJwksServer jwksSrv;
+
+    new() {
+        this.keyId = "ride-ec-2026";
+        this.ecPriv = EcdsaP256.generatePrivateKey();
+        int[] ecPub64 = EcdsaP256.publicKey(this.ecPriv);
+        int[] ecPubX = EcdsaP256.publicKeyX(ecPub64);
+        int[] ecPubY = EcdsaP256.publicKeyY(ecPub64);
+
+        this.redisSrv = new LiveRedisServer();
+        this.s3Srv = new LiveS3Server(
+            "syntraride-receipts",
+            "us-east-1",
+            "AKIA_SYNTRARIDE",
+            "SECRET_SYNTRARIDE_2026"
+        );
+        this.otlpSrv = new LiveOtlpCollector();
+        this.jwksSrv = new LiveJwksServer(this.keyId, ecPubX, ecPubY);
+    }
+
+    public func start(): void {
+        this.redisSrv.start();
+        this.s3Srv.start();
+        this.otlpSrv.start();
+        this.jwksSrv.start();
+    }
+
+    /// Populates the embedded loopback ports & credentials on an existing AppConfig
+    /// without overriding its HOST, PORT, WORKERS, or DB_PATH.
+    public func applyToConfig(AppConfig cfg): void {
+        cfg.redisHost = "127.0.0.1";
+        cfg.redisPort = this.redisSrv.port;
+        cfg.s3Host = "127.0.0.1";
+        cfg.s3Port = this.s3Srv.port;
+        cfg.s3UseTls = false;
+        cfg.s3Region = this.s3Srv.region;
+        cfg.s3Bucket = this.s3Srv.bucket;
+        cfg.s3AccessKey = this.s3Srv.accessKey;
+        cfg.s3SecretKey = this.s3Srv.secretKey;
+        cfg.jwksHost = "127.0.0.1";
+        cfg.jwksPort = this.jwksSrv.port;
+        cfg.otlpHost = "127.0.0.1";
+        cfg.otlpPort = this.otlpSrv.port;
+        cfg.otlpUseTls = false;
+    }
+
+    /// Builds an ephemeral AppConfig for automated E2E runs (random API port + temp SQLite DB).
+    public func toAppConfig(): AppConfig {
+        AppConfig cfg = new AppConfig();
+        cfg.dbPath = "/tmp/syntraride_live_" + System.timeMs() + ".db";
+        this.applyToConfig(cfg);
+        return cfg;
+    }
+
+    /// Signs a valid ES256 JWT accepted by AuthModule's live JWKS key ring.
+    public func signUserToken(string userId, string role, AppConfig cfg): string {
+        int nowSec = System.timeMs() / 1000;
+        return Jwt.signEs256(
+            new JwtClaims()
+                .subject(userId)
+                .issuer(cfg.jwtIssuer)
+                .audience(cfg.jwtAudience)
+                .issuedAt(nowSec)
+                .expiresAt(nowSec + 3600)
+                .claim("role", role),
+            this.ecPriv,
+            this.keyId
+        );
+    }
+
+    public func stop(): void {
+        this.redisSrv.stop();
+        this.s3Srv.stop();
+        this.otlpSrv.stop();
+        this.jwksSrv.stop();
+    }
+}

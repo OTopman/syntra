@@ -1,0 +1,5 @@
+// Object Storage Public Barrel Module (`import "storage";`)
+import "config";
+import "xml";
+import "sigv4";
+import "client";

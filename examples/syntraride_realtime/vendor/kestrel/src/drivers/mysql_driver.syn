@@ -1,0 +1,1843 @@
+// Kestrel Pure-Syntra MySQL 8 / MariaDB Wire Protocol v10 Driver
+// Implements: packet framing (with >16 MiB split/reassembly), Handshake v10, SSLRequest + TLS upgrade,
+// `caching_sha2_password` & `mysql_native_password` auth + AuthSwitchRequest, COM_PING / COM_QUERY /
+// COM_STMT_PREPARE / COM_STMT_EXECUTE / COM_STMT_CLOSE binary prepared statements, binary type codecs
+// (including pure-Syntra IEEE-754 float64/float32 & binary DATETIME), errno normalization, and MysqlPool.
+import "crypto";
+import "net";
+import "system";
+import "string_builder";
+import "codec";
+import "config";
+import "types";
+import "drivers/driver";
+import "drivers/sha1";
+
+/// MySQL wire-protocol binary codec, packet framing, and auth scrambles.
+public class MysqlWire {
+    public static int CAP_LONG_PASSWORD = 1;
+    public static int CAP_FOUND_ROWS = 2;
+    public static int CAP_LONG_FLAG = 4;
+    public static int CAP_CONNECT_WITH_DB = 8;
+    public static int CAP_PROTOCOL_41 = 512;
+    public static int CAP_SSL = 2048;
+    public static int CAP_TRANSACTIONS = 8192;
+    public static int CAP_SECURE_CONNECTION = 32768;
+    public static int CAP_MULTI_STATEMENTS = 65536;
+    public static int CAP_MULTI_RESULTS = 131072;
+    public static int CAP_PS_MULTI_RESULTS = 262144;
+    public static int CAP_PLUGIN_AUTH = 524288;
+    public static int CAP_DEPRECATE_EOF = 16777216;
+
+    public static int MAX_PACKET_LEN = 16777215; // 0xFFFFFF
+
+    public static func pushBytes(int[] dst, int[] src): void {
+        int i = 0;
+        int n = src.length();
+        while (i < n) {
+            dst.push(src[i] & 255);
+            i = i + 1;
+        }
+    }
+
+    public static func pushU16(int[] buf, int val): void {
+        buf.push(val & 255);
+        buf.push((val >> 8) & 255);
+    }
+
+    public static func pushU24(int[] buf, int val): void {
+        buf.push(val & 255);
+        buf.push((val >> 8) & 255);
+        buf.push((val >> 16) & 255);
+    }
+
+    public static func pushU32(int[] buf, int val): void {
+        buf.push(val & 255);
+        buf.push((val >> 8) & 255);
+        buf.push((val >> 16) & 255);
+        buf.push((val >> 24) & 255);
+    }
+
+    public static func pushI64(int[] buf, int val): void {
+        buf.push(val & 255);
+        buf.push((val >> 8) & 255);
+        buf.push((val >> 16) & 255);
+        buf.push((val >> 24) & 255);
+        buf.push((val >> 32) & 255);
+        buf.push((val >> 40) & 255);
+        buf.push((val >> 48) & 255);
+        buf.push((val >> 56) & 255);
+    }
+
+    public static func pushLenEncInt(int[] buf, int val): void {
+        if (val < 251) {
+            buf.push(val & 255);
+        } else if (val < 65536) {
+            buf.push(252);
+            MysqlWire.pushU16(buf, val);
+        } else if (val < 16777216) {
+            buf.push(253);
+            MysqlWire.pushU24(buf, val);
+        } else {
+            buf.push(254);
+            MysqlWire.pushI64(buf, val);
+        }
+    }
+
+    public static func pushLenEncBytes(int[] buf, int[] data): void {
+        MysqlWire.pushLenEncInt(buf, data.length());
+        MysqlWire.pushBytes(buf, data);
+    }
+
+    public static func pushLenEncStr(int[] buf, string s): void {
+        int[] utf = Sha256.utf8Bytes(s);
+        MysqlWire.pushLenEncBytes(buf, utf);
+    }
+
+    public static func pushCStr(int[] buf, string s): void {
+        int[] utf = Sha256.utf8Bytes(s);
+        int i = 0;
+        int n = utf.length();
+        while (i < n) {
+            int b = utf[i] & 255;
+            if (b == 0) {
+                throw new DatabaseError("[KESTREL_QUERY_ERROR] MySQL C-string contains forbidden NUL byte");
+            }
+            buf.push(b);
+            i = i + 1;
+        }
+        buf.push(0);
+    }
+
+    public static func readU16(int[] buf, int off): int {
+        if (off < 0 || off + 2 > buf.length()) {
+            throw new DatabaseError("[KESTREL_CONNECTION] MySQL packet truncated while reading uint16");
+        }
+        return (buf[off] & 255) | ((buf[off + 1] & 255) << 8);
+    }
+
+    public static func readI16(int[] buf, int off): int {
+        int u = MysqlWire.readU16(buf, off);
+        if (u >= 32768) {
+            return u - 65536;
+        }
+        return u;
+    }
+
+    public static func readU24(int[] buf, int off): int {
+        if (off < 0 || off + 3 > buf.length()) {
+            throw new DatabaseError("[KESTREL_CONNECTION] MySQL packet truncated while reading uint24");
+        }
+        return (buf[off] & 255) | ((buf[off + 1] & 255) << 8) | ((buf[off + 2] & 255) << 16);
+    }
+
+    public static func readU32(int[] buf, int off): int {
+        if (off < 0 || off + 4 > buf.length()) {
+            throw new DatabaseError("[KESTREL_CONNECTION] MySQL packet truncated while reading uint32");
+        }
+        return (buf[off] & 255)
+            | ((buf[off + 1] & 255) << 8)
+            | ((buf[off + 2] & 255) << 16)
+            | ((buf[off + 3] & 255) << 24);
+    }
+
+    public static func readI32(int[] buf, int off): int {
+        int u = MysqlWire.readU32(buf, off);
+        if ((buf[off + 3] & 255) >= 128) {
+            return u - 4294967296;
+        }
+        return u;
+    }
+
+    public static func readI64(int[] buf, int off): int {
+        if (off < 0 || off + 8 > buf.length()) {
+            throw new DatabaseError("[KESTREL_CONNECTION] MySQL packet truncated while reading int64");
+        }
+        int b0 = buf[off] & 255;
+        int b1 = buf[off + 1] & 255;
+        int b2 = buf[off + 2] & 255;
+        int b3 = buf[off + 3] & 255;
+        int b4 = buf[off + 4] & 255;
+        int b5 = buf[off + 5] & 255;
+        int b6 = buf[off + 6] & 255;
+        int b7 = buf[off + 7] & 255;
+        return b0
+            | (b1 << 8)
+            | (b2 << 16)
+            | (b3 << 24)
+            | (b4 << 32)
+            | (b5 << 40)
+            | (b6 << 48)
+            | (b7 << 56);
+    }
+
+    /// Reads a MySQL length-encoded integer at `off`. Returns `[value, nextOffset]` (value = -1 for 0xFB NULL).
+    public static func readLenEncInt(int[] buf, int off): int[] {
+        if (off < 0 || off >= buf.length()) {
+            throw new DatabaseError("[KESTREL_CONNECTION] MySQL packet truncated while reading lenenc int");
+        }
+        int first = buf[off] & 255;
+        if (first < 251) {
+            return [first, off + 1];
+        }
+        if (first == 251) {
+            return [-1, off + 1];
+        }
+        if (first == 252) {
+            return [MysqlWire.readU16(buf, off + 1), off + 3];
+        }
+        if (first == 253) {
+            return [MysqlWire.readU24(buf, off + 1), off + 4];
+        }
+        return [MysqlWire.readI64(buf, off + 1), off + 9];
+    }
+
+    public static func findZero(int[] buf, int start): int {
+        int i = start;
+        int n = buf.length();
+        while (i < n) {
+            if ((buf[i] & 255) == 0) {
+                return i;
+            }
+            i = i + 1;
+        }
+        return n;
+    }
+
+    public static func sliceBytes(int[] buf, int start, int len): int[] {
+        int[] out = [];
+        int end = start + len;
+        if (end > buf.length()) {
+            end = buf.length();
+        }
+        int i = start;
+        while (i < end) {
+            out.push(buf[i] & 255);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public static func decodeUtf8Slice(int[] buf, int start, int len): string {
+        return KestrelCodec.utf8BytesToString(MysqlWire.sliceBytes(buf, start, len));
+    }
+
+    /// Pure-Syntra IEEE-754 double (float64) little-endian 8-byte encoder (handles NaN, +/-Inf, -0.0, subnormals).
+    public static func encodeF64LE(float value): int[] {
+        if (value != value) {
+            return [0, 0, 0, 0, 0, 0, 248, 127]; // canonical quiet NaN
+        }
+        string fs = ("" + value).toLower();
+        if (fs == "inf" || fs == "+inf" || fs == "infinity") {
+            return [0, 0, 0, 0, 0, 0, 240, 127];
+        }
+        if (fs == "-inf" || fs == "-infinity") {
+            return [0, 0, 0, 0, 0, 0, 240, 255];
+        }
+        int sign = 0;
+        float v = value;
+        if (v < 0.0 || fs == "-0" || fs == "-0.0") {
+            sign = 1;
+            v = 0.0 - v;
+        }
+        if (v == 0.0) {
+            if (sign == 1) {
+                return [0, 0, 0, 0, 0, 0, 0, 128];
+            }
+            return [0, 0, 0, 0, 0, 0, 0, 0];
+        }
+        int exp = 0;
+        float m = v;
+        while (m >= 2.0 && exp < 1024) {
+            m = m * 0.5;
+            exp = exp + 1;
+        }
+        while (m < 1.0 && exp > -1022) {
+            m = m * 2.0;
+            exp = exp - 1;
+        }
+        int be = exp + 1023;
+        float frac = 0.0;
+        if (m < 1.0) {
+            // Subnormal
+            be = 0;
+            frac = m;
+        } else {
+            frac = m - 1.0;
+        }
+        int fracBits = 0;
+        int bit = 0;
+        while (bit < 52) {
+            frac = frac * 2.0;
+            fracBits = fracBits << 1;
+            if (frac >= 1.0) {
+                fracBits = fracBits | 1;
+                frac = frac - 1.0;
+            }
+            bit = bit + 1;
+        }
+        int b0 = fracBits & 255;
+        int b1 = (fracBits >> 8) & 255;
+        int b2 = (fracBits >> 16) & 255;
+        int b3 = (fracBits >> 24) & 255;
+        int b4 = (fracBits >> 32) & 255;
+        int b5 = (fracBits >> 40) & 255;
+        int b6 = ((be & 15) << 4) | ((fracBits >> 48) & 15);
+        int b7 = (sign << 7) | ((be >> 4) & 127);
+        return [b0, b1, b2, b3, b4, b5, b6, b7];
+    }
+
+    /// Pure-Syntra IEEE-754 double (float64) little-endian 8-byte decoder (handles NaN, +/-Inf, subnormals).
+    public static func decodeF64LE(int[] buf, int off): float {
+        if (off < 0 || off + 8 > buf.length()) {
+            throw new DatabaseError("[KESTREL_CONNECTION] MySQL packet truncated while reading float64");
+        }
+        int b0 = buf[off] & 255;
+        int b1 = buf[off + 1] & 255;
+        int b2 = buf[off + 2] & 255;
+        int b3 = buf[off + 3] & 255;
+        int b4 = buf[off + 4] & 255;
+        int b5 = buf[off + 5] & 255;
+        int b6 = buf[off + 6] & 255;
+        int b7 = buf[off + 7] & 255;
+
+        int sign = (b7 >> 7) & 1;
+        int be = ((b7 & 127) << 4) | ((b6 >> 4) & 15);
+        int fracBits = ((b6 & 15) << 48)
+            | (b5 << 40)
+            | (b4 << 32)
+            | (b3 << 24)
+            | (b2 << 16)
+            | (b1 << 8)
+            | b0;
+
+        if (be == 0 && fracBits == 0) {
+            return 0.0;
+        }
+        if (be == 2047) {
+            float posInf = 1.0e308 * 10.0;
+            if (fracBits != 0) {
+                return posInf - posInf; // NaN
+            }
+            if (sign == 1) {
+                return 0.0 - posInf; // -Inf
+            }
+            return posInf; // +Inf
+        }
+
+        float val = 1.0;
+        int exp = be - 1023;
+        if (be == 0) {
+            val = 0.0;
+            exp = -1022;
+        }
+        float step = 0.5;
+        int bit = 51;
+        while (bit >= 0) {
+            if (((fracBits >> bit) & 1) != 0) {
+                val = val + step;
+            }
+            step = step * 0.5;
+            bit = bit - 1;
+        }
+        while (exp > 0) {
+            val = val * 2.0;
+            exp = exp - 1;
+        }
+        while (exp < 0) {
+            val = val * 0.5;
+            exp = exp + 1;
+        }
+        if (sign == 1) {
+            return 0.0 - val;
+        }
+        return val;
+    }
+
+    /// Pure-Syntra IEEE-754 single (float32) little-endian 4-byte decoder.
+    public static func decodeF32LE(int[] buf, int off): float {
+        if (off < 0 || off + 4 > buf.length()) {
+            throw new DatabaseError("[KESTREL_CONNECTION] MySQL packet truncated while reading float32");
+        }
+        int b0 = buf[off] & 255;
+        int b1 = buf[off + 1] & 255;
+        int b2 = buf[off + 2] & 255;
+        int b3 = buf[off + 3] & 255;
+        int sign = (b3 >> 7) & 1;
+        int be = ((b3 & 127) << 1) | ((b2 >> 7) & 1);
+        int fracBits = ((b2 & 127) << 16) | (b1 << 8) | b0;
+        if (be == 0 && fracBits == 0) {
+            return 0.0;
+        }
+        if (be == 255) {
+            return 0.0;
+        }
+        float val = 1.0;
+        int exp = be - 127;
+        if (be == 0) {
+            val = 0.0;
+            exp = -126;
+        }
+        float step = 0.5;
+        int bit = 22;
+        while (bit >= 0) {
+            if (((fracBits >> bit) & 1) != 0) {
+                val = val + step;
+            }
+            step = step * 0.5;
+            bit = bit - 1;
+        }
+        while (exp > 0) {
+            val = val * 2.0;
+            exp = exp - 1;
+        }
+        while (exp < 0) {
+            val = val * 0.5;
+            exp = exp + 1;
+        }
+        if (sign == 1) {
+            return 0.0 - val;
+        }
+        return val;
+    }
+
+    /// `mysql_native_password`: XOR(SHA1(pw), SHA1(salt20 || SHA1(SHA1(pw))))
+    public static func scrambleNativePassword(string password, int[] salt20): int[] {
+        if (password == "") {
+            return [];
+        }
+        int[] s1 = Sha1.digest(Sha256.utf8Bytes(password));
+        int[] s2 = Sha1.digest(s1);
+        int[] combo = [];
+        int i = 0;
+        while (i < 20 && i < salt20.length()) {
+            combo.push(salt20[i] & 255);
+            i = i + 1;
+        }
+        MysqlWire.pushBytes(combo, s2);
+        int[] s3 = Sha1.digest(combo);
+        int[] out = [];
+        i = 0;
+        while (i < 20) {
+            out.push((s1[i] ^ s3[i]) & 255);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    /// `caching_sha2_password`: XOR(SHA256(pw), SHA256(SHA256(SHA256(pw)) || salt20))
+    public static func scrambleCachingSha2(string password, int[] salt20): int[] {
+        if (password == "") {
+            return [];
+        }
+        int[] s1 = Sha256.digest(Sha256.utf8Bytes(password));
+        int[] s2 = Sha256.digest(s1);
+        int[] combo = [];
+        MysqlWire.pushBytes(combo, s2);
+        int i = 0;
+        while (i < 20 && i < salt20.length()) {
+            combo.push(salt20[i] & 255);
+            i = i + 1;
+        }
+        int[] s3 = Sha256.digest(combo);
+        int[] out = [];
+        i = 0;
+        while (i < 32) {
+            out.push((s1[i] ^ s3[i]) & 255);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    /// Formats a MySQL ERR packet (`0xFF`) with `(errno N)` so `KestrelError.from(...)` classifies it cleanly.
+    public static func parseErrPacket(int[] payload): string {
+        if (payload.length() < 3) {
+            return "MySQL error: malformed ERR packet";
+        }
+        int errNo = MysqlWire.readU16(payload, 1);
+        int msgStart = 3;
+        string sqlState = "";
+        if (payload.length() >= 9 && (payload[3] & 255) == 35) { // '#'
+            sqlState = MysqlWire.decodeUtf8Slice(payload, 4, 5);
+            msgStart = 9;
+        }
+        string msg = MysqlWire.decodeUtf8Slice(payload, msgStart, payload.length() - msgStart);
+        if (sqlState != "") {
+            return "MySQL error (errno " + errNo + ") [" + sqlState + "]: " + msg;
+        }
+        return "MySQL error (errno " + errNo + "): " + msg;
+    }
+
+    public static func pad2(int v): string {
+        if (v < 10) {
+            return "0" + v;
+        }
+        return "" + v;
+    }
+
+    public static func pad4(int v): string {
+        if (v < 10) {
+            return "000" + v;
+        }
+        if (v < 100) {
+            return "00" + v;
+        }
+        if (v < 1000) {
+            return "0" + v;
+        }
+        return "" + v;
+    }
+
+    public static func pad6(int v): string {
+        string s = "" + v;
+        while (s.length() < 6) {
+            s = "0" + s;
+        }
+        return s;
+    }
+
+    public static func isEofPacket(int[] payload): bool {
+        return payload.length() > 0 && (payload[0] & 255) == 254 && payload.length() < 9;
+    }
+
+    /// Checks resultset terminator packet (supports both legacy <9-byte EOF and MySQL 8 `CLIENT_DEPRECATE_EOF` OK-EOF packets of any length).
+    public static func isResultsetTerminator(int[] payload, bool deprecateEof): bool {
+        if (payload.length() == 0 || (payload[0] & 255) != 254) {
+            return false;
+        }
+        if (deprecateEof) {
+            return payload.length() < MysqlWire.MAX_PACKET_LEN;
+        }
+        return payload.length() < 9;
+    }
+
+    /// Extracts the 16-bit MySQL server status flags from an OK (`0x00`) or EOF/OK-EOF (`0xFE`) packet.
+    public static func readStatusFlags(int[] payload, bool deprecateEof): int {
+        if (payload.length() == 0) { return 0; }
+        int tag = payload[0] & 255;
+        if (tag == 0 || (tag == 254 && deprecateEof)) {
+            int[] affPair = MysqlWire.readLenEncInt(payload, 1);
+            int[] lidPair = MysqlWire.readLenEncInt(payload, affPair[1]);
+            if (lidPair[1] + 2 <= payload.length()) {
+                return MysqlWire.readU16(payload, lidPair[1]);
+            }
+            return 0;
+        }
+        if (tag == 254 && payload.length() >= 5) {
+            return MysqlWire.readU16(payload, 3);
+        }
+        return 0;
+    }
+
+    public static func isErrPacket(int[] payload): bool {
+        return payload.length() > 0 && (payload[0] & 255) == 255;
+    }
+
+    public static func isOkPacket(int[] payload): bool {
+        return payload.length() > 0 && (payload[0] & 255) == 0;
+    }
+}
+
+/// Decoded MySQL wire packet (payload + trailing sequence ID).
+public class MysqlPacket {
+    public int seq;
+    public int[] payload;
+
+    new(int seq, int[] payload) {
+        this.seq = seq;
+        this.payload = payload;
+    }
+}
+
+/// Parsed MySQL `ColumnDefinition41` metadata for binary/text resultsets.
+public class MysqlColumnDef {
+    public string name;
+    public int charset;
+    public int fieldType;
+    public int flags;
+
+    new(string name, int charset, int fieldType, int flags) {
+        this.name = name;
+        this.charset = charset;
+        this.fieldType = fieldType;
+        this.flags = flags;
+    }
+
+    public static func parse(int[] payload): MysqlColumnDef {
+        int pos = 0;
+        // Skip catalog, schema, table, org_table (4 length-encoded strings)
+        int skip = 0;
+        while (skip < 4) {
+            int[] pair = MysqlWire.readLenEncInt(payload, pos);
+            int len = pair[0];
+            pos = pair[1];
+            if (len > 0) {
+                pos = pos + len;
+            }
+            skip = skip + 1;
+        }
+        // Column alias `name`
+        int[] namePair = MysqlWire.readLenEncInt(payload, pos);
+        int nameLen = namePair[0];
+        pos = namePair[1];
+        string colName = "";
+        if (nameLen > 0) {
+            colName = MysqlWire.decodeUtf8Slice(payload, pos, nameLen);
+            pos = pos + nameLen;
+        }
+        // Skip `org_name`
+        int[] orgPair = MysqlWire.readLenEncInt(payload, pos);
+        pos = orgPair[1];
+        if (orgPair[0] > 0) {
+            pos = pos + orgPair[0];
+        }
+        // Fixed-length fields marker (0x0C) + charset(2) + colLen(4) + fieldType(1) + flags(2)
+        int charset = 45;
+        int fieldType = 253; // VAR_STRING
+        int flags = 0;
+        if (pos + 10 <= payload.length()) {
+            pos = pos + 1; // 0x0C
+            charset = MysqlWire.readU16(payload, pos);
+            pos = pos + 2;
+            pos = pos + 4; // column_length
+            fieldType = payload[pos] & 255;
+            pos = pos + 1;
+            flags = MysqlWire.readU16(payload, pos);
+        }
+        return new MysqlColumnDef(colName, charset, fieldType, flags);
+    }
+}
+
+/// Stateful MySQL 8 / MariaDB Wire Protocol v10 client connection.
+public class MysqlClient {
+    public TcpStream stream;
+    public int[] rxBuf;
+    public int rxPos;
+    public bool closed;
+    public bool isTls;
+    public bool deprecateEof;
+    public string serverVersion;
+    public int createdAtMs;
+    public int lastUsedMs;
+
+    new(TcpStream stream) {
+        this.stream = stream;
+        this.rxBuf = [];
+        this.rxPos = 0;
+        this.closed = false;
+        this.isTls = false;
+        this.deprecateEof = false;
+        this.serverVersion = "";
+        int now = System.timeMs();
+        this.createdAtMs = now;
+        this.lastUsedMs = now;
+    }
+
+    public static func connect(KestrelConfig cfg): MysqlClient {
+        TcpStream sock = TcpStream.connect(cfg.host, cfg.port);
+        MysqlClient client = new MysqlClient(sock);
+        try {
+            if (cfg.connectTimeoutMs > 0) {
+                sock.setReadTimeout(cfg.connectTimeoutMs);
+                sock.setWriteTimeout(cfg.connectTimeoutMs);
+            }
+            client.handshake(cfg);
+            if (cfg.queryTimeoutMs >= 0) {
+                sock.setReadTimeout(cfg.queryTimeoutMs);
+                sock.setWriteTimeout(cfg.queryTimeoutMs);
+            }
+            return client;
+        } catch (e) {
+            client.closed = true;
+            try {
+                sock.close();
+            } catch (ce) {
+            }
+            throw;
+        }
+    }
+
+    private func poison(): void {
+        if (!this.closed) {
+            this.closed = true;
+            try { this.stream.close(); } catch (e) {}
+        }
+    }
+
+    private func readExact(int count): int[] {
+        while (this.rxBuf.length() - this.rxPos < count) {
+            if (this.rxPos > 0 && (this.rxPos >= this.rxBuf.length() || (this.rxPos >= 4096 && this.rxPos * 2 >= this.rxBuf.length()))) {
+                int[] remaining = [];
+                int ri = this.rxPos;
+                while (ri < this.rxBuf.length()) {
+                    remaining.push(this.rxBuf[ri]);
+                    ri = ri + 1;
+                }
+                this.rxBuf = remaining;
+                this.rxPos = 0;
+            }
+            int[] chunk = [];
+            try {
+                chunk = this.stream.readBytes(65536);
+            } catch (readErr) {
+                this.poison();
+                throw;
+            }
+            if (chunk.length() == 0) {
+                // Read timeout state BEFORE poison()/close() clears the native stream slot
+                bool timedOut = this.stream.lastReadTimedOut();
+                this.poison();
+                if (timedOut) {
+                    throw new TimeoutError("[KESTREL_TIMEOUT] MySQL socket read timed out");
+                }
+                throw new DatabaseError("[KESTREL_CONNECTION] MySQL connection closed unexpectedly");
+            }
+            MysqlWire.pushBytes(this.rxBuf, chunk);
+        }
+        int[] out = [];
+        int i = 0;
+        while (i < count) {
+            out.push(this.rxBuf[this.rxPos + i] & 255);
+            i = i + 1;
+        }
+        this.rxPos = this.rxPos + count;
+        if (this.rxPos == this.rxBuf.length() && this.rxPos >= 4096) {
+            this.rxBuf = [];
+            this.rxPos = 0;
+        }
+        return out;
+    }
+
+    public func readPacket(): MysqlPacket {
+        int[] fullPayload = [];
+        int lastSeq = 0;
+        bool more = true;
+        while (more) {
+            int[] hdr = this.readExact(4);
+            int len = MysqlWire.readU24(hdr, 0);
+            lastSeq = hdr[3] & 255;
+            if (len > 0) {
+                int[] part = this.readExact(len);
+                MysqlWire.pushBytes(fullPayload, part);
+            }
+            if (len < MysqlWire.MAX_PACKET_LEN) {
+                more = false;
+            }
+        }
+        return new MysqlPacket(lastSeq, fullPayload);
+    }
+
+    public func writePacket(int[] payload, int startSeq): int {
+        int total = payload.length();
+        int off = 0;
+        int seq = startSeq & 255;
+        while (true) {
+            int remaining = total - off;
+            int chunkLen = remaining;
+            if (chunkLen > MysqlWire.MAX_PACKET_LEN) {
+                chunkLen = MysqlWire.MAX_PACKET_LEN;
+            }
+            try {
+                if (4 + chunkLen <= 8388608) {
+                    int[] frame = [];
+                    MysqlWire.pushU24(frame, chunkLen);
+                    frame.push(seq);
+                    int i = 0;
+                    while (i < chunkLen) {
+                        frame.push(payload[off + i] & 255);
+                        i = i + 1;
+                    }
+                    this.stream.writeBytes(frame);
+                } else {
+                    // Chunk writes <= 8 MiB so full 0xFFFFFF MySQL packets + 4-byte header never exceed 16 MiB writeBytes limit
+                    int[] hdr = [];
+                    MysqlWire.pushU24(hdr, chunkLen);
+                    hdr.push(seq);
+                    this.stream.writeBytes(hdr);
+                    int sent = 0;
+                    while (sent < chunkLen) {
+                        int step = chunkLen - sent;
+                        if (step > 8388608) { step = 8388608; }
+                        int[] slice = [];
+                        int si = 0;
+                        while (si < step) {
+                            slice.push(payload[off + sent + si] & 255);
+                            si = si + 1;
+                        }
+                        this.stream.writeBytes(slice);
+                        sent = sent + step;
+                    }
+                }
+            } catch (writeErr) {
+                this.poison();
+                throw;
+            }
+            seq = (seq + 1) & 255;
+            off = off + chunkLen;
+            if (chunkLen < MysqlWire.MAX_PACKET_LEN) {
+                break;
+            }
+        }
+        return seq;
+    }
+
+    private func computeAuthResponse(string pluginName, string password, int[] salt20): int[] {
+        if (pluginName == "caching_sha2_password") {
+            return MysqlWire.scrambleCachingSha2(password, salt20);
+        }
+        if (pluginName == "mysql_native_password" || pluginName == "") {
+            return MysqlWire.scrambleNativePassword(password, salt20);
+        }
+        if (pluginName == "mysql_clear_password") {
+            if (!this.isTls) {
+                throw new DatabaseError("[KESTREL_CONNECTION] Refusing mysql_clear_password over non-TLS connection; enable .tls(true)");
+            }
+            int[] out = Sha256.utf8Bytes(password);
+            out.push(0);
+            return out;
+        }
+        throw new DatabaseError("[KESTREL_CONNECTION] Unsupported MySQL auth plugin: '" + pluginName + "'");
+    }
+
+    private func handshake(KestrelConfig cfg): void {
+        MysqlPacket initPkt = this.readPacket();
+        int[] p = initPkt.payload;
+        if (MysqlWire.isErrPacket(p)) {
+            throw new DatabaseError(MysqlWire.parseErrPacket(p));
+        }
+        if (p.length() < 15 || (p[0] & 255) != 10) {
+            throw new DatabaseError("[KESTREL_CONNECTION] Unsupported MySQL handshake protocol version");
+        }
+        int verEnd = MysqlWire.findZero(p, 1);
+        this.serverVersion = MysqlWire.decodeUtf8Slice(p, 1, verEnd - 1);
+        int pos = verEnd + 1;
+        // Skip connection_id (4 bytes)
+        pos = pos + 4;
+        // auth-plugin-data-part-1 (8 bytes)
+        int[] salt = MysqlWire.sliceBytes(p, pos, 8);
+        pos = pos + 8;
+        // filler (1 byte)
+        pos = pos + 1;
+        int capLow = MysqlWire.readU16(p, pos);
+        pos = pos + 2;
+        int serverCaps = capLow;
+        string authPlugin = "mysql_native_password";
+        if (pos < p.length()) {
+            pos = pos + 1; // charset
+            pos = pos + 2; // status flags
+            int capHigh = MysqlWire.readU16(p, pos);
+            pos = pos + 2;
+            serverCaps = capLow | (capHigh << 16);
+            int authDataLen = p[pos] & 255;
+            pos = pos + 1;
+            pos = pos + 10; // reserved 10 zero bytes
+            if ((serverCaps & MysqlWire.CAP_SECURE_CONNECTION) != 0 && pos < p.length()) {
+                int part2Len = authDataLen - 8;
+                if (part2Len < 13) {
+                    part2Len = 13;
+                }
+                if (pos + part2Len > p.length()) {
+                    part2Len = p.length() - pos;
+                }
+                // Take up to 12 salt bytes (excluding trailing NUL)
+                int take = part2Len;
+                if (take > 12) {
+                    take = 12;
+                }
+                int si = 0;
+                while (si < take) {
+                    int sb = p[pos + si] & 255;
+                    if (sb == 0 && salt.length() >= 20) {
+                        break;
+                    }
+                    salt.push(sb);
+                    si = si + 1;
+                }
+                pos = pos + part2Len;
+            }
+            if ((serverCaps & MysqlWire.CAP_PLUGIN_AUTH) != 0 && pos < p.length()) {
+                int plugEnd = MysqlWire.findZero(p, pos);
+                authPlugin = MysqlWire.decodeUtf8Slice(p, pos, plugEnd - pos);
+            }
+        }
+
+        int clientCaps = MysqlWire.CAP_LONG_PASSWORD
+            | MysqlWire.CAP_FOUND_ROWS
+            | MysqlWire.CAP_LONG_FLAG
+            | MysqlWire.CAP_PROTOCOL_41
+            | MysqlWire.CAP_TRANSACTIONS
+            | MysqlWire.CAP_SECURE_CONNECTION
+            | MysqlWire.CAP_MULTI_STATEMENTS
+            | MysqlWire.CAP_MULTI_RESULTS
+            | MysqlWire.CAP_PS_MULTI_RESULTS
+            | MysqlWire.CAP_PLUGIN_AUTH;
+        if (cfg.database != "") {
+            clientCaps = clientCaps | MysqlWire.CAP_CONNECT_WITH_DB;
+        }
+        if ((serverCaps & MysqlWire.CAP_DEPRECATE_EOF) != 0) {
+            clientCaps = clientCaps | MysqlWire.CAP_DEPRECATE_EOF;
+            this.deprecateEof = true;
+        }
+        int nextSeq = (initPkt.seq + 1) & 255;
+
+        if (cfg.useTls) {
+            if ((serverCaps & MysqlWire.CAP_SSL) == 0) {
+                throw new DatabaseError("[KESTREL_CONNECTION] MySQL server does not support TLS (CLIENT_SSL not advertised)");
+            }
+            clientCaps = clientCaps | MysqlWire.CAP_SSL;
+            int[] sslReq = [];
+            MysqlWire.pushU32(sslReq, clientCaps);
+            MysqlWire.pushU32(sslReq, 16777216);
+            sslReq.push(45); // utf8mb4_general_ci
+            int zi = 0;
+            while (zi < 23) {
+                sslReq.push(0);
+                zi = zi + 1;
+            }
+            nextSeq = this.writePacket(sslReq, nextSeq);
+            if (cfg.caCertPath != "") {
+                this.stream.startTlsWithCa(cfg.host, cfg.caCertPath);
+            } else {
+                this.stream.startTls(cfg.host);
+            }
+            this.isTls = true;
+        }
+
+        int[] authResp = this.computeAuthResponse(authPlugin, cfg.password, salt);
+        int[] resp = [];
+        MysqlWire.pushU32(resp, clientCaps);
+        MysqlWire.pushU32(resp, 16777216);
+        resp.push(45); // utf8mb4
+        int z2 = 0;
+        while (z2 < 23) {
+            resp.push(0);
+            z2 = z2 + 1;
+        }
+        MysqlWire.pushCStr(resp, cfg.user);
+        MysqlWire.pushLenEncBytes(resp, authResp);
+        if (cfg.database != "") {
+            MysqlWire.pushCStr(resp, cfg.database);
+        }
+        MysqlWire.pushCStr(resp, authPlugin);
+        nextSeq = this.writePacket(resp, nextSeq);
+
+        // Authentication completion loop (handles OK, ERR, AuthMoreData, AuthSwitchRequest)
+        bool authed = false;
+        while (!authed) {
+            MysqlPacket pkt = this.readPacket();
+            int[] body = pkt.payload;
+            nextSeq = (pkt.seq + 1) & 255;
+            if (MysqlWire.isOkPacket(body)) {
+                authed = true;
+            } else if (MysqlWire.isErrPacket(body)) {
+                throw new DatabaseError(MysqlWire.parseErrPacket(body));
+            } else if (body.length() >= 2 && (body[0] & 255) == 1) {
+                // AuthMoreData (caching_sha2_password)
+                int code = body[1] & 255;
+                if (code == 3) {
+                    // Fast authentication succeeded; expect trailing OK packet
+                    MysqlPacket okPkt = this.readPacket();
+                    if (MysqlWire.isErrPacket(okPkt.payload)) {
+                        throw new DatabaseError(MysqlWire.parseErrPacket(okPkt.payload));
+                    }
+                    authed = true;
+                } else if (code == 4) {
+                    // Full authentication required
+                    if (!this.isTls) {
+                        throw new DatabaseError("[KESTREL_CONNECTION] MySQL caching_sha2_password full authentication requires TLS (.tls(true))");
+                    }
+                    int[] pwClear = Sha256.utf8Bytes(cfg.password);
+                    pwClear.push(0);
+                    nextSeq = this.writePacket(pwClear, nextSeq);
+                } else {
+                    throw new DatabaseError("[KESTREL_CONNECTION] Unexpected MySQL AuthMoreData code: " + code);
+                }
+            } else if (body.length() >= 1 && (body[0] & 255) == 254) {
+                // AuthSwitchRequest
+                int plugEnd = MysqlWire.findZero(body, 1);
+                string switchPlugin = MysqlWire.decodeUtf8Slice(body, 1, plugEnd - 1);
+                int[] switchSalt = [];
+                int sp = plugEnd + 1;
+                while (sp < body.length() && switchSalt.length() < 20) {
+                    int b = body[sp] & 255;
+                    if (b == 0 && switchSalt.length() >= 20) {
+                        break;
+                    }
+                    switchSalt.push(b);
+                    sp = sp + 1;
+                }
+                int[] switchResp = this.computeAuthResponse(switchPlugin, cfg.password, switchSalt);
+                nextSeq = this.writePacket(switchResp, nextSeq);
+            } else {
+                throw new DatabaseError("[KESTREL_CONNECTION] Unexpected MySQL authentication packet");
+            }
+        }
+        this.lastUsedMs = System.timeMs();
+    }
+
+    public func ping(): bool {
+        if (this.closed) {
+            return false;
+        }
+        try {
+            this.writePacket([14], 0); // COM_PING (0x0E)
+            MysqlPacket pkt = this.readPacket();
+            this.lastUsedMs = System.timeMs();
+            if (!MysqlWire.isOkPacket(pkt.payload)) {
+                this.poison();
+                return false;
+            }
+            return true;
+        } catch (e) {
+            this.poison();
+            return false;
+        }
+    }
+
+    /// Executes a simple text-protocol statement or multi-statement script (`COM_QUERY` 0x03)
+    /// draining all resultsets (`SERVER_MORE_RESULTS_EXISTS`) cleanly and poisoning the socket on wire desync.
+    public func queryTextExec(string sql): ExecResult {
+        bool cleanServerErr = false;
+        try {
+            int[] cmd = [3]; // COM_QUERY
+            MysqlWire.pushBytes(cmd, Sha256.utf8Bytes(sql));
+            this.writePacket(cmd, 0);
+
+            ExecResult finalRes = new ExecResult(0, 0);
+            bool hasMore = true;
+            while (hasMore) {
+                MysqlPacket pkt = this.readPacket();
+                int[] body = pkt.payload;
+                if (MysqlWire.isErrPacket(body)) {
+                    cleanServerErr = true;
+                    throw new DatabaseError(MysqlWire.parseErrPacket(body));
+                }
+                if (MysqlWire.isOkPacket(body)) {
+                    int[] affPair = MysqlWire.readLenEncInt(body, 1);
+                    int[] lidPair = MysqlWire.readLenEncInt(body, affPair[1]);
+                    finalRes = new ExecResult(affPair[0], lidPair[0]);
+                    int flags = MysqlWire.readStatusFlags(body, this.deprecateEof);
+                    hasMore = (flags & 8) != 0; // SERVER_MORE_RESULTS_EXISTS
+                } else {
+                    // Resultset returned for a text query — drain columns and rows cleanly
+                    int[] colPair = MysqlWire.readLenEncInt(body, 0);
+                    int colCount = colPair[0];
+                    int ci = 0;
+                    while (ci < colCount) {
+                        this.readPacket();
+                        ci = ci + 1;
+                    }
+                    if (!this.deprecateEof) {
+                        this.readPacket(); // EOF
+                    }
+                    while (true) {
+                        MysqlPacket rowPkt = this.readPacket();
+                        if (MysqlWire.isErrPacket(rowPkt.payload)) {
+                            cleanServerErr = true;
+                            throw new DatabaseError(MysqlWire.parseErrPacket(rowPkt.payload));
+                        }
+                        if (MysqlWire.isResultsetTerminator(rowPkt.payload, this.deprecateEof)) {
+                            int flags = MysqlWire.readStatusFlags(rowPkt.payload, this.deprecateEof);
+                            hasMore = (flags & 8) != 0;
+                            break;
+                        }
+                    }
+                }
+            }
+            this.lastUsedMs = System.timeMs();
+            return finalRes;
+        } catch (e) {
+            if (!cleanServerErr) {
+                this.poison();
+            }
+            throw e;
+        }
+    }
+
+    private func closeStmt(int stmtId): void {
+        if (this.closed) { return; }
+        try {
+            int[] cmd = [25]; // COM_STMT_CLOSE (0x19)
+            MysqlWire.pushU32(cmd, stmtId);
+            this.writePacket(cmd, 0);
+        } catch (e) {
+            this.poison();
+        }
+    }
+
+    /// Executes a binary prepared statement (`COM_STMT_PREPARE` + `COM_STMT_EXECUTE` + `COM_STMT_CLOSE`).
+    /// Poisons & closes the connection on ANY mid-flight protocol/decode error so half-drained sockets are never recycled.
+    public func executePrepared(string sql, Param[] params): Rows {
+        bool cleanServerErr = false;
+        int stmtId = -1;
+        try {
+            // 1. COM_STMT_PREPARE (0x16)
+            int[] prepCmd = [22];
+            MysqlWire.pushBytes(prepCmd, Sha256.utf8Bytes(sql));
+            this.writePacket(prepCmd, 0);
+
+            MysqlPacket prepOk = this.readPacket();
+            int[] pp = prepOk.payload;
+            if (MysqlWire.isErrPacket(pp)) {
+                cleanServerErr = true;
+                throw new DatabaseError(MysqlWire.parseErrPacket(pp));
+            }
+            if (pp.length() < 12 || (pp[0] & 255) != 0) {
+                throw new DatabaseError("[KESTREL_QUERY_ERROR] Invalid MySQL COM_STMT_PREPARE_OK response");
+            }
+            stmtId = MysqlWire.readU32(pp, 1);
+            int numCols = MysqlWire.readU16(pp, 5);
+            int numParams = MysqlWire.readU16(pp, 7);
+
+            // Drain parameter & column metadata packets emitted by COM_STMT_PREPARE
+            if (numParams > 0) {
+                int pi = 0;
+                while (pi < numParams) {
+                    this.readPacket();
+                    pi = pi + 1;
+                }
+                if (!this.deprecateEof) {
+                    this.readPacket();
+                }
+            }
+            if (numCols > 0) {
+                int ci = 0;
+                while (ci < numCols) {
+                    this.readPacket();
+                    ci = ci + 1;
+                }
+                if (!this.deprecateEof) {
+                    this.readPacket();
+                }
+            }
+
+            if (params.length() != numParams) {
+                cleanServerErr = true;
+                throw new DatabaseError("[KESTREL_QUERY_ERROR] MySQL parameter count mismatch: expected " + numParams + ", got " + params.length());
+            }
+
+            // 2. COM_STMT_EXECUTE (0x17)
+            int[] execCmd = [23];
+            MysqlWire.pushU32(execCmd, stmtId);
+            execCmd.push(0); // flags: CURSOR_TYPE_NO_CURSOR
+            MysqlWire.pushU32(execCmd, 1); // iteration_count = 1
+
+            if (numParams > 0) {
+                int bitmapLen = (numParams + 7) / 8;
+                int[] nullBitmap = [];
+                int bi = 0;
+                while (bi < bitmapLen) {
+                    nullBitmap.push(0);
+                    bi = bi + 1;
+                }
+                int idx = 0;
+                while (idx < numParams) {
+                    if (params[idx].kind == "null") {
+                        int byteIdx = idx / 8;
+                        int bitIdx = idx % 8;
+                        nullBitmap[byteIdx] = nullBitmap[byteIdx] | (1 << bitIdx);
+                    }
+                    idx = idx + 1;
+                }
+                MysqlWire.pushBytes(execCmd, nullBitmap);
+                execCmd.push(1); // new_params_bind_flag = 1
+
+                // Parameter type pairs (fieldType, unsignedFlag)
+                idx = 0;
+                while (idx < numParams) {
+                    Param prm = params[idx];
+                    if (prm.kind == "null") {
+                        execCmd.push(6); // MYSQL_TYPE_NULL
+                        execCmd.push(0);
+                    } else if (prm.kind == "int") {
+                        execCmd.push(8); // MYSQL_TYPE_LONGLONG
+                        execCmd.push(0);
+                    } else if (prm.kind == "float") {
+                        execCmd.push(5); // MYSQL_TYPE_DOUBLE
+                        execCmd.push(0);
+                    } else if (prm.kind == "bool") {
+                        execCmd.push(1); // MYSQL_TYPE_TINY
+                        execCmd.push(0);
+                    } else if (prm.kind == "bytes") {
+                        execCmd.push(252); // MYSQL_TYPE_BLOB
+                        execCmd.push(0);
+                    } else {
+                        execCmd.push(253); // MYSQL_TYPE_VAR_STRING
+                        execCmd.push(0);
+                    }
+                    idx = idx + 1;
+                }
+
+                // Non-NULL parameter binary payloads
+                idx = 0;
+                while (idx < numParams) {
+                    Param prm = params[idx];
+                    if (prm.kind == "null") {
+                        // omitted per binary protocol
+                    } else if (prm.kind == "int") {
+                        MysqlWire.pushI64(execCmd, prm.intVal);
+                    } else if (prm.kind == "float") {
+                        MysqlWire.pushBytes(execCmd, MysqlWire.encodeF64LE(prm.floatVal));
+                    } else if (prm.kind == "bool") {
+                        if (prm.boolVal) {
+                            execCmd.push(1);
+                        } else {
+                            execCmd.push(0);
+                        }
+                    } else if (prm.kind == "bytes") {
+                        MysqlWire.pushLenEncBytes(execCmd, prm.bytesVal);
+                    } else {
+                        MysqlWire.pushLenEncStr(execCmd, prm.strVal);
+                    }
+                    idx = idx + 1;
+                }
+            }
+
+            this.writePacket(execCmd, 0);
+
+            // 3. Read response: OK (DML), ERR, or Binary Resultset (draining SERVER_MORE_RESULTS_EXISTS!)
+            MysqlPacket firstPkt = this.readPacket();
+            int[] fp = firstPkt.payload;
+            if (MysqlWire.isErrPacket(fp)) {
+                cleanServerErr = true;
+                throw new DatabaseError(MysqlWire.parseErrPacket(fp));
+            }
+            if (MysqlWire.isOkPacket(fp)) {
+                int[] affPair = MysqlWire.readLenEncInt(fp, 1);
+                int[] lidPair = MysqlWire.readLenEncInt(fp, affPair[1]);
+                int stFlags = MysqlWire.readStatusFlags(fp, this.deprecateEof);
+                if ((stFlags & 8) != 0) {
+                    this.drainRemainingResults();
+                }
+                this.lastUsedMs = System.timeMs();
+                return new Rows([], affPair[0], lidPair[0]);
+            }
+
+            int[] resColPair = MysqlWire.readLenEncInt(fp, 0);
+            int resColCount = resColPair[0];
+            MysqlColumnDef[] colDefs = [];
+            int ci = 0;
+            while (ci < resColCount) {
+                MysqlPacket cdPkt = this.readPacket();
+                colDefs.push(MysqlColumnDef.parse(cdPkt.payload));
+                ci = ci + 1;
+            }
+            if (!this.deprecateEof) {
+                this.readPacket(); // EOF after column definitions
+            }
+
+            Row[] outRows = [];
+            int endFlags = 0;
+            while (true) {
+                MysqlPacket rowPkt = this.readPacket();
+                int[] rp = rowPkt.payload;
+                if (MysqlWire.isErrPacket(rp)) {
+                    cleanServerErr = true;
+                    throw new DatabaseError(MysqlWire.parseErrPacket(rp));
+                }
+                if (MysqlWire.isResultsetTerminator(rp, this.deprecateEof)) {
+                    endFlags = MysqlWire.readStatusFlags(rp, this.deprecateEof);
+                    break;
+                }
+                Row row = MysqlClient.decodeBinaryRow(rp, colDefs);
+                outRows.push(row);
+            }
+            if ((endFlags & 8) != 0) {
+                this.drainRemainingResults();
+            }
+            this.lastUsedMs = System.timeMs();
+            return new Rows(outRows, outRows.length(), 0);
+        } catch (e) {
+            if (!cleanServerErr) {
+                this.poison();
+            }
+            throw e;
+        } finally {
+            if (stmtId >= 0 && !this.closed) {
+                this.closeStmt(stmtId);
+            }
+        }
+    }
+
+    /// Drains any trailing resultsets/OK packets advertised via `SERVER_MORE_RESULTS_EXISTS`
+    /// (e.g., stored procedure `CALL` statements) so pooled connections never desync.
+    private func drainRemainingResults(): void {
+        bool hasMore = true;
+        while (hasMore) {
+            MysqlPacket pkt = this.readPacket();
+            int[] body = pkt.payload;
+            if (MysqlWire.isErrPacket(body)) {
+                throw new DatabaseError(MysqlWire.parseErrPacket(body));
+            }
+            if (MysqlWire.isOkPacket(body)) {
+                hasMore = (MysqlWire.readStatusFlags(body, this.deprecateEof) & 8) != 0;
+            } else {
+                int[] ccPair = MysqlWire.readLenEncInt(body, 0);
+                int c = 0;
+                while (c < ccPair[0]) {
+                    this.readPacket();
+                    c = c + 1;
+                }
+                if (!this.deprecateEof) {
+                    this.readPacket();
+                }
+                while (true) {
+                    MysqlPacket rPkt = this.readPacket();
+                    if (MysqlWire.isErrPacket(rPkt.payload)) {
+                        throw new DatabaseError(MysqlWire.parseErrPacket(rPkt.payload));
+                    }
+                    if (MysqlWire.isResultsetTerminator(rPkt.payload, this.deprecateEof)) {
+                        hasMore = (MysqlWire.readStatusFlags(rPkt.payload, this.deprecateEof) & 8) != 0;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private static func decodeBinaryRow(int[] rp, MysqlColumnDef[] colDefs): Row {
+        int colCount = colDefs.length();
+        int bitmapLen = (colCount + 7 + 2) / 8;
+        if (rp.length() < 1 + bitmapLen || (rp[0] & 255) != 0) {
+            throw new DatabaseError("[KESTREL_QUERY_ERROR] Invalid or truncated MySQL binary resultset row header");
+        }
+        int pos = 1 + bitmapLen;
+        Row row = new Row();
+        int i = 0;
+        while (i < colCount) {
+            MysqlColumnDef cd = colDefs[i];
+            int bitPos = i + 2;
+            int byteIdx = 1 + (bitPos / 8);
+            int bitMask = 1 << (bitPos % 8);
+            bool isNull = ((rp[byteIdx] & bitMask) != 0);
+            if (isNull) {
+                row.setNull(cd.name);
+                i = i + 1;
+                continue;
+            }
+            int ft = cd.fieldType;
+            bool isUnsigned = (cd.flags & 32) != 0;
+            if (ft == 1) {
+                // MYSQL_TYPE_TINY (1 byte)
+                if (pos + 1 > rp.length()) { throw new DatabaseError("[KESTREL_CONNECTION] Truncated MySQL TINY column"); }
+                int b = rp[pos] & 255;
+                pos = pos + 1;
+                if (!isUnsigned && b >= 128) {
+                    b = b - 256;
+                }
+                row.setInt(cd.name, b);
+            } else if (ft == 2 || ft == 13) {
+                // SHORT / YEAR (2 bytes)
+                int v = MysqlWire.readU16(rp, pos);
+                if (!isUnsigned && ft == 2) {
+                    v = MysqlWire.readI16(rp, pos);
+                }
+                pos = pos + 2;
+                row.setInt(cd.name, v);
+            } else if (ft == 3 || ft == 9) {
+                // LONG / INT24 (4 bytes)
+                int v = MysqlWire.readI32(rp, pos);
+                if (isUnsigned) {
+                    v = MysqlWire.readU32(rp, pos);
+                }
+                pos = pos + 4;
+                row.setInt(cd.name, v);
+            } else if (ft == 8) {
+                // LONGLONG (8 bytes)
+                int v = MysqlWire.readI64(rp, pos);
+                pos = pos + 8;
+                row.setInt(cd.name, v);
+            } else if (ft == 4) {
+                // FLOAT (4 bytes)
+                float fv = MysqlWire.decodeF32LE(rp, pos);
+                pos = pos + 4;
+                row.setFloat(cd.name, fv);
+            } else if (ft == 5) {
+                // DOUBLE (8 bytes)
+                float dv = MysqlWire.decodeF64LE(rp, pos);
+                pos = pos + 8;
+                row.setFloat(cd.name, dv);
+            } else if (ft == 7 || ft == 10 || ft == 12) {
+                // TIMESTAMP (7), DATE (10), DATETIME (12)
+                if (pos + 1 > rp.length()) { throw new DatabaseError("[KESTREL_CONNECTION] Truncated MySQL date length"); }
+                int dLen = rp[pos] & 255;
+                pos = pos + 1;
+                if (pos + dLen > rp.length()) { throw new DatabaseError("[KESTREL_CONNECTION] Truncated MySQL date payload"); }
+                if (dLen == 0) {
+                    if (ft == 10) { row.setString(cd.name, "0000-00-00"); }
+                    else if (ft == 7) { row.setString(cd.name, "0000-00-00T00:00:00Z"); }
+                    else { row.setString(cd.name, "0000-00-00 00:00:00"); }
+                } else {
+                    if (dLen < 4) { throw new DatabaseError("[KESTREL_CONNECTION] Invalid MySQL date struct length"); }
+                    int yr = MysqlWire.readU16(rp, pos);
+                    int mo = rp[pos + 2] & 255;
+                    int dy = rp[pos + 3] & 255;
+                    string s = MysqlWire.pad4(yr) + "-" + MysqlWire.pad2(mo) + "-" + MysqlWire.pad2(dy);
+                    if (dLen >= 7) {
+                        int hr = rp[pos + 4] & 255;
+                        int mn = rp[pos + 5] & 255;
+                        int sc = rp[pos + 6] & 255;
+                        string sep = "T";
+                        if (ft == 12) { sep = " "; }
+                        s = s + sep + MysqlWire.pad2(hr) + ":" + MysqlWire.pad2(mn) + ":" + MysqlWire.pad2(sc);
+                        if (dLen >= 11) {
+                            int us = MysqlWire.readU32(rp, pos + 7);
+                            s = s + "." + MysqlWire.pad6(us);
+                        }
+                        if (ft == 7) {
+                            s = s + "Z";
+                        }
+                    } else if (ft == 12) {
+                        // Exact midnight DATETIME(0) is transmitted with dLen == 4
+                        s = s + " 00:00:00";
+                    } else if (ft == 7) {
+                        // Exact midnight TIMESTAMP(0) is transmitted with dLen == 4
+                        s = s + "T00:00:00Z";
+                    }
+                    pos = pos + dLen;
+                    row.setString(cd.name, s);
+                }
+            } else if (ft == 11) {
+                // MYSQL_TYPE_TIME (length-prefixed binary time struct: 0, 8, or 12 bytes)
+                if (pos + 1 > rp.length()) { throw new DatabaseError("[KESTREL_CONNECTION] Truncated MySQL TIME length"); }
+                int tLen = rp[pos] & 255;
+                pos = pos + 1;
+                if (pos + tLen > rp.length()) { throw new DatabaseError("[KESTREL_CONNECTION] Truncated MySQL TIME payload"); }
+                if (tLen == 0) {
+                    row.setString(cd.name, "00:00:00");
+                } else if (tLen >= 8) {
+                    bool isNeg = (rp[pos] & 255) != 0;
+                    int days = MysqlWire.readU32(rp, pos + 1);
+                    int hr = (days * 24) + (rp[pos + 5] & 255);
+                    int mn = rp[pos + 6] & 255;
+                    int sc = rp[pos + 7] & 255;
+                    string prefix = "";
+                    if (isNeg) { prefix = "-"; }
+                    string s = prefix + MysqlWire.pad2(hr) + ":" + MysqlWire.pad2(mn) + ":" + MysqlWire.pad2(sc);
+                    if (tLen >= 12) {
+                        int us = MysqlWire.readU32(rp, pos + 8);
+                        s = s + "." + MysqlWire.pad6(us);
+                    }
+                    pos = pos + tLen;
+                    row.setString(cd.name, s);
+                } else {
+                    throw new DatabaseError("[KESTREL_CONNECTION] Invalid MySQL TIME struct length");
+                }
+            } else if (ft == 16) {
+                // MYSQL_TYPE_BIT (big-endian length-encoded bytes; decode <= 8 bytes as int so BIT(1) parses cleanly as bool/int)
+                int[] bPair = MysqlWire.readLenEncInt(rp, pos);
+                int bLen = bPair[0];
+                pos = bPair[1];
+                if (bLen < 0 || pos + bLen > rp.length()) { throw new DatabaseError("[KESTREL_CONNECTION] Truncated MySQL BIT column"); }
+                if (bLen <= 8) {
+                    int bVal = 0;
+                    int bi = 0;
+                    while (bi < bLen) {
+                        bVal = (bVal << 8) | (rp[pos + bi] & 255);
+                        bi = bi + 1;
+                    }
+                    row.setInt(cd.name, bVal);
+                } else {
+                    row.setBytes(cd.name, MysqlWire.sliceBytes(rp, pos, bLen));
+                }
+                pos = pos + bLen;
+            } else if (ft == 249 || ft == 250 || ft == 251 || ft == 252 || ft == 253 || ft == 254 || ft == 15) {
+                // BLOB / VAR_STRING / STRING / VARCHAR (respect binary charset 63 across BOTH BLOB and BINARY/VARBINARY!)
+                int[] lPair = MysqlWire.readLenEncInt(rp, pos);
+                int bLen = lPair[0];
+                pos = lPair[1];
+                if (bLen < 0 || pos + bLen > rp.length()) { throw new DatabaseError("[KESTREL_CONNECTION] Truncated MySQL string/blob column"); }
+                if (cd.charset == 63) {
+                    row.setBytes(cd.name, MysqlWire.sliceBytes(rp, pos, bLen));
+                } else {
+                    row.setString(cd.name, MysqlWire.decodeUtf8Slice(rp, pos, bLen));
+                }
+                pos = pos + bLen;
+            } else {
+                // DECIMAL / NEWDECIMAL / JSON / ENUM / SET
+                int[] sPair = MysqlWire.readLenEncInt(rp, pos);
+                int sLen = sPair[0];
+                pos = sPair[1];
+                if (sLen < 0 || pos + sLen > rp.length()) { throw new DatabaseError("[KESTREL_CONNECTION] Truncated MySQL column payload"); }
+                row.setString(cd.name, MysqlWire.decodeUtf8Slice(rp, pos, sLen));
+                pos = pos + sLen;
+            }
+            i = i + 1;
+        }
+        return row;
+    }
+
+    public func close(): void {
+        if (!this.closed) {
+            try {
+                this.writePacket([1], 0); // COM_QUIT (0x01)
+            } catch (e) {
+            }
+            try {
+                this.stream.close();
+            } catch (e2) {
+            }
+            this.closed = true;
+        }
+    }
+}
+
+/// Thread-safe, strictly bounded (`activeCount <= maxSize`), self-healing MySQL connection pool.
+/// Runs health probes (`ping()`) OUTSIDE the pool mutex so stalled idle sockets never freeze the pool.
+public class MysqlPool {
+    private KestrelConfig cfg;
+    private Mutex mu;
+    private MysqlClient[] idle;
+    private int activeCount;
+    private int maxSize;
+    private int acquireTimeoutMs;
+    private bool closed;
+
+    new(KestrelConfig cfg) {
+        this.cfg = cfg;
+        this.mu = new Mutex();
+        this.idle = [];
+        this.activeCount = 0;
+        this.maxSize = cfg.poolSize;
+        if (this.maxSize < 1) {
+            this.maxSize = 1;
+        }
+        this.acquireTimeoutMs = cfg.connectTimeoutMs;
+        if (this.acquireTimeoutMs < 1) {
+            this.acquireTimeoutMs = 5000;
+        }
+        this.closed = false;
+    }
+
+    private static func popClient(MysqlClient[] arr): MysqlClient {
+        int last = arr.length() - 1;
+        return arr[last];
+    }
+
+    private static func dropLastClient(MysqlClient[] arr): MysqlClient[] {
+        MysqlClient[] out = [];
+        int i = 0;
+        int n = arr.length() - 1;
+        while (i < n) {
+            out.push(arr[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public func acquire(): MysqlClient {
+        int deadline = System.monotonicMs() + this.acquireTimeoutMs;
+        while (true) {
+            MysqlClient? cand = null;
+            bool shouldDial = false;
+
+            this.mu.lock();
+            try {
+                if (this.closed) {
+                    throw new DatabaseError("[KESTREL_CONNECTION] MySQL connection pool is closed");
+                }
+                if (this.activeCount < this.maxSize) {
+                    while (this.idle.length() > 0) {
+                        MysqlClient popped = MysqlPool.popClient(this.idle);
+                        this.idle = MysqlPool.dropLastClient(this.idle);
+                        if (!popped.closed) {
+                            this.activeCount = this.activeCount + 1;
+                            cand = popped;
+                            break;
+                        }
+                        popped.close();
+                    }
+                    if (cand == null) {
+                        this.activeCount = this.activeCount + 1;
+                        shouldDial = true;
+                    }
+                }
+            } finally {
+                this.mu.unlock();
+            }
+
+            if (cand != null) {
+                // Probe health OUTSIDE mutex so a stuck socket never freezes other workers!
+                if (cand.ping()) {
+                    return cand;
+                }
+                this.discard(cand);
+                continue;
+            }
+
+            if (shouldDial) {
+                MysqlClient? dialed = null;
+                try {
+                    dialed = MysqlClient.connect(this.cfg);
+                } catch (e) {
+                    this.mu.lock();
+                    try {
+                        if (this.activeCount > 0) { this.activeCount = this.activeCount - 1; }
+                    } finally {
+                        this.mu.unlock();
+                    }
+                    throw e;
+                }
+                MysqlClient fresh = dialed!;
+                bool closedWhileDialing = false;
+                this.mu.lock();
+                try {
+                    if (this.closed) {
+                        if (this.activeCount > 0) { this.activeCount = this.activeCount - 1; }
+                        closedWhileDialing = true;
+                    }
+                } finally {
+                    this.mu.unlock();
+                }
+                if (closedWhileDialing) {
+                    fresh.close();
+                    throw new DatabaseError("[KESTREL_CONNECTION] MySQL connection pool closed during connect");
+                }
+                return fresh;
+            }
+
+            if (System.monotonicMs() >= deadline) {
+                throw new TimeoutError("[KESTREL_TIMEOUT] MySQL pool acquire timed out (maxSize=" + this.maxSize + " exhausted)");
+            }
+            Task.sleep(2);
+        }
+        throw new DatabaseError("[KESTREL_CONNECTION] MySQL pool acquire unreachable");
+    }
+
+    /// Discards a broken/poisoned checked-out connection and releases its active slot.
+    public func discard(MysqlClient conn): void {
+        this.mu.lock();
+        try {
+            if (this.activeCount > 0) {
+                this.activeCount = this.activeCount - 1;
+            }
+        } finally {
+            this.mu.unlock();
+        }
+        conn.close();
+    }
+
+    public func release(MysqlClient conn): void {
+        bool keep = false;
+        this.mu.lock();
+        try {
+            if (this.activeCount > 0) {
+                this.activeCount = this.activeCount - 1;
+            }
+            if (!conn.closed && !this.closed && this.idle.length() < this.maxSize) {
+                this.idle.push(conn);
+                keep = true;
+            }
+        } finally {
+            this.mu.unlock();
+        }
+        if (!keep) {
+            conn.close();
+        }
+    }
+
+    public func idleCount(): int {
+        this.mu.lock();
+        try {
+            return this.idle.length();
+        } finally {
+            this.mu.unlock();
+        }
+    }
+
+    public func activeConnectionCount(): int {
+        this.mu.lock();
+        try {
+            return this.activeCount;
+        } finally {
+            this.mu.unlock();
+        }
+    }
+
+    public func closeAll(): void {
+        MysqlClient[] toClose = [];
+        this.mu.lock();
+        try {
+            this.closed = true;
+            toClose = this.idle;
+            this.idle = [];
+        } finally {
+            this.mu.unlock();
+        }
+        int i = 0;
+        while (i < toClose.length()) {
+            toClose[i].close();
+            i = i + 1;
+        }
+    }
+}
+
+/// Kestrel `DbDriver` adapter for MySQL 8 / MariaDB backed by bounded `MysqlPool` with per-transaction pinned clients.
+public class MysqlDriver implements DbDriver {
+    private MysqlPool pool;
+    private bool closed;
+
+    new(KestrelConfig cfg) {
+        this.pool = new MysqlPool(cfg);
+        this.closed = false;
+        // Eagerly verify connectivity on driver construction and seed the pool
+        MysqlClient c = this.pool.acquire();
+        this.pool.release(c);
+    }
+
+    private func ensureOpen(): void {
+        if (this.closed) {
+            throw new DatabaseError("[KESTREL_CONNECTION] MySQL driver is closed");
+        }
+    }
+
+    /// Extracts the leading SQL keyword token after skipping whitespace and `--` / `/* */` comments.
+    private static func leadingSqlKeyword(string sql): string {
+        int n = sql.length();
+        int i = 0;
+        while (i < n) {
+            int c = sql.charCodeAt(i);
+            int next = -1;
+            if (i + 1 < n) { next = sql.charCodeAt(i + 1); }
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                i = i + 1;
+                continue;
+            }
+            if (c == 45 && next == 45) {
+                i = i + 2;
+                while (i < n && sql.charCodeAt(i) != 10) { i = i + 1; }
+                continue;
+            }
+            if (c == 47 && next == 42) {
+                i = i + 2;
+                while (i + 1 < n && !(sql.charCodeAt(i) == 42 && sql.charCodeAt(i + 1) == 47)) { i = i + 1; }
+                i = i + 2;
+                continue;
+            }
+            break;
+        }
+        int start = i;
+        while (i < n) {
+            int c = sql.charCodeAt(i);
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) {
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        return sql.substring(start, i).toUpperCase();
+    }
+
+    /// Identifies SQL commands that MySQL forbids in `COM_STMT_PREPARE` (e.g., triggers, DDL, transaction control)
+    /// and therefore MUST execute via text protocol `COM_QUERY` when `params.length() == 0`.
+    private static func mustUseTextProtocol(string sql, Param[] params): bool {
+        if (params.length() > 0) {
+            return false;
+        }
+        string kw = MysqlDriver.leadingSqlKeyword(sql);
+        return kw == "START"
+            || kw == "BEGIN"
+            || kw == "COMMIT"
+            || kw == "ROLLBACK"
+            || kw == "SET"
+            || kw == "SAVEPOINT"
+            || kw == "RELEASE"
+            || kw == "CREATE"
+            || kw == "DROP"
+            || kw == "ALTER"
+            || kw == "TRUNCATE"
+            || kw == "RENAME"
+            || kw == "USE"
+            || kw == "LOCK"
+            || kw == "UNLOCK"
+            || kw == "CALL"
+            || kw == "SHOW"
+            || kw == "GRANT"
+            || kw == "REVOKE";
+    }
+
+    public func dialectName(): string {
+        return "mysql";
+    }
+
+    public func acquireTxClient(): MysqlClient {
+        this.ensureOpen();
+        return this.pool.acquire();
+    }
+
+    public func releaseTxClient(MysqlClient c, bool healthy): void {
+        if (healthy && !c.closed) {
+            this.pool.release(c);
+        } else {
+            this.pool.discard(c);
+        }
+    }
+
+    public func ping(): bool {
+        if (this.closed) {
+            return false;
+        }
+        MysqlClient c = this.pool.acquire();
+        try {
+            return c.ping();
+        } finally {
+            this.pool.release(c);
+        }
+    }
+
+    public func queryOn(MysqlClient c, string sql, Param[] params): Rows {
+        this.ensureOpen();
+        return c.executePrepared(sql, params);
+    }
+
+    public func executeOn(MysqlClient c, string sql, Param[] params): ExecResult {
+        this.ensureOpen();
+        if (MysqlDriver.mustUseTextProtocol(sql, params)) {
+            return c.queryTextExec(sql);
+        }
+        Rows r = c.executePrepared(sql, params);
+        return new ExecResult(r.affectedRows, r.lastInsertId);
+    }
+
+    public func execScriptOn(MysqlClient c, string sql): void {
+        this.ensureOpen();
+        c.queryTextExec(sql);
+    }
+
+    public func query(string sql, Param[] params): Rows {
+        this.ensureOpen();
+        MysqlClient c = this.pool.acquire();
+        try {
+            return this.queryOn(c, sql, params);
+        } finally {
+            this.pool.release(c);
+        }
+    }
+
+    public func execute(string sql, Param[] params): ExecResult {
+        this.ensureOpen();
+        MysqlClient c = this.pool.acquire();
+        try {
+            return this.executeOn(c, sql, params);
+        } finally {
+            this.pool.release(c);
+        }
+    }
+
+    public func execScript(string sql): void {
+        this.ensureOpen();
+        MysqlClient c = this.pool.acquire();
+        try {
+            this.execScriptOn(c, sql);
+        } finally {
+            this.pool.release(c);
+        }
+    }
+
+    public func close(): void {
+        if (!this.closed) {
+            this.closed = true;
+            this.pool.closeAll();
+        }
+    }
+}

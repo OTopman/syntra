@@ -1,0 +1,51 @@
+// High-Concurrency Non-Blocking Event-Loop WebSocket & HTTP Server Benchmark
+// Demonstrates 10,000+ simultaneous open connections on a single kqueue/epoll/IOCP event loop.
+//
+// Build & run with LLVM -O3:
+//   syn build --release examples/bench_async_10k.syn -o /tmp/bench_async_10k
+//   /tmp/bench_async_10k
+
+import "web";
+
+func main(): void {
+    App app = new App();
+    WebSocketHub hub = new WebSocketHub();
+    app.maxConnections = 32768;
+
+    app.get("/health", (Context ctx) => {
+        ctx.json("{\"status\":\"ok\",\"ws\":" + hub.asyncCount() + ",\"active\":" + app.activeConnections.load() + "}");
+    });
+
+    app.post("/broadcast", (Context ctx) => {
+        int sent = hub.broadcastAsync(ctx.body());
+        ctx.json("{\"sent\":" + sent + "}");
+    });
+
+    app.post("/shutdown", (Context ctx) => {
+        ctx.json("{\"stopping\":true}");
+        Task.spawn(() => {
+            Task.sleep(25);
+            app.stop();
+            return 0;
+        });
+    });
+
+    app.wsAsync("/ws", new WsCallbacks()
+        .onOpen((AsyncWebSocket ws) => {
+            hub.registerAsync(ws);
+        })
+        .onMessage((AsyncWebSocket ws, string msg) => {
+            ws.send("ack:" + msg);
+        })
+        .onClose((AsyncWebSocket ws, int code, string reason) => {
+            hub.unregisterAsync(ws);
+        })
+    );
+
+    int port = 8089;
+    string? envPort = System.getEnvOrNull("SYNTRA_BENCH_PORT");
+    if (envPort != null && envPort.length() > 0) {
+        port = envPort.toInt();
+    }
+    app.listenAsyncOn("127.0.0.1", port, 2);
+}

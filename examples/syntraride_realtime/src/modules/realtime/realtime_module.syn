@@ -1,0 +1,67 @@
+// Realtime module: non-blocking RFC 6455 WebSocketHub bridged to a live RedisSubscriber
+// Pub/Sub channel so ride events fan out to connected clients in real time.
+import "redis";
+import "telemetry";
+import "web";
+import "config";
+
+public class RealtimeModule {
+    public RedisPool redisPool;
+    public WebSocketHub hub;
+    public RedisSubscriber subscriber;
+    public string channel;
+    private Task<int> bridgeTask;
+
+    new(AppConfig cfg, RedisPool pool, Counter wsEventsCounter) {
+        this.redisPool = pool;
+        this.hub = new WebSocketHub();
+        this.channel = cfg.rideEventsChannel;
+
+        RedisSubscriber sub = pool.subscriber();
+        sub.subscribe([this.channel]);
+        this.subscriber = sub;
+
+        WebSocketHub sharedHub = this.hub;
+        this.bridgeTask = Task.spawn(() => {
+            while (true) {
+                RedisMessage? msgOpt = sub.nextMessage();
+                if (msgOpt == null) {
+                    break;
+                }
+                RedisMessage msg = msgOpt!;
+                if (msg.kind == "message") {
+                    sharedHub.broadcastAsync(msg.payload);
+                    wsEventsCounter.inc();
+                }
+            }
+            return 0;
+        });
+    }
+
+    /// Registers the `/ws/rides` WebSocket upgrade endpoint on `app`.
+    public func registerRoutes(App app): void {
+        WebSocketHub sharedHub = this.hub;
+        app.wsAsync("/ws/rides", new WsCallbacks()
+            .onOpen((AsyncWebSocket ws) => {
+                sharedHub.registerAsync(ws);
+            })
+            .onClose((AsyncWebSocket ws, int code, string reason) => {
+                sharedHub.unregisterAsync(ws);
+            })
+        );
+    }
+
+    /// Publishes a JSON ride event to Redis Pub/Sub, triggering real-time WebSocket fan-out.
+    public func publishRideEvent(string payloadJson): void {
+        this.redisPool.publish(this.channel, payloadJson);
+    }
+
+    public func connectedClients(): int {
+        return this.hub.asyncCount();
+    }
+
+    public func shutdown(): void {
+        this.subscriber.close();
+        this.bridgeTask.join();
+    }
+}

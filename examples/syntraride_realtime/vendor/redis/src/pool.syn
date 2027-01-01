@@ -1,0 +1,631 @@
+// Production-Hardened Bounded Redis Connection Pool
+// Enforces hard active+idle ceiling (`maxPoolSize`), acquire timeout, idle health probes,
+// 1-shot dead recycled-socket retry, double-release protection, and preserves healthy sockets on RedisServerError.
+
+import "config";
+import "resp";
+import "patterns";
+import "client";
+
+class BorrowedClient {
+    public RedisClient client;
+    public bool fromIdle;
+
+    new(RedisClient c, bool reused) {
+        this.client = c;
+        this.fromIdle = reused;
+    }
+}
+
+/// Thread-safe strictly bounded Redis connection pool with ABA-proof detached handle leases.
+public class RedisPool {
+    private RedisConfig cfg;
+    private Mutex lock;
+    private RedisIdleConn?[] idle;
+    private int idleLen;
+    private int activeCount;
+    private int nextClientId;
+    private Map<string, bool> checkedOut;
+    private bool closed;
+
+    new(RedisConfig c) {
+        this.cfg = c;
+        this.lock = new Mutex();
+        this.idle = [];
+        this.idleLen = 0;
+        this.activeCount = 0;
+        this.nextClientId = 1;
+        this.checkedOut = new Map<string, bool>();
+        this.closed = false;
+    }
+
+    private static func isIdempotentCommandName(string upperCmd): bool {
+        return upperCmd == "PING"
+            || upperCmd == "GET"
+            || upperCmd == "MGET"
+            || upperCmd == "EXISTS"
+            || upperCmd == "TTL"
+            || upperCmd == "PTTL"
+            || upperCmd == "TYPE"
+            || upperCmd == "HGET"
+            || upperCmd == "HGETALL"
+            || upperCmd == "HLEN"
+            || upperCmd == "LLEN"
+            || upperCmd == "LRANGE"
+            || upperCmd == "SISMEMBER"
+            || upperCmd == "SMEMBERS"
+            || upperCmd == "SCARD"
+            || upperCmd == "ZRANGE"
+            || upperCmd == "STRLEN"
+            || upperCmd == "GETRANGE";
+    }
+
+    /// Creates a new `RedisPool` and eagerly validates connectivity with one initial connection.
+    public static func connect(RedisConfig cfg): RedisPool {
+        RedisPool pool = new RedisPool(cfg);
+        RedisClient initial = RedisClient.connect(cfg);
+        pool.lock.lock();
+        try {
+            initial.clientId = pool.nextClientId;
+            pool.nextClientId = pool.nextClientId + 1;
+            pool.activeCount = 1;
+            pool.checkedOut.set("" + initial.clientId, true);
+        } finally {
+            pool.lock.unlock();
+        }
+        pool.release(initial);
+        return pool;
+    }
+
+    private func acquireInternal(): BorrowedClient {
+        int deadline = System.monotonicMs() + this.cfg.poolAcquireTimeoutMs;
+        while (true) {
+            RedisClient? candidate = null;
+            bool shouldDial = false;
+
+            this.lock.lock();
+            try {
+                if (this.closed) {
+                    throw new RedisError("RedisPool is closed");
+                }
+                if (this.activeCount < this.cfg.maxPoolSize) {
+                    while (this.idleLen > 0) {
+                        this.idleLen = this.idleLen - 1;
+                        RedisIdleConn? popped = this.idle[this.idleLen];
+                        this.idle[this.idleLen] = null;
+                        if (popped != null) {
+                            RedisClient wrapped = RedisClient.fromPooledConn(this.cfg, popped);
+                            wrapped.clientId = this.nextClientId;
+                            this.nextClientId = this.nextClientId + 1;
+                            this.activeCount = this.activeCount + 1;
+                            this.checkedOut.set("" + wrapped.clientId, true);
+                            candidate = wrapped;
+                            break;
+                        }
+                    }
+                    if (candidate == null) {
+                        this.activeCount = this.activeCount + 1;
+                        shouldDial = true;
+                    }
+                }
+            } finally {
+                this.lock.unlock();
+            }
+
+            if (candidate != null) {
+                // Health-check stale idle connections before handing them out
+                int idleAge = System.monotonicMs() - candidate.lastUsedMs;
+                if (this.cfg.idleHealthCheckMs > 0 && idleAge >= this.cfg.idleHealthCheckMs) {
+                    bool healthy = false;
+                    try {
+                        healthy = candidate.ping() == "PONG";
+                    } catch (e) {
+                        healthy = false;
+                    }
+                    if (healthy == false) {
+                        this.discardCheckedOut(candidate);
+                        if (System.monotonicMs() >= deadline) {
+                            throw new TimeoutError("RedisPool acquire timed out while evicting stale idle connections");
+                        }
+                        continue;
+                    }
+                }
+                return new BorrowedClient(candidate, true);
+            }
+
+            if (shouldDial) {
+                RedisClient? dialed = null;
+                try {
+                    dialed = RedisClient.connect(this.cfg);
+                } catch (e) {
+                    this.lock.lock();
+                    try {
+                        this.activeCount = this.activeCount - 1;
+                    } finally {
+                        this.lock.unlock();
+                    }
+                    throw e;
+                }
+                RedisClient fresh = dialed!;
+                bool closedDuringDial = false;
+                this.lock.lock();
+                try {
+                    if (this.closed) {
+                        this.activeCount = this.activeCount - 1;
+                        closedDuringDial = true;
+                    } else {
+                        fresh.clientId = this.nextClientId;
+                        this.nextClientId = this.nextClientId + 1;
+                        this.checkedOut.set("" + fresh.clientId, true);
+                    }
+                } finally {
+                    this.lock.unlock();
+                }
+                if (closedDuringDial) {
+                    fresh.close();
+                    throw new RedisError("RedisPool was closed during connect");
+                }
+                return new BorrowedClient(fresh, false);
+            }
+
+            if (System.monotonicMs() >= deadline) {
+                throw new TimeoutError("RedisPool acquire timed out (all " + this.cfg.maxPoolSize + " connections busy)");
+            }
+            Task.sleep(2);
+        }
+        throw new RedisError("RedisPool acquire unreachable");
+    }
+
+    private func discardCheckedOut(RedisClient client): void {
+        string cid = "" + client.clientId;
+        bool owned = false;
+        this.lock.lock();
+        try {
+            if (this.checkedOut.has(cid)) {
+                this.checkedOut.delete(cid);
+                this.activeCount = this.activeCount - 1;
+                owned = true;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        if (owned) {
+            client.close();
+        }
+    }
+
+    /// Borrows a healthy connection while enforcing `maxPoolSize` total active connections.
+    public func acquire(): RedisClient {
+        return this.acquireInternal().client;
+    }
+
+    /// Returns a checked-out connection to the pool (strictly ABA-proof and strictly preserves `activeCount <= maxPoolSize`).
+    public func release(RedisClient client): void {
+        string cid = "" + client.clientId;
+        bool owned = false;
+        this.lock.lock();
+        try {
+            if (this.checkedOut.has(cid) == false) {
+                return;
+            }
+            this.checkedOut.delete(cid);
+            owned = true;
+        } finally {
+            this.lock.unlock();
+        }
+        if (owned == false) {
+            return;
+        }
+        // Keep `activeCount` reserved until detach finishes so total active+idle never exceeds `maxPoolSize`
+        RedisIdleConn? detached = client.detachForPool();
+        bool keep = false;
+        this.lock.lock();
+        try {
+            this.activeCount = this.activeCount - 1;
+            if (detached != null && this.closed == false && this.idleLen < this.cfg.maxPoolSize) {
+                if (this.idleLen < this.idle.length()) {
+                    this.idle[this.idleLen] = detached;
+                } else {
+                    this.idle.push(detached);
+                }
+                this.idleLen = this.idleLen + 1;
+                keep = true;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        if (detached != null && keep == false) {
+            detached.close();
+        }
+    }
+
+    public func idleCount(): int {
+        this.lock.lock();
+        try {
+            return this.idleLen;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func activeConnectionCount(): int {
+        this.lock.lock();
+        try {
+            return this.activeCount;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func subscriber(): RedisSubscriber {
+        return RedisClient.connectSubscriber(this.cfg);
+    }
+
+    public func commandRaw(string[] args): RedisValue {
+        bool retryable = args.length() > 0 && RedisPool.isIdempotentCommandName(args[0].toUpper());
+        int attempt = 0;
+        while (attempt < 2) {
+            BorrowedClient b = this.acquireInternal();
+            RedisClient c = b.client;
+            try {
+                RedisValue res = c.commandRaw(args);
+                this.release(c);
+                return res;
+            } catch (TimeoutError te) {
+                this.discardCheckedOut(c);
+                throw te;
+            } catch (e) {
+                this.discardCheckedOut(c);
+                if (retryable && b.fromIdle && attempt == 0) {
+                    attempt = attempt + 1;
+                    continue;
+                }
+                throw e;
+            }
+        }
+        throw new RedisError("RedisPool.commandRaw failed");
+    }
+
+    public func command(string[] args): RedisValue {
+        RedisValue val = this.commandRaw(args);
+        match (val) {
+            RedisValue.Error(msg) => { throw new RedisServerError(msg); },
+            _ => { return val; },
+        }
+    }
+
+    public func commandBytes(int[][] args): RedisValue {
+        bool retryable = false;
+        if (args.length() > 0 && args[0].length() <= 16) {
+            string cmdStr = HttpCodec.decodeUtf8Bytes(args[0], 0, args[0].length());
+            retryable = RedisPool.isIdempotentCommandName(cmdStr.toUpper());
+        }
+        int attempt = 0;
+        while (attempt < 2) {
+            BorrowedClient b = this.acquireInternal();
+            RedisClient c = b.client;
+            try {
+                RedisValue val = c.commandBytesRaw(args);
+                this.release(c);
+                match (val) {
+                    RedisValue.Error(msg) => { throw new RedisServerError(msg); },
+                    _ => { return val; },
+                }
+            } catch (RedisServerError se) {
+                throw se;
+            } catch (TimeoutError te) {
+                this.discardCheckedOut(c);
+                throw te;
+            } catch (e) {
+                this.discardCheckedOut(c);
+                if (retryable && b.fromIdle && attempt == 0) {
+                    attempt = attempt + 1;
+                    continue;
+                }
+                throw e;
+            }
+        }
+        throw new RedisError("RedisPool.commandBytes failed");
+    }
+
+    public func pipeline(string[][] commands): RedisValue[] {
+        BorrowedClient b = this.acquireInternal();
+        RedisClient c = b.client;
+        try {
+            RedisValue[] res = c.pipeline(commands);
+            this.release(c);
+            return res;
+        } catch (e) {
+            this.discardCheckedOut(c);
+            throw e;
+        }
+    }
+
+    public func ping(): string {
+        return this.command(["PING"]).asString() ?? "";
+    }
+
+    public func get(string key): string? {
+        return this.command(["GET", key]).asString();
+    }
+
+    public func getBytes(string key): int[]? {
+        return this.command(["GET", key]).asBytes();
+    }
+
+    public func set(string key, string value): void {
+        this.command(["SET", key, value]);
+    }
+
+    public func setBytes(string key, int[] data): void {
+        this.commandBytes([Sha256.utf8Bytes("SET"), Sha256.utf8Bytes(key), data]);
+    }
+
+    public func setBytesEx(string key, int[] data, int ttlSec): void {
+        if (ttlSec <= 0) {
+            throw new ValueError("Redis setBytesEx ttlSec must be > 0");
+        }
+        this.commandBytes([
+            Sha256.utf8Bytes("SET"),
+            Sha256.utf8Bytes(key),
+            data,
+            Sha256.utf8Bytes("EX"),
+            Sha256.utf8Bytes("" + ttlSec)
+        ]);
+    }
+
+    public func setEx(string key, string value, int ttlSec): void {
+        if (ttlSec <= 0) {
+            throw new ValueError("Redis setEx ttlSec must be > 0");
+        }
+        this.command(["SET", key, value, "EX", "" + ttlSec]);
+    }
+
+    public func setNxPx(string key, string value, int ttlMs): bool {
+        if (ttlMs <= 0) {
+            throw new ValueError("Redis setNxPx ttlMs must be > 0");
+        }
+        return this.command(["SET", key, value, "NX", "PX", "" + ttlMs]).isNil() == false;
+    }
+
+    public func del(string key): int {
+        return this.command(["DEL", key]).asInt() ?? 0;
+    }
+
+    public func delMany(string[] keys): int {
+        if (keys.length() == 0) {
+            return 0;
+        }
+        string[] cmd = ["DEL"];
+        int i = 0;
+        while (i < keys.length()) {
+            cmd.push(keys[i]);
+            i = i + 1;
+        }
+        return this.command(cmd).asInt() ?? 0;
+    }
+
+    public func exists(string key): bool {
+        int n = this.command(["EXISTS", key]).asInt() ?? 0;
+        return n > 0;
+    }
+
+    public func expire(string key, int ttlSec): bool {
+        int n = this.command(["EXPIRE", key, "" + ttlSec]).asInt() ?? 0;
+        return n == 1;
+    }
+
+    public func pexpire(string key, int ttlMs): bool {
+        int n = this.command(["PEXPIRE", key, "" + ttlMs]).asInt() ?? 0;
+        return n == 1;
+    }
+
+    public func ttl(string key): int {
+        return this.command(["TTL", key]).asInt() ?? -2;
+    }
+
+    public func incr(string key): int {
+        return this.command(["INCR", key]).asInt() ?? 0;
+    }
+
+    public func incrBy(string key, int delta): int {
+        return this.command(["INCRBY", key, "" + delta]).asInt() ?? 0;
+    }
+
+    public func decr(string key): int {
+        return this.command(["DECR", key]).asInt() ?? 0;
+    }
+
+    public func hset(string key, string field, string value): int {
+        return this.command(["HSET", key, field, value]).asInt() ?? 0;
+    }
+
+    public func hget(string key, string field): string? {
+        return this.command(["HGET", key, field]).asString();
+    }
+
+    public func hdel(string key, string field): int {
+        return this.command(["HDEL", key, field]).asInt() ?? 0;
+    }
+
+    public func hgetAll(string key): Map<string, string> {
+        Map<string, string> out = new Map<string, string>();
+        RedisValue[]? items = this.command(["HGETALL", key]).asArray();
+        if (items == null) {
+            return out;
+        }
+        int i = 0;
+        while (i + 1 < items.length()) {
+            string k = items[i].asString() ?? "";
+            string v = items[i + 1].asString() ?? "";
+            out.set(k, v);
+            i = i + 2;
+        }
+        return out;
+    }
+
+    public func lpush(string key, string value): int {
+        return this.command(["LPUSH", key, value]).asInt() ?? 0;
+    }
+
+    public func rpush(string key, string value): int {
+        return this.command(["RPUSH", key, value]).asInt() ?? 0;
+    }
+
+    public func lpop(string key): string? {
+        return this.command(["LPOP", key]).asString();
+    }
+
+    public func rpop(string key): string? {
+        return this.command(["RPOP", key]).asString();
+    }
+
+    public func llen(string key): int {
+        return this.command(["LLEN", key]).asInt() ?? 0;
+    }
+
+    public func lrange(string key, int start, int stop): string[] {
+        string[] out = [];
+        RedisValue[]? items = this.command(["LRANGE", key, "" + start, "" + stop]).asArray();
+        if (items == null) {
+            return out;
+        }
+        int i = 0;
+        while (i < items.length()) {
+            string? s = items[i].asString();
+            if (s != null) { out.push(s); }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public func sadd(string key, string member): int {
+        return this.command(["SADD", key, member]).asInt() ?? 0;
+    }
+
+    public func srem(string key, string member): int {
+        return this.command(["SREM", key, member]).asInt() ?? 0;
+    }
+
+    public func sismember(string key, string member): bool {
+        int n = this.command(["SISMEMBER", key, member]).asInt() ?? 0;
+        return n == 1;
+    }
+
+    public func smembers(string key): string[] {
+        string[] out = [];
+        RedisValue[]? items = this.command(["SMEMBERS", key]).asArray();
+        if (items == null) {
+            return out;
+        }
+        int i = 0;
+        while (i < items.length()) {
+            string? s = items[i].asString();
+            if (s != null) { out.push(s); }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public func zadd(string key, float score, string member): int {
+        return this.command(["ZADD", key, "" + score, member]).asInt() ?? 0;
+    }
+
+    public func zrange(string key, int start, int stop): string[] {
+        string[] out = [];
+        RedisValue[]? items = this.command(["ZRANGE", key, "" + start, "" + stop]).asArray();
+        if (items == null) {
+            return out;
+        }
+        int i = 0;
+        while (i < items.length()) {
+            string? s = items[i].asString();
+            if (s != null) { out.push(s); }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public func zrem(string key, string member): int {
+        return this.command(["ZREM", key, member]).asInt() ?? 0;
+    }
+
+    public func publish(string channel, string message): int {
+        return this.command(["PUBLISH", channel, message]).asInt() ?? 0;
+    }
+
+    public func acquireLock(string key, int ttlMs): RedisLock? {
+        if (ttlMs <= 0) {
+            throw new ValueError("acquireLock ttlMs must be > 0");
+        }
+        string tok = SecureRandom.hex(16);
+        if (this.setNxPx(key, tok, ttlMs)) {
+            return new RedisLock(key, tok, ttlMs);
+        }
+        return null;
+    }
+
+    public func extendLock(RedisLock lock, int ttlMs): bool {
+        if (ttlMs <= 0) {
+            throw new ValueError("extendLock ttlMs must be > 0");
+        }
+        string lua = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end";
+        int ok = this.command(["EVAL", lua, "1", lock.key, lock.token, "" + ttlMs]).asInt() ?? 0;
+        return ok == 1;
+    }
+
+    public func releaseLock(RedisLock lock): bool {
+        string lua = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+        int deleted = this.command(["EVAL", lua, "1", lock.key, lock.token]).asInt() ?? 0;
+        return deleted == 1;
+    }
+
+    public func checkRateLimit(string key, int limit, int windowSec): RateLimitResult {
+        if (limit <= 0) {
+            throw new ValueError("checkRateLimit limit must be > 0");
+        }
+        if (windowSec <= 0) {
+            throw new ValueError("checkRateLimit windowSec must be > 0");
+        }
+        string lua = "local c = redis.call('INCR', KEYS[1]) if c == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end local t = redis.call('TTL', KEYS[1]) if t < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) t = tonumber(ARGV[1]) end return {c, t}";
+        RedisValue[]? pair = this.command(["EVAL", lua, "1", key, "" + windowSec]).asArray();
+        if (pair == null || pair.length() < 2) {
+            throw new RedisError("Unexpected EVAL reply for checkRateLimit");
+        }
+        int current = pair[0].asInt() ?? 0;
+        int remTtl = pair[1].asInt() ?? windowSec;
+        if (remTtl < 0) {
+            remTtl = windowSec;
+        }
+        if (current <= limit) {
+            return new RateLimitResult(true, limit - current, limit, 0);
+        }
+        return new RateLimitResult(false, 0, limit, remTtl);
+    }
+
+    public func close(): void {
+        RedisIdleConn[] toClose = [];
+        this.lock.lock();
+        try {
+            this.closed = true;
+            int i = 0;
+            while (i < this.idleLen) {
+                RedisIdleConn? c = this.idle[i];
+                if (c != null) {
+                    toClose.push(c);
+                }
+                this.idle[i] = null;
+                i = i + 1;
+            }
+            this.idle = [];
+            this.idleLen = 0;
+        } finally {
+            this.lock.unlock();
+        }
+        int j = 0;
+        while (j < toClose.length()) {
+            toClose[j].close();
+            j = j + 1;
+        }
+    }
+}

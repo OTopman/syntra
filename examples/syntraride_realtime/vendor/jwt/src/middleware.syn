@@ -1,0 +1,191 @@
+// Production-Hardened `web.App` Bearer JWT Authentication Middleware (RFC 6750)
+// Stores verified claims in `ctx.locals` (isolated from URL params), supports CORS preflight & excluded paths,
+// single-key or JWKS key-ring verification, and sanitized RFC 6750 `WWW-Authenticate` responses.
+
+import "web";
+import "claims";
+import "jws";
+
+/// Middleware configuration for path exclusions and CORS `OPTIONS` preflight bypass.
+public class JwtMiddlewareOptions {
+    public string[] excludedPaths;
+    public bool allowOptions;
+
+    new() {
+        this.excludedPaths = [];
+        this.allowOptions = true;
+    }
+
+    public func excludePath(string path): JwtMiddlewareOptions {
+        this.excludedPaths.push(path);
+        return this;
+    }
+
+    public func allowCorsPreflight(bool enable): JwtMiddlewareOptions {
+        this.allowOptions = enable;
+        return this;
+    }
+}
+
+/// Drop-in RFC 6750 Bearer JWT authentication middleware for Syntra `web.App`.
+public class JwtMiddleware {
+    private static func isExcluded(Context ctx, JwtMiddlewareOptions? mwOpts): bool {
+        if (mwOpts == null) {
+            return ctx.req.method == "OPTIONS";
+        }
+        if (mwOpts.allowOptions && ctx.req.method == "OPTIONS") {
+            return true;
+        }
+        string cleanPath = ctx.req.path;
+        int q = cleanPath.indexOf("?");
+        if (q >= 0) { cleanPath = cleanPath.slice(0, q); }
+        int i = 0;
+        while (i < mwOpts.excludedPaths.length()) {
+            if (cleanPath == mwOpts.excludedPaths[i]) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    private static func attachClaims(Context ctx, JwtClaims claims): void {
+        // Store in isolated `ctx.locals` (never collides with URL `ctx.params`)
+        ctx.locals.set("_jwt_sub", claims.sub);
+        ctx.locals.set("_jwt_iss", claims.iss);
+        ctx.locals.set("_jwt_aud", claims.aud);
+        ctx.locals.set("_jwt_jti", claims.jti);
+        if (claims.hasIat) { ctx.locals.set("_jwt_iat", "" + claims.iat); }
+        if (claims.hasExp) { ctx.locals.set("_jwt_exp", "" + claims.exp); }
+
+        string[] sks = claims.extra.keys();
+        int i = 0;
+        while (i < sks.length()) {
+            string k = sks[i];
+            ctx.locals.set("_jwt_" + k, claims.extra.get(k));
+            i = i + 1;
+        }
+        string[] iks = claims.extraInt.keys();
+        int j = 0;
+        while (j < iks.length()) {
+            string k = iks[j];
+            ctx.locals.set("_jwt_" + k, "" + claims.extraInt.get(k));
+            j = j + 1;
+        }
+        string[] bks = claims.extraBool.keys();
+        int b = 0;
+        while (b < bks.length()) {
+            string k = bks[b];
+            if (claims.extraBool.get(k)) { ctx.locals.set("_jwt_" + k, "true"); }
+            else { ctx.locals.set("_jwt_" + k, "false"); }
+            b = b + 1;
+        }
+    }
+
+    private static func extractBearer(Context ctx): string? {
+        string auth = ctx.header("Authorization");
+        if (auth.length() < 8) {
+            return null;
+        }
+        string prefix = auth.slice(0, 7).toLower();
+        if (prefix != "bearer ") {
+            return null;
+        }
+        string tok = auth.slice(7, auth.length()).trim();
+        if (tok.length() == 0) {
+            return null;
+        }
+        return tok;
+    }
+
+    private static func rejectMissing(Context ctx): void {
+        ctx.status(401);
+        // RFC 6750 §3.1: omit `error` attribute when no authentication info is provided
+        ctx.setHeader("WWW-Authenticate", "Bearer realm=\"api\"");
+        ctx.json("{\"error\":\"unauthorized\",\"message\":\"Missing Bearer token\"}");
+    }
+
+    private static func rejectInvalid(Context ctx, string publicMessage): void {
+        ctx.status(401);
+        // RFC 6750 §3.1 standard error code: `invalid_token`
+        ctx.setHeader("WWW-Authenticate", "Bearer realm=\"api\", error=\"invalid_token\"");
+        ctx.json("{\"error\":\"invalid_token\",\"message\":" + JwtJson.escapeString(publicMessage) + "}");
+    }
+
+    private static func buildHandler((string) => JwtVerifyResult verifier, JwtMiddlewareOptions? mwOpts): (Context) => void {
+        return (Context ctx) => {
+            if (JwtMiddleware.isExcluded(ctx, mwOpts)) {
+                return;
+            }
+            string? tokOpt = JwtMiddleware.extractBearer(ctx);
+            if (tokOpt == null) {
+                JwtMiddleware.rejectMissing(ctx);
+                return;
+            }
+            JwtVerifyResult? resOpt = null;
+            try {
+                resOpt = verifier(tokOpt);
+            } catch (e) {
+                JwtMiddleware.rejectInvalid(ctx, "Invalid authentication token");
+                return;
+            }
+            JwtVerifyResult res = resOpt!;
+            match (res) {
+                JwtVerifyResult.Valid(claims) => {
+                    JwtMiddleware.attachClaims(ctx, claims);
+                },
+                JwtVerifyResult.Expired(_) => {
+                    JwtMiddleware.rejectInvalid(ctx, "Token has expired");
+                },
+                JwtVerifyResult.Invalid(_) => {
+                    JwtMiddleware.rejectInvalid(ctx, "Invalid authentication token");
+                },
+            }
+        };
+    }
+
+    /// Validates `Authorization: Bearer <jwt>` against a `JwtKeyRing` (JWKS / multi-key `kid` rotation).
+    public static func bearer(JwtKeyRing ring, JwtVerifyOptions opts): (Context) => void {
+        return JwtMiddleware.bearerWithOptions(ring, opts, null);
+    }
+
+    public static func bearerWithOptions(JwtKeyRing ring, JwtVerifyOptions opts, JwtMiddlewareOptions? mwOpts): (Context) => void {
+        return JwtMiddleware.buildHandler((string tok) => {
+            return Jwt.verifyWithRing(tok, ring, opts);
+        }, mwOpts);
+    }
+
+    /// Validates `kid`-less or single-secret `HS256` Bearer tokens.
+    public static func bearerHs256(string secret, JwtVerifyOptions opts, JwtMiddlewareOptions? mwOpts): (Context) => void {
+        return JwtMiddleware.buildHandler((string tok) => {
+            return Jwt.verifyHs256(tok, secret, opts);
+        }, mwOpts);
+    }
+
+    /// Validates `kid`-less or single-key `EdDSA` Bearer tokens.
+    public static func bearerEdDsa(int[] pubKey32, JwtVerifyOptions opts, JwtMiddlewareOptions? mwOpts): (Context) => void {
+        return JwtMiddleware.buildHandler((string tok) => {
+            return Jwt.verifyEdDsa(tok, pubKey32, opts);
+        }, mwOpts);
+    }
+
+    /// Validates `kid`-less or single-key `ES256` Bearer tokens.
+    public static func bearerEs256(int[] pubX32, int[] pubY32, JwtVerifyOptions opts, JwtMiddlewareOptions? mwOpts): (Context) => void {
+        return JwtMiddleware.buildHandler((string tok) => {
+            return Jwt.verifyEs256(tok, pubX32, pubY32, opts);
+        }, mwOpts);
+    }
+
+    /// Reads the verified JWT subject from `ctx.locals`.
+    public static func subject(Context ctx): string {
+        if (ctx.locals.has("_jwt_sub")) { return ctx.locals.get("_jwt_sub"); }
+        return "";
+    }
+
+    /// Reads any verified claim (string, int, or bool serialized) from `ctx.locals`.
+    public static func claim(Context ctx, string key): string {
+        string k = "_jwt_" + key;
+        if (ctx.locals.has(k)) { return ctx.locals.get(k); }
+        return "";
+    }
+}

@@ -1,0 +1,6 @@
+// Redis Public Barrel Module (`import "redis";`)
+import "config";
+import "resp";
+import "patterns";
+import "client";
+import "pool";

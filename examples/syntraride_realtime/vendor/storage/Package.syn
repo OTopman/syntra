@@ -1,0 +1,9 @@
+// Package.syn - Syntra S3 / Cloudflare R2 / MinIO Object Storage (AWS SigV4)
+package Config {
+    name = "storage"
+    version = "0.1.0"
+    edition = "2026"
+
+    dependencies = [
+    ]
+}

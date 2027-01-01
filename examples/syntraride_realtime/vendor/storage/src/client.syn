@@ -1,0 +1,572 @@
+// Production-Hardened AWS S3 / Cloudflare R2 / MinIO Object Storage Client
+// Enforces res.isValid checks, strict object-key traversal/DeleteBucket guards, RFC 9110 Host:port,
+// thread-safe no-downgrade trusted 301/307 redirects (including AWS XML <Endpoint>), retries with backoff,
+// AWS 200-OK multipart <Error> detection, delimiter/CommonPrefixes listing, and S3 Multipart Uploads.
+
+import "crypto";
+import "datetime";
+import "http";
+import "config";
+import "sigv4";
+import "xml";
+
+class ParsedRedirect {
+    public string host;
+    public int port;
+    public bool useTls;
+    public bool ok;
+
+    new(string h, int p, bool tls, bool valid) {
+        this.host = h;
+        this.port = p;
+        this.useTls = tls;
+        this.ok = valid;
+    }
+}
+
+/// Type-safe S3-compatible object storage client supporting AWS S3, Cloudflare R2, and MinIO.
+public class S3Client {
+    public S3Config cfg;
+
+    new(S3Config c) {
+        this.cfg = c;
+    }
+
+    private func validateObjectKey(string key): string {
+        string clean = key;
+        while (clean.startsWith("/")) {
+            clean = clean.slice(1, clean.length());
+        }
+        if (clean.length() == 0) {
+            throw new ValueError("S3 object key cannot be empty or root '/' (prevents accidental bucket-level API calls)");
+        }
+        string[] segs = clean.split("/");
+        int i = 0;
+        while (i < segs.length()) {
+            if (segs[i] == "." || segs[i] == "..") {
+                throw new ValueError("S3 object key cannot contain dot-path segment '.' or '..': '" + key + "'");
+            }
+            i = i + 1;
+        }
+        return clean;
+    }
+
+    /// Computes the canonical URI for a validated non-empty object key.
+    public func objectUri(string key): string {
+        string clean = this.validateObjectKey(key);
+        string encodedKey = SigV4.uriEncode(clean, false);
+        if (this.cfg.usePathStyle) {
+            return "/" + SigV4.uriEncode(this.cfg.bucket, true) + "/" + encodedKey;
+        }
+        return "/" + encodedKey;
+    }
+
+    /// Computes the canonical URI for bucket-level operations (`ListObjectsV2`).
+    public func bucketUri(): string {
+        if (this.cfg.usePathStyle) {
+            return "/" + SigV4.uriEncode(this.cfg.bucket, true);
+        }
+        return "/";
+    }
+
+    private static func isRetryableStatus(int code): bool {
+        return code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
+    }
+
+    private static func parseNonNegIntStrict(string s, string label): int {
+        if (s.length() == 0) { return 0; }
+        int acc = 0;
+        int i = 0;
+        while (i < s.length()) {
+            int d = s.charCodeAt(i) - 48;
+            if (d < 0 || d > 9 || acc > 922337203685477580 || (acc == 922337203685477580 && d > 7)) {
+                throw new S3Error(200, "MalformedHeader", "Invalid " + label + " header: '" + s + "'");
+            }
+            acc = acc * 10 + d;
+            i = i + 1;
+        }
+        return acc;
+    }
+
+    /// Checks whether a redirect target host is trusted (same host, or same AWS S3 / Cloudflare R2 provider domain).
+    private static func isTrustedRedirectHost(string origHost, string nextHost): bool {
+        string a = origHost.toLower();
+        string b = nextHost.toLower();
+        if (a == b) { return true; }
+        if (a.endsWith(".amazonaws.com") && b.endsWith(".amazonaws.com")) { return true; }
+        if (a.endsWith(".r2.cloudflarestorage.com") && b.endsWith(".r2.cloudflarestorage.com")) { return true; }
+        return false;
+    }
+
+    /// Parses an HTTP/HTTPS redirect `Location` URL into validated `(host, port, useTls)` supporting IPv6 `[::1]:port`.
+    private static func parseRedirectUrl(string loc): ParsedRedirect {
+        bool locTls = false;
+        int schemeLen = 0;
+        if (loc.startsWith("https://")) {
+            locTls = true;
+            schemeLen = 8;
+        } else if (loc.startsWith("http://")) {
+            locTls = false;
+            schemeLen = 7;
+        } else {
+            return new ParsedRedirect("", 0, false, false);
+        }
+        string rest = loc.slice(schemeLen, loc.length());
+        int authEnd = rest.length();
+        int i = 0;
+        while (i < rest.length()) {
+            int c = rest.charCodeAt(i);
+            if (c == 47 || c == 63 || c == 35) {
+                authEnd = i;
+                break;
+            }
+            i = i + 1;
+        }
+        string auth = rest.slice(0, authEnd);
+        if (auth.length() == 0 || auth.indexOf("@") >= 0) {
+            return new ParsedRedirect("", 0, false, false);
+        }
+        string host = "";
+        int port = 80;
+        if (locTls) { port = 443; }
+
+        if (auth.startsWith("[")) {
+            int closeBr = auth.indexOf("]");
+            if (closeBr <= 1) { return new ParsedRedirect("", 0, false, false); }
+            host = auth.slice(1, closeBr).toLower();
+            if (closeBr + 1 < auth.length()) {
+                if (auth.charCodeAt(closeBr + 1) != 58) { return new ParsedRedirect("", 0, false, false); }
+                string pStr = auth.slice(closeBr + 2, auth.length());
+                if (pStr.length() == 0) { return new ParsedRedirect("", 0, false, false); }
+                try { port = S3Client.parseNonNegIntStrict(pStr, "redirect port"); } catch (e) { return new ParsedRedirect("", 0, false, false); }
+            }
+        } else {
+            int colon = auth.indexOf(":");
+            if (colon >= 0) {
+                host = auth.slice(0, colon).toLower();
+                string pStr = auth.slice(colon + 1, auth.length());
+                if (pStr.length() == 0) { return new ParsedRedirect("", 0, false, false); }
+                try { port = S3Client.parseNonNegIntStrict(pStr, "redirect port"); } catch (e) { return new ParsedRedirect("", 0, false, false); }
+            } else {
+                host = auth.toLower();
+            }
+        }
+        if (host.length() == 0 || port < 1 || port > 65535) {
+            return new ParsedRedirect("", 0, false, false);
+        }
+        try { S3Config.validateSegment(host, "host"); } catch (e) { return new ParsedRedirect("", 0, false, false); }
+        return new ParsedRedirect(host, port, locTls, true);
+    }
+
+    private func sendSigned(
+        string method,
+        string canonicalUri,
+        SigV4Pair[] queryParams,
+        int[] payloadBytes,
+        string contentType,
+        bool allowTransportRetry
+    ): HttpResponse {
+        string normCt = SigV4.trimAll(contentType);
+        string canonicalQuery = SigV4.buildCanonicalQuery(queryParams);
+        string target = canonicalUri;
+        if (canonicalQuery.length() > 0) {
+            target = canonicalUri + "?" + canonicalQuery;
+        }
+
+        // Thread-safe per-call config snapshot (never mutates shared `this.cfg` across threads)
+        S3Config activeCfg = this.cfg;
+        int attempt = 0;
+        int maxAttempts = activeCfg.maxRetries + 1;
+        int redirectCount = 0;
+
+        while (attempt < maxAttempts) {
+            DateTime now = DateTime.nowUtc();
+            SigV4SignedHeaders signed = SigV4.signRequest(
+                activeCfg,
+                method,
+                canonicalUri,
+                queryParams,
+                payloadBytes,
+                normCt,
+                now
+            );
+
+            HttpResponse? resOpt = null;
+            bool transportFailed = false;
+            string transportErrMsg = "";
+            try {
+                resOpt = HttpClient.requestBytesWithOptions(
+                    method,
+                    activeCfg.host,
+                    activeCfg.port,
+                    activeCfg.useTls,
+                    target,
+                    payloadBytes,
+                    normCt,
+                    signed.headers,
+                    activeCfg.caCertPath,
+                    activeCfg.ioTimeoutMs
+                );
+            } catch (e) {
+                transportFailed = true;
+                transportErrMsg = e.message;
+            }
+
+            if (transportFailed) {
+                if (allowTransportRetry == false) {
+                    throw new S3Error(0, "TransportError", "S3 " + method + " transport failed: " + transportErrMsg);
+                }
+                attempt = attempt + 1;
+                if (attempt >= maxAttempts) {
+                    throw new S3Error(0, "TransportError", "S3 " + method + " transport failed after " + maxAttempts + " attempt(s): " + transportErrMsg);
+                }
+                Task.sleep(100 * attempt);
+                continue;
+            }
+
+            HttpResponse res = resOpt!;
+            if (res.isValid == false) {
+                throw new S3Error(res.statusCode, "TruncatedOrMalformedResponse", "S3 " + method + " received truncated, oversized (>16 MiB), or malformed HTTP response");
+            }
+
+            // Handle AWS S3 301 / 307 region redirect transparently (at most 1 re-signed redirect,
+            // strictly refusing HTTPS->HTTP downgrade and untrusted third-party host exfiltration)
+            if ((res.statusCode == 301 || res.statusCode == 307) && redirectCount == 0) {
+                string nextHost = activeCfg.host;
+                int nextPort = activeCfg.port;
+                bool nextTls = activeCfg.useTls;
+                string nextRegion = activeCfg.region;
+                bool updated = false;
+
+                string hdrRegion = res.getHeader("x-amz-bucket-region").trim();
+                if (hdrRegion.length() > 0 && hdrRegion != nextRegion) {
+                    bool validReg = true;
+                    try { S3Config.validateSegment(hdrRegion, "region"); } catch (e) { validReg = false; }
+                    if (validReg) {
+                        nextRegion = hdrRegion;
+                        updated = true;
+                    }
+                }
+
+                string loc = res.getHeader("Location").trim();
+                if (loc.length() > 0) {
+                    ParsedRedirect pr = S3Client.parseRedirectUrl(loc);
+                    if (pr.ok && (activeCfg.useTls == false || pr.useTls) && S3Client.isTrustedRedirectHost(activeCfg.host, pr.host)) {
+                        nextHost = pr.host;
+                        nextPort = pr.port;
+                        nextTls = pr.useTls;
+                        updated = true;
+                    } else {
+                        // Untrusted host or TLS downgrade in redirect: refuse to follow!
+                        return res;
+                    }
+                } else {
+                    // AWS S3 301 PermanentRedirect XML `<Endpoint>` body without `Location` header
+                    string? xmlEndpoint = S3Xml.extractTagFrom(res.body, "Endpoint", 0);
+                    if (xmlEndpoint != null && xmlEndpoint.trim().length() > 0) {
+                        string ep = xmlEndpoint.trim().toLower();
+                        bool validEp = true;
+                        try { S3Config.validateSegment(ep, "host"); } catch (e) { validEp = false; }
+                        if (validEp && S3Client.isTrustedRedirectHost(activeCfg.host, ep)) {
+                            nextHost = ep;
+                            updated = true;
+                        } else {
+                            return res;
+                        }
+                    }
+                }
+
+                if (updated) {
+                    activeCfg = activeCfg.cloneWith(nextHost, nextPort, nextTls, nextRegion);
+                    redirectCount = redirectCount + 1;
+                    continue;
+                }
+            }
+
+            if (S3Client.isRetryableStatus(res.statusCode) && attempt + 1 < maxAttempts) {
+                attempt = attempt + 1;
+                Task.sleep(100 * attempt);
+                continue;
+            }
+
+            return res;
+        }
+        throw new S3Error(0, "RetryExhausted", "S3 request exhausted retries");
+    }
+
+    private func throwS3Error(HttpResponse res, string op): void {
+        string code = "HTTP_" + res.statusCode;
+        string msg = res.statusText;
+        if (res.body.length() > 0) {
+            code = S3Xml.parseErrorCode(res.body);
+            msg = S3Xml.parseErrorMessage(res.body);
+        }
+        throw new S3Error(res.statusCode, code, "S3 " + op + " failed (HTTP " + res.statusCode + " " + code + "): " + msg);
+    }
+
+    /// Uploads binary object bytes to `key` and returns the server ETag header.
+    public func putObject(string key, int[] data, string contentType): string {
+        string ct = contentType;
+        if (ct.length() == 0) { ct = "application/octet-stream"; }
+        HttpResponse res = this.sendSigned("PUT", this.objectUri(key), [], data, ct, true);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            this.throwS3Error(res, "PutObject");
+        }
+        return res.getHeader("ETag");
+    }
+
+    /// Uploads UTF-8 text content to `key` and returns the server ETag header.
+    public func putText(string key, string content, string contentType): string {
+        string ct = contentType;
+        if (ct.length() == 0) { ct = "text/plain; charset=utf-8"; }
+        return this.putObject(key, Sha256.utf8Bytes(content), ct);
+    }
+
+    /// Downloads binary object bytes from `key`. Returns `null` if the object does not exist (`404`).
+    public func getObject(string key): S3Object? {
+        HttpResponse res = this.sendSigned("GET", this.objectUri(key), [], [], "", true);
+        if (res.statusCode == 404) {
+            return null;
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            this.throwS3Error(res, "GetObject");
+        }
+        int[] bytes = res.bodyBytes;
+        if (bytes.length() == 0 && res.body.length() > 0) {
+            bytes = Sha256.utf8Bytes(res.body);
+        }
+        return new S3Object(key, bytes, res.getHeader("Content-Type"), res.getHeader("ETag"));
+    }
+
+    /// Downloads an object as a validated UTF-8 string (rejects invalid UTF-8 and embedded NUL `0x00`).
+    /// Returns `null` on `404`; throws `ValueError` if payload is binary.
+    public func getText(string key): string? {
+        S3Object? obj = this.getObject(key);
+        if (obj == null) {
+            return null;
+        }
+        int n = obj.data.length();
+        if (n > 0) {
+            if (HttpCodec.isValidUtf8Bytes(obj.data, 0, n) == false) {
+                throw new ValueError("S3Client.getText: object '" + key + "' contains invalid UTF-8 binary bytes (use getObject)");
+            }
+            int i = 0;
+            while (i < n) {
+                if ((obj.data[i] & 255) == 0) {
+                    throw new ValueError("S3Client.getText: object '" + key + "' contains embedded NUL byte (use getObject)");
+                }
+                i = i + 1;
+            }
+        }
+        return HttpCodec.decodeUtf8Bytes(obj.data, 0, n);
+    }
+
+    /// Retrieves metadata for `key` via `HEAD` (works for multi-GB objects). Returns `null` on `404`.
+    public func headObject(string key): S3HeadInfo? {
+        HttpResponse res = this.sendSigned("HEAD", this.objectUri(key), [], [], "", true);
+        if (res.statusCode == 404) {
+            return null;
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            this.throwS3Error(res, "HeadObject");
+        }
+        int len = S3Client.parseNonNegIntStrict(res.getHeader("Content-Length"), "Content-Length");
+        return new S3HeadInfo(
+            key,
+            len,
+            res.getHeader("Content-Type"),
+            res.getHeader("ETag"),
+            res.getHeader("Last-Modified")
+        );
+    }
+
+    /// Deletes an object (`DELETE`). Returns `true` on `200`/`204` or `false` on `404`.
+    public func deleteObject(string key): bool {
+        HttpResponse res = this.sendSigned("DELETE", this.objectUri(key), [], [], "", true);
+        if (res.statusCode == 404) {
+            return false;
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            this.throwS3Error(res, "DeleteObject");
+        }
+        return true;
+    }
+
+    /// Lists objects via S3 `ListObjectsV2` with optional `prefix`, `maxKeys`, and pagination token.
+    public func listObjects(string prefix, int maxKeys, string? continuationToken): S3ListResult {
+        return this.listObjectsWithDelimiter(prefix, "", maxKeys, continuationToken);
+    }
+
+    /// Lists objects & directory-style `commonPrefixes` via S3 `ListObjectsV2` with optional `delimiter` (e.g. `"/"`).
+    public func listObjectsWithDelimiter(
+        string prefix,
+        string delimiter,
+        int maxKeys,
+        string? continuationToken
+    ): S3ListResult {
+        SigV4Pair[] q = [new SigV4Pair("list-type", "2")];
+        if (prefix.length() > 0) { q.push(new SigV4Pair("prefix", prefix)); }
+        if (delimiter.length() > 0) { q.push(new SigV4Pair("delimiter", delimiter)); }
+        if (maxKeys > 0) { q.push(new SigV4Pair("max-keys", "" + maxKeys)); }
+        if (continuationToken != null && continuationToken.length() > 0) {
+            q.push(new SigV4Pair("continuation-token", continuationToken));
+        }
+        HttpResponse res = this.sendSigned("GET", this.bucketUri(), q, [], "", true);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            this.throwS3Error(res, "ListObjectsV2");
+        }
+        return S3Xml.parseListObjectsV2(res.body);
+    }
+
+    // ─── S3 Multipart Upload API (for large objects & resumable chunked uploads) ───
+
+    /// Initiates an S3 Multipart Upload (`POST /key?uploads`) and returns the `UploadId`.
+    public func createMultipartUpload(string key, string contentType): string {
+        string ct = contentType;
+        if (ct.length() == 0) { ct = "application/octet-stream"; }
+        // Do not blindly retry non-idempotent POST ?uploads on transport timeout (avoids orphaned uploads)
+        HttpResponse res = this.sendSigned("POST", this.objectUri(key), [new SigV4Pair("uploads", "")], [], ct, false);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            this.throwS3Error(res, "CreateMultipartUpload");
+        }
+        return S3Xml.parseUploadId(res.body);
+    }
+
+    /// Uploads a single part (`partNumber` in `1..10000`) for an active `uploadId` and returns `S3CompletedPart`.
+    public func uploadPart(string key, string uploadId, int partNumber, int[] partData): S3CompletedPart {
+        if (uploadId.length() == 0) {
+            throw new ValueError("S3 uploadPart uploadId cannot be empty");
+        }
+        if (partNumber < 1 || partNumber > 10000) {
+            throw new ValueError("S3 uploadPart partNumber must be in 1..10000");
+        }
+        SigV4Pair[] q = [
+            new SigV4Pair("partNumber", "" + partNumber),
+            new SigV4Pair("uploadId", uploadId)
+        ];
+        HttpResponse res = this.sendSigned("PUT", this.objectUri(key), q, partData, "application/octet-stream", true);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            this.throwS3Error(res, "UploadPart");
+        }
+        string etag = res.getHeader("ETag");
+        if (etag.length() == 0) {
+            throw new S3Error(res.statusCode, "MalformedResponse", "S3 UploadPart response missing ETag header");
+        }
+        return new S3CompletedPart(partNumber, etag);
+    }
+
+    /// Completes an S3 Multipart Upload (`POST /key?uploadId=...`), checking for AWS S3 `200 OK` embedded `<Error>` payloads.
+    public func completeMultipartUpload(string key, string uploadId, S3CompletedPart[] parts): string {
+        if (uploadId.length() == 0) {
+            throw new ValueError("S3 completeMultipartUpload uploadId cannot be empty");
+        }
+        if (parts.length() == 0 || parts.length() > 10000) {
+            throw new ValueError("S3 completeMultipartUpload requires 1..10000 parts");
+        }
+        string[] xml = ["<CompleteMultipartUpload>"];
+        int prevNum = 0;
+        int i = 0;
+        while (i < parts.length()) {
+            int pn = parts[i].partNumber;
+            if (pn < 1 || pn > 10000 || pn <= prevNum) {
+                throw new ValueError("S3 completeMultipartUpload parts must have strictly ascending partNumbers in 1..10000");
+            }
+            if (parts[i].etag.length() == 0) {
+                throw new ValueError("S3 completeMultipartUpload part " + pn + " has empty ETag");
+            }
+            prevNum = pn;
+            xml.push("<Part><PartNumber>" + pn + "</PartNumber><ETag>" + S3Xml.escape(parts[i].etag) + "</ETag></Part>");
+            i = i + 1;
+        }
+        xml.push("</CompleteMultipartUpload>");
+        int[] payload = Sha256.utf8Bytes(xml.join(""));
+
+        int attempt = 0;
+        int maxAttempts = this.cfg.maxRetries + 1;
+        while (attempt < maxAttempts) {
+            HttpResponse res = this.sendSigned("POST", this.objectUri(key), [new SigV4Pair("uploadId", uploadId)], payload, "application/xml", true);
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+                this.throwS3Error(res, "CompleteMultipartUpload");
+            }
+            // AWS S3 can return HTTP 200 OK with an XML `<Error>` body if part assembly fails mid-stream!
+            if (S3Xml.hasErrorElement(res.body)) {
+                string code = S3Xml.parseErrorCode(res.body);
+                string msg = S3Xml.parseErrorMessage(res.body);
+                bool transient = code == "InternalError" || code == "SlowDown" || code == "ServiceUnavailable";
+                if (transient && attempt + 1 < maxAttempts) {
+                    attempt = attempt + 1;
+                    Task.sleep(100 * attempt);
+                    continue;
+                }
+                throw new S3Error(200, code, "S3 CompleteMultipartUpload failed (HTTP 200 " + code + "): " + msg);
+            }
+            string etag = S3Xml.extractTagFrom(res.body, "ETag", 0) ?? res.getHeader("ETag");
+            if (etag.length() == 0) {
+                throw new S3Error(200, "MalformedXML", "S3 CompleteMultipartUpload response missing <ETag>");
+            }
+            return etag;
+        }
+        throw new S3Error(200, "RetryExhausted", "S3 CompleteMultipartUpload exhausted retries");
+    }
+
+    /// Aborts an incomplete S3 Multipart Upload (`DELETE /key?uploadId=...`) to avoid orphaned storage billing.
+    public func abortMultipartUpload(string key, string uploadId): void {
+        if (uploadId.length() == 0) {
+            throw new ValueError("S3 abortMultipartUpload uploadId cannot be empty");
+        }
+        HttpResponse res = this.sendSigned("DELETE", this.objectUri(key), [new SigV4Pair("uploadId", uploadId)], [], "", true);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            if (res.statusCode != 404) {
+                this.throwS3Error(res, "AbortMultipartUpload");
+            }
+        }
+    }
+
+    /// Convenience helper: splits `data` into `partSizeBytes` chunks, runs multipart upload, and auto-aborts on failure.
+    public func putObjectMultipart(string key, int[] data, string contentType, int partSizeBytes): string {
+        if (partSizeBytes <= 0) {
+            throw new ValueError("partSizeBytes must be > 0");
+        }
+        int totalParts = 1;
+        if (data.length() > 0) {
+            totalParts = (data.length() + partSizeBytes - 1) / partSizeBytes;
+        }
+        if (totalParts > 10000) {
+            throw new ValueError("S3 multipart upload exceeds 10000 part limit (" + totalParts + " parts); increase partSizeBytes");
+        }
+        string uploadId = this.createMultipartUpload(key, contentType);
+        S3CompletedPart[] completed = [];
+        try {
+            int off = 0;
+            int partNum = 1;
+            while (off < data.length() || (data.length() == 0 && partNum == 1)) {
+                int end = off + partSizeBytes;
+                if (end > data.length()) { end = data.length(); }
+                int[] chunk = [];
+                int i = off;
+                while (i < end) {
+                    chunk.push(data[i] & 255);
+                    i = i + 1;
+                }
+                completed.push(this.uploadPart(key, uploadId, partNum, chunk));
+                partNum = partNum + 1;
+                off = end;
+                if (data.length() == 0) { break; }
+            }
+            return this.completeMultipartUpload(key, uploadId, completed);
+        } catch (e) {
+            try { this.abortMultipartUpload(key, uploadId); } catch (ae) {}
+            throw e;
+        }
+    }
+
+    /// Generates an offline AWS SigV4 presigned `GET` URL valid for `expiresSeconds` (1..604800).
+    public func presignGetUrl(string key, int expiresSeconds): string {
+        return SigV4.presignUrl(this.cfg, "GET", this.objectUri(key), expiresSeconds, "", DateTime.nowUtc());
+    }
+
+    /// Generates an offline AWS SigV4 presigned `PUT` URL valid for `expiresSeconds` (1..604800).
+    public func presignPutUrl(string key, string contentType, int expiresSeconds): string {
+        return SigV4.presignUrl(this.cfg, "PUT", this.objectUri(key), expiresSeconds, contentType, DateTime.nowUtc());
+    }
+}

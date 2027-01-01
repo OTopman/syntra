@@ -1,0 +1,153 @@
+// SyntraRide Real-Time — Persistent Server Entrypoint
+//
+// Usage:
+//   syn run src/main.syn                         -> Persistent server on http://127.0.0.1:8080
+//   PORT=9000 DB_PATH=dev.db syn run src/main.syn-> Custom port & SQLite WAL file
+//   syn run src/e2e.syn                          -> Automated full-stack E2E + durability suite
+//   SYNTRARIDE_MODE=e2e syn run src/main.syn     -> Also triggers the E2E suite from main.syn
+//
+// Module layout:
+//   src/config.syn                            -> AppConfig (env vars + defaults)
+//   src/app.syn                               -> SyntraRideApp composition root & server lifecycle
+//   src/modules/database/database_module.syn  -> Kestrel SQLite WAL, migrations & idempotent seeding
+//   src/modules/telemetry/telemetry_module.syn-> Structured logging, OTLP traces & Prometheus metrics
+//   src/modules/auth/auth_module.syn          -> ES256 JWT + live RFC 7517 JWKS Bearer middleware
+//   src/modules/auth/auth_routes.syn          -> GET /api/me & dev POST /api/auth/token
+//   src/modules/realtime/realtime_module.syn  -> RedisSubscriber Pub/Sub -> WebSocketHub bridge
+//   src/modules/health/health_routes.syn      -> GET /health and GET /metrics
+//   src/modules/drivers/drivers_module.syn    -> GET /api/drivers/online (typed Kestrel JOIN)
+//   src/modules/rides/rides_service.syn       -> Rides CRUD, rate limit, lock, ACID tx & S3 receipts
+//   src/modules/rides/rides_routes.syn        -> GET/POST /api/rides, /:id, /:id/dispatch, /:id/receipt
+//   src/e2e.syn & src/testing/*               -> Loopback infra, WS client & automated E2E suite
+
+import "system";
+import "app";
+import "config";
+import "modules/database/database_module";
+import "testing/e2e_runner";
+import "testing/loopback_env";
+
+func isE2eModeRequested(): bool {
+    if (System.getEnv("SYNTRARIDE_MODE") == "e2e") {
+        return true;
+    }
+    string[] args = System.args();
+    int i = 0;
+    while (i < args.length()) {
+        if (args[i] == "--e2e" || args[i] == "e2e") {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+func runE2eSuite(): void {
+    LoopbackEnv env = new LoopbackEnv();
+    env.start();
+
+    AppConfig cfg = env.toAppConfig();
+    SyntraRideApp app = new SyntraRideApp(cfg, true);
+    DemoAccounts accounts = app.demoAccounts;
+
+    try {
+        app.startAsync();
+        E2ERunner.runLiveVerification(app, env);
+    } finally {
+        app.stop();
+        env.stop();
+    }
+
+    E2ERunner.verifyOnDiskDurability(cfg.dbPath, accounts);
+    println("SYNTRARIDE_REALTIME_FULLSTACK_OK");
+}
+
+func runPersistentServer(): void {
+    AppConfig cfg = AppConfig.fromEnv();
+    LoopbackEnv? embeddedEnv = null;
+
+    if (cfg.useEmbeddedInfra) {
+        LoopbackEnv env = new LoopbackEnv();
+        env.start();
+        env.applyToConfig(cfg);
+        embeddedEnv = env;
+    }
+
+    SyntraRideApp app = new SyntraRideApp(cfg, false);
+
+    string demoTokenAda = "";
+    if (embeddedEnv != null) {
+        LoopbackEnv env = embeddedEnv!;
+        app.enableDevTokenIssuer((string userId, string role) => {
+            return env.signUserToken(userId, role, cfg);
+        });
+        demoTokenAda = env.signUserToken(app.demoAccounts.riderA.id, "rider", cfg);
+    }
+
+    string baseUrl = "http://" + cfg.listenHost + ":" + cfg.listenPort;
+    string wsUrl = "ws://" + cfg.listenHost + ":" + cfg.listenPort + "/ws/rides";
+
+    println("");
+    println("================================================================");
+    println("  SyntraRide Real-Time API Server (Persistent Mode)");
+    println("================================================================");
+    println("  API Base    : " + baseUrl);
+    println("  Swagger UI  : " + baseUrl + "/docs");
+    println("  OpenAPI JSON: " + baseUrl + "/openapi.json");
+    println("  Health      : " + baseUrl + "/health");
+    println("  Metrics     : " + baseUrl + "/metrics");
+    println("  WebSocket   : " + wsUrl);
+    println("  SQLite DB   : " + cfg.dbPath + " (WAL persistent across restarts)");
+    if (cfg.useEmbeddedInfra) {
+        println("  Infra Mode  : Embedded loopback (Redis:" + cfg.redisPort + ", S3:" + cfg.s3Port + ", JWKS:" + cfg.jwksPort + ", OTLP:" + cfg.otlpPort + ")");
+    } else {
+        println("  Infra Mode  : External (Redis=" + cfg.redisHost + ":" + cfg.redisPort + ", S3=" + cfg.s3Host + ":" + cfg.s3Port + ")");
+    }
+    println("----------------------------------------------------------------");
+    println("  Routes:");
+    println("    GET  /health");
+    println("    GET  /metrics");
+    println("    GET  /docs");
+    println("    POST /api/auth/token          {\"email\":\"ada@syntraride.app\"}");
+    println("    GET  /api/me                  (Bearer JWT)");
+    println("    GET  /api/drivers/online      (Bearer JWT)");
+    println("    GET  /api/rides               (Bearer JWT)");
+    println("    GET  /api/rides/:id           (Bearer JWT)");
+    println("    POST /api/rides               (Bearer JWT, JSON or query params)");
+    println("    POST /api/rides/:id/dispatch  (Bearer JWT)");
+    println("    GET  /api/rides/:id/receipt   (Bearer JWT)");
+    println("    WS   /ws/rides                (Live ride.created / ride.completed push)");
+    if (demoTokenAda.trim() != "") {
+        println("----------------------------------------------------------------");
+        println("  Quick Demo Bearer Token (Ada Lovelace — Rider, valid 1h):");
+        println("  TOKEN=\"" + demoTokenAda + "\"");
+        println("");
+        println("  Try with curl:");
+        println("    curl " + baseUrl + "/health");
+        println("    curl -H \"Authorization: Bearer $TOKEN\" " + baseUrl + "/api/me");
+        println("    curl -H \"Authorization: Bearer $TOKEN\" " + baseUrl + "/api/drivers/online");
+        println("    curl -X POST -H \"Authorization: Bearer $TOKEN\" -H \"Content-Type: application/json\" \\");
+        println("      -d '{\"pickup\":\"Airport\",\"dropoff\":\"Downtown\",\"fareCents\":1500}' " + baseUrl + "/api/rides");
+    }
+    println("================================================================");
+    println("  Press Ctrl+C to stop.");
+    println("");
+
+    try {
+        app.startBlocking();
+    } finally {
+        app.stop();
+        if (embeddedEnv != null) {
+            LoopbackEnv env = embeddedEnv!;
+            env.stop();
+        }
+    }
+}
+
+func main(): void {
+    if (isE2eModeRequested()) {
+        runE2eSuite();
+    } else {
+        runPersistentServer();
+    }
+}

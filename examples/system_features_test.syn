@@ -25,11 +25,11 @@ func test_try_catch_finally(): int {
     println("Testing try / catch / finally...");
     try {
         println("  -> Inside try block, throwing error...");
-        throw "FailedOperation: file access denied";
+        throw new IoError("FailedOperation: file access denied");
         println("  -> This should never print!");
-    } catch (err) {
-        println($"  -> Caught expected error: {err}");
-        caught = err;
+    } catch (IoError err) {
+        println($"  -> Caught expected error: {err.message}");
+        caught = err.message;
     } finally {
         println("  -> Finally block executed unconditionally!");
         finally_executed = 1;

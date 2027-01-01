@@ -1,0 +1,9 @@
+// Package.syn - Syntra JWT (HS256, HS512, EdDSA), Key Rotation & OAuth2/OIDC PKCE
+package Config {
+    name = "jwt"
+    version = "0.1.0"
+    edition = "2026"
+
+    dependencies = [
+    ]
+}

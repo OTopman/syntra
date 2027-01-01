@@ -1,0 +1,25 @@
+// Kestrel Public Barrel Module (`import "kestrel";`)
+import "codec";
+import "types";
+import "config";
+import "dialect";
+import "drivers/driver";
+import "drivers/sqlite_driver";
+import "drivers/postgres_driver";
+import "drivers/sha1";
+import "drivers/mysql_driver";
+import "client";
+import "schema/ast";
+import "schema/lexer";
+import "schema/parser";
+import "schema/validator";
+import "schema/snapshot";
+import "queries/sql_parser";
+import "queries/sql_analyzer";
+import "queries/sql_rewriter";
+import "migrate/diff";
+import "migrate/planner";
+import "migrate/ddl";
+import "migrate/introspect";
+import "migrate/runner";
+import "codegen/generator";

@@ -1,0 +1,889 @@
+// Production-Hardened JWT Error, Algorithm Enum, Strict RFC 8259 JSON Codec & RFC 7519 Claims
+
+/// Structured JWT / OAuth2 authentication error.
+public class JwtError extends Error {
+    new(string msg) {
+        super(msg);
+    }
+}
+
+/// Supported RFC 7518 JWS signing algorithms (strictly excludes `alg: "none"`).
+public enum JwtAlg {
+    HS256,
+    HS512,
+    RS256,
+    ES256,
+    EdDSA,
+
+    public func headerName(): string {
+        return match (this) {
+            JwtAlg.HS256 => "HS256",
+            JwtAlg.HS512 => "HS512",
+            JwtAlg.RS256 => "RS256",
+            JwtAlg.ES256 => "ES256",
+            JwtAlg.EdDSA => "EdDSA",
+        };
+    }
+
+    public func equals(JwtAlg other): bool {
+        return this.headerName() == other.headerName();
+    }
+}
+
+/// Helper parsing supported JWS algorithm header strings (returns `null` for `"none"` or unknown).
+public class JwtAlgParser {
+    public static func parse(string name): JwtAlg? {
+        if (name == "HS256") { return JwtAlg.HS256; }
+        if (name == "HS512") { return JwtAlg.HS512; }
+        if (name == "RS256") { return JwtAlg.RS256; }
+        if (name == "ES256") { return JwtAlg.ES256; }
+        if (name == "EdDSA") { return JwtAlg.EdDSA; }
+        return null;
+    }
+}
+
+/// Typed parsed representation of a JSON object (strings, ints, bools, string arrays, raw nested, and key kinds).
+public class JwtJsonObject {
+    public Map<string, string> strs;
+    public Map<string, int> ints;
+    public Map<string, bool> bools;
+    public Map<string, string[]> strArrays;
+    public Map<string, string> rawNested;
+    public Map<string, string> keyKinds;
+
+    new() {
+        this.strs = new Map<string, string>();
+        this.ints = new Map<string, int>();
+        this.bools = new Map<string, bool>();
+        this.strArrays = new Map<string, string[]>();
+        this.rawNested = new Map<string, string>();
+        this.keyKinds = new Map<string, string>();
+    }
+}
+
+/// Pure, O(N) strongly-typed RFC 8259 JSON codec with UTF-16 surrogate pair decoding,
+/// exact scientific-notation integer scaling, overflow protection, stack-based nesting, and duplicate-key rejection.
+public class JwtJson {
+    public static func escapeString(string s): string {
+        string[] parts = ["\""];
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            int c = s.charCodeAt(i);
+            if (c == 34) { parts.push("\\\""); }
+            else if (c == 92) { parts.push("\\\\"); }
+            else if (c == 10) { parts.push("\\n"); }
+            else if (c == 13) { parts.push("\\r"); }
+            else if (c == 9) { parts.push("\\t"); }
+            else if (c == 8) { parts.push("\\b"); }
+            else if (c == 12) { parts.push("\\f"); }
+            else if (c >= 0 && c < 32) {
+                string hex = "0123456789abcdef";
+                parts.push("\\u00");
+                parts.push(hex.charAt((c >> 4) & 15));
+                parts.push(hex.charAt(c & 15));
+            } else {
+                parts.push(s.charAt(i));
+            }
+            i = i + 1;
+        }
+        parts.push("\"");
+        return parts.join("");
+    }
+
+    private static func isWs(int c): bool {
+        return c == 32 || c == 9 || c == 10 || c == 13;
+    }
+
+    private static func hexVal(int c): int {
+        if (c >= 48 && c <= 57) { return c - 48; }
+        if (c >= 97 && c <= 102) { return c - 87; }
+        if (c >= 65 && c <= 70) { return c - 55; }
+        return -1;
+    }
+
+    private static func parseHex4(string raw, int pos): int {
+        if (pos + 4 > raw.length()) {
+            throw new JwtError("Truncated \\uXXXX escape in JSON string");
+        }
+        int h0 = JwtJson.hexVal(raw.charCodeAt(pos));
+        int h1 = JwtJson.hexVal(raw.charCodeAt(pos + 1));
+        int h2 = JwtJson.hexVal(raw.charCodeAt(pos + 2));
+        int h3 = JwtJson.hexVal(raw.charCodeAt(pos + 3));
+        if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) {
+            throw new JwtError("Invalid hex digit in \\uXXXX escape");
+        }
+        return (((h0 * 16) + h1) * 16 + h2) * 16 + h3;
+    }
+
+    /// Parses a JSON string starting at opening `"` (`pos`). Returns `[decoded, nextPosStr]` via `outParts` + return index.
+    private static func readJsonString(string raw, int startPos, string[] outStrSlot): int {
+        int n = raw.length();
+        if (startPos >= n || raw.charCodeAt(startPos) != 34) {
+            throw new JwtError("Expected '\"' starting JSON string");
+        }
+        string[] parts = [];
+        int i = startPos + 1;
+        while (i < n) {
+            int c = raw.charCodeAt(i);
+            if (c == 34) {
+                outStrSlot.push(parts.join(""));
+                return i + 1;
+            }
+            if (c == 92) {
+                i = i + 1;
+                if (i >= n) { throw new JwtError("Unterminated escape in JSON string"); }
+                int esc = raw.charCodeAt(i);
+                if (esc == 34) { parts.push("\""); i = i + 1; }
+                else if (esc == 92) { parts.push("\\"); i = i + 1; }
+                else if (esc == 47) { parts.push("/"); i = i + 1; }
+                else if (esc == 110) { parts.push("\n"); i = i + 1; }
+                else if (esc == 114) { parts.push("\r"); i = i + 1; }
+                else if (esc == 116) { parts.push("\t"); i = i + 1; }
+                else if (esc == 98) { parts.push(String.fromCharCode(8)); i = i + 1; }
+                else if (esc == 102) { parts.push(String.fromCharCode(12)); i = i + 1; }
+                else if (esc == 117) {
+                    int cp = JwtJson.parseHex4(raw, i + 1);
+                    i = i + 5;
+                    if (cp == 0) {
+                        throw new JwtError("Embedded NUL (\\u0000) rejected in JWT JSON string");
+                    }
+                    if (cp >= 55296 && cp <= 56319) {
+                        // High UTF-16 surrogate: MUST be followed by \uDC00..\uDFFF low surrogate
+                        if (i + 5 >= n || raw.charCodeAt(i) != 92 || raw.charCodeAt(i + 1) != 117) {
+                            throw new JwtError("Unpaired high UTF-16 surrogate in JSON string");
+                        }
+                        int lo = JwtJson.parseHex4(raw, i + 2);
+                        if (lo < 56320 || lo > 57343) {
+                            throw new JwtError("Invalid low UTF-16 surrogate in JSON string");
+                        }
+                        i = i + 6;
+                        int fullCp = 65536 + ((cp - 55296) * 1024) + (lo - 56320);
+                        parts.push(String.fromCharCode(fullCp));
+                    } else if (cp >= 56320 && cp <= 57343) {
+                        throw new JwtError("Unpaired low UTF-16 surrogate in JSON string");
+                    } else {
+                        parts.push(String.fromCharCode(cp));
+                    }
+                } else {
+                    throw new JwtError("Invalid escape sequence in JSON string");
+                }
+            } else if (c < 32) {
+                throw new JwtError("Unescaped control character in JSON string");
+            } else {
+                parts.push(raw.charAt(i));
+                i = i + 1;
+            }
+        }
+        throw new JwtError("Unterminated JSON string");
+    }
+
+    /// Parses a strict RFC 8259 JSON number (including fractional & scientific notation `9e9`, `1.8e9`)
+    /// into an overflow-checked signed 64-bit integer (truncating toward zero for fractional seconds).
+    private static func readJsonNumber(string raw, int startPos, int[] outIntSlot): int {
+        int n = raw.length();
+        int i = startPos;
+        bool neg = false;
+        if (i < n && raw.charCodeAt(i) == 45) {
+            neg = true;
+            i = i + 1;
+        }
+        if (i >= n || raw.charCodeAt(i) < 48 || raw.charCodeAt(i) > 57) {
+            throw new JwtError("Invalid JSON number: missing digits");
+        }
+        // RFC 8259 §6: leading zero may NOT be followed by another digit
+        int[] sigDigits = [];
+        if (raw.charCodeAt(i) == 48) {
+            sigDigits.push(0);
+            i = i + 1;
+            if (i < n && raw.charCodeAt(i) >= 48 && raw.charCodeAt(i) <= 57) {
+                throw new JwtError("Invalid JSON number: leading zero");
+            }
+        } else {
+            while (i < n && raw.charCodeAt(i) >= 48 && raw.charCodeAt(i) <= 57) {
+                sigDigits.push(raw.charCodeAt(i) - 48);
+                i = i + 1;
+            }
+        }
+        int intDigitCount = sigDigits.length();
+
+        int fracCount = 0;
+        if (i < n && raw.charCodeAt(i) == 46) {
+            i = i + 1;
+            int fStart = i;
+            while (i < n && raw.charCodeAt(i) >= 48 && raw.charCodeAt(i) <= 57) {
+                sigDigits.push(raw.charCodeAt(i) - 48);
+                fracCount = fracCount + 1;
+                i = i + 1;
+            }
+            if (i == fStart) {
+                throw new JwtError("Invalid JSON number: empty fractional part");
+            }
+        }
+
+        int expVal = 0;
+        if (i < n && (raw.charCodeAt(i) == 101 || raw.charCodeAt(i) == 69)) {
+            i = i + 1;
+            bool expNeg = false;
+            if (i < n && raw.charCodeAt(i) == 45) {
+                expNeg = true;
+                i = i + 1;
+            } else if (i < n && raw.charCodeAt(i) == 43) {
+                i = i + 1;
+            }
+            int eStart = i;
+            int eAcc = 0;
+            while (i < n && raw.charCodeAt(i) >= 48 && raw.charCodeAt(i) <= 57) {
+                if (eAcc < 100000) {
+                    eAcc = eAcc * 10 + (raw.charCodeAt(i) - 48);
+                }
+                i = i + 1;
+            }
+            if (i == eStart) {
+                throw new JwtError("Invalid JSON number: empty exponent");
+            }
+            if (expNeg) { expVal = 0 - eAcc; } else { expVal = eAcc; }
+        }
+
+        // Effective integer digit positions = intDigitCount + expVal
+        int effIntDigits = intDigitCount + expVal;
+        if (effIntDigits <= 0) {
+            outIntSlot.push(0);
+            return i;
+        }
+        // Skip leading zeros among significant digits to check true magnitude
+        int firstNonZero = 0;
+        while (firstNonZero < sigDigits.length() && sigDigits[firstNonZero] == 0) {
+            firstNonZero = firstNonZero + 1;
+        }
+        if (firstNonZero >= sigDigits.length() || firstNonZero >= effIntDigits) {
+            outIntSlot.push(0);
+            return i;
+        }
+        int magDigits = effIntDigits - firstNonZero;
+        if (magDigits > 19) {
+            throw new JwtError("JSON integer overflows signed 64-bit range");
+        }
+        int acc = 0;
+        int idx = firstNonZero;
+        while (idx < effIntDigits) {
+            int d = 0;
+            if (idx < sigDigits.length()) {
+                d = sigDigits[idx];
+            }
+            if (acc > 922337203685477580) {
+                throw new JwtError("JSON integer overflows signed 64-bit range");
+            }
+            if (acc == 922337203685477580) {
+                if (neg == false && d > 7) { throw new JwtError("JSON integer overflows int64 max"); }
+                if (neg && d > 8) { throw new JwtError("JSON integer underflows int64 min"); }
+            }
+            acc = acc * 10 + d;
+            idx = idx + 1;
+        }
+        if (neg) { acc = 0 - acc; }
+        outIntSlot.push(acc);
+        return i;
+    }
+
+    /// Validates any RFC 8259 JSON value strictly (bounded recursion depth <= 64) and returns the next cursor index.
+    private static func validateJsonValue(string raw, int startPos, int depth): int {
+        if (depth > 64) {
+            throw new JwtError("JSON nesting depth limit exceeded");
+        }
+        int n = raw.length();
+        int i = startPos;
+        while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+        if (i >= n) {
+            throw new JwtError("Unexpected end of JSON value");
+        }
+        int c = raw.charCodeAt(i);
+        if (c == 34) {
+            string[] dummy = [];
+            return JwtJson.readJsonString(raw, i, dummy);
+        }
+        if (c == 123) {
+            i = i + 1;
+            while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+            if (i < n && raw.charCodeAt(i) == 125) { return i + 1; }
+            while (i < n) {
+                while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+                if (i >= n || raw.charCodeAt(i) != 34) {
+                    throw new JwtError("Expected string key inside nested JSON object");
+                }
+                string[] kSlot = [];
+                i = JwtJson.readJsonString(raw, i, kSlot);
+                while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+                if (i >= n || raw.charCodeAt(i) != 58) {
+                    throw new JwtError("Expected ':' inside nested JSON object");
+                }
+                i = JwtJson.validateJsonValue(raw, i + 1, depth + 1);
+                while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+                if (i < n && raw.charCodeAt(i) == 44) { i = i + 1; continue; }
+                if (i < n && raw.charCodeAt(i) == 125) { return i + 1; }
+                throw new JwtError("Malformed nested JSON object");
+            }
+            throw new JwtError("Unterminated nested JSON object");
+        }
+        if (c == 91) {
+            i = i + 1;
+            while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+            if (i < n && raw.charCodeAt(i) == 93) { return i + 1; }
+            while (i < n) {
+                i = JwtJson.validateJsonValue(raw, i, depth + 1);
+                while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+                if (i < n && raw.charCodeAt(i) == 44) { i = i + 1; continue; }
+                if (i < n && raw.charCodeAt(i) == 93) { return i + 1; }
+                throw new JwtError("Malformed nested JSON array");
+            }
+            throw new JwtError("Unterminated nested JSON array");
+        }
+        if (i + 4 <= n && raw.slice(i, i + 4) == "true") { return i + 4; }
+        if (i + 5 <= n && raw.slice(i, i + 5) == "false") { return i + 5; }
+        if (i + 4 <= n && raw.slice(i, i + 4) == "null") { return i + 4; }
+        if (c == 45 || (c >= 48 && c <= 57)) {
+            int p = i;
+            if (raw.charCodeAt(p) == 45) { p = p + 1; }
+            if (p >= n) { throw new JwtError("Invalid nested JSON number"); }
+            if (raw.charCodeAt(p) == 48) {
+                p = p + 1;
+            } else if (raw.charCodeAt(p) >= 49 && raw.charCodeAt(p) <= 57) {
+                while (p < n && raw.charCodeAt(p) >= 48 && raw.charCodeAt(p) <= 57) { p = p + 1; }
+            } else {
+                throw new JwtError("Invalid nested JSON number");
+            }
+            if (p < n && raw.charCodeAt(p) == 46) {
+                p = p + 1;
+                int fracStart = p;
+                while (p < n && raw.charCodeAt(p) >= 48 && raw.charCodeAt(p) <= 57) { p = p + 1; }
+                if (p == fracStart) { throw new JwtError("Invalid nested JSON fractional number"); }
+            }
+            if (p < n && (raw.charCodeAt(p) == 101 || raw.charCodeAt(p) == 69)) {
+                p = p + 1;
+                if (p < n && (raw.charCodeAt(p) == 43 || raw.charCodeAt(p) == 45)) { p = p + 1; }
+                int expStart = p;
+                while (p < n && raw.charCodeAt(p) >= 48 && raw.charCodeAt(p) <= 57) { p = p + 1; }
+                if (p == expStart) { throw new JwtError("Invalid nested JSON exponent"); }
+            }
+            return p;
+        }
+        throw new JwtError("Unexpected token inside nested JSON value");
+    }
+
+    /// Scans and strictly validates a nested RFC 8259 JSON object or array (depth <= 64).
+    private static func skipNestedValue(string raw, int startPos): int {
+        return JwtJson.validateJsonValue(raw, startPos, 0);
+    }
+
+    /// Parses a JSON array of strings (e.g. `["api1", "api2"]`). Returns `null` if array contains non-string elements; throws on syntax error.
+    public static func tryParseStringArray(string rawArr): string[]? {
+        int n = rawArr.length();
+        int i = 0;
+        while (i < n && JwtJson.isWs(rawArr.charCodeAt(i))) { i = i + 1; }
+        if (i >= n || rawArr.charCodeAt(i) != 91) { return null; }
+        i = i + 1;
+        string[] items = [];
+        while (i < n && JwtJson.isWs(rawArr.charCodeAt(i))) { i = i + 1; }
+        if (i < n && rawArr.charCodeAt(i) == 93) {
+            return items;
+        }
+        while (i < n) {
+            while (i < n && JwtJson.isWs(rawArr.charCodeAt(i))) { i = i + 1; }
+            if (i >= n) { throw new JwtError("Unterminated JSON array"); }
+            if (rawArr.charCodeAt(i) == 93) {
+                throw new JwtError("Trailing comma in JSON array");
+            }
+            if (rawArr.charCodeAt(i) != 34) {
+                return null;
+            }
+            string[] slot = [];
+            i = JwtJson.readJsonString(rawArr, i, slot);
+            items.push(slot[0]);
+            while (i < n && JwtJson.isWs(rawArr.charCodeAt(i))) { i = i + 1; }
+            if (i < n && rawArr.charCodeAt(i) == 44) {
+                i = i + 1;
+                continue;
+            }
+            if (i < n && rawArr.charCodeAt(i) == 93) {
+                return items;
+            }
+            throw new JwtError("Malformed JSON string array");
+        }
+        throw new JwtError("Unterminated JSON array");
+    }
+
+    /// Parses a JSON array of JSON objects (used by RFC 7517 JWKS `"keys": [ {...}, ... ]`).
+    public static func parseObjectArray(string rawArr): JwtJsonObject[] {
+        int n = rawArr.length();
+        int i = 0;
+        while (i < n && JwtJson.isWs(rawArr.charCodeAt(i))) { i = i + 1; }
+        if (i >= n || rawArr.charCodeAt(i) != 91) {
+            throw new JwtError("Expected '[' for JSON object array");
+        }
+        i = i + 1;
+        JwtJsonObject[] out = [];
+        while (i < n && JwtJson.isWs(rawArr.charCodeAt(i))) { i = i + 1; }
+        if (i < n && rawArr.charCodeAt(i) == 93) {
+            return out;
+        }
+        while (i < n) {
+            while (i < n && JwtJson.isWs(rawArr.charCodeAt(i))) { i = i + 1; }
+            if (i >= n || rawArr.charCodeAt(i) != 123) {
+                throw new JwtError("Expected '{' inside JSON object array");
+            }
+            int endObj = JwtJson.skipNestedValue(rawArr, i);
+            out.push(JwtJson.parseObjectStrict(rawArr.slice(i, endObj)));
+            i = endObj;
+            while (i < n && JwtJson.isWs(rawArr.charCodeAt(i))) { i = i + 1; }
+            if (i < n && rawArr.charCodeAt(i) == 44) {
+                i = i + 1;
+                continue;
+            }
+            if (i < n && rawArr.charCodeAt(i) == 93) {
+                return out;
+            }
+            throw new JwtError("Expected ',' or ']' in JSON object array");
+        }
+        throw new JwtError("Unterminated JSON object array");
+    }
+
+    /// Parses a strict RFC 8259 JSON object `{ ... }` into a typed `JwtJsonObject`.
+    public static func parseObjectStrict(string raw): JwtJsonObject {
+        JwtJsonObject obj = new JwtJsonObject();
+        int n = raw.length();
+        int i = 0;
+        while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+        if (i >= n || raw.charCodeAt(i) != 123) {
+            throw new JwtError("Malformed JSON object: expected '{'");
+        }
+        i = i + 1;
+        while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+        if (i < n && raw.charCodeAt(i) == 125) {
+            i = i + 1;
+            while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+            if (i != n) { throw new JwtError("Trailing characters after JSON object"); }
+            return obj;
+        }
+
+        while (true) {
+            while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+            if (i >= n || raw.charCodeAt(i) != 34) {
+                throw new JwtError("Malformed JSON object: expected string key");
+            }
+            string[] keySlot = [];
+            i = JwtJson.readJsonString(raw, i, keySlot);
+            string key = keySlot[0];
+            if (obj.keyKinds.has(key)) {
+                throw new JwtError("Duplicate JSON key rejected: " + key);
+            }
+
+            while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+            if (i >= n || raw.charCodeAt(i) != 58) {
+                throw new JwtError("Malformed JSON object: expected ':' after key");
+            }
+            i = i + 1;
+            while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+            if (i >= n) {
+                throw new JwtError("Unexpected end of JSON object value");
+            }
+
+            int vc = raw.charCodeAt(i);
+            if (vc == 34) {
+                string[] vSlot = [];
+                i = JwtJson.readJsonString(raw, i, vSlot);
+                obj.strs.set(key, vSlot[0]);
+                obj.keyKinds.set(key, "str");
+            } else if (vc == 45 || (vc >= 48 && vc <= 57)) {
+                int[] iSlot = [];
+                i = JwtJson.readJsonNumber(raw, i, iSlot);
+                obj.ints.set(key, iSlot[0]);
+                obj.keyKinds.set(key, "int");
+            } else if (i + 4 <= n && raw.slice(i, i + 4) == "true") {
+                obj.bools.set(key, true);
+                obj.keyKinds.set(key, "bool");
+                i = i + 4;
+            } else if (i + 5 <= n && raw.slice(i, i + 5) == "false") {
+                obj.bools.set(key, false);
+                obj.keyKinds.set(key, "bool");
+                i = i + 5;
+            } else if (i + 4 <= n && raw.slice(i, i + 4) == "null") {
+                obj.keyKinds.set(key, "null");
+                i = i + 4;
+            } else if (vc == 91) {
+                int endArr = JwtJson.skipNestedValue(raw, i);
+                string rawArr = raw.slice(i, endArr);
+                obj.rawNested.set(key, rawArr);
+                string[]? sa = JwtJson.tryParseStringArray(rawArr);
+                if (sa != null) {
+                    obj.strArrays.set(key, sa);
+                    obj.keyKinds.set(key, "str_arr");
+                } else {
+                    obj.keyKinds.set(key, "arr");
+                }
+                i = endArr;
+            } else if (vc == 123) {
+                int endObj = JwtJson.skipNestedValue(raw, i);
+                obj.rawNested.set(key, raw.slice(i, endObj));
+                obj.keyKinds.set(key, "obj");
+                i = endObj;
+            } else {
+                throw new JwtError("Unexpected JSON token for key: " + key);
+            }
+
+            while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+            if (i < n && raw.charCodeAt(i) == 44) {
+                i = i + 1;
+                continue;
+            }
+            if (i < n && raw.charCodeAt(i) == 125) {
+                i = i + 1;
+                break;
+            }
+            throw new JwtError("Malformed JSON object: expected ',' or '}'");
+        }
+
+        while (i < n && JwtJson.isWs(raw.charCodeAt(i))) { i = i + 1; }
+        if (i != n) {
+            throw new JwtError("Trailing characters after JSON object");
+        }
+        return obj;
+    }
+
+    /// Backwards-compatible wrapper populating flat maps via `parseObjectStrict`.
+    public static func parseObject(
+        string raw,
+        Map<string, string> strOut,
+        Map<string, int> intOut,
+        Map<string, bool> boolOut
+    ): void {
+        JwtJsonObject parsed = JwtJson.parseObjectStrict(raw);
+        string[] sks = parsed.strs.keys();
+        int i = 0;
+        while (i < sks.length()) { strOut.set(sks[i], parsed.strs.get(sks[i])); i = i + 1; }
+        string[] iks = parsed.ints.keys();
+        int j = 0;
+        while (j < iks.length()) { intOut.set(iks[j], parsed.ints.get(iks[j])); j = j + 1; }
+        string[] bks = parsed.bools.keys();
+        int b = 0;
+        while (b < bks.length()) { boolOut.set(bks[b], parsed.bools.get(bks[b])); b = b + 1; }
+    }
+}
+
+/// RFC 7519 JWT Claims Set supporting both single-string and multi-element `aud` arrays and strict claim typing.
+public class JwtClaims {
+    public string sub;
+    public string iss;
+    public string aud;
+    public string[] audiences;
+    public string jti;
+    public int iat;
+    public int nbf;
+    public int exp;
+    public bool hasIat;
+    public bool hasNbf;
+    public bool hasExp;
+    public Map<string, string> extra;
+    public Map<string, int> extraInt;
+    public Map<string, bool> extraBool;
+
+    new() {
+        this.sub = "";
+        this.iss = "";
+        this.aud = "";
+        this.audiences = [];
+        this.jti = "";
+        this.iat = 0;
+        this.nbf = 0;
+        this.exp = 0;
+        this.hasIat = false;
+        this.hasNbf = false;
+        this.hasExp = false;
+        this.extra = new Map<string, string>();
+        this.extraInt = new Map<string, int>();
+        this.extraBool = new Map<string, bool>();
+    }
+
+    public func subject(string s): JwtClaims {
+        this.sub = s;
+        return this;
+    }
+
+    public func issuer(string s): JwtClaims {
+        this.iss = s;
+        return this;
+    }
+
+    /// Sets a single audience (replaces any previous audience list).
+    public func audience(string s): JwtClaims {
+        this.aud = s;
+        if (s.length() > 0) {
+            this.audiences = [s];
+        } else {
+            this.audiences = [];
+        }
+        return this;
+    }
+
+    /// Appends an audience value (serializes RFC 7519 §4.1.3 JSON array when > 1 audience).
+    public func addAudience(string s): JwtClaims {
+        if (s.length() == 0) { return this; }
+        if (this.audiences.length() == 0) {
+            this.aud = s;
+        }
+        this.audiences.push(s);
+        return this;
+    }
+
+    /// Returns `true` if `expected` matches the single `aud` or any entry in RFC 7519 `audiences`.
+    public func hasAudience(string expected): bool {
+        if (expected.length() == 0) { return true; }
+        if (this.aud == expected) { return true; }
+        int i = 0;
+        while (i < this.audiences.length()) {
+            if (this.audiences[i] == expected) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    public func jwtId(string s): JwtClaims {
+        this.jti = s;
+        return this;
+    }
+
+    public func issuedAt(int epochSec): JwtClaims {
+        this.iat = epochSec;
+        this.hasIat = true;
+        return this;
+    }
+
+    public func notBefore(int epochSec): JwtClaims {
+        this.nbf = epochSec;
+        this.hasNbf = true;
+        return this;
+    }
+
+    public func expiresAt(int epochSec): JwtClaims {
+        this.exp = epochSec;
+        this.hasExp = true;
+        return this;
+    }
+
+    /// Sets `iat` to current UTC Unix seconds and `exp` to `now + seconds`.
+    public func expiresIn(int seconds): JwtClaims {
+        int nowSec = System.timeMs() / 1000;
+        this.iat = nowSec;
+        this.hasIat = true;
+        this.exp = nowSec + seconds;
+        this.hasExp = true;
+        return this;
+    }
+
+    public func claim(string key, string val): JwtClaims {
+        this.extra.set(key, val);
+        return this;
+    }
+
+    public func claimInt(string key, int val): JwtClaims {
+        this.extraInt.set(key, val);
+        return this;
+    }
+
+    public func claimBool(string key, bool val): JwtClaims {
+        this.extraBool.set(key, val);
+        return this;
+    }
+
+    public func getClaim(string key): string? {
+        if (this.extra.has(key)) { return this.extra.get(key); }
+        return null;
+    }
+
+    public func getIntClaim(string key): int? {
+        if (this.extraInt.has(key)) { return this.extraInt.get(key); }
+        return null;
+    }
+
+    public func getBoolClaim(string key): bool? {
+        if (this.extraBool.has(key)) { return this.extraBool.get(key); }
+        return null;
+    }
+
+    private static func isRegisteredKey(string k): bool {
+        return k == "iss" || k == "sub" || k == "aud" || k == "jti"
+            || k == "iat" || k == "nbf" || k == "exp";
+    }
+
+    public func toJson(): string {
+        string[] entries = [];
+        Map<string, bool> emitted = new Map<string, bool>();
+        if (this.iss.length() > 0) {
+            entries.push("\"iss\":" + JwtJson.escapeString(this.iss));
+            emitted.set("iss", true);
+        }
+        if (this.sub.length() > 0) {
+            entries.push("\"sub\":" + JwtJson.escapeString(this.sub));
+            emitted.set("sub", true);
+        }
+        if (this.audiences.length() > 1) {
+            string[] audParts = [];
+            int ai = 0;
+            while (ai < this.audiences.length()) {
+                audParts.push(JwtJson.escapeString(this.audiences[ai]));
+                ai = ai + 1;
+            }
+            entries.push("\"aud\":[" + audParts.join(",") + "]");
+            emitted.set("aud", true);
+        } else if (this.audiences.length() == 1) {
+            entries.push("\"aud\":" + JwtJson.escapeString(this.audiences[0]));
+            emitted.set("aud", true);
+        } else if (this.aud.length() > 0) {
+            entries.push("\"aud\":" + JwtJson.escapeString(this.aud));
+            emitted.set("aud", true);
+        }
+        if (this.jti.length() > 0) {
+            entries.push("\"jti\":" + JwtJson.escapeString(this.jti));
+            emitted.set("jti", true);
+        }
+        if (this.hasIat) {
+            entries.push("\"iat\":" + this.iat);
+            emitted.set("iat", true);
+        }
+        if (this.hasNbf) {
+            entries.push("\"nbf\":" + this.nbf);
+            emitted.set("nbf", true);
+        }
+        if (this.hasExp) {
+            entries.push("\"exp\":" + this.exp);
+            emitted.set("exp", true);
+        }
+
+        string[] sks = this.extra.keys();
+        int i = 0;
+        while (i < sks.length()) {
+            string k = sks[i];
+            if (JwtClaims.isRegisteredKey(k) == false && emitted.has(k) == false) {
+                entries.push(JwtJson.escapeString(k) + ":" + JwtJson.escapeString(this.extra.get(k)));
+                emitted.set(k, true);
+            }
+            i = i + 1;
+        }
+        string[] iks = this.extraInt.keys();
+        int j = 0;
+        while (j < iks.length()) {
+            string k = iks[j];
+            if (JwtClaims.isRegisteredKey(k) == false && emitted.has(k) == false) {
+                entries.push(JwtJson.escapeString(k) + ":" + this.extraInt.get(k));
+                emitted.set(k, true);
+            }
+            j = j + 1;
+        }
+        string[] bks = this.extraBool.keys();
+        int b = 0;
+        while (b < bks.length()) {
+            string k = bks[b];
+            if (JwtClaims.isRegisteredKey(k) == false && emitted.has(k) == false) {
+                if (this.extraBool.get(k)) {
+                    entries.push(JwtJson.escapeString(k) + ":true");
+                } else {
+                    entries.push(JwtJson.escapeString(k) + ":false");
+                }
+                emitted.set(k, true);
+            }
+            b = b + 1;
+        }
+        return "{" + entries.join(",") + "}";
+    }
+
+    /// Parses RFC 7519 JWT payload JSON strictly rejecting wrong-type `exp`/`nbf`/`iat`/`iss`/`sub`/`jti`/`aud`.
+    public static func fromJson(string raw): JwtClaims {
+        JwtJsonObject parsed = JwtJson.parseObjectStrict(raw);
+        JwtClaims c = new JwtClaims();
+
+        // Enforce strict RFC 7519 types on registered claims (prevents "exp": "1000" or "nbf": null bypass!)
+        if (parsed.keyKinds.has("exp")) {
+            if (parsed.keyKinds.get("exp") != "int") {
+                throw new JwtError("JWT 'exp' claim must be a JSON NumericDate number");
+            }
+            c.exp = parsed.ints.get("exp");
+            c.hasExp = true;
+        }
+        if (parsed.keyKinds.has("nbf")) {
+            if (parsed.keyKinds.get("nbf") != "int") {
+                throw new JwtError("JWT 'nbf' claim must be a JSON NumericDate number");
+            }
+            c.nbf = parsed.ints.get("nbf");
+            c.hasNbf = true;
+        }
+        if (parsed.keyKinds.has("iat")) {
+            if (parsed.keyKinds.get("iat") != "int") {
+                throw new JwtError("JWT 'iat' claim must be a JSON NumericDate number");
+            }
+            c.iat = parsed.ints.get("iat");
+            c.hasIat = true;
+        }
+        if (parsed.keyKinds.has("sub")) {
+            if (parsed.keyKinds.get("sub") != "str") {
+                throw new JwtError("JWT 'sub' claim must be a JSON string");
+            }
+            c.sub = parsed.strs.get("sub");
+        }
+        if (parsed.keyKinds.has("iss")) {
+            if (parsed.keyKinds.get("iss") != "str") {
+                throw new JwtError("JWT 'iss' claim must be a JSON string");
+            }
+            c.iss = parsed.strs.get("iss");
+        }
+        if (parsed.keyKinds.has("jti")) {
+            if (parsed.keyKinds.get("jti") != "str") {
+                throw new JwtError("JWT 'jti' claim must be a JSON string");
+            }
+            c.jti = parsed.strs.get("jti");
+        }
+        if (parsed.keyKinds.has("aud")) {
+            string audKind = parsed.keyKinds.get("aud");
+            if (audKind == "str") {
+                string a = parsed.strs.get("aud");
+                c.aud = a;
+                c.audiences = [a];
+            } else if (audKind == "str_arr") {
+                string[] arr = parsed.strArrays.get("aud");
+                c.audiences = arr;
+                if (arr.length() > 0) {
+                    c.aud = arr[0];
+                }
+            } else {
+                throw new JwtError("JWT 'aud' claim must be a JSON string or array of strings");
+            }
+        }
+
+        string[] sks = parsed.strs.keys();
+        int i = 0;
+        while (i < sks.length()) {
+            string k = sks[i];
+            if (JwtClaims.isRegisteredKey(k) == false) {
+                c.extra.set(k, parsed.strs.get(k));
+            }
+            i = i + 1;
+        }
+        string[] iks = parsed.ints.keys();
+        int j = 0;
+        while (j < iks.length()) {
+            string k = iks[j];
+            if (JwtClaims.isRegisteredKey(k) == false) {
+                c.extraInt.set(k, parsed.ints.get(k));
+            }
+            j = j + 1;
+        }
+        string[] bks = parsed.bools.keys();
+        int b = 0;
+        while (b < bks.length()) {
+            string k = bks[b];
+            c.extraBool.set(k, parsed.bools.get(k));
+            b = b + 1;
+        }
+        return c;
+    }
+}

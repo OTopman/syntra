@@ -1,0 +1,28 @@
+// Shared assertion & compact JSON field extraction helpers for E2E verification.
+
+public func assertTrue(bool cond, string msg): void {
+    if (!cond) {
+        throw new ValueError("ASSERTION FAILED: " + msg);
+    }
+}
+
+public func assertEqInt(int actual, int expected, string msg): void {
+    if (actual != expected) {
+        throw new ValueError("ASSERTION FAILED (" + msg + "): expected " + expected + ", got " + actual);
+    }
+}
+
+/// Extracts a string value for `"key":"value"` from a compact JSON payload.
+public func jsonField(string json, string key): string {
+    string needle = "\"" + key + "\":\"";
+    int idx = json.indexOf(needle);
+    if (idx < 0) {
+        return "";
+    }
+    int start = idx + needle.length();
+    int end = start;
+    while (end < json.length() && json.charAt(end) != "\"") {
+        end = end + 1;
+    }
+    return json.slice(start, end);
+}

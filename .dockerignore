@@ -1,0 +1,16 @@
+.git
+.github
+target
+**/target
+node_modules
+**/node_modules
+editors
+docs
+benchmarks
+audit_output
+examples/my_app
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.vsix
+.DS_Store

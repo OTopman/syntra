@@ -1,0 +1,115 @@
+// Database module: opens on-disk SQLite WAL via Kestrel, runs CLI-generated migrations,
+// and idempotently seeds initial demo riders and drivers (safe across server restarts).
+import "file";
+import "kestrel";
+import "generated/kestrel";
+import "config";
+
+public class DemoAccounts {
+    public User riderA;
+    public User riderB;
+    public User driver1;
+
+    new(User rA, User rB, User drv) {
+        this.riderA = rA;
+        this.riderB = rB;
+        this.driver1 = drv;
+    }
+}
+
+public class DatabaseModule {
+    public Kestrel db;
+    public string dbPath;
+    public int loadedMigrations;
+    public int appliedMigrations;
+
+    new(AppConfig cfg, bool resetFile) {
+        this.dbPath = cfg.dbPath;
+        if (resetFile && File.exists(this.dbPath)) {
+            DatabaseModule.cleanupFiles(this.dbPath);
+        }
+
+        this.db = Kestrel.sqlite(this.dbPath)
+            .wal(true)
+            .foreignKeys(true)
+            .busyTimeoutMs(cfg.dbBusyTimeoutMs);
+
+        MigrationFile[] migs = MigrationRunner.loadDirectory(cfg.migrationsDir);
+        this.loadedMigrations = migs.length();
+        string[] applied = MigrationRunner.applyAll(this.db.engine(), migs);
+        this.appliedMigrations = applied.length();
+    }
+
+    private func ensureUser(string email, string name, string role, int walletCents, string passwordHash): User {
+        Maybe<User> existing = this.db.users.findByEmail(email);
+        if (existing.hasValue()) {
+            return existing.unwrap();
+        }
+        return this.db.users.create()
+            .email(email)
+            .name(name)
+            .role(role)
+            .walletCents(walletCents)
+            .passwordHash(passwordHash)
+            .save();
+    }
+
+    /// Idempotently seeds demo riders and an online driver profile.
+    /// Safe to call on every persistent server boot without duplicating rows or resetting wallets.
+    public func seedDemoAccounts(): DemoAccounts {
+        User riderA = this.ensureUser(
+            "ada@syntraride.app",
+            "Ada Lovelace",
+            UserRole.RIDER,
+            10000,
+            "argon2id$ada"
+        );
+        User riderB = this.ensureUser(
+            "grace@syntraride.app",
+            "Grace Hopper",
+            UserRole.RIDER,
+            8000,
+            "argon2id$grace"
+        );
+        User driver1 = this.ensureUser(
+            "kofi@syntraride.app",
+            "Kofi Mensah",
+            UserRole.DRIVER,
+            2000,
+            "argon2id$kofi"
+        );
+
+        // Create driver profile only if not already seeded
+        FindOnlineDriversRow[] existingDrivers = this.db.findOnlineDrivers(0.0, 50);
+        bool hasProfile = false;
+        int i = 0;
+        while (i < existingDrivers.length()) {
+            if (existingDrivers[i].plateNo == "SYN-2026") {
+                hasProfile = true;
+                break;
+            }
+            i = i + 1;
+        }
+        if (!hasProfile) {
+            this.db.driverProfiles.create()
+                .userId(driver1.id)
+                .plateNo("SYN-2026")
+                .vehicle("Toyota Camry Hybrid")
+                .online(true)
+                .rating(4.95)
+                .save();
+        }
+
+        return new DemoAccounts(riderA, riderB, driver1);
+    }
+
+    public func close(): void {
+        this.db.close();
+    }
+
+    public static func cleanupFiles(string path): void {
+        if (File.exists(path)) { File.delete(path); }
+        if (File.exists(path + "-wal")) { File.delete(path + "-wal"); }
+        if (File.exists(path + "-shm")) { File.delete(path + "-shm"); }
+    }
+}

@@ -1,0 +1,203 @@
+// Rides domain service: encapsulates ride queries, ride creation (with atomic Redis Lua
+// rate limiting), distributed-lock driver dispatch & atomic ACID wallet settlement + S3
+// receipt upload, and presigned receipt retrieval.
+import "kestrel";
+import "redis";
+import "storage";
+import "string_builder";
+import "telemetry";
+import "generated/kestrel";
+import "modules/realtime/realtime_module";
+
+public class CreateRideOutcome {
+    public bool allowed;
+    public int retryAfterSec;
+    public string rideJson;
+
+    new(bool ok, int retrySec, string json) {
+        this.allowed = ok;
+        this.retryAfterSec = retrySec;
+        this.rideJson = json;
+    }
+}
+
+public class DispatchOutcome {
+    public int statusCode;
+    public string bodyJson;
+
+    new(int code, string json) {
+        this.statusCode = code;
+        this.bodyJson = json;
+    }
+}
+
+public class ReceiptOutcome {
+    public int statusCode;
+    public string bodyJson;
+
+    new(int code, string json) {
+        this.statusCode = code;
+        this.bodyJson = json;
+    }
+}
+
+public class RideLookupOutcome {
+    public int statusCode;
+    public string bodyJson;
+
+    new(int code, string json) {
+        this.statusCode = code;
+        this.bodyJson = json;
+    }
+}
+
+public class RidesService {
+    private Kestrel db;
+    private RedisPool redisPool;
+    private S3Client s3;
+    private Tracer tracer;
+    private RealtimeModule realtime;
+
+    new(Kestrel database, RedisPool pool, S3Client storageClient, Tracer traceClient, RealtimeModule rt) {
+        this.db = database;
+        this.redisPool = pool;
+        this.s3 = storageClient;
+        this.tracer = traceClient;
+        this.realtime = rt;
+    }
+
+    /// Returns all rides serialized as a JSON array.
+    public func listRidesJson(): string {
+        Ride[] rides = this.db.rides.all();
+        StringBuilder sb = new StringBuilder();
+        sb.append("[");
+        int i = 0; 
+        while (i < rides.length()) {
+            if (i > 0) {
+                sb.append(",");
+            }
+            sb.append(rides[i].toJson());
+            i = i + 1;
+        }
+        sb.append("]");
+        return sb.toString();
+    }
+
+    /// Looks up a single ride by ID.
+    public func getRide(string rideId): RideLookupOutcome {
+        Maybe<Ride> rideOpt = this.db.rides.find(rideId);
+        if (rideOpt.isEmpty()) {
+            return new RideLookupOutcome(404, "{\"error\":\"ride_not_found\"}");
+        }
+        return new RideLookupOutcome(200, rideOpt.unwrap().toJson());
+    }
+
+    /// Creates a new ride after enforcing per-rider sliding-window rate limits (4 rides / 60s),
+    /// then publishes a real-time `ride.created` event to connected WebSocket subscribers.
+    public func createRide(string riderId, string pickup, string dropoff, int fareCents): CreateRideOutcome {
+        RateLimitResult rl = this.redisPool.checkRateLimit("rl:rides:" + riderId, 4, 60);
+        if (!rl.allowed) {
+            return new CreateRideOutcome(
+                false,
+                rl.retryAfterSec,
+                "{\"error\":\"rate_limited\",\"retryAfterSec\":" + rl.retryAfterSec + "}"
+            );
+        }
+
+        Ride created = this.db.rides.create()
+            .riderId(riderId)
+            .pickup(pickup)
+            .dropoff(dropoff)
+            .fareCents(fareCents)
+            .status(RideStatus.REQUESTED)
+            .save();
+
+        this.realtime.publishRideEvent(
+            "{\"event\":\"ride.created\",\"rideId\":\"" + created.id + "\",\"fareCents\":" + fareCents + "}"
+        );
+        return new CreateRideOutcome(true, 0, created.toJson());
+    }
+
+    /// Dispatches and settles a ride under a Redis distributed lock on `driverId`,
+    /// uploads the signed JSON receipt to S3, updates ride & wallets atomically in a Kestrel ACID tx,
+    /// and broadcasts `ride.completed` to real-time subscribers.
+    public func dispatchAndSettle(string rideId, string driverId): DispatchOutcome {
+        RedisLock? lkOpt = null;
+        int attempt = 0;
+        while (attempt < 40 && lkOpt == null) {
+            lkOpt = this.redisPool.acquireLock("lock:driver:" + driverId, 5000);
+            if (lkOpt == null) {
+                Task.sleep(15);
+            }
+            attempt = attempt + 1;
+        }
+        if (lkOpt == null) {
+            return new DispatchOutcome(409, "{\"error\":\"driver_busy\"}");
+        }
+
+        RedisLock drvLock = lkOpt!;
+        try {
+            Span dispSpan = this.tracer.startSpanWithKind("ride.dispatch_and_settle", SpanKind.Internal);
+            dispSpan.setAttr("ride.id", rideId);
+            dispSpan.setAttr("driver.id", driverId);
+            try {
+                Maybe<Ride> rideOpt = this.db.rides.find(rideId);
+                if (rideOpt.isEmpty()) {
+                    dispSpan.setOk();
+                    return new DispatchOutcome(404, "{\"error\":\"ride_not_found\"}");
+                }
+                Ride rSnapshot = rideOpt.unwrap();
+                string receiptKey = "receipts/" + rideId + ".json";
+
+                string receiptJson = "{\"rideId\":\"" + rideId + "\",\"riderId\":\"" + rSnapshot.riderId
+                    + "\",\"driverId\":\"" + driverId + "\",\"fareCents\":" + rSnapshot.fareCents
+                    + ",\"status\":\"completed\"}";
+                this.s3.putText(receiptKey, receiptJson, "application/json");
+
+                this.db.transaction((Kestrel tx) => {
+                    tx.rides.update(rideId)
+                        .driverId(driverId)
+                        .status(RideStatus.COMPLETED)
+                        .receiptKey(receiptKey)
+                        .save();
+                    tx.users.update(rSnapshot.riderId).decrementWalletCents(rSnapshot.fareCents).save();
+                    tx.users.update(driverId).incrementWalletCents(rSnapshot.fareCents).save();
+                });
+
+                this.realtime.publishRideEvent(
+                    "{\"event\":\"ride.completed\",\"rideId\":\"" + rideId + "\",\"receiptKey\":\"" + receiptKey + "\"}"
+                );
+                dispSpan.setOk();
+                return new DispatchOutcome(
+                    200,
+                    "{\"rideId\":\"" + rideId + "\",\"status\":\"completed\",\"receiptKey\":\"" + receiptKey + "\"}"
+                );
+            } catch (err) {
+                dispSpan.setError(err.message);
+                throw;
+            } finally {
+                this.tracer.finishSpan(dispSpan);
+            }
+        } finally {
+            this.redisPool.releaseLock(drvLock);
+        }
+    }
+
+    /// Looks up a completed ride's summary via Kestrel typed SQL and mints a 5-minute S3 SigV4 presigned URL.
+    public func getReceipt(string rideId): ReceiptOutcome {
+        Maybe<GetRideReceiptSummaryRow> sumOpt = this.db.getRideReceiptSummary(rideId);
+        if (sumOpt.isEmpty()) {
+            return new ReceiptOutcome(404, "{\"error\":\"ride_not_found\"}");
+        }
+        GetRideReceiptSummaryRow row = sumOpt.unwrap();
+        if (!row.hasReceiptKey) {
+            return new ReceiptOutcome(409, "{\"error\":\"receipt_not_ready\"}");
+        }
+        string url = this.s3.presignGetUrl(row.receiptKey, 300);
+        return new ReceiptOutcome(
+            200,
+            "{\"rideId\":\"" + row.id + "\",\"rider\":\"" + row.riderName
+                + "\",\"driver\":\"" + row.driverName + "\",\"presignedUrl\":\"" + url + "\"}"
+        );
+    }
+}

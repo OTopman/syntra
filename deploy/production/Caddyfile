@@ -1,0 +1,70 @@
+# Production Caddy Reverse Proxy for Syntra HTTP/1.1 + RFC 6455 WebSocket Services
+#
+# - Local / Docker verification (default): SITE_ADDRESS=":80"
+# - Production HTTPS (automatic Let's Encrypt TLS 1.3 + HTTP/2 + HTTP/3):
+#     SITE_ADDRESS="api.yourdomain.com"
+#
+# Caddy terminates TLS, upgrades clients to HTTP/2 & HTTP/3, strips server banners,
+# enforces security headers & request body limits, compresses JSON/text with zstd/gzip,
+# and proxies WebSocket upgrades transparently to the native Linux epoll Syntra binary.
+
+{
+	admin off
+	servers {
+		timeouts {
+			read_body   15s
+			read_header 10s
+			write       30s
+			idle        120s
+		}
+	}
+}
+
+{$SITE_ADDRESS::80} {
+	encode zstd gzip
+
+	request_body {
+		max_size 10MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	# Block external scraping of /metrics unless routed on an internal monitoring network
+	@metrics path /metrics
+	handle @metrics {
+		@internal remote_ip 127.0.0.1/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ::1
+		handle @internal {
+			reverse_proxy api:8080
+		}
+		respond "Forbidden" 403
+	}
+
+	# WebSocket endpoints (transparent RFC 6455 upgrade + long idle timeout)
+	@ws path /ws/*
+	handle @ws {
+		reverse_proxy api:8080 {
+			flush_interval -1
+			transport http {
+				read_timeout 0
+				write_timeout 30s
+			}
+		}
+	}
+
+	# Standard REST API + Swagger UI + Health
+	handle {
+		reverse_proxy api:8080 {
+			health_uri /health
+			health_interval 15s
+			health_timeout 3s
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+}

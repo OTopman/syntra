@@ -1,0 +1,58 @@
+// SyntraRide Real-Time Platform Schema (SQLite WAL on disk)
+source('sqlite');
+
+
+defineTable('users', {
+    id:           col.uuid().primaryKey().defaultRandom(),
+    email:        col.varchar(255).notNull().unique(),
+    name:         col.varchar(120).notNull().column('full_name'),
+    role:         col.enum(['rider', 'driver', 'admin']).notNull().default('rider'),
+    walletCents:  col.int().notNull().default(0),
+    passwordHash: col.text().notNull().hidden(),
+    deletedAt:    col.timestamp().softDelete(),
+    createdAt:    col.timestamp().notNull().defaultNow(),
+    updatedAt:    col.timestamp().notNull().defaultNow().onUpdateNow(),
+    driverProfile: rel.hasOne(() => driver_profiles.userId),
+    riderRides:    rel.hasMany(() => rides.riderId),
+    driverRides:   rel.hasMany(() => rides.driverId),
+});
+
+defineTable('driver_profiles', {
+    id:        col.uuid().primaryKey().defaultRandom(),
+    userId:    col.uuid().notNull().unique().references(() => users.id, { onDelete: 'cascade' }),
+    plateNo:   col.varchar(32).notNull().unique(),
+    vehicle:   col.varchar(120).notNull(),
+    online:    col.boolean().notNull().default(true),
+    rating:    col.float().notNull().default(5.0),
+
+    user:      rel.belongsTo(() => users),
+});
+
+defineTable('rides', {
+    id:          col.uuid().primaryKey().defaultRandom(),
+    riderId:     col.uuid().notNull().references(() => users.id),
+    driverId:    col.uuid().references(() => users.id),
+    pickup:      col.varchar(200).notNull(),
+    dropoff:     col.varchar(200).notNull(),
+    fareCents:   col.int().notNull(),
+    status:      col.enum(['requested', 'completed', 'cancelled']).notNull().default('requested'),
+    receiptKey:  col.varchar(255),
+    createdAt:   col.timestamp().notNull().defaultNow(),
+    updatedAt:   col.timestamp().notNull().defaultNow().onUpdateNow(),
+
+    rider:       rel.belongsTo(() => users, { foreignKey: 'riderId' }),
+    driver:      rel.belongsTo(() => users, { foreignKey: 'driverId' }),
+}, (t) => [
+    t.index('idx_rides_status_created').on(t.status, t.createdAt.desc()),
+    t.trigger('rides_audit_insert').afterInsert("INSERT INTO audit_events (entity, entity_id, event_type) VALUES ('ride', NEW.id, 'created');"),
+]);
+
+defineTable('audit_events', {
+    id:        col.int().primaryKey().autoIncrement(),
+    entity:    col.varchar(64).notNull(),
+    entityId:  col.varchar(64).notNull(),
+    eventType: col.varchar(64).notNull(),
+    createdAt: col.timestamp().notNull().defaultNow(),
+});
+
+

@@ -1,0 +1,9 @@
+// Package.syn - Kestrel Standalone Community Database Package for Syntra
+package Config {
+    name = "kestrel"
+    version = "0.1.0"
+    edition = "2026"
+
+    dependencies = [
+    ]
+}

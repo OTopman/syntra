@@ -1,0 +1,6 @@
+syntraride.db
+syntraride.db-wal
+syntraride.db-shm
+*.db
+*.db-wal
+*.db-shm

@@ -1,0 +1,184 @@
+// Kestrel SQLite3 Driver — thread-safe ACID locking, exact NULL/int64/float64/BLOB fidelity, leak-free open
+import "sqlite";
+import "config";
+import "types";
+import "drivers/driver";
+
+public class SqliteDriver implements DbDriver {
+    private SqliteDb db;
+    private Mutex txLock;
+    private bool isClosed;
+
+    new(KestrelConfig cfg) {
+        SqliteDb opened = SqliteDb.open(cfg.path);
+        this.db = opened;
+        this.txLock = new Mutex();
+        this.isClosed = false;
+        try {
+            if (cfg.foreignKeys) {
+                this.db.exec("PRAGMA foreign_keys = ON;");
+            }
+            if (cfg.busyTimeoutMs > 0) {
+                this.db.exec("PRAGMA busy_timeout = " + cfg.busyTimeoutMs + ";");
+            }
+            if (cfg.walMode && cfg.path != ":memory:") {
+                this.db.enableWal();
+            }
+        } catch (e) {
+            this.isClosed = true;
+            try { this.db.close(); } catch (ce) {}
+            throw e;
+        }
+    }
+
+    private func ensureOpen(): void {
+        if (this.isClosed) {
+            throw new DatabaseError("[KESTREL_CONNECTION] SQLite connection is closed");
+        }
+    }
+
+    private static func bindParams(SqliteStmt stmt, Param[] params): void {
+        int i = 0;
+        int n = params.length();
+        while (i < n) {
+            Param p = params[i];
+            int pos = i + 1;
+            if (p.kind == "null") {
+                stmt.bindNull(pos);
+            } else if (p.kind == "int") {
+                stmt.bindInt(pos, p.intVal);
+            } else if (p.kind == "float") {
+                stmt.bindFloat(pos, p.floatVal);
+            } else if (p.kind == "bool") {
+                if (p.boolVal) {
+                    stmt.bindInt(pos, 1);
+                } else {
+                    stmt.bindInt(pos, 0);
+                }
+            } else if (p.kind == "bytes") {
+                stmt.bindBlob(pos, p.bytesVal);
+            } else {
+                stmt.bindText(pos, p.strVal);
+            }
+            i = i + 1;
+        }
+    }
+
+    public func dialectName(): string {
+        return "sqlite";
+    }
+
+    /// Acquires exclusive ACID transaction lock for the lifetime of a `KestrelEngine` transaction scope.
+    public func acquireTxLock(): void {
+        this.txLock.lock();
+    }
+
+    /// Releases exclusive ACID transaction lock after `COMMIT` or `ROLLBACK`.
+    public func releaseTxLock(): void {
+        this.txLock.unlock();
+    }
+
+    public func ping(): bool {
+        this.txLock.lock();
+        try {
+            if (this.isClosed) {
+                return false;
+            }
+            Rows r = this.queryLocked("SELECT 1 AS ok", []);
+            return r.length() == 1 && r.at(0).getInt("ok") == 1;
+        } finally {
+            this.txLock.unlock();
+        }
+    }
+
+    public func queryLocked(string sql, Param[] params): Rows {
+        this.ensureOpen();
+        SqliteStmt stmt = this.db.prepare(sql);
+        try {
+            SqliteDriver.bindParams(stmt, params);
+            Row[] outRows = [];
+            while (stmt.step()) {
+                Row row = new Row();
+                int cols = stmt.columnCount();
+                int c = 0;
+                while (c < cols) {
+                    string colName = stmt.columnName(c);
+                    int colType = stmt.columnType(c);
+                    // SQLite storage classes: 1=INT, 2=FLOAT, 3=TEXT, 4=BLOB, 5=NULL
+                    if (colType == 5) {
+                        row.setNull(colName);
+                    } else if (colType == 1) {
+                        row.setInt(colName, stmt.getInt(c));
+                    } else if (colType == 2) {
+                        row.setFloat(colName, stmt.getFloat(c));
+                    } else if (colType == 4) {
+                        row.setBytes(colName, stmt.getBlob(c));
+                    } else {
+                        row.setString(colName, stmt.getText(c));
+                    }
+                    c = c + 1;
+                }
+                outRows.push(row);
+            }
+            return new Rows(outRows, this.db.changes(), this.db.lastInsertRowId());
+        } finally {
+            stmt.close();
+        }
+    }
+
+    public func executeLocked(string sql, Param[] params): ExecResult {
+        this.ensureOpen();
+        SqliteStmt stmt = this.db.prepare(sql);
+        try {
+            SqliteDriver.bindParams(stmt, params);
+            stmt.run();
+            return new ExecResult(this.db.changes(), this.db.lastInsertRowId());
+        } finally {
+            stmt.close();
+        }
+    }
+
+    public func execScriptLocked(string sql): void {
+        this.ensureOpen();
+        this.db.exec(sql);
+    }
+
+    public func query(string sql, Param[] params): Rows {
+        this.txLock.lock();
+        try {
+            return this.queryLocked(sql, params);
+        } finally {
+            this.txLock.unlock();
+        }
+    }
+
+    public func execute(string sql, Param[] params): ExecResult {
+        this.txLock.lock();
+        try {
+            return this.executeLocked(sql, params);
+        } finally {
+            this.txLock.unlock();
+        }
+    }
+
+    public func execScript(string sql): void {
+        this.txLock.lock();
+        try {
+            this.execScriptLocked(sql);
+        } finally {
+            this.txLock.unlock();
+        }
+    }
+
+    public func close(): void {
+        this.txLock.lock();
+        try {
+            if (!this.isClosed) {
+                this.db.close();
+                this.isClosed = true;
+            }
+        } finally {
+            this.txLock.unlock();
+        }
+    }
+}

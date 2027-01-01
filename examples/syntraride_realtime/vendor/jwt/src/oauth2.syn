@@ -1,0 +1,289 @@
+// Production-Hardened OAuth2 Authorization Code Flow + RFC 7636 PKCE (S256)
+// Supports RFC 6749 §2.3.1 client_secret_basic & client_secret_post, OIDC nonce, bounded error parsing, and timeouts.
+
+import "crypto";
+import "http";
+import "claims";
+
+/// RFC 7636 PKCE verifier + S256 challenge pair (`BASE64URL(SHA256(verifier))`).
+public class PkcePair {
+    public string verifier;
+    public string challenge;
+    public string method;
+
+    new(string ver, string chal) {
+        this.verifier = ver;
+        this.challenge = chal;
+        this.method = "S256";
+    }
+}
+
+/// OAuth2 / OIDC provider configuration.
+public class OAuth2Config {
+    public string clientId;
+    public string clientSecret;
+    public string authUrl;
+    public string tokenHost;
+    public int tokenPort;
+    public string tokenPath;
+    public bool tokenUseTls;
+    public string caCertPath;
+    public string redirectUri;
+    public bool useClientSecretPost;
+    public int ioTimeoutMs;
+
+    new(
+        string id,
+        string secret,
+        string authorizationEndpoint,
+        string tokHost,
+        int tokPort,
+        string tokPath,
+        bool useTls,
+        string redirect
+    ) {
+        this.clientId = id;
+        this.clientSecret = secret;
+        this.authUrl = authorizationEndpoint;
+        this.tokenHost = tokHost;
+        this.tokenPort = tokPort;
+        this.tokenPath = tokPath;
+        this.tokenUseTls = useTls;
+        this.caCertPath = "";
+        this.redirectUri = redirect;
+        this.useClientSecretPost = false; // Default RFC 6749 §2.3.1 HTTP Basic auth
+        this.ioTimeoutMs = 10000;
+    }
+
+    public func caCert(string pemPath): OAuth2Config {
+        this.caCertPath = pemPath;
+        return this;
+    }
+
+    /// Switches confidential client authentication to form-body `client_secret_post` instead of HTTP Basic.
+    public func clientSecretPost(bool enable): OAuth2Config {
+        this.useClientSecretPost = enable;
+        return this;
+    }
+
+    public func timeoutMs(int ms): OAuth2Config {
+        this.ioTimeoutMs = ms;
+        return this;
+    }
+}
+
+/// Parsed OAuth2 / OIDC token endpoint response.
+public class OAuth2Token {
+    public string accessToken;
+    public string tokenType;
+    public int expiresIn;
+    public string refreshToken;
+    public string idToken;
+    public string scope;
+
+    new(string access, string typ, int expIn, string refresh, string idTok, string sc) {
+        this.accessToken = access;
+        this.tokenType = typ;
+        this.expiresIn = expIn;
+        this.refreshToken = refresh;
+        this.idToken = idTok;
+        this.scope = sc;
+    }
+}
+
+/// Static OAuth2 / PKCE cryptographic & URL-encoding utilities.
+public class OAuth2 {
+    /// Generates a cryptographically secure RFC 7636 PKCE `S256` verifier & challenge pair.
+    public static func generatePkce(): PkcePair {
+        string verifier = Base64.encodeUrl(SecureRandom.bytes(32));
+        int[] hash = Sha256.digest(Sha256.utf8Bytes(verifier));
+        string challenge = Base64.encodeUrl(hash);
+        return new PkcePair(verifier, challenge);
+    }
+
+    /// Computes the RFC 7636 `S256` challenge for an existing verifier string.
+    public static func pkceChallengeS256(string verifier): string {
+        return Base64.encodeUrl(Sha256.digest(Sha256.utf8Bytes(verifier)));
+    }
+
+    /// Generates an unguessable 128-bit URL-safe OAuth2 CSRF `state` or OIDC `nonce` token.
+    public static func generateState(): string {
+        return Base64.encodeUrl(SecureRandom.bytes(16));
+    }
+
+    /// RFC 3986 percent-encoding for OAuth2 query & `application/x-www-form-urlencoded` values.
+    public static func urlEncode(string s): string {
+        string hex = "0123456789ABCDEF";
+        int[] bytes = Sha256.utf8Bytes(s);
+        string[] parts = [];
+        int i = 0;
+        while (i < bytes.length()) {
+            int b = bytes[i] & 255;
+            bool unreserved = (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57)
+                || b == 45 || b == 95 || b == 46 || b == 126;
+            if (unreserved) {
+                parts.push(String.fromCharCode(b));
+            } else {
+                parts.push("%");
+                parts.push(hex.charAt((b >> 4) & 15));
+                parts.push(hex.charAt(b & 15));
+            }
+            i = i + 1;
+        }
+        return parts.join("");
+    }
+}
+
+/// OAuth2 Authorization Code + PKCE client supporting `authorizationUrl`, `exchangeCode`, and `refreshToken`.
+public class OAuth2Client {
+    public OAuth2Config cfg;
+
+    new(OAuth2Config c) {
+        this.cfg = c;
+    }
+
+    /// Builds the provider authorization redirect URL with PKCE `S256` and CSRF `state`.
+    public func authorizationUrl(string[] scopes, string state, string pkceChallenge): string {
+        return this.authorizationUrlWithNonce(scopes, state, pkceChallenge, "", null);
+    }
+
+    /// Builds the provider authorization URL with optional OIDC `nonce` and provider-specific extra parameters.
+    public func authorizationUrlWithNonce(
+        string[] scopes,
+        string state,
+        string pkceChallenge,
+        string nonce,
+        Map<string, string>? extraParams
+    ): string {
+        string sep = "?";
+        if (this.cfg.authUrl.indexOf("?") >= 0) {
+            sep = "&";
+        }
+        string q = "response_type=code"
+            + "&client_id=" + OAuth2.urlEncode(this.cfg.clientId)
+            + "&redirect_uri=" + OAuth2.urlEncode(this.cfg.redirectUri);
+        if (scopes.length() > 0) {
+            q = q + "&scope=" + OAuth2.urlEncode(scopes.join(" "));
+        }
+        if (state.length() > 0) {
+            q = q + "&state=" + OAuth2.urlEncode(state);
+        }
+        if (nonce.length() > 0) {
+            q = q + "&nonce=" + OAuth2.urlEncode(nonce);
+        }
+        if (pkceChallenge.length() > 0) {
+            q = q + "&code_challenge=" + OAuth2.urlEncode(pkceChallenge)
+                + "&code_challenge_method=S256";
+        }
+        if (extraParams != null) {
+            string[] ks = extraParams.keys();
+            int i = 0;
+            while (i < ks.length()) {
+                q = q + "&" + OAuth2.urlEncode(ks[i]) + "=" + OAuth2.urlEncode(extraParams.get(ks[i]));
+                i = i + 1;
+            }
+        }
+        return this.cfg.authUrl + sep + q;
+    }
+
+    private func postTokenForm(string formBody): OAuth2Token {
+        Map<string, string> headers = new Map<string, string>();
+        headers.set("Accept", "application/json");
+        string bodyToSend = formBody;
+        if (this.cfg.clientSecret.length() > 0) {
+            if (this.cfg.useClientSecretPost) {
+                bodyToSend = bodyToSend
+                    + "&client_id=" + OAuth2.urlEncode(this.cfg.clientId)
+                    + "&client_secret=" + OAuth2.urlEncode(this.cfg.clientSecret);
+            } else {
+                // RFC 6749 §2.3.1 HTTP Basic authentication (URL-encoded id:secret -> Base64)
+                string cred = OAuth2.urlEncode(this.cfg.clientId) + ":" + OAuth2.urlEncode(this.cfg.clientSecret);
+                headers.set("Authorization", "Basic " + Base64.encodeString(cred));
+            }
+        } else {
+            bodyToSend = bodyToSend + "&client_id=" + OAuth2.urlEncode(this.cfg.clientId);
+        }
+
+        HttpResponse? resOpt = null;
+        try {
+            resOpt = HttpClient.requestBytesWithOptions(
+                "POST",
+                this.cfg.tokenHost,
+                this.cfg.tokenPort,
+                this.cfg.tokenUseTls,
+                this.cfg.tokenPath,
+                Sha256.utf8Bytes(bodyToSend),
+                "application/x-www-form-urlencoded",
+                headers,
+                this.cfg.caCertPath,
+                this.cfg.ioTimeoutMs
+            );
+        } catch (e) {
+            throw new JwtError("OAuth2 token request transport error: " + e.message);
+        }
+
+        HttpResponse res = resOpt!;
+        if (res.isValid == false) {
+            throw new JwtError("OAuth2 token endpoint returned truncated or malformed HTTP response");
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            // Parse RFC 6749 §5.2 JSON error safely without echoing huge raw proxy HTML
+            string errSummary = "";
+            try {
+                JwtJsonObject errObj = JwtJson.parseObjectStrict(res.body);
+                if (errObj.strs.has("error")) {
+                    errSummary = errObj.strs.get("error");
+                    if (errObj.strs.has("error_description")) {
+                        errSummary = errSummary + ": " + errObj.strs.get("error_description");
+                    }
+                }
+            } catch (e) {
+            }
+            if (errSummary.length() == 0) {
+                int cap = res.body.length();
+                if (cap > 256) { cap = 256; }
+                errSummary = res.body.slice(0, cap);
+            }
+            throw new JwtError("OAuth2 token endpoint returned HTTP " + res.statusCode + " (" + errSummary + ")");
+        }
+
+        JwtJsonObject parsed = JwtJson.parseObjectStrict(res.body);
+        if (parsed.strs.has("access_token") == false || parsed.strs.get("access_token").length() == 0) {
+            throw new JwtError("OAuth2 token response missing required non-empty 'access_token'");
+        }
+        if (parsed.strs.has("token_type") == false || parsed.strs.get("token_type").length() == 0) {
+            throw new JwtError("OAuth2 token response missing required non-empty 'token_type'");
+        }
+        string access = parsed.strs.get("access_token");
+        string tokType = parsed.strs.get("token_type");
+        int expIn = 0;
+        if (parsed.ints.has("expires_in")) { expIn = parsed.ints.get("expires_in"); }
+        string refresh = "";
+        if (parsed.strs.has("refresh_token")) { refresh = parsed.strs.get("refresh_token"); }
+        string idTok = "";
+        if (parsed.strs.has("id_token")) { idTok = parsed.strs.get("id_token"); }
+        string sc = "";
+        if (parsed.strs.has("scope")) { sc = parsed.strs.get("scope"); }
+        return new OAuth2Token(access, tokType, expIn, refresh, idTok, sc);
+    }
+
+    /// Exchanges an authorization `code` + PKCE `codeVerifier` for access/refresh/ID tokens.
+    public func exchangeCode(string code, string codeVerifier): OAuth2Token {
+        string form = "grant_type=authorization_code"
+            + "&code=" + OAuth2.urlEncode(code)
+            + "&redirect_uri=" + OAuth2.urlEncode(this.cfg.redirectUri);
+        if (codeVerifier.length() > 0) {
+            form = form + "&code_verifier=" + OAuth2.urlEncode(codeVerifier);
+        }
+        return this.postTokenForm(form);
+    }
+
+    /// Refreshes an expired access token using a `refresh_token`.
+    public func refreshToken(string refreshTok): OAuth2Token {
+        string form = "grant_type=refresh_token"
+            + "&refresh_token=" + OAuth2.urlEncode(refreshTok);
+        return this.postTokenForm(form);
+    }
+}

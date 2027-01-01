@@ -1,0 +1,546 @@
+// Real-Docker Full-Stack E2E Verification Suite
+// Tests ALL 5 Syntra packages + Async web.App + Live WebSockets against REAL Docker containers:
+//   - REAL PostgreSQL 16 (127.0.0.1:25432, SCRAM-SHA-256)
+//   - REAL Redis 7       (127.0.0.1:16379, AUTH + Lua EVAL + Locks + RateLimiter + Pub/Sub + PSUBSCRIBE + Binary)
+//   - REAL MinIO S3      (127.0.0.1:19000, SigV4 bucket creation + PUT/HEAD/GET/LIST/Presign/DELETE)
+//   - Live RFC 7517 JWKS (ES256 P-256) + Live OTLP /v1/traces + Live Prometheus /metrics
+import "crypto";
+import "datetime";
+import "file";
+import "http";
+import "net";
+import "string_builder";
+import "system";
+import "web";
+import "kestrel";
+import "redis";
+import "jwt";
+import "storage";
+import "telemetry";
+import "generated/kestrel";
+import "live_backends";
+
+func assertTrue(bool cond, string msg): void {
+    if (!cond) {
+        throw new ValueError("ASSERTION FAILED: " + msg);
+    }
+}
+
+func assertEqInt(int actual, int expected, string msg): void {
+    if (actual != expected) {
+        throw new ValueError("ASSERTION FAILED (" + msg + "): expected " + expected + ", got " + actual);
+    }
+}
+
+class RealDockerWsClient {
+    public TcpStream sock;
+    private int[] buf;
+    private int pos;
+
+    new(TcpStream s, int[] initialBuf) {
+        this.sock = s;
+        this.buf = initialBuf;
+        this.pos = 0;
+    }
+
+    public static func connect(string host, int port, string path): RealDockerWsClient {
+        TcpStream sock = TcpStream.connect(host, port);
+        sock.setReadTimeout(30000);
+        string wsKey = Base64.encode(System.secureRandomBytes(16));
+        string req = "GET " + path + " HTTP/1.1\r\n"
+            + "Host: " + host + ":" + port + "\r\n"
+            + "Upgrade: websocket\r\n"
+            + "Connection: Upgrade\r\n"
+            + "Sec-WebSocket-Key: " + wsKey + "\r\n"
+            + "Sec-WebSocket-Version: 13\r\n\r\n";
+        sock.write(req);
+
+        int[] raw = [];
+        int hdrEnd = -1;
+        while (hdrEnd < 0) {
+            int[] chunk = sock.readBytes(4096);
+            if (chunk.length() == 0) { throw new ValueError("WS handshake closed early"); }
+            int i = 0;
+            while (i < chunk.length()) { raw.push(chunk[i] & 255); i = i + 1; }
+            int k = 0;
+            while (k + 3 < raw.length()) {
+                if (raw[k] == 13 && raw[k + 1] == 10 && raw[k + 2] == 13 && raw[k + 3] == 10) {
+                    hdrEnd = k + 4;
+                    break;
+                }
+                k = k + 1;
+            }
+        }
+        int[] hdrBytes = [];
+        int hi = 0;
+        while (hi < hdrEnd) { hdrBytes.push(raw[hi]); hi = hi + 1; }
+        string hdrText = KestrelCodec.utf8BytesToString(hdrBytes);
+        assertTrue(hdrText.startsWith("HTTP/1.1 101"), "WS 101 Switching Protocols: " + hdrText);
+
+        int[] leftover = [];
+        int li = hdrEnd;
+        while (li < raw.length()) { leftover.push(raw[li]); li = li + 1; }
+        return new RealDockerWsClient(sock, leftover);
+    }
+
+    private func readExact(int count): int[] {
+        while (this.buf.length() - this.pos < count) {
+            int[] chunk = this.sock.readBytes(4096);
+            if (chunk.length() == 0) { throw new ValueError("WS EOF"); }
+            int i = 0;
+            while (i < chunk.length()) { this.buf.push(chunk[i] & 255); i = i + 1; }
+        }
+        int[] out = [];
+        int k = 0;
+        while (k < count) { out.push(this.buf[this.pos + k]); k = k + 1; }
+        this.pos = this.pos + count;
+        return out;
+    }
+
+    public func readTextFrame(): string {
+        while (true) {
+            int[] h2 = this.readExact(2);
+            int opcode = h2[0] & 15;
+            int len7 = h2[1] & 127;
+            int payLen = len7;
+            if (len7 == 126) {
+                int[] ext = this.readExact(2);
+                payLen = ((ext[0] & 255) << 8) | (ext[1] & 255);
+            } else if (len7 == 127) {
+                int[] ext = this.readExact(8);
+                payLen = ((ext[4] & 255) << 24) | ((ext[5] & 255) << 16) | ((ext[6] & 255) << 8) | (ext[7] & 255);
+            }
+            int[] payload = [];
+            if (payLen > 0) { payload = this.readExact(payLen); }
+            if (opcode == 1) { return KestrelCodec.utf8BytesToString(payload); }
+            if (opcode == 8) { throw new ValueError("WS closed by server"); }
+        }
+        return "";
+    }
+
+    public func close(): void {
+        try { this.sock.close(); } catch (e) {}
+    }
+}
+
+func jsonField(string json, string key): string {
+    string needle = "\"" + key + "\":\"";
+    int idx = json.indexOf(needle);
+    if (idx < 0) { return ""; }
+    int start = idx + needle.length();
+    int end = start;
+    while (end < json.length() && json.charAt(end) != "\"") { end = end + 1; }
+    return json.slice(start, end);
+}
+
+func ensureMinioBucket(S3Config cfg): void {
+    string uri = "/" + SigV4.uriEncode(cfg.bucket, true);
+    SigV4SignedHeaders signed = SigV4.signRequest(cfg, "PUT", uri, [], [], "", DateTime.nowUtc());
+    HttpResponse res = HttpClient.requestWithHeaders("PUT", cfg.host, cfg.port, uri, "", "", signed.headers);
+    assertTrue(res.statusCode == 200 || res.statusCode == 409, "MinIO create bucket '" + cfg.bucket + "' status=" + res.statusCode + " body=" + res.body);
+}
+
+func testRealRedis7Standalone(): void {
+    println("==> Testing REAL Redis 7 (AUTH + Lua EVAL + Locks + RateLimiter + PubSub/Binary)...");
+    RedisConfig cfg = RedisConfig.tcp("127.0.0.1", 16379)
+        .password("syntra_redis_pass")
+        .poolSize(8)
+        .timeoutMs(5000);
+    RedisPool pool = RedisPool.connect(cfg);
+    assertTrue(pool.ping() == "PONG", "REAL Redis 7 PING -> PONG");
+
+    // 1. Basic KV, SETEX/GET/DEL
+    string k = "syntra:real:kv:" + System.timeMs();
+    pool.setEx(k, "hello_real_redis_7", 60);
+    string? got = pool.get(k);
+    assertTrue(got != null && got! == "hello_real_redis_7", "REAL Redis 7 SETEX/GET");
+    assertEqInt(pool.del(k), 1, "REAL Redis 7 DEL == 1");
+
+    // 2. Real Redis 7 Lua distributed lock (atomic compare-and-delete!)
+    string lockKey = "syntra:real:lock:" + System.timeMs();
+    RedisLock? lk1Opt = pool.acquireLock(lockKey, 10000);
+    assertTrue(lk1Opt != null, "REAL Redis 7 lock1 acquired");
+    RedisLock? lk2Opt = pool.acquireLock(lockKey, 10000);
+    assertTrue(lk2Opt == null, "REAL Redis 7 lock2 blocked while lock1 holds");
+    assertTrue(pool.releaseLock(lk1Opt!), "REAL Redis 7 Lua compare-and-delete released lock1");
+    RedisLock? lk3Opt = pool.acquireLock(lockKey, 10000);
+    assertTrue(lk3Opt != null, "REAL Redis 7 lock3 acquires after lock1 release");
+    assertTrue(pool.releaseLock(lk3Opt!), "REAL Redis 7 lock3 released");
+
+    // 3. Real Redis 7 Lua sliding-window rate limiter!
+    string rlKey = "syntra:real:rl:" + System.timeMs();
+    RateLimitResult r1 = pool.checkRateLimit(rlKey, 3, 60);
+    RateLimitResult r2 = pool.checkRateLimit(rlKey, 3, 60);
+    RateLimitResult r3 = pool.checkRateLimit(rlKey, 3, 60);
+    RateLimitResult r4 = pool.checkRateLimit(rlKey, 3, 60);
+    assertTrue(r1.allowed && r2.allowed && r3.allowed && !r4.allowed, "REAL Redis 7 Lua rate limiter enforces 3/min window");
+
+    // 4. Real Redis 7 RedisSubscriber: SUBSCRIBE + PSUBSCRIBE + binary payloadBytes + PUBLISH!
+    RedisSubscriber sub = pool.subscriber();
+    string chName = "syntra:real:ch:" + System.timeMs();
+    string patPrefix = "syntra:real:pat:" + System.timeMs();
+    sub.subscribe([chName]);
+    sub.psubscribe([patPrefix + ":*"]);
+
+    int[] binPayload = [0, 1, 2, 127, 128, 254, 255];
+    RedisClient pubConn = RedisClient.connect(cfg);
+    RedisValue pubRes = pubConn.commandBytes([Sha256.utf8Bytes("PUBLISH"), Sha256.utf8Bytes(chName), binPayload]);
+    assertTrue((pubRes.asInt() ?? 0) >= 1, "REAL Redis 7 PUBLISH binary delivered to subscriber");
+    pubConn.close();
+    int delivered2 = pool.publish(patPrefix + ":alert", "pattern_event_ok");
+    assertTrue(delivered2 >= 1, "REAL Redis 7 PUBLISH pattern delivered to subscriber");
+
+    RedisMessage? m1Opt = sub.nextMessage();
+    assertTrue(m1Opt != null, "REAL Redis 7 received binary pubsub frame");
+    RedisMessage m1 = m1Opt!;
+    assertTrue(m1.kind == "message" && m1.channel == chName, "REAL Redis 7 exact message channel");
+    assertTrue(m1.payloadBytes.length() == 7 && m1.payloadBytes[0] == 0 && m1.payloadBytes[6] == 255, "REAL Redis 7 binary payloadBytes intact");
+
+    RedisMessage? m2Opt = sub.nextMessage();
+    assertTrue(m2Opt != null, "REAL Redis 7 received pmessage frame");
+    RedisMessage m2 = m2Opt!;
+    assertTrue(m2.kind == "pmessage" && m2.payload == "pattern_event_ok", "REAL Redis 7 psubscribe match");
+
+    sub.close();
+    pool.close();
+    println("==> REAL Redis 7 ALL CHECKS PASSED!");
+}
+
+func testRealMinioS3Standalone(): S3Client {
+    println("==> Testing REAL MinIO S3 (SigV4 Bucket + PUT/HEAD/GET/LIST/PresignGET/DELETE)...");
+    S3Config cfg = S3Config.endpoint("127.0.0.1", 19000, false, "us-east-1", "syntraride-real-e2e")
+        .credentials("syntra_minio_key", "syntra_minio_secret_12345")
+        .pathStyle(true)
+        .retries(2);
+    ensureMinioBucket(cfg);
+
+    S3Client s3 = new S3Client(cfg);
+    string key = "smoke/hello_" + System.timeMs() + ".bin";
+    int[] body = [0, 17, 34, 51, 200, 255];
+    string putEtag = s3.putObject(key, body, "application/octet-stream");
+    assertTrue(putEtag.length() > 0, "REAL MinIO PUT returned ETag: " + putEtag);
+
+    S3HeadInfo? headOpt = s3.headObject(key);
+    assertTrue(headOpt != null, "REAL MinIO HEAD returned metadata");
+    assertEqInt(headOpt!.contentLength, 6, "REAL MinIO HEAD exact size=6");
+
+    S3Object? objOpt = s3.getObject(key);
+    assertTrue(objOpt != null, "REAL MinIO GET returned object");
+    int[] gotBytes = objOpt!.data;
+    assertTrue(gotBytes.length() == 6 && gotBytes[0] == 0 && gotBytes[5] == 255, "REAL MinIO GET exact binary round-trip");
+
+    S3ListResult listed = s3.listObjects("smoke/", 100, "");
+    assertTrue(listed.objects.length() >= 1, "REAL MinIO ListObjectsV2 XML parsed (" + listed.objects.length() + " objs)");
+
+    // Live SigV4 Presigned GET URL fetched directly by plain HTTP client against REAL MinIO!
+    string presigned = s3.presignGetUrl(key, 300);
+    string prefix = "http://127.0.0.1:19000";
+    assertTrue(presigned.startsWith(prefix), "REAL MinIO presign URL targets 127.0.0.1:19000: " + presigned);
+    string presignPath = presigned.slice(prefix.length(), presigned.length());
+    HttpResponse preRes = HttpClient.requestBytesWithOptions("GET", "127.0.0.1", 19000, false, presignPath, [], "", new Map<string, string>(), "", 10000);
+    assertEqInt(preRes.statusCode, 200, "REAL MinIO presigned GET returned 200 OK");
+    assertTrue(preRes.bodyBytes.length() == 6 && preRes.bodyBytes[5] == 255, "REAL MinIO presigned GET binary intact");
+
+    s3.deleteObject(key);
+    println("==> REAL MinIO S3 ALL CHECKS PASSED!");
+    return s3;
+}
+
+func testFullStackRealDockerApp(S3Client s3): void {
+    println("==> Testing REAL Full-Stack SyntraRide (Real PG 16 + Real Redis 7 + Real MinIO + ES256 JWKS + Async WebSockets + OTLP)...");
+
+    // 1. Connect to REAL PostgreSQL 16 and deploy SyntraRide schema cleanly!
+    Kestrel db = Kestrel.postgres()
+        .host("127.0.0.1")
+        .port(25432)
+        .user("syntra")
+        .password("syntra_pg_pass")
+        .database("syntra_test")
+        .poolSize(8);
+    assertTrue(db.ping(), "REAL PostgreSQL 16 ping");
+    db.engine().execScript("DROP SCHEMA public CASCADE; CREATE SCHEMA public;");
+
+    string schemaSrc = File.readText("db/schema.kestrel");
+    KestrelSchema s = SchemaValidator.parseAndValidate(schemaSrc);
+    SchemaDiff diff = SchemaDiffer.diff(new KestrelSchema("postgres"), s);
+    DdlPlan pgPlan = DdlEmitter.emitPlan(new KestrelSchema("postgres"), s, diff, "postgres", false);
+    MigrationFile pgMig = new MigrationFile("0001_init_pg", "init_pg", pgPlan.upSql, pgPlan.downSql);
+    MigrationRunner.applyAll(db.engine(), [pgMig]);
+
+    // 2. Wire REAL Redis 7 pool + REAL RedisSubscriber -> WebSocketHub bridge
+    RedisConfig rCfg = RedisConfig.tcp("127.0.0.1", 16379)
+        .password("syntra_redis_pass")
+        .poolSize(8)
+        .timeoutMs(5000);
+    RedisPool redisPool = RedisPool.connect(rCfg);
+    WebSocketHub hub = new WebSocketHub();
+    RedisSubscriber rideSub = redisPool.subscriber();
+    string wsCh = "syntraride:docker:events:" + System.timeMs();
+    rideSub.subscribe([wsCh]);
+
+    Task<int> bridgeTask = Task.spawn(() => {
+        while (true) {
+            RedisMessage? msgOpt = rideSub.nextMessage();
+            if (msgOpt == null) { break; }
+            RedisMessage m = msgOpt!;
+            if (m.kind == "message") {
+                hub.broadcastAsync(m.payload);
+            }
+        }
+        return 0;
+    });
+
+    // 3. Wire Live JWKS + OTLP + Prometheus
+    int[] ecPriv = EcdsaP256.generatePrivateKey();
+    int[] ecPub64 = EcdsaP256.publicKey(ecPriv);
+    LiveJwksServer jwksSrv = new LiveJwksServer("docker-ec-2026", EcdsaP256.publicKeyX(ecPub64), EcdsaP256.publicKeyY(ecPub64));
+    jwksSrv.start();
+    LiveOtlpCollector otlpSrv = new LiveOtlpCollector();
+    otlpSrv.start();
+
+    Logger logger = new Logger("syntraride-docker-api").minLevel(LogLevel.Info).withSink((string line) => {});
+    OtlpExporter exporter = new OtlpExporter("127.0.0.1", otlpSrv.port, false);
+    Tracer tracer = new Tracer("syntraride-docker-api", exporter).batchSize(20);
+    MetricsRegistry metrics = new MetricsRegistry();
+    Counter pgQueries = metrics.counter("kestrel_pg_queries_total", "Total real PostgreSQL queries");
+    db.onQuery((QueryEvent ev) => {
+        if (ev.dialect == "postgres") { pgQueries.inc(); }
+    });
+
+    JwtKeyRing keyRing = new JwtKeyRing();
+    assertEqInt(keyRing.fetchJwks("127.0.0.1", jwksSrv.port, "/.well-known/jwks.json", false, ""), 1, "fetched live JWKS");
+    JwtVerifyOptions jwtOpts = new JwtVerifyOptions()
+        .requireAlgorithm(JwtAlg.ES256)
+        .requireIssuer("https://auth.syntraride.app")
+        .requireAudience("syntraride-api")
+        .requireExpiration();
+    JwtMiddlewareOptions jwtMwOpts = new JwtMiddlewareOptions()
+        .excludePath("/health")
+        .excludePath("/metrics")
+        .excludePath("/ws/rides");
+
+    // 4. Seed real rider & driver into REAL PostgreSQL 16 via generated Kestrel client!
+    User riderA = db.users.create()
+        .email("ada@syntraride.app")
+        .name("Ada Lovelace")
+        .role(UserRole.RIDER)
+        .walletCents(10000)
+        .passwordHash("argon2id$ada")
+        .save();
+    User driverB = db.users.create()
+        .email("grace@syntraride.app")
+        .name("Grace Hopper")
+        .role(UserRole.DRIVER)
+        .walletCents(2000)
+        .passwordHash("argon2id$grace")
+        .save();
+    db.driverProfiles.create()
+        .userId(driverB.id)
+        .plateNo("SYN-PG-16")
+        .vehicle("Electric Sedan")
+        .online(true)
+        .rating(4.97)
+        .save();
+
+    // 5. Build Live Async `web.App` on kqueue + WebSockets + Real PG 16 + Real Redis 7 + Real MinIO S3!
+    App app = new App();
+    TelemetryMiddleware.install(app, logger, tracer, metrics);
+    app.use(JwtMiddleware.bearerWithOptions(keyRing, jwtOpts, jwtMwOpts));
+
+    app.get("/health", (Context ctx) => {
+        ctx.status(200).json("{\"status\":\"ok\",\"db\":\"postgres16\",\"cache\":\"redis7\",\"storage\":\"minio\"}");
+    });
+    app.get("/metrics", (Context ctx) => {
+        ctx.status(200);
+        ctx.setHeader("Content-Type", "text/plain; version=0.0.4");
+        ctx.text(metrics.renderPrometheus());
+    });
+    app.wsAsync("/ws/rides", new WsCallbacks()
+        .onOpen((AsyncWebSocket ws) => {
+            hub.registerAsync(ws);
+        })
+        .onClose((AsyncWebSocket ws, int code, string reason) => {
+            hub.unregisterAsync(ws);
+        })
+    );
+
+    app.post("/api/rides", (Context ctx) => {
+        string riderId = JwtMiddleware.subject(ctx);
+        Ride created = db.rides.create()
+            .riderId(riderId)
+            .pickup("Victoria Island")
+            .dropoff("Lekki Phase 1")
+            .fareCents(3500)
+            .status(RideStatus.REQUESTED)
+            .save();
+        redisPool.publish(wsCh, "{\"event\":\"ride.requested\",\"rideId\":\"" + created.id + "\"}");
+        ctx.status(201).json("{\"id\":\"" + created.id + "\",\"status\":\"" + created.status + "\"}");
+    });
+
+    app.post("/api/rides/:id/dispatch", (Context ctx) => {
+        string rideId = ctx.param("id");
+        Span sp = tracer.startSpanWithKind("ride.dispatch.docker", SpanKind.Internal);
+        RedisLock? lkOpt = redisPool.acquireLock("lock:docker:ride:" + rideId, 10000);
+        if (lkOpt == null) {
+            tracer.finishSpan(sp);
+            ctx.status(409).json("{\"error\":\"already_dispatching\"}");
+            return;
+        }
+        RedisLock dLock = lkOpt!;
+        try {
+            string receiptKey = "receipts/docker_" + rideId + ".json";
+            string receiptBody = "{\"rideId\":\"" + rideId + "\",\"fareCents\":3500,\"engine\":\"postgres16+redis7+minio\"}";
+            int[] alreadyFlag = [0];
+            db.transaction((Kestrel tx) => {
+                Ride current = tx.rides.get(rideId);
+                if (current.status != RideStatus.REQUESTED) {
+                    alreadyFlag[0] = 1;
+                    return;
+                }
+                tx.users.update(current.riderId).decrementWalletCents(current.fareCents).save();
+                tx.users.update(driverB.id).incrementWalletCents(current.fareCents).save();
+                tx.rides.update(rideId)
+                    .driverId(driverB.id)
+                    .status(RideStatus.COMPLETED)
+                    .receiptKey(receiptKey)
+                    .save();
+            });
+            if (alreadyFlag[0] == 1) {
+                ctx.status(409).json("{\"error\":\"already_completed\"}");
+                return;
+            }
+            s3.putText(receiptKey, receiptBody, "application/json");
+            string presignedUrl = s3.presignGetUrl(receiptKey, 300);
+            redisPool.publish(wsCh, "{\"event\":\"ride.completed\",\"rideId\":\"" + rideId + "\",\"driver\":\"" + driverB.name + "\"}");
+            sp.setOk();
+            ctx.status(200).json("{\"rideId\":\"" + rideId + "\",\"status\":\"completed\",\"receiptUrl\":\"" + presignedUrl + "\"}");
+        } finally {
+            redisPool.releaseLock(dLock);
+            tracer.finishSpan(sp);
+        }
+    });
+
+    Task<int> appTask = Task.spawn(() => {
+        app.listenAsyncOn("127.0.0.1", 0, 2);
+        return 0;
+    });
+    while (app.boundPort.load() == 0) { Task.sleep(10); }
+    int appPort = app.boundPort.load();
+
+    // 6. Connect Live WebSocket Client & Issue Real Authenticated ES256 Requests!
+    try {
+        RealDockerWsClient wsClient = RealDockerWsClient.connect("127.0.0.1", appPort, "/ws/rides");
+        int waitWs = 0;
+        while (hub.asyncCount() < 1 && waitWs < 50) { Task.sleep(10); waitWs = waitWs + 1; }
+        assertEqInt(hub.asyncCount(), 1, "live WS registered in WebSocketHub");
+
+        int nowSec = System.timeMs() / 1000;
+        string token = Jwt.signEs256(
+            new JwtClaims()
+                .subject(riderA.id)
+                .issuer("https://auth.syntraride.app")
+                .audience("syntraride-api")
+                .issuedAt(nowSec)
+                .expiresAt(nowSec + 3600)
+                .claim("role", "rider"),
+            ecPriv,
+            "docker-ec-2026"
+        );
+
+        Map<string, string> authHdrs = new Map<string, string>();
+        authHdrs.set("Authorization", "Bearer " + token);
+
+        // Unauthenticated rejected 401
+        HttpResponse unauth = HttpClient.requestWithHeaders("POST", "127.0.0.1", appPort, "/api/rides", "{}", "application/json", new Map<string, string>());
+        assertEqInt(unauth.statusCode, 401, "unauthenticated POST /api/rides rejected 401");
+
+        // Create ride in REAL PostgreSQL 16 -> pushes live event through REAL Redis 7 -> WebSocketHub -> WS Client!
+        HttpResponse createRes = HttpClient.requestWithHeaders("POST", "127.0.0.1", appPort, "/api/rides", "{}", "application/json", authHdrs);
+        assertEqInt(createRes.statusCode, 201, "POST /api/rides created in REAL PG 16: " + createRes.body);
+        string rideId = jsonField(createRes.body, "id");
+        assertTrue(rideId.length() == 36, "UUIDv4 rideId from REAL PG 16");
+
+        string wsMsg1 = wsClient.readTextFrame();
+        assertTrue(wsMsg1.contains("ride.requested") && wsMsg1.contains(rideId), "REAL Redis 7 -> WebSocket push received: " + wsMsg1);
+
+        // Race 2 concurrent dispatches serialized by REAL Redis 7 Lua lock + REAL PostgreSQL 16 ACID transaction + REAL MinIO S3 upload!
+        Task<HttpResponse> d1 = Task.spawn(() => {
+            return HttpClient.requestWithHeaders("POST", "127.0.0.1", appPort, "/api/rides/" + rideId + "/dispatch", "{}", "application/json", authHdrs);
+        });
+        Task<HttpResponse> d2 = Task.spawn(() => {
+            return HttpClient.requestWithHeaders("POST", "127.0.0.1", appPort, "/api/rides/" + rideId + "/dispatch", "{}", "application/json", authHdrs);
+        });
+        HttpResponse dr1 = d1.join();
+        HttpResponse dr2 = d2.join();
+        assertTrue((dr1.statusCode == 200 && dr2.statusCode == 409) || (dr1.statusCode == 409 && dr2.statusCode == 200),
+            "REAL Redis 7 Lua lock + REAL PG 16 serialized racing dispatches (" + dr1.statusCode + " vs " + dr2.statusCode + ")");
+        string winnerBody = dr1.body;
+        if (dr2.statusCode == 200) { winnerBody = dr2.body; }
+        string presignedReceipt = jsonField(winnerBody, "receiptUrl");
+        string minioPrefix = "http://127.0.0.1:19000";
+        assertTrue(presignedReceipt.startsWith(minioPrefix), "REAL MinIO presigned URL returned: " + presignedReceipt);
+
+        // Download receipt LIVE from REAL MinIO using presigned URL!
+        string minioPath = presignedReceipt.slice(minioPrefix.length(), presignedReceipt.length());
+        HttpResponse minioRes = HttpClient.get("127.0.0.1", 19000, minioPath);
+        assertEqInt(minioRes.statusCode, 200, "REAL MinIO presigned receipt download 200 OK");
+        assertTrue(minioRes.body.contains("postgres16+redis7+minio") && minioRes.body.contains(rideId), "REAL MinIO receipt body verified");
+
+        // Live WebSocket client receives ride.completed pushed through REAL Redis 7!
+        string wsMsg2 = wsClient.readTextFrame();
+        assertTrue(wsMsg2.contains("ride.completed") && wsMsg2.contains("Grace Hopper"), "REAL Redis 7 -> WebSocket completed event received: " + wsMsg2);
+        wsClient.close();
+
+        // Verify OTLP span export + Prometheus /metrics
+        assertTrue(tracer.flush() >= 1, "live OTLP tracer flushed spans");
+        assertTrue(otlpSrv.batchCount() >= 1, "live OTLP collector received dispatch span");
+        HttpResponse metRes = HttpClient.get("127.0.0.1", appPort, "/metrics");
+        assertTrue(metRes.statusCode == 200 && metRes.body.contains("kestrel_pg_queries_total"), "live Prometheus /metrics reports real PG queries");
+
+        // Verify ALL typed SQL queries against REAL PostgreSQL 16!
+        FindOnlineDriversRow[] onlineDrvs = db.findOnlineDrivers(4.5, 10);
+        assertEqInt(onlineDrvs.length(), 1, "REAL PG 16 typed SQL FindOnlineDrivers matched 1 online driver");
+        assertTrue(onlineDrvs[0].plateNo == "SYN-PG-16", "REAL PG 16 FindOnlineDrivers plateNo");
+        ListRidesByStatusRow[] listedRides = db.listRidesByStatus([RideStatus.COMPLETED], "%victoria%");
+        assertEqInt(listedRides.length(), 1, "REAL PG 16 typed SQL ListRidesByStatus IN + ILIKE matched 1 ride");
+        CountCompletedRevenueRow rev = db.countCompletedRevenue();
+        assertEqInt(rev.rideCount, 1, "REAL PG 16 typed SQL CountCompletedRevenue count=1");
+        assertEqInt(rev.totalFareCents, 3500, "REAL PG 16 typed SQL CountCompletedRevenue sum=3500");
+    } finally {
+        app.stop();
+        appTask.join();
+        rideSub.close();
+        bridgeTask.join();
+        redisPool.close();
+        tracer.shutdown();
+        db.close();
+        otlpSrv.stop();
+        jwksSrv.stop();
+    }
+
+    // Fresh reconnect to REAL PostgreSQL 16 verifying committed balances & trigger audit_events persisted!
+    Kestrel db2 = Kestrel.postgres()
+        .host("127.0.0.1")
+        .port(25432)
+        .user("syntra")
+        .password("syntra_pg_pass")
+        .database("syntra_test");
+    try {
+        User riderAfter = db2.users.get(riderA.id);
+        User driverAfter = db2.users.get(driverB.id);
+        assertEqInt(riderAfter.walletCents, 6500, "REAL PG 16 persisted rider wallet 10000-3500=6500");
+        assertEqInt(driverAfter.walletCents, 5500, "REAL PG 16 persisted driver wallet 2000+3500=5500");
+        Rows pgAudits = db2.raw("SELECT entity, event_type FROM audit_events", []);
+        assertTrue(pgAudits.length() == 1 && pgAudits.at(0).getString("entity") == "ride", "REAL PG 16 AFTER INSERT trigger persisted audit_events");
+    } finally {
+        db2.close();
+    }
+    println("==> REAL FULL-STACK DOCKER APP ALL CHECKS PASSED!");
+}
+
+func main(): void {
+    testRealRedis7Standalone();
+    S3Client s3 = testRealMinioS3Standalone();
+    testFullStackRealDockerApp(s3);
+    println("REAL_DOCKER_FULLSTACK_E2E_OK");
+}

@@ -1,0 +1,353 @@
+// Production-Hardened AWS Signature Version 4 (AWS4-HMAC-SHA256) Request Signer & Presigner
+// Aligns Host header with RFC 9110 §7.2 (host:port on non-default ports + IPv6 bracketing),
+// applies SigV4 trimall whitespace collapsing, validates credentials, and zeroizes derived signing keys.
+
+import "crypto";
+import "datetime";
+import "http";
+import "config";
+
+/// Signed request output containing canonicalized headers and raw hex signature.
+public class SigV4SignedHeaders {
+    public Map<string, string> headers;
+    public string signature;
+    public string amzDate;
+    public string dateStamp;
+    public string canonicalRequest;
+
+    new(Map<string, string> hdrs, string sig, string dt, string ds, string canon) {
+        this.headers = hdrs;
+        this.signature = sig;
+        this.amzDate = dt;
+        this.dateStamp = ds;
+        this.canonicalRequest = canon;
+    }
+}
+
+/// Key-value pair used for deterministic RFC 3986 lexicographic sorting.
+public class SigV4Pair {
+    public string key;
+    public string val;
+
+    new(string k, string v) {
+        this.key = k;
+        this.val = v;
+    }
+}
+
+/// AWS Signature Version 4 (`AWS4-HMAC-SHA256`) cryptographic canonicalizer & signer.
+public class SigV4 {
+    private static func pad2(int n): string {
+        if (n < 10) { return "0" + n; }
+        return "" + n;
+    }
+
+    private static func pad4(int n): string {
+        if (n < 10) { return "000" + n; }
+        if (n < 100) { return "00" + n; }
+        if (n < 1000) { return "0" + n; }
+        return "" + n;
+    }
+
+    /// Formats a UTC `DateTime` as AWS SigV4 `YYYYMMDDTHHMMSSZ`.
+    public static func formatAmzDate(DateTime dt): string {
+        return SigV4.pad4(dt.year)
+            + SigV4.pad2(dt.month)
+            + SigV4.pad2(dt.day)
+            + "T"
+            + SigV4.pad2(dt.hour)
+            + SigV4.pad2(dt.minute)
+            + SigV4.pad2(dt.second)
+            + "Z";
+    }
+
+    /// Formats a UTC `DateTime` as AWS SigV4 date stamp `YYYYMMDD`.
+    public static func formatDateStamp(DateTime dt): string {
+        return SigV4.pad4(dt.year) + SigV4.pad2(dt.month) + SigV4.pad2(dt.day);
+    }
+
+    /// AWS SigV4 `Trimall` normalization: trims outer whitespace and collapses internal runs of spaces/tabs to a single space.
+    public static func trimAll(string s): string {
+        string trimmed = s.trim();
+        string[] out = [];
+        bool prevWs = false;
+        int i = 0;
+        while (i < trimmed.length()) {
+            int c = trimmed.charCodeAt(i);
+            if (c == 32 || c == 9) {
+                if (prevWs == false) {
+                    out.push(" ");
+                    prevWs = true;
+                }
+            } else {
+                out.push(trimmed.charAt(i));
+                prevWs = false;
+            }
+            i = i + 1;
+        }
+        return out.join("");
+    }
+
+    /// Formats the canonical RFC 9110 §7.2 `Host` header authority matching `HttpClient.formatHostHeader`.
+    public static func formatHostAuthority(S3Config cfg): string {
+        return HttpClient.formatHostHeader(cfg.host.toLower(), cfg.port, cfg.useTls);
+    }
+
+    /// Strict RFC 3986 percent-encoding (`A-Z a-z 0-9 - _ . ~` unencoded; optionally preserves `/`).
+    public static func uriEncode(string input, bool encodeSlash): string {
+        string hex = "0123456789ABCDEF";
+        int[] bytes = Sha256.utf8Bytes(input);
+        string[] parts = [];
+        int i = 0;
+        while (i < bytes.length()) {
+            int b = bytes[i] & 255;
+            bool unreserved = (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57)
+                || b == 45 || b == 95 || b == 46 || b == 126;
+            if (unreserved || (encodeSlash == false && b == 47)) {
+                parts.push(String.fromCharCode(b));
+            } else {
+                parts.push("%");
+                parts.push(hex.charAt((b >> 4) & 15));
+                parts.push(hex.charAt(b & 15));
+            }
+            i = i + 1;
+        }
+        return parts.join("");
+    }
+
+    /// Lexicographical code-point string comparison.
+    public static func compareLex(string a, string b): int {
+        int na = a.length();
+        int nb = b.length();
+        int lim = na;
+        if (nb < lim) { lim = nb; }
+        int i = 0;
+        while (i < lim) {
+            int ca = a.charCodeAt(i);
+            int cb = b.charCodeAt(i);
+            if (ca != cb) { return ca - cb; }
+            i = i + 1;
+        }
+        return na - nb;
+    }
+
+    private static func sortPairs(SigV4Pair[] items): void {
+        int i = 1;
+        while (i < items.length()) {
+            SigV4Pair cur = items[i];
+            int j = i - 1;
+            while (j >= 0) {
+                int cmp = SigV4.compareLex(items[j].key, cur.key);
+                if (cmp == 0) {
+                    cmp = SigV4.compareLex(items[j].val, cur.val);
+                }
+                if (cmp > 0) {
+                    items[j + 1] = items[j];
+                    j = j - 1;
+                } else {
+                    break;
+                }
+            }
+            items[j + 1] = cur;
+            i = i + 1;
+        }
+    }
+
+    /// Builds the AWS SigV4 canonical query string (RFC 3986 encoded and lexicographically sorted).
+    public static func buildCanonicalQuery(SigV4Pair[] queryParams): string {
+        if (queryParams.length() == 0) {
+            return "";
+        }
+        SigV4Pair[] encoded = [];
+        int i = 0;
+        while (i < queryParams.length()) {
+            encoded.push(new SigV4Pair(
+                SigV4.uriEncode(queryParams[i].key, true),
+                SigV4.uriEncode(queryParams[i].val, true)
+            ));
+            i = i + 1;
+        }
+        SigV4.sortPairs(encoded);
+        string[] parts = [];
+        int j = 0;
+        while (j < encoded.length()) {
+            parts.push(encoded[j].key + "=" + encoded[j].val);
+            j = j + 1;
+        }
+        return parts.join("&");
+    }
+
+    /// Derives the 32-byte AWS SigV4 signing key (`HMAC(HMAC(HMAC(HMAC("AWS4"+secret, date), region), service), "aws4_request")`).
+    public static func deriveSigningKey(string secretKey, string dateStamp, string region, string service): int[] {
+        int[] kSecret = Sha256.utf8Bytes("AWS4" + secretKey);
+        int[] kDate = [];
+        int[] kRegion = [];
+        int[] kService = [];
+        try {
+            kDate = HmacSha256.computeBytes(kSecret, Sha256.utf8Bytes(dateStamp));
+            kRegion = HmacSha256.computeBytes(kDate, Sha256.utf8Bytes(region));
+            kService = HmacSha256.computeBytes(kRegion, Sha256.utf8Bytes(service));
+            return HmacSha256.computeBytes(kService, Sha256.utf8Bytes("aws4_request"));
+        } finally {
+            Zeroize.wipe(kSecret);
+            Zeroize.wipe(kDate);
+            Zeroize.wipe(kRegion);
+            Zeroize.wipe(kService);
+        }
+    }
+
+    /// Computes AWS SigV4 headers & `Authorization` value for an S3 HTTP request.
+    public static func signRequest(
+        S3Config cfg,
+        string method,
+        string canonicalUri,
+        SigV4Pair[] queryParams,
+        int[] payloadBytes,
+        string contentType,
+        DateTime nowUtc
+    ): SigV4SignedHeaders {
+        if (cfg.accessKey.length() == 0 || cfg.secretKey.length() == 0) {
+            throw new ValueError("SigV4.signRequest requires non-empty accessKey and secretKey");
+        }
+        string amzDate = SigV4.formatAmzDate(nowUtc);
+        string dateStamp = SigV4.formatDateStamp(nowUtc);
+        string payloadHash = Hex.encode(Sha256.digest(payloadBytes));
+        string hostAuth = SigV4.formatHostAuthority(cfg);
+        string normCt = SigV4.trimAll(contentType);
+        string normTok = SigV4.trimAll(cfg.sessionToken);
+
+        SigV4Pair[] headerList = [
+            new SigV4Pair("host", hostAuth),
+            new SigV4Pair("x-amz-content-sha256", payloadHash),
+            new SigV4Pair("x-amz-date", amzDate)
+        ];
+        if (normCt.length() > 0) {
+            headerList.push(new SigV4Pair("content-type", normCt));
+        }
+        if (normTok.length() > 0) {
+            headerList.push(new SigV4Pair("x-amz-security-token", normTok));
+        }
+        SigV4.sortPairs(headerList);
+
+        string[] canonHdrParts = [];
+        string[] signedNames = [];
+        int i = 0;
+        while (i < headerList.length()) {
+            canonHdrParts.push(headerList[i].key + ":" + headerList[i].val + "\n");
+            signedNames.push(headerList[i].key);
+            i = i + 1;
+        }
+        string canonicalHeaders = canonHdrParts.join("");
+        string signedHeaders = signedNames.join(";");
+        string canonicalQuery = SigV4.buildCanonicalQuery(queryParams);
+
+        string canonicalRequest = method + "\n"
+            + canonicalUri + "\n"
+            + canonicalQuery + "\n"
+            + canonicalHeaders + "\n"
+            + signedHeaders + "\n"
+            + payloadHash;
+
+        string credentialScope = dateStamp + "/" + cfg.region + "/s3/aws4_request";
+        string stringToSign = "AWS4-HMAC-SHA256\n"
+            + amzDate + "\n"
+            + credentialScope + "\n"
+            + Sha256.hash(canonicalRequest);
+
+        int[] signingKey = SigV4.deriveSigningKey(cfg.secretKey, dateStamp, cfg.region, "s3");
+        string signature = "";
+        try {
+            signature = Hex.encode(HmacSha256.computeBytes(signingKey, Sha256.utf8Bytes(stringToSign)));
+        } finally {
+            Zeroize.wipe(signingKey);
+        }
+        string authorization = "AWS4-HMAC-SHA256 Credential=" + cfg.accessKey + "/" + credentialScope
+            + ", SignedHeaders=" + signedHeaders
+            + ", Signature=" + signature;
+
+        Map<string, string> outHeaders = new Map<string, string>();
+        outHeaders.set("x-amz-date", amzDate);
+        outHeaders.set("x-amz-content-sha256", payloadHash);
+        outHeaders.set("Authorization", authorization);
+        if (normTok.length() > 0) {
+            outHeaders.set("x-amz-security-token", normTok);
+        }
+        return new SigV4SignedHeaders(outHeaders, signature, amzDate, dateStamp, canonicalRequest);
+    }
+
+    /// Generates an offline AWS SigV4 query-string presigned URL (`GET` or `PUT`) with `UNSIGNED-PAYLOAD`.
+    public static func presignUrl(
+        S3Config cfg,
+        string method,
+        string canonicalUri,
+        int expiresSeconds,
+        string contentType,
+        DateTime nowUtc
+    ): string {
+        if (cfg.accessKey.length() == 0 || cfg.secretKey.length() == 0) {
+            throw new ValueError("SigV4.presignUrl requires non-empty accessKey and secretKey");
+        }
+        if (expiresSeconds < 1 || expiresSeconds > 604800) {
+            throw new ValueError("SigV4 presigned URL expiry must be between 1 and 604800 seconds");
+        }
+        string amzDate = SigV4.formatAmzDate(nowUtc);
+        string dateStamp = SigV4.formatDateStamp(nowUtc);
+        string credentialScope = dateStamp + "/" + cfg.region + "/s3/aws4_request";
+        string hostAuthority = SigV4.formatHostAuthority(cfg);
+        string normCt = SigV4.trimAll(contentType);
+        string normTok = SigV4.trimAll(cfg.sessionToken);
+
+        SigV4Pair[] hdrPairs = [new SigV4Pair("host", hostAuthority)];
+        if (normCt.length() > 0) {
+            hdrPairs.push(new SigV4Pair("content-type", normCt));
+        }
+        SigV4.sortPairs(hdrPairs);
+        string[] canonHdrParts = [];
+        string[] signedNames = [];
+        int hi = 0;
+        while (hi < hdrPairs.length()) {
+            canonHdrParts.push(hdrPairs[hi].key + ":" + hdrPairs[hi].val + "\n");
+            signedNames.push(hdrPairs[hi].key);
+            hi = hi + 1;
+        }
+        string signedHeaders = signedNames.join(";");
+
+        SigV4Pair[] qParams = [
+            new SigV4Pair("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+            new SigV4Pair("X-Amz-Credential", cfg.accessKey + "/" + credentialScope),
+            new SigV4Pair("X-Amz-Date", amzDate),
+            new SigV4Pair("X-Amz-Expires", "" + expiresSeconds),
+            new SigV4Pair("X-Amz-SignedHeaders", signedHeaders)
+        ];
+        if (normTok.length() > 0) {
+            qParams.push(new SigV4Pair("X-Amz-Security-Token", normTok));
+        }
+        string canonicalQuery = SigV4.buildCanonicalQuery(qParams);
+
+        string canonicalRequest = method + "\n"
+            + canonicalUri + "\n"
+            + canonicalQuery + "\n"
+            + canonHdrParts.join("") + "\n"
+            + signedHeaders + "\n"
+            + "UNSIGNED-PAYLOAD";
+
+        string stringToSign = "AWS4-HMAC-SHA256\n"
+            + amzDate + "\n"
+            + credentialScope + "\n"
+            + Sha256.hash(canonicalRequest);
+
+        int[] signingKey = SigV4.deriveSigningKey(cfg.secretKey, dateStamp, cfg.region, "s3");
+        string signature = "";
+        try {
+            signature = Hex.encode(HmacSha256.computeBytes(signingKey, Sha256.utf8Bytes(stringToSign)));
+        } finally {
+            Zeroize.wipe(signingKey);
+        }
+
+        string scheme = "http";
+        if (cfg.useTls) { scheme = "https"; }
+        return scheme + "://" + hostAuthority + canonicalUri + "?" + canonicalQuery + "&X-Amz-Signature=" + signature;
+    }
+}

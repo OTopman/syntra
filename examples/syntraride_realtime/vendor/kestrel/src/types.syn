@@ -1,0 +1,500 @@
+// Kestrel Core Types: Maybe<T>, Param, Row, Rows, ExecResult, QueryEvent, Isolation, KestrelError
+import "string_builder";
+import "codec";
+
+/// Generic optional wrapper safe across Interpreter, Cranelift, and LLVM --release.
+public class Maybe<T> {
+    private bool present;
+    private T[] box;
+
+    new() {
+        this.present = false;
+        this.box = [];
+    }
+
+    public func set(T val): Maybe<T> {
+        this.present = true;
+        if (this.box.length() == 0) {
+            this.box.push(val);
+        } else {
+            this.box[0] = val;
+        }
+        return this;
+    }
+
+    public func hasValue(): bool {
+        return this.present;
+    }
+
+    public func isEmpty(): bool {
+        return !this.present;
+    }
+
+    public func unwrap(): T {
+        if (!this.present) {
+            throw new DatabaseError("[KESTREL_NOT_FOUND] Called unwrap() on an empty Maybe<T>");
+        }
+        return this.box[0];
+    }
+
+    public func orElse(T fallback): T {
+        if (this.present) {
+            return this.box[0];
+        }
+        return fallback;
+    }
+
+    public func orThrow(string message): T {
+        if (!this.present) {
+            throw new DatabaseError("[KESTREL_NOT_FOUND] " + message);
+        }
+        return this.box[0];
+    }
+}
+
+/// Typed parameterized SQL bind value (eliminates SQL injection across all 3 dialects).
+public class Param {
+    public string kind;
+    public int intVal;
+    public float floatVal;
+    public bool boolVal;
+    public string strVal;
+    public int[] bytesVal;
+
+    new(string kind) {
+        this.kind = kind;
+        this.intVal = 0;
+        this.floatVal = 0.0;
+        this.boolVal = false;
+        this.strVal = "";
+        this.bytesVal = [];
+    }
+
+    public static func ofNull(): Param {
+        return new Param("null");
+    }
+
+    public static func ofInt(int v): Param {
+        Param p = new Param("int");
+        p.intVal = v;
+        return p;
+    }
+
+    public static func ofFloat(float v): Param {
+        Param p = new Param("float");
+        p.floatVal = v;
+        return p;
+    }
+
+    public static func ofBool(bool v): Param {
+        Param p = new Param("bool");
+        p.boolVal = v;
+        return p;
+    }
+
+    public static func ofStr(string v): Param {
+        Param p = new Param("text");
+        p.strVal = v;
+        return p;
+    }
+
+    /// Untyped/auto-inferred text parameter (uses PostgreSQL OID 0 so UUID, JSONB,
+    /// TIMESTAMPTZ, and ENUM columns coerce cleanly without explicit SQL casts).
+    public static func ofAutoText(string v): Param {
+        Param p = new Param("auto_text");
+        p.strVal = v;
+        return p;
+    }
+
+    public static func ofBytes(int[] data): Param {
+        Param p = new Param("bytes");
+        p.bytesVal = data;
+        return p;
+    }
+}
+
+/// A single database result row with exact per-column SQL NULL fidelity and typed accessors.
+public class Row {
+    private string[] cols;
+    private Map<string, string> textValues;
+    private Map<string, bool> nullFlags;
+    private Map<string, bool> hasIntVal;
+    private Map<string, int> intValues;
+    private Map<string, bool> hasFloatVal;
+    private Map<string, float> floatValues;
+    private Map<string, bool> hasBytesVal;
+    private Map<string, int[]> bytesValues;
+    private Map<string, bool> colPresent;
+
+    new() {
+        this.cols = [];
+        this.textValues = new Map<string, string>();
+        this.nullFlags = new Map<string, bool>();
+        this.hasIntVal = new Map<string, bool>();
+        this.intValues = new Map<string, int>();
+        this.hasFloatVal = new Map<string, bool>();
+        this.floatValues = new Map<string, float>();
+        this.hasBytesVal = new Map<string, bool>();
+        this.bytesValues = new Map<string, int[]>();
+        this.colPresent = new Map<string, bool>();
+    }
+
+    private func registerCol(string col): void {
+        if (!this.colPresent.has(col)) {
+            this.cols.push(col);
+            this.colPresent.set(col, true);
+        }
+    }
+
+    public func setNull(string col): void {
+        this.registerCol(col);
+        this.nullFlags.set(col, true);
+        this.textValues.set(col, "");
+    }
+
+    public func setString(string col, string val): void {
+        this.registerCol(col);
+        this.nullFlags.set(col, false);
+        this.textValues.set(col, val);
+    }
+
+    public func setInt(string col, int val): void {
+        this.registerCol(col);
+        this.nullFlags.set(col, false);
+        this.hasIntVal.set(col, true);
+        this.intValues.set(col, val);
+        this.textValues.set(col, "" + val);
+    }
+
+    public func setFloat(string col, float val): void {
+        this.registerCol(col);
+        this.nullFlags.set(col, false);
+        this.hasFloatVal.set(col, true);
+        this.floatValues.set(col, val);
+        this.textValues.set(col, "" + val);
+    }
+
+    public func setBool(string col, bool val): void {
+        this.registerCol(col);
+        this.nullFlags.set(col, false);
+        this.hasIntVal.set(col, true);
+        if (val) {
+            this.intValues.set(col, 1);
+            this.textValues.set(col, "true");
+        } else {
+            this.intValues.set(col, 0);
+            this.textValues.set(col, "false");
+        }
+    }
+
+    public func setBytes(string col, int[] data): void {
+        this.registerCol(col);
+        this.nullFlags.set(col, false);
+        this.hasBytesVal.set(col, true);
+        this.bytesValues.set(col, data);
+        this.textValues.set(col, "");
+    }
+
+    public func hasCol(string col): bool {
+        return this.colPresent.has(col);
+    }
+
+    public func columnNames(): string[] {
+        return this.cols;
+    }
+
+    public func isNull(string col): bool {
+        if (!this.colPresent.has(col)) {
+            return true;
+        }
+        return this.nullFlags.get(col);
+    }
+
+    public func getString(string col): string {
+        if (!this.colPresent.has(col)) {
+            throw new DatabaseError("[KESTREL_QUERY_ERROR] Column '" + col + "' not present in result row");
+        }
+        if (this.nullFlags.get(col)) {
+            return "";
+        }
+        return this.textValues.get(col);
+    }
+
+    public func getStringOr(string col, string fallback): string {
+        if (this.isNull(col)) {
+            return fallback;
+        }
+        return this.textValues.get(col);
+    }
+
+    public func getInt(string col): int {
+        if (!this.colPresent.has(col)) {
+            throw new DatabaseError("[KESTREL_QUERY_ERROR] Column '" + col + "' not present in result row");
+        }
+        if (this.nullFlags.get(col)) {
+            return 0;
+        }
+        if (this.hasIntVal.has(col)) {
+            return this.intValues.get(col);
+        }
+        return KestrelCodec.parseIntStrict(this.textValues.get(col));
+    }
+
+    public func getIntOr(string col, int fallback): int {
+        if (this.isNull(col)) {
+            return fallback;
+        }
+        return this.getInt(col);
+    }
+
+    public func getFloat(string col): float {
+        if (!this.colPresent.has(col)) {
+            throw new DatabaseError("[KESTREL_QUERY_ERROR] Column '" + col + "' not present in result row");
+        }
+        if (this.nullFlags.get(col)) {
+            return 0.0;
+        }
+        if (this.hasFloatVal.has(col)) {
+            return this.floatValues.get(col);
+        }
+        if (this.hasIntVal.has(col)) {
+            return KestrelCodec.intToFloat(this.intValues.get(col));
+        }
+        return KestrelCodec.parseFloatStrict(this.textValues.get(col));
+    }
+
+    public func getFloatOr(string col, float fallback): float {
+        if (this.isNull(col)) {
+            return fallback;
+        }
+        return this.getFloat(col);
+    }
+
+    public func getBool(string col): bool {
+        if (!this.colPresent.has(col)) {
+            throw new DatabaseError("[KESTREL_QUERY_ERROR] Column '" + col + "' not present in result row");
+        }
+        if (this.nullFlags.get(col)) {
+            return false;
+        }
+        if (this.hasIntVal.has(col)) {
+            return this.intValues.get(col) != 0;
+        }
+        return KestrelCodec.parseBool(this.textValues.get(col));
+    }
+
+    public func getBoolOr(string col, bool fallback): bool {
+        if (this.isNull(col)) {
+            return fallback;
+        }
+        return this.getBool(col);
+    }
+
+    public func getBytes(string col): int[] {
+        if (!this.colPresent.has(col)) {
+            throw new DatabaseError("[KESTREL_QUERY_ERROR] Column '" + col + "' not present in result row");
+        }
+        if (this.nullFlags.get(col)) {
+            return [];
+        }
+        if (this.hasBytesVal.has(col)) {
+            return this.bytesValues.get(col);
+        }
+        return KestrelCodec.decodePgBytea(this.textValues.get(col));
+    }
+}
+
+/// Collection of returned database rows plus DML metadata.
+public class Rows {
+    public Row[] items;
+    public int affectedRows;
+    public int lastInsertId;
+
+    new(Row[] items, int affectedRows, int lastInsertId) {
+        this.items = items;
+        this.affectedRows = affectedRows;
+        this.lastInsertId = lastInsertId;
+    }
+
+    public func length(): int {
+        return this.items.length();
+    }
+
+    public func isEmpty(): bool {
+        return this.items.length() == 0;
+    }
+
+    public func at(int index): Row {
+        return this.items[index];
+    }
+
+    public func first(): Maybe<Row> {
+        Maybe<Row> m = new Maybe<Row>();
+        if (this.items.length() > 0) {
+            m.set(this.items[0]);
+        }
+        return m;
+    }
+
+    public func all(): Row[] {
+        return this.items;
+    }
+}
+
+/// Non-query execution metadata (affected row count & last auto-increment row id).
+public class ExecResult {
+    public int affectedRows;
+    public int lastInsertId;
+
+    new(int affectedRows, int lastInsertId) {
+        this.affectedRows = affectedRows;
+        this.lastInsertId = lastInsertId;
+    }
+}
+
+/// Query observability event passed to `db.onQuery((QueryEvent ev) => { ... })`.
+public class QueryEvent {
+    public string sql;
+    public string dialect;
+    public int durationMs;
+    public int rowCount;
+
+    new(string sql, string dialect, int durationMs, int rowCount) {
+        this.sql = sql;
+        this.dialect = dialect;
+        this.durationMs = durationMs;
+        this.rowCount = rowCount;
+    }
+}
+
+/// Standard SQL transaction isolation level constants.
+public class Isolation {
+    public static string READ_COMMITTED = "READ COMMITTED";
+    public static string REPEATABLE_READ = "REPEATABLE READ";
+    public static string SERIALIZABLE = "SERIALIZABLE";
+    public static string IMMEDIATE = "IMMEDIATE";
+    public static string EXCLUSIVE = "EXCLUSIVE";
+}
+
+/// Unified, dialect-normalized error classification across SQLite, PostgreSQL, and MySQL.
+public class KestrelError extends Error {
+    public static string UNIQUE_VIOLATION = "KESTREL_UNIQUE";
+    public static string FOREIGN_KEY_VIOLATION = "KESTREL_FK";
+    public static string NOT_NULL_VIOLATION = "KESTREL_NOT_NULL";
+    public static string CHECK_VIOLATION = "KESTREL_CHECK";
+    public static string NOT_FOUND = "KESTREL_NOT_FOUND";
+    public static string CONNECTION_ERROR = "KESTREL_CONNECTION";
+    public static string TIMEOUT = "KESTREL_TIMEOUT";
+    public static string MIGRATION_DRIFT = "KESTREL_MIGRATION_DRIFT";
+    public static string INVALID_CONFIG = "KESTREL_INVALID_CONFIG";
+    public static string QUERY_ERROR = "KESTREL_QUERY_ERROR";
+
+    public string raw;
+
+    new(string code, string message, string raw) {
+        super(message);
+        this.code = code;
+        this.raw = raw;
+    }
+
+    /// Normalizes a thrown SQLite, PostgreSQL, MySQL, or Kestrel `Error` into a typed `KestrelError`.
+    public static func from(Error err): KestrelError {
+        KestrelError ke = KestrelError.fromMessage(err.message);
+        ke.withCause(err);
+        return ke;
+    }
+
+    /// Normalizes a raw database error string into a typed `KestrelError`.
+    public static func fromMessage(string rawError): KestrelError {
+        string lower = rawError.toLowerCase();
+
+        // Explicit Kestrel error prefixes take precedence
+        if (rawError.contains("[KESTREL_UNIQUE]")) {
+            return new KestrelError(KestrelError.UNIQUE_VIOLATION, rawError, rawError);
+        }
+        if (rawError.contains("[KESTREL_FK]")) {
+            return new KestrelError(KestrelError.FOREIGN_KEY_VIOLATION, rawError, rawError);
+        }
+        if (rawError.contains("[KESTREL_NOT_NULL]")) {
+            return new KestrelError(KestrelError.NOT_NULL_VIOLATION, rawError, rawError);
+        }
+        if (rawError.contains("[KESTREL_CHECK]")) {
+            return new KestrelError(KestrelError.CHECK_VIOLATION, rawError, rawError);
+        }
+        if (rawError.contains("[KESTREL_NOT_FOUND]")) {
+            return new KestrelError(KestrelError.NOT_FOUND, rawError, rawError);
+        }
+        if (rawError.contains("[KESTREL_MIGRATION_DRIFT]")) {
+            return new KestrelError(KestrelError.MIGRATION_DRIFT, rawError, rawError);
+        }
+        if (rawError.contains("[KESTREL_INVALID_CONFIG]")) {
+            return new KestrelError(KestrelError.INVALID_CONFIG, rawError, rawError);
+        }
+        if (rawError.contains("[KESTREL_TIMEOUT]")) {
+            return new KestrelError(KestrelError.TIMEOUT, rawError, rawError);
+        }
+        if (rawError.contains("[KESTREL_CONNECTION]")) {
+            return new KestrelError(KestrelError.CONNECTION_ERROR, rawError, rawError);
+        }
+
+        // Cross-dialect SQL error normalization:
+        // SQLite (`UNIQUE constraint failed`), Postgres (`23505`, `duplicate key`), MySQL (`1062`, `duplicate entry`)
+        if (lower.contains("unique constraint") || lower.contains("23505") || lower.contains("duplicate key") || lower.contains("duplicate entry") || lower.contains("errno 1062") || lower.contains("(1062)")) {
+            return new KestrelError(KestrelError.UNIQUE_VIOLATION, rawError, rawError);
+        }
+        // Foreign key violation: SQLite (`FOREIGN KEY constraint`), Postgres (`23503`), MySQL (`1451`/`1452`)
+        if (lower.contains("foreign key constraint") || lower.contains("23503") || lower.contains("errno 1452") || lower.contains("errno 1451") || lower.contains("(1452)") || lower.contains("(1451)")) {
+            return new KestrelError(KestrelError.FOREIGN_KEY_VIOLATION, rawError, rawError);
+        }
+        // NOT NULL violation: SQLite (`NOT NULL constraint`), Postgres (`23502`), MySQL (`1048`)
+        if (lower.contains("not null constraint") || lower.contains("23502") || lower.contains("cannot be null") || lower.contains("errno 1048") || lower.contains("(1048)")) {
+            return new KestrelError(KestrelError.NOT_NULL_VIOLATION, rawError, rawError);
+        }
+        // CHECK constraint violation: SQLite (`CHECK constraint`), Postgres (`23514`), MySQL (`3819`)
+        if (lower.contains("check constraint") || lower.contains("23514") || lower.contains("errno 3819") || lower.contains("(3819)")) {
+            return new KestrelError(KestrelError.CHECK_VIOLATION, rawError, rawError);
+        }
+        // Timeouts / locks
+        if (lower.contains("timed out") || lower.contains("timeout") || lower.contains("database is locked") || lower.contains("57014") || lower.contains("errno 1205")) {
+            return new KestrelError(KestrelError.TIMEOUT, rawError, rawError);
+        }
+        // Connection / TLS errors (narrow patterns to avoid matching column names like `reconnected_at`)
+        if (lower.contains("connection refused") || lower.contains("connection closed") || lower.contains("connection reset") || lower.contains("connection lost") || lower.contains("connection is closed") || lower.contains("could not connect") || lower.contains("failed to connect") || lower.contains("unable to connect") || lower.contains("tls handshake") || lower.contains("ssl ") || lower.contains("08006") || lower.contains("08001") || lower.contains("08003") || lower.contains("08004") || lower.contains("errno 2002") || lower.contains("errno 2003") || lower.contains("errno 2006") || lower.contains("errno 2013")) {
+            return new KestrelError(KestrelError.CONNECTION_ERROR, rawError, rawError);
+        }
+
+        return new KestrelError(KestrelError.QUERY_ERROR, rawError, rawError);
+    }
+
+    public func isUniqueViolation(): bool {
+        return this.code == KestrelError.UNIQUE_VIOLATION;
+    }
+
+    public func isForeignKeyViolation(): bool {
+        return this.code == KestrelError.FOREIGN_KEY_VIOLATION;
+    }
+
+    public func isNotNullViolation(): bool {
+        return this.code == KestrelError.NOT_NULL_VIOLATION;
+    }
+
+    public func isCheckViolation(): bool {
+        return this.code == KestrelError.CHECK_VIOLATION;
+    }
+
+    public func isNotFound(): bool {
+        return this.code == KestrelError.NOT_FOUND;
+    }
+
+    public func isTimeout(): bool {
+        return this.code == KestrelError.TIMEOUT;
+    }
+
+    public func isConnectionError(): bool {
+        return this.code == KestrelError.CONNECTION_ERROR;
+    }
+
+    public func format(): string {
+        return "[" + this.code + "] " + this.message;
+    }
+}

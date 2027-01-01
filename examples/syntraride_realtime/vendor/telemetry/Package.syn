@@ -1,0 +1,9 @@
+// Package.syn - Syntra Structured JSON Logging, OpenTelemetry Tracing & Prometheus Metrics
+package Config {
+    name = "telemetry"
+    version = "0.1.0"
+    edition = "2026"
+
+    dependencies = [
+    ]
+}

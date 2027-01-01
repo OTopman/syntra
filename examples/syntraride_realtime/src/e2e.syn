@@ -1,0 +1,27 @@
+// Dedicated Automated Full-Stack E2E & On-Disk Durability Entrypoint
+// Run with: `syn run src/e2e.syn`
+import "app";
+import "config";
+import "modules/database/database_module";
+import "testing/e2e_runner";
+import "testing/loopback_env";
+
+func main(): void {
+    LoopbackEnv env = new LoopbackEnv();
+    env.start();
+
+    AppConfig cfg = env.toAppConfig();
+    SyntraRideApp app = new SyntraRideApp(cfg, true);
+    DemoAccounts accounts = app.demoAccounts;
+
+    try {
+        app.startAsync();
+        E2ERunner.runLiveVerification(app, env);
+    } finally {
+        app.stop();
+        env.stop();
+    }
+
+    E2ERunner.verifyOnDiskDurability(cfg.dbPath, accounts);
+    println("SYNTRARIDE_REALTIME_FULLSTACK_OK");
+}

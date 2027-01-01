@@ -1,0 +1,242 @@
+// Redis Connection Configuration & Structured Error Hierarchy
+
+import "web";
+
+/// Structured Redis transport, protocol, or server error.
+public class RedisError extends NetworkError {
+    new(string msg) {
+        super(msg);
+    }
+}
+
+/// Redis server-side command error reply (`-ERR`, `-WRONGTYPE`, `-NOPERM`, etc.).
+/// Unlike transport/framing errors, the underlying TCP/TLS connection remains healthy and synchronized.
+public class RedisServerError extends RedisError {
+    new(string msg) {
+        super(msg);
+    }
+}
+
+/// Fluent connection configuration for `RedisClient`, `RedisPool`, and `RedisSubscriber`.
+public class RedisConfig {
+    public string host;
+    public int port;
+    public bool useTls;
+    public string caCertPath;
+    public string username;
+    public string pass;
+    public int dbIndex;
+    public int maxPoolSize;
+    public int ioTimeoutMs;
+    public int poolAcquireTimeoutMs;
+    public int idleHealthCheckMs;
+
+    new(string h, int p, bool tls) {
+        if (p < 1 || p > 65535) {
+            throw new ValueError("RedisConfig port must be in 1..65535, got " + p);
+        }
+        this.host = h;
+        this.port = p;
+        this.useTls = tls;
+        this.caCertPath = "";
+        this.username = "";
+        this.pass = "";
+        this.dbIndex = 0;
+        this.maxPoolSize = 16;
+        this.ioTimeoutMs = 5000;
+        this.poolAcquireTimeoutMs = 5000;
+        this.idleHealthCheckMs = 30000;
+    }
+
+    public static func tcp(string host, int port): RedisConfig {
+        return new RedisConfig(host, port, false);
+    }
+
+    public static func tls(string host, int port): RedisConfig {
+        return new RedisConfig(host, port, true);
+    }
+
+    private static func parseNonNegIntStrict(string s, string fieldName): int {
+        if (s.length() == 0) {
+            throw new ValueError("RedisConfig.fromUrl invalid empty " + fieldName);
+        }
+        int val = 0;
+        int i = 0;
+        while (i < s.length()) {
+            int d = s.charCodeAt(i) - 48;
+            if (d < 0 || d > 9 || val > 922337203685477580 || (val == 922337203685477580 && d > 7)) {
+                throw new ValueError("RedisConfig.fromUrl invalid " + fieldName + ": '" + s + "'");
+            }
+            val = val * 10 + d;
+            i = i + 1;
+        }
+        return val;
+    }
+
+    private static func lastIndexOfChar(string s, int ch): int {
+        int i = s.length() - 1;
+        while (i >= 0) {
+            if (s.charCodeAt(i) == ch) {
+                return i;
+            }
+            i = i - 1;
+        }
+        return -1;
+    }
+
+    /// Parses `redis://[user:pass@]host[:port][/db][?query]` or `rediss://...`.
+    /// Supports IPv6 literals (`[::1]:6379`), percent-encoded credentials, `@` in passwords, and query strings.
+    public static func fromUrl(string url): RedisConfig {
+        bool tls = false;
+        string rest = url;
+        if (url.startsWith("rediss://")) {
+            tls = true;
+            rest = url.slice(9, url.length());
+        } else if (url.startsWith("redis://")) {
+            rest = url.slice(8, url.length());
+        } else {
+            throw new ValueError("RedisConfig.fromUrl requires redis:// or rediss:// scheme");
+        }
+
+        // Strip optional query string & fragment before parsing path/authority
+        int qIdx = rest.indexOf("?");
+        if (qIdx >= 0) {
+            rest = rest.slice(0, qIdx);
+        }
+        int hashIdx = rest.indexOf("#");
+        if (hashIdx >= 0) {
+            rest = rest.slice(0, hashIdx);
+        }
+
+        // Split authority from optional /db path FIRST so slashes in path don't affect last '@'
+        int dbNum = 0;
+        int slashIdx = rest.indexOf("/");
+        if (slashIdx >= 0) {
+            string dbStr = rest.slice(slashIdx + 1, rest.length());
+            rest = rest.slice(0, slashIdx);
+            if (dbStr.length() > 0) {
+                dbNum = RedisConfig.parseNonNegIntStrict(dbStr, "db");
+            }
+        }
+
+        // Split userinfo on the LAST '@' (supports unencoded '@' inside password)
+        string user = "";
+        string pwd = "";
+        int atIdx = RedisConfig.lastIndexOfChar(rest, 64);
+        if (atIdx >= 0) {
+            string userInfo = rest.slice(0, atIdx);
+            rest = rest.slice(atIdx + 1, rest.length());
+            int colonIdx = userInfo.indexOf(":");
+            if (colonIdx >= 0) {
+                string rawU = userInfo.slice(0, colonIdx);
+                string rawP = userInfo.slice(colonIdx + 1, userInfo.length());
+                UrlDecodeResult du = UrlCodec.decodeComponent(rawU, false);
+                UrlDecodeResult dp = UrlCodec.decodeComponent(rawP, false);
+                if (du.ok == false || dp.ok == false) {
+                    throw new ValueError("RedisConfig.fromUrl malformed percent-encoding in credentials");
+                }
+                user = du.value;
+                pwd = dp.value;
+            } else {
+                UrlDecodeResult dp = UrlCodec.decodeComponent(userInfo, false);
+                if (dp.ok == false) {
+                    throw new ValueError("RedisConfig.fromUrl malformed percent-encoding in password");
+                }
+                pwd = dp.value;
+            }
+        }
+
+        // Parse IPv6 [host]:port or IPv4/hostname:port
+        string h = rest;
+        int p = 6379;
+        if (rest.startsWith("[")) {
+            int closeBracket = rest.indexOf("]");
+            if (closeBracket < 0) {
+                throw new ValueError("RedisConfig.fromUrl unterminated IPv6 bracket");
+            }
+            h = rest.slice(1, closeBracket);
+            string afterBracket = rest.slice(closeBracket + 1, rest.length());
+            if (afterBracket.length() > 0) {
+                if (afterBracket.startsWith(":") == false) {
+                    throw new ValueError("RedisConfig.fromUrl unexpected trailing characters after IPv6 literal");
+                }
+                p = RedisConfig.parseNonNegIntStrict(afterBracket.slice(1, afterBracket.length()), "port");
+            }
+        } else {
+            int portColon = rest.indexOf(":");
+            if (portColon >= 0) {
+                h = rest.slice(0, portColon);
+                p = RedisConfig.parseNonNegIntStrict(rest.slice(portColon + 1, rest.length()), "port");
+            }
+        }
+        if (h.length() == 0) {
+            h = "127.0.0.1";
+        }
+        if (p < 1 || p > 65535) {
+            throw new ValueError("RedisConfig.fromUrl port out of range 1..65535: " + p);
+        }
+
+        RedisConfig cfg = new RedisConfig(h, p, tls);
+        cfg.username = user;
+        cfg.pass = pwd;
+        cfg.dbIndex = dbNum;
+        return cfg;
+    }
+
+    public func auth(string user, string pwd): RedisConfig {
+        this.username = user;
+        this.pass = pwd;
+        return this;
+    }
+
+    public func password(string pwd): RedisConfig {
+        this.username = "";
+        this.pass = pwd;
+        return this;
+    }
+
+    public func db(int index): RedisConfig {
+        if (index < 0) {
+            throw new ValueError("RedisConfig db index must be >= 0");
+        }
+        this.dbIndex = index;
+        return this;
+    }
+
+    public func caCert(string pemPath): RedisConfig {
+        this.caCertPath = pemPath;
+        return this;
+    }
+
+    public func poolSize(int n): RedisConfig {
+        if (n < 1) {
+            this.maxPoolSize = 1;
+        } else {
+            this.maxPoolSize = n;
+        }
+        return this;
+    }
+
+    public func timeoutMs(int ms): RedisConfig {
+        this.ioTimeoutMs = ms;
+        return this;
+    }
+
+    public func acquireTimeoutMs(int ms): RedisConfig {
+        if (ms < 1) {
+            this.poolAcquireTimeoutMs = 1;
+        } else {
+            this.poolAcquireTimeoutMs = ms;
+        }
+        return this;
+    }
+
+    public func idleCheckMs(int ms): RedisConfig {
+        if (ms < 0) {
+            this.idleHealthCheckMs = 0;
+        } else {
+            this.idleHealthCheckMs = ms;
+        }
+        return this;
+    }
+}

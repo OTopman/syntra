@@ -1,0 +1,11 @@
+// Kestrel Unified Driver Interface
+import "types";
+
+public interface DbDriver {
+    func dialectName(): string;
+    func ping(): bool;
+    func query(string sql, Param[] params): Rows;
+    func execute(string sql, Param[] params): ExecResult;
+    func execScript(string sql): void;
+    func close(): void;
+}

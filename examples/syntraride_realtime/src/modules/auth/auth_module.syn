@@ -1,0 +1,51 @@
+// Auth module: live RFC 7517 JWKS key ring, ES256 JWT verification rules,
+// and RFC 6750 Bearer authentication middleware.
+import "jwt";
+import "web";
+import "config";
+
+public class AuthModule {
+    public JwtKeyRing keyRing;
+    public JwtVerifyOptions verifyOptions;
+    public JwtMiddlewareOptions middlewareOptions;
+    public int loadedKeyCount;
+
+    new(AppConfig cfg) {
+        this.keyRing = new JwtKeyRing();
+        this.loadedKeyCount = this.keyRing.fetchJwks(
+            cfg.jwksHost,
+            cfg.jwksPort,
+            cfg.jwksPath,
+            false,
+            ""
+        );
+
+        this.verifyOptions = new JwtVerifyOptions()
+            .requireAlgorithm(JwtAlg.ES256)
+            .requireIssuer(cfg.jwtIssuer)
+            .requireAudience(cfg.jwtAudience)
+            .requireExpiration();
+
+        this.middlewareOptions = new JwtMiddlewareOptions()
+            .excludePath("/health")
+            .excludePath("/metrics")
+            .excludePath("/docs")
+            .excludePath("/openapi.json")
+            .excludePath("/ws/rides")
+            .excludePath("/api/auth/token");
+    }
+
+    /// Installs Bearer JWT verification middleware onto `app`.
+    public func installMiddleware(App app): void {
+        app.use(JwtMiddleware.bearerWithOptions(
+            this.keyRing,
+            this.verifyOptions,
+            this.middlewareOptions
+        ));
+    }
+
+    /// Returns the authenticated JWT subject (`sub`) from the request context.
+    public static func currentUserId(Context ctx): string {
+        return JwtMiddleware.subject(ctx);
+    }
+}

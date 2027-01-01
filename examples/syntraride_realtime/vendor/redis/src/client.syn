@@ -1,0 +1,960 @@
+// Redis Single-Connection Client & Dedicated Pub/Sub Subscriber (Production Hardened)
+
+import "crypto";
+import "config";
+import "resp";
+import "patterns";
+
+/// Dedicated Redis Pub/Sub subscriber holding its own TCP/TLS connection with an exclusive
+/// background reader task dispatching live binary-safe messages and command ACKs.
+/// Deadlock-free under concurrent `nextMessage()` + `subscribe()`/`unsubscribe()`, immune to TLS
+/// write starvation even under continuous inbound load, bounded against slow-consumer OOM, and
+/// enforces finite ACK deadlines on half-open dead peers.
+public class RedisSubscriber {
+    private TcpStream stream;
+    private RespReader reader;
+    private Mutex cmdLock;
+    private Mutex closeLock;
+    private Mutex joinLock;
+    private Mutex qLock;
+    private RedisMessage?[] msgQueue;
+    private int msgHead;
+    private string?[] ackQueue;
+    private int ackHead;
+    private bool msgWakePending;
+    private Channel<int> msgWake;
+    private AtomicInt openFlag;
+    private AtomicInt writerWaiting;
+    public AtomicInt droppedMessages;
+    public int maxQueueSize;
+    public int ackTimeoutMs;
+    private string lastErr;
+    private Task? readerTask;
+    public bool isOpen;
+
+    new(TcpStream s, RespReader r, int cmdTimeoutMs) {
+        this.stream = s;
+        this.reader = r;
+        this.cmdLock = new Mutex();
+        this.closeLock = new Mutex();
+        this.joinLock = new Mutex();
+        this.qLock = new Mutex();
+        this.msgQueue = [];
+        this.msgHead = 0;
+        this.ackQueue = [];
+        this.ackHead = 0;
+        this.msgWakePending = false;
+        this.msgWake = new Channel<int>();
+        this.openFlag = new AtomicInt(1);
+        this.writerWaiting = new AtomicInt(0);
+        this.droppedMessages = new AtomicInt(0);
+        this.maxQueueSize = 10000;
+        int tout = cmdTimeoutMs;
+        if (tout <= 0) { tout = 5000; }
+        this.ackTimeoutMs = tout;
+        this.lastErr = "";
+        this.readerTask = null;
+        this.isOpen = true;
+        this.reader.setSubscriberFlags(this.openFlag, this.writerWaiting);
+        this.startReaderLoop();
+    }
+
+    /// Configures maximum buffered unread messages before dropping oldest (default 10000).
+    /// Thread-safe: locks `qLock` and immediately trims any excess backlog if the cap is lowered.
+    public func setMaxQueueSize(int limit): RedisSubscriber {
+        int clamped = limit;
+        if (clamped < 1) { clamped = 1; }
+        this.qLock.lock();
+        try {
+            this.maxQueueSize = clamped;
+            while (this.msgQueue.length() - this.msgHead > this.maxQueueSize && this.msgHead < this.msgQueue.length()) {
+                this.msgQueue[this.msgHead] = null;
+                this.msgHead = this.msgHead + 1;
+                this.droppedMessages.fetchAdd(1);
+            }
+            this.compactMsgsLocked();
+        } finally {
+            this.qLock.unlock();
+        }
+        return this;
+    }
+
+    /// Thread-safe live connection check.
+    public func isConnected(): bool {
+        return this.openFlag.load() == 1;
+    }
+
+    /// Returns any unexpected reader transport/protocol error message, or `""` on clean close.
+    public func lastErrorMessage(): string {
+        this.closeLock.lock();
+        try { return this.lastErr; } finally { this.closeLock.unlock(); }
+    }
+
+    private func compactMsgsLocked(): void {
+        int len = this.msgQueue.length();
+        if (this.msgHead >= len) {
+            this.msgQueue = [];
+            this.msgHead = 0;
+        } else if (this.msgHead >= 256 && this.msgHead * 2 >= len) {
+            RedisMessage?[] nextM = [];
+            int i = this.msgHead;
+            while (i < len) { nextM.push(this.msgQueue[i]); i = i + 1; }
+            this.msgQueue = nextM;
+            this.msgHead = 0;
+        }
+    }
+
+    private func pushMsg(RedisMessage m): void {
+        bool needWake = false;
+        this.qLock.lock();
+        try {
+            while (this.msgQueue.length() - this.msgHead >= this.maxQueueSize && this.msgHead < this.msgQueue.length()) {
+                // Evict oldest unread message in O(1) amortized to enforce strict memory ceiling
+                this.msgQueue[this.msgHead] = null;
+                this.msgHead = this.msgHead + 1;
+                this.droppedMessages.fetchAdd(1);
+            }
+            this.compactMsgsLocked();
+            this.msgQueue.push(m);
+            if (this.msgWakePending == false) {
+                this.msgWakePending = true;
+                needWake = true;
+            }
+        } finally {
+            this.qLock.unlock();
+        }
+        if (needWake) {
+            try { this.msgWake.trySend(1); } catch (ce) {}
+        }
+    }
+
+    private func pushAck(string ack): void {
+        this.qLock.lock();
+        try {
+            this.ackQueue.push(ack);
+        } finally {
+            this.qLock.unlock();
+        }
+    }
+
+    private static func decodePubSubMessage(string kind, string ch, string pat, RedisValue payloadVal): RedisMessage {
+        string text = payloadVal.asString() ?? "";
+        int[] raw = payloadVal.asBytes() ?? [];
+        return RedisMessage.fromBytes(kind, ch, pat, text, raw);
+    }
+
+    private func startReaderLoop(): void {
+        this.readerTask = Task.spawn(() => {
+            try {
+                while (this.openFlag.load() == 1) {
+                    // Cooperative yield when a concurrent writer is waiting for the TLS lock
+                    while (this.writerWaiting.load() > 0 && this.openFlag.load() == 1) {
+                        Task.sleep(1);
+                    }
+                    RedisValue val = this.reader.readValue(0);
+                    bool isErr = match (val) {
+                        RedisValue.Error(_) => true,
+                        _ => false,
+                    };
+                    if (isErr) {
+                        string errMsg = match (val) {
+                            RedisValue.Error(m) => m,
+                            _ => "Redis subscriber error",
+                        };
+                        this.pushAck("ERR:" + errMsg);
+                        continue;
+                    }
+                    RedisValue[]? arr = val.asArray();
+                    if (arr == null || arr.length() < 3) {
+                        continue;
+                    }
+                    string kind = (arr[0].asString() ?? "").toLower();
+                    if (kind == "message" && arr.length() >= 3) {
+                        this.pushMsg(RedisSubscriber.decodePubSubMessage("message", arr[1].asString() ?? "", "", arr[2]));
+                    } else if (kind == "pmessage" && arr.length() >= 4) {
+                        this.pushMsg(RedisSubscriber.decodePubSubMessage("pmessage", arr[2].asString() ?? "", arr[1].asString() ?? "", arr[3]));
+                    } else if (kind == "subscribe" || kind == "psubscribe" || kind == "unsubscribe" || kind == "punsubscribe") {
+                        this.pushAck(kind);
+                    }
+                }
+            } catch (e) {
+                this.closeLock.lock();
+                try {
+                    if (this.openFlag.load() == 1 && this.lastErr.length() == 0) {
+                        this.lastErr = e.message;
+                    }
+                } finally {
+                    this.closeLock.unlock();
+                }
+            } finally {
+                this.markClosedInternal();
+            }
+            return 0;
+        });
+    }
+
+    private func markClosedInternal(): void {
+        this.closeLock.lock();
+        try {
+            if (this.openFlag.load() == 1) {
+                this.openFlag.store(0);
+                this.isOpen = false;
+                try { this.stream.close(); } catch (e) {}
+                try { this.msgWake.close(); } catch (e) {}
+            }
+        } finally {
+            this.closeLock.unlock();
+        }
+    }
+
+    private func sendSubCommandAndWait(string[] cmd, string expectedKind, int expectedCount): void {
+        this.cmdLock.lock();
+        try {
+            if (this.openFlag.load() == 0) {
+                throw new RedisError("RedisSubscriber is closed");
+            }
+            this.writerWaiting.fetchAdd(1);
+            try {
+                RedisClient.writeWireChunked(this.stream, RespCodec.encodeCommand(cmd));
+            } catch (we) {
+                this.markClosedInternal();
+                throw we;
+            } finally {
+                this.writerWaiting.fetchSub(1);
+            }
+            int deadline = System.monotonicMs() + this.ackTimeoutMs;
+            int got = 0;
+            int backoffMs = 1;
+            while (got < expectedCount) {
+                string? ackOpt = null;
+                bool closedEmpty = false;
+                this.qLock.lock();
+                try {
+                    if (this.ackHead < this.ackQueue.length()) {
+                        ackOpt = this.ackQueue[this.ackHead];
+                        this.ackQueue[this.ackHead] = null;
+                        this.ackHead = this.ackHead + 1;
+                        if (this.ackHead >= this.ackQueue.length()) {
+                            this.ackQueue = [];
+                            this.ackHead = 0;
+                        } else if (this.ackHead >= 256 && this.ackHead * 2 >= this.ackQueue.length()) {
+                            string?[] nextA = [];
+                            int ai = this.ackHead;
+                            while (ai < this.ackQueue.length()) { nextA.push(this.ackQueue[ai]); ai = ai + 1; }
+                            this.ackQueue = nextA;
+                            this.ackHead = 0;
+                        }
+                    } else if (this.openFlag.load() == 0) {
+                        closedEmpty = true;
+                    }
+                } finally {
+                    this.qLock.unlock();
+                }
+                if (ackOpt != null) {
+                    string ack = ackOpt;
+                    if (ack.startsWith("ERR:")) {
+                        throw new RedisServerError(ack.slice(4, ack.length()));
+                    }
+                    if (ack == expectedKind) {
+                        got = got + 1;
+                    }
+                    backoffMs = 1;
+                    continue;
+                }
+                if (closedEmpty) {
+                    throw new RedisError("RedisSubscriber closed while awaiting " + expectedKind + " confirmation");
+                }
+                if (System.monotonicMs() >= deadline) {
+                    this.markClosedInternal();
+                    throw new TimeoutError("RedisSubscriber timed out waiting for " + expectedKind + " confirmation");
+                }
+                Task.sleep(backoffMs);
+                if (backoffMs < 10) { backoffMs = backoffMs + 1; }
+            }
+        } finally {
+            this.cmdLock.unlock();
+        }
+    }
+
+    /// Subscribes to one or more exact channels (safe to call concurrently with `nextMessage()`).
+    public func subscribe(string[] channels): void {
+        if (channels.length() == 0) { return; }
+        string[] cmd = ["SUBSCRIBE"];
+        int i = 0;
+        while (i < channels.length()) { cmd.push(channels[i]); i = i + 1; }
+        this.sendSubCommandAndWait(cmd, "subscribe", channels.length());
+    }
+
+    /// Subscribes to one or more glob patterns (`PSUBSCRIBE`, safe to call concurrently with `nextMessage()`).
+    public func psubscribe(string[] patterns): void {
+        if (patterns.length() == 0) { return; }
+        string[] cmd = ["PSUBSCRIBE"];
+        int i = 0;
+        while (i < patterns.length()) { cmd.push(patterns[i]); i = i + 1; }
+        this.sendSubCommandAndWait(cmd, "psubscribe", patterns.length());
+    }
+
+    /// Unsubscribes from exact channels (safe to call concurrently with `nextMessage()`).
+    public func unsubscribe(string[] channels): void {
+        if (channels.length() == 0 || this.openFlag.load() == 0) { return; }
+        string[] cmd = ["UNSUBSCRIBE"];
+        int i = 0;
+        while (i < channels.length()) { cmd.push(channels[i]); i = i + 1; }
+        this.sendSubCommandAndWait(cmd, "unsubscribe", channels.length());
+    }
+
+    /// Unsubscribes from glob patterns (`PUNSUBSCRIBE`, safe to call concurrently with `nextMessage()`).
+    public func punsubscribe(string[] patterns): void {
+        if (patterns.length() == 0 || this.openFlag.load() == 0) { return; }
+        string[] cmd = ["PUNSUBSCRIBE"];
+        int i = 0;
+        while (i < patterns.length()) { cmd.push(patterns[i]); i = i + 1; }
+        this.sendSubCommandAndWait(cmd, "punsubscribe", patterns.length());
+    }
+
+    /// Blocks until the next published message arrives, returning `null` cleanly if closed or disconnected.
+    public func nextMessage(): RedisMessage? {
+        while (true) {
+            RedisMessage? got = null;
+            bool closedEmpty = false;
+            this.qLock.lock();
+            try {
+                if (this.msgHead < this.msgQueue.length()) {
+                    got = this.msgQueue[this.msgHead];
+                    this.msgQueue[this.msgHead] = null;
+                    this.msgHead = this.msgHead + 1;
+                    this.compactMsgsLocked();
+                } else if (this.openFlag.load() == 0) {
+                    closedEmpty = true;
+                }
+            } finally {
+                this.qLock.unlock();
+            }
+            if (got != null) {
+                return got;
+            }
+            if (closedEmpty) {
+                return null;
+            }
+            try { this.msgWake.recv(); } catch (e) {}
+            // Pop directly inside the post-wake lock and re-arm ONLY if more messages remain (zero spurious wakeups!)
+            bool rearmMsg = false;
+            this.qLock.lock();
+            try {
+                this.msgWakePending = false;
+                if (this.msgHead < this.msgQueue.length()) {
+                    got = this.msgQueue[this.msgHead];
+                    this.msgQueue[this.msgHead] = null;
+                    this.msgHead = this.msgHead + 1;
+                    this.compactMsgsLocked();
+                    if (this.msgHead < this.msgQueue.length()) {
+                        this.msgWakePending = true;
+                        rearmMsg = true;
+                    }
+                } else if (this.openFlag.load() == 0) {
+                    closedEmpty = true;
+                }
+            } finally {
+                this.qLock.unlock();
+            }
+            if (rearmMsg) {
+                try { this.msgWake.trySend(1); } catch (e) {}
+            }
+            if (got != null) {
+                return got;
+            }
+            if (closedEmpty) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /// Closes the subscriber socket, unblocks all pending callers, and joins the reader task safely even under concurrent `close()`.
+    public func close(): void {
+        this.markClosedInternal();
+        this.joinLock.lock();
+        try {
+            Task? rt = null;
+            this.closeLock.lock();
+            try {
+                rt = this.readerTask;
+                this.readerTask = null;
+            } finally {
+                this.closeLock.unlock();
+            }
+            if (rt != null) {
+                try { rt.await(); } catch (e) {}
+            }
+        } finally {
+            this.joinLock.unlock();
+        }
+    }
+}
+
+/// Detached idle socket+reader held inside `RedisPool` so each checkout gets an isolated ABA-proof `RedisClient` handle.
+public class RedisIdleConn {
+    public TcpStream stream;
+    public RespReader reader;
+    public int lastUsedMs;
+
+    new(TcpStream s, RespReader r, int usedMs) {
+        this.stream = s;
+        this.reader = r;
+        this.lastUsedMs = usedMs;
+    }
+
+    public func close(): void {
+        try {
+            this.stream.close();
+        } catch (e) {
+        }
+    }
+}
+
+/// Thread-safe single Redis TCP/TLS connection client.
+/// Automatically poisons & closes the socket on any transport/timeout/framing error so delayed frames never leak across commands.
+public class RedisClient {
+    private RedisConfig cfg;
+    private TcpStream stream;
+    private RespReader reader;
+    private Mutex lock;
+    public int clientId;
+    public int lastUsedMs;
+    public bool isOpen;
+
+    new(RedisConfig c, TcpStream s) {
+        this.cfg = c;
+        this.stream = s;
+        this.reader = new RespReader(s);
+        this.lock = new Mutex();
+        this.clientId = 0;
+        this.lastUsedMs = System.monotonicMs();
+        this.isOpen = true;
+    }
+
+    /// Creates a fresh `RedisClient` handle wrapping an existing pooled `RedisIdleConn`.
+    public static func fromPooledConn(RedisConfig c, RedisIdleConn ic): RedisClient {
+        RedisClient client = new RedisClient(c, ic.stream);
+        client.reader = ic.reader;
+        client.lastUsedMs = ic.lastUsedMs;
+        return client;
+    }
+
+    /// Atomically detaches the underlying socket for return to `RedisPool`, permanently invalidating this handle (prevents ABA/use-after-release).
+    public func detachForPool(): RedisIdleConn? {
+        this.lock.lock();
+        try {
+            if (this.isOpen == false) {
+                return null;
+            }
+            this.isOpen = false;
+            return new RedisIdleConn(this.stream, this.reader, this.lastUsedMs);
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public static func writeWireChunked(TcpStream s, int[] wire): void {
+        int total = wire.length();
+        int chunkLimit = 8388608;
+        if (total <= chunkLimit) {
+            s.writeBytes(wire);
+            return;
+        }
+        int off = 0;
+        while (off < total) {
+            int end = off + chunkLimit;
+            if (end > total) { end = total; }
+            int[] slice = [];
+            int i = off;
+            while (i < end) {
+                slice.push(wire[i]);
+                i = i + 1;
+            }
+            s.writeBytes(slice);
+            off = end;
+        }
+    }
+
+    private static func openRawStream(RedisConfig cfg): TcpStream {
+        TcpStream? sOpt = null;
+        if (cfg.useTls) {
+            if (cfg.caCertPath.length() > 0) {
+                sOpt = TcpStream.connectTlsWithCa(cfg.host, cfg.port, cfg.caCertPath);
+            } else {
+                sOpt = TcpStream.connectTls(cfg.host, cfg.port);
+            }
+        } else {
+            sOpt = TcpStream.connect(cfg.host, cfg.port);
+        }
+        TcpStream s = sOpt!;
+        if (cfg.ioTimeoutMs >= 0) {
+            try {
+                s.setReadTimeout(cfg.ioTimeoutMs);
+                s.setWriteTimeout(cfg.ioTimeoutMs);
+            } catch (e) {
+                s.close();
+                throw e;
+            }
+        }
+        return s;
+    }
+
+    private func poisonLocked(): void {
+        if (this.isOpen) {
+            this.isOpen = false;
+            try {
+                this.stream.close();
+            } catch (e) {
+            }
+        }
+    }
+
+    /// Connects to Redis, authenticating (`AUTH`, including ACL `nopass` users) and selecting DB (`SELECT`) when configured.
+    public static func connect(RedisConfig cfg): RedisClient {
+        TcpStream s = RedisClient.openRawStream(cfg);
+        RedisClient client = new RedisClient(cfg, s);
+        try {
+            if (cfg.username.length() > 0) {
+                client.command(["AUTH", cfg.username, cfg.pass]);
+            } else if (cfg.pass.length() > 0) {
+                client.command(["AUTH", cfg.pass]);
+            }
+            if (cfg.dbIndex > 0) {
+                client.command(["SELECT", "" + cfg.dbIndex]);
+            }
+        } catch (e) {
+            client.close();
+            throw e;
+        }
+        return client;
+    }
+
+    /// Opens a dedicated authenticated `RedisSubscriber` connection for Pub/Sub.
+    public static func connectSubscriber(RedisConfig cfg): RedisSubscriber {
+        TcpStream s = RedisClient.openRawStream(cfg);
+        RespReader r = new RespReader(s);
+        try {
+            if (cfg.username.length() > 0 || cfg.pass.length() > 0) {
+                string[] authCmd = ["AUTH", cfg.pass];
+                if (cfg.username.length() > 0) {
+                    authCmd = ["AUTH", cfg.username, cfg.pass];
+                }
+                s.writeBytes(RespCodec.encodeCommand(authCmd));
+                RedisValue authReply = r.readValue(0);
+                match (authReply) {
+                    RedisValue.Error(msg) => { throw new RedisServerError(msg); },
+                    _ => {},
+                }
+            }
+            if (cfg.dbIndex > 0) {
+                s.writeBytes(RespCodec.encodeCommand(["SELECT", "" + cfg.dbIndex]));
+                RedisValue selReply = r.readValue(0);
+                match (selReply) {
+                    RedisValue.Error(msg) => { throw new RedisServerError(msg); },
+                    _ => {},
+                }
+            }
+            // On TLS only, use a 50ms cooperative read timeout so idle reads periodically release the shared TLS mutex.
+            // Plain TCP uses independent full-duplex OS read/write buffers and needs zero timeout polling overhead!
+            if (cfg.useTls) {
+                s.setReadTimeout(50);
+            } else {
+                s.setReadTimeout(0);
+            }
+            return new RedisSubscriber(s, r, cfg.ioTimeoutMs);
+        } catch (e) {
+            s.close();
+            throw e;
+        }
+    }
+
+    /// Sends a raw binary-safe command and returns the raw `RedisValue` (poisons socket on transport/framing error).
+    public func commandBytesRaw(int[][] args): RedisValue {
+        this.lock.lock();
+        try {
+            if (this.isOpen == false) {
+                throw new RedisError("RedisClient is closed");
+            }
+            try {
+                RedisClient.writeWireChunked(this.stream, RespCodec.encodeCommandBytes(args));
+                RedisValue val = this.reader.readValue(0);
+                this.lastUsedMs = System.monotonicMs();
+                return val;
+            } catch (e) {
+                this.poisonLocked();
+                throw e;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    /// Sends a single string command and returns the raw `RedisValue` (including `RedisValue.Error`).
+    public func commandRaw(string[] args): RedisValue {
+        this.lock.lock();
+        try {
+            if (this.isOpen == false) {
+                throw new RedisError("RedisClient is closed");
+            }
+            try {
+                RedisClient.writeWireChunked(this.stream, RespCodec.encodeCommand(args));
+                RedisValue val = this.reader.readValue(0);
+                this.lastUsedMs = System.monotonicMs();
+                return val;
+            } catch (e) {
+                this.poisonLocked();
+                throw e;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    /// Sends a single command and throws `RedisServerError` (preserving the healthy socket!) on RESP error reply.
+    public func command(string[] args): RedisValue {
+        RedisValue val = this.commandRaw(args);
+        match (val) {
+            RedisValue.Error(msg) => { throw new RedisServerError(msg); },
+            _ => { return val; },
+        }
+    }
+
+    /// Sends a binary-safe command and throws `RedisServerError` on RESP error reply.
+    public func commandBytes(int[][] args): RedisValue {
+        RedisValue val = this.commandBytesRaw(args);
+        match (val) {
+            RedisValue.Error(msg) => { throw new RedisServerError(msg); },
+            _ => { return val; },
+        }
+    }
+
+    /// Writes all commands in a single batched write and reads all responses in order.
+    public func pipeline(string[][] commands): RedisValue[] {
+        if (commands.length() == 0) {
+            return [];
+        }
+        this.lock.lock();
+        try {
+            if (this.isOpen == false) {
+                throw new RedisError("RedisClient is closed");
+            }
+            try {
+                RedisClient.writeWireChunked(this.stream, RespCodec.encodePipeline(commands));
+                RedisValue[] out = [];
+                int i = 0;
+                while (i < commands.length()) {
+                    out.push(this.reader.readValue(0));
+                    i = i + 1;
+                }
+                this.lastUsedMs = System.monotonicMs();
+                return out;
+            } catch (e) {
+                this.poisonLocked();
+                throw e;
+            }
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    public func ping(): string {
+        return this.command(["PING"]).asString() ?? "";
+    }
+
+    public func get(string key): string? {
+        return this.command(["GET", key]).asString();
+    }
+
+    /// Binary-safe `GET` preserving NUL (`0x00`) and arbitrary non-UTF8 bytes; returns `null` on nil.
+    public func getBytes(string key): int[]? {
+        return this.command(["GET", key]).asBytes();
+    }
+
+    public func set(string key, string value): void {
+        this.command(["SET", key, value]);
+    }
+
+    /// Binary-safe `SET` preserving NUL (`0x00`) and arbitrary non-UTF8 bytes.
+    public func setBytes(string key, int[] data): void {
+        this.commandBytes([Sha256.utf8Bytes("SET"), Sha256.utf8Bytes(key), data]);
+    }
+
+    /// Binary-safe `SET key data EX ttlSec`.
+    public func setBytesEx(string key, int[] data, int ttlSec): void {
+        if (ttlSec <= 0) {
+            throw new ValueError("Redis setBytesEx ttlSec must be > 0");
+        }
+        this.commandBytes([
+            Sha256.utf8Bytes("SET"),
+            Sha256.utf8Bytes(key),
+            data,
+            Sha256.utf8Bytes("EX"),
+            Sha256.utf8Bytes("" + ttlSec)
+        ]);
+    }
+
+    public func setEx(string key, string value, int ttlSec): void {
+        if (ttlSec <= 0) {
+            throw new ValueError("Redis setEx ttlSec must be > 0");
+        }
+        this.command(["SET", key, value, "EX", "" + ttlSec]);
+    }
+
+    /// Atomically sets `key` only if it does not exist, with millisecond TTL (`SET key val NX PX ttlMs`).
+    public func setNxPx(string key, string value, int ttlMs): bool {
+        if (ttlMs <= 0) {
+            throw new ValueError("Redis setNxPx ttlMs must be > 0");
+        }
+        RedisValue res = this.command(["SET", key, value, "NX", "PX", "" + ttlMs]);
+        return res.isNil() == false;
+    }
+
+    public func del(string key): int {
+        return this.command(["DEL", key]).asInt() ?? 0;
+    }
+
+    public func delMany(string[] keys): int {
+        if (keys.length() == 0) {
+            return 0;
+        }
+        string[] cmd = ["DEL"];
+        int i = 0;
+        while (i < keys.length()) {
+            cmd.push(keys[i]);
+            i = i + 1;
+        }
+        return this.command(cmd).asInt() ?? 0;
+    }
+
+    public func exists(string key): bool {
+        int n = this.command(["EXISTS", key]).asInt() ?? 0;
+        return n > 0;
+    }
+
+    public func expire(string key, int ttlSec): bool {
+        int n = this.command(["EXPIRE", key, "" + ttlSec]).asInt() ?? 0;
+        return n == 1;
+    }
+
+    public func pexpire(string key, int ttlMs): bool {
+        int n = this.command(["PEXPIRE", key, "" + ttlMs]).asInt() ?? 0;
+        return n == 1;
+    }
+
+    public func ttl(string key): int {
+        return this.command(["TTL", key]).asInt() ?? -2;
+    }
+
+    public func incr(string key): int {
+        return this.command(["INCR", key]).asInt() ?? 0;
+    }
+
+    public func incrBy(string key, int delta): int {
+        return this.command(["INCRBY", key, "" + delta]).asInt() ?? 0;
+    }
+
+    public func decr(string key): int {
+        return this.command(["DECR", key]).asInt() ?? 0;
+    }
+
+    // ─── Hashes ──────────────────────────────────────────────────────────
+    public func hset(string key, string field, string value): int {
+        return this.command(["HSET", key, field, value]).asInt() ?? 0;
+    }
+
+    public func hget(string key, string field): string? {
+        return this.command(["HGET", key, field]).asString();
+    }
+
+    public func hdel(string key, string field): int {
+        return this.command(["HDEL", key, field]).asInt() ?? 0;
+    }
+
+    public func hgetAll(string key): Map<string, string> {
+        Map<string, string> out = new Map<string, string>();
+        RedisValue[]? items = this.command(["HGETALL", key]).asArray();
+        if (items == null) {
+            return out;
+        }
+        int i = 0;
+        while (i + 1 < items.length()) {
+            string k = items[i].asString() ?? "";
+            string v = items[i + 1].asString() ?? "";
+            out.set(k, v);
+            i = i + 2;
+        }
+        return out;
+    }
+
+    // ─── Lists ───────────────────────────────────────────────────────────
+    public func lpush(string key, string value): int {
+        return this.command(["LPUSH", key, value]).asInt() ?? 0;
+    }
+
+    public func rpush(string key, string value): int {
+        return this.command(["RPUSH", key, value]).asInt() ?? 0;
+    }
+
+    public func lpop(string key): string? {
+        return this.command(["LPOP", key]).asString();
+    }
+
+    public func rpop(string key): string? {
+        return this.command(["RPOP", key]).asString();
+    }
+
+    public func llen(string key): int {
+        return this.command(["LLEN", key]).asInt() ?? 0;
+    }
+
+    public func lrange(string key, int start, int stop): string[] {
+        string[] out = [];
+        RedisValue[]? items = this.command(["LRANGE", key, "" + start, "" + stop]).asArray();
+        if (items == null) {
+            return out;
+        }
+        int i = 0;
+        while (i < items.length()) {
+            string? s = items[i].asString();
+            if (s != null) {
+                out.push(s);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    // ─── Sets ────────────────────────────────────────────────────────────
+    public func sadd(string key, string member): int {
+        return this.command(["SADD", key, member]).asInt() ?? 0;
+    }
+
+    public func srem(string key, string member): int {
+        return this.command(["SREM", key, member]).asInt() ?? 0;
+    }
+
+    public func sismember(string key, string member): bool {
+        int n = this.command(["SISMEMBER", key, member]).asInt() ?? 0;
+        return n == 1;
+    }
+
+    public func smembers(string key): string[] {
+        string[] out = [];
+        RedisValue[]? items = this.command(["SMEMBERS", key]).asArray();
+        if (items == null) {
+            return out;
+        }
+        int i = 0;
+        while (i < items.length()) {
+            string? s = items[i].asString();
+            if (s != null) {
+                out.push(s);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    // ─── Sorted Sets ─────────────────────────────────────────────────────
+    public func zadd(string key, float score, string member): int {
+        return this.command(["ZADD", key, "" + score, member]).asInt() ?? 0;
+    }
+
+    public func zrange(string key, int start, int stop): string[] {
+        string[] out = [];
+        RedisValue[]? items = this.command(["ZRANGE", key, "" + start, "" + stop]).asArray();
+        if (items == null) {
+            return out;
+        }
+        int i = 0;
+        while (i < items.length()) {
+            string? s = items[i].asString();
+            if (s != null) {
+                out.push(s);
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public func zrem(string key, string member): int {
+        return this.command(["ZREM", key, member]).asInt() ?? 0;
+    }
+
+    // ─── Pub/Sub Publish ─────────────────────────────────────────────────
+    public func publish(string channel, string message): int {
+        return this.command(["PUBLISH", channel, message]).asInt() ?? 0;
+    }
+
+    // ─── Distributed Lock & Atomic Lua Rate Limiter ──────────────────────
+
+    /// Acquires a token-protected distributed lock (`SET key token NX PX ttlMs`).
+    public func acquireLock(string key, int ttlMs): RedisLock? {
+        if (ttlMs <= 0) {
+            throw new ValueError("acquireLock ttlMs must be > 0");
+        }
+        string tok = SecureRandom.hex(16);
+        if (this.setNxPx(key, tok, ttlMs)) {
+            return new RedisLock(key, tok, ttlMs);
+        }
+        return null;
+    }
+
+    /// Extends a distributed lock's TTL atomically ONLY if our ownership token still matches.
+    public func extendLock(RedisLock lock, int ttlMs): bool {
+        if (ttlMs <= 0) {
+            throw new ValueError("extendLock ttlMs must be > 0");
+        }
+        string lua = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end";
+        int ok = this.command(["EVAL", lua, "1", lock.key, lock.token, "" + ttlMs]).asInt() ?? 0;
+        return ok == 1;
+    }
+
+    /// Releases a distributed lock atomically ONLY if our ownership token still matches.
+    public func releaseLock(RedisLock lock): bool {
+        string lua = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+        int deleted = this.command(["EVAL", lua, "1", lock.key, lock.token]).asInt() ?? 0;
+        return deleted == 1;
+    }
+
+    /// Single-RTT atomic fixed-window rate limiter via server-side Lua `EVAL` (zero permanent key leak).
+    public func checkRateLimit(string key, int limit, int windowSec): RateLimitResult {
+        if (limit <= 0) {
+            throw new ValueError("checkRateLimit limit must be > 0");
+        }
+        if (windowSec <= 0) {
+            throw new ValueError("checkRateLimit windowSec must be > 0");
+        }
+        string lua = "local c = redis.call('INCR', KEYS[1]) if c == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end local t = redis.call('TTL', KEYS[1]) if t < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) t = tonumber(ARGV[1]) end return {c, t}";
+        RedisValue[]? pair = this.command(["EVAL", lua, "1", key, "" + windowSec]).asArray();
+        if (pair == null || pair.length() < 2) {
+            throw new RedisError("Unexpected EVAL reply for checkRateLimit");
+        }
+        int current = pair[0].asInt() ?? 0;
+        int remTtl = pair[1].asInt() ?? windowSec;
+        if (remTtl < 0) {
+            remTtl = windowSec;
+        }
+        if (current <= limit) {
+            return new RateLimitResult(true, limit - current, limit, 0);
+        }
+        return new RateLimitResult(false, 0, limit, remTtl);
+    }
+
+    public func close(): void {
+        this.lock.lock();
+        try {
+            if (this.isOpen) {
+                this.isOpen = false;
+                try {
+                    this.stream.close();
+                } catch (e) {
+                }
+            }
+        } finally {
+            this.lock.unlock();
+        }
+    }
+}

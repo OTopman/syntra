@@ -1,0 +1,470 @@
+// Binary-Safe RESP2 & RESP3 Wire Protocol Codec & Streaming Reader
+
+import "http";
+import "crypto";
+import "config";
+
+/// Tagged union representing any decoded RESP2 / RESP3 Redis protocol value.
+public enum RedisValue {
+    Simple(string text),
+    Error(string message),
+    Integer(int value),
+    Double(string text),
+    BigNumber(string text),
+    Bulk(string text),
+    BulkBytes(int[] data),
+    Nil,
+    Array(RedisValue[] items),
+
+    public func isNil(): bool {
+        return match (this) {
+            RedisValue.Nil => true,
+            _ => false,
+        };
+    }
+
+    public func asString(): string? {
+        return match (this) {
+            RedisValue.Simple(s) => s,
+            RedisValue.Bulk(s) => s,
+            RedisValue.Double(s) => s,
+            RedisValue.BigNumber(s) => s,
+            RedisValue.Integer(n) => "" + n,
+            _ => null,
+        };
+    }
+
+    /// Returns raw binary bytes for `BulkBytes` or UTF-8 bytes for `Bulk`/`Simple`, or `null` for `Nil`/non-string.
+    public func asBytes(): int[]? {
+        return match (this) {
+            RedisValue.BulkBytes(b) => b,
+            RedisValue.Bulk(s) => Sha256.utf8Bytes(s),
+            RedisValue.Simple(s) => Sha256.utf8Bytes(s),
+            _ => null,
+        };
+    }
+
+    /// Strictly converts Integer or decimal-digit Bulk/Simple values to `int`; returns `null` if non-numeric.
+    public func asInt(): int? {
+        return match (this) {
+            RedisValue.Integer(n) => n,
+            RedisValue.Bulk(s) => RespCodec.tryParseInt(s),
+            RedisValue.Simple(s) => RespCodec.tryParseInt(s),
+            _ => null,
+        };
+    }
+
+    public func asArray(): RedisValue[]? {
+        return match (this) {
+            RedisValue.Array(items) => items,
+            _ => null,
+        };
+    }
+}
+
+/// Pure binary-safe RESP2 command serializer and strict integer helper.
+public class RespCodec {
+    public static func appendAscii(int[] dst, string s): void {
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            dst.push(s.charCodeAt(i) & 255);
+            i = i + 1;
+        }
+    }
+
+    /// Strictly parses a signed 64-bit decimal integer; returns `null` on non-digit or overflow.
+    public static func tryParseInt(string s): int? {
+        int n = s.length();
+        if (n == 0) {
+            return null;
+        }
+        int i = 0;
+        bool neg = false;
+        if (s.charCodeAt(0) == 45) {
+            neg = true;
+            i = 1;
+        } else if (s.charCodeAt(0) == 43) {
+            i = 1;
+        }
+        if (i >= n) {
+            return null;
+        }
+        int acc = 0;
+        if (neg) {
+            while (i < n) {
+                int d = s.charCodeAt(i) - 48;
+                if (d < 0 || d > 9) {
+                    return null;
+                }
+                if (acc < -922337203685477580 || (acc == -922337203685477580 && d > 8)) {
+                    return null;
+                }
+                acc = acc * 10 - d;
+                i = i + 1;
+            }
+            return acc;
+        }
+        while (i < n) {
+            int d = s.charCodeAt(i) - 48;
+            if (d < 0 || d > 9) {
+                return null;
+            }
+            if (acc > 922337203685477580 || (acc == 922337203685477580 && d > 7)) {
+                return null;
+            }
+            acc = acc * 10 + d;
+            i = i + 1;
+        }
+        return acc;
+    }
+
+    /// Encodes a single Redis command (binary-safe array of raw byte slices) into RESP2 wire bytes.
+    public static func encodeCommandBytes(int[][] args): int[] {
+        int[] out = [];
+        RespCodec.appendAscii(out, "*" + args.length() + "\r\n");
+        int i = 0;
+        while (i < args.length()) {
+            int[] payload = args[i];
+            RespCodec.appendAscii(out, "$" + payload.length() + "\r\n");
+            int b = 0;
+            while (b < payload.length()) {
+                out.push(payload[b] & 255);
+                b = b + 1;
+            }
+            out.push(13);
+            out.push(10);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    /// Encodes a single Redis command (array of UTF-8 strings) into RESP2 wire bytes.
+    public static func encodeCommand(string[] args): int[] {
+        int[][] rawArgs = [];
+        int i = 0;
+        while (i < args.length()) {
+            rawArgs.push(Sha256.utf8Bytes(args[i]));
+            i = i + 1;
+        }
+        return RespCodec.encodeCommandBytes(rawArgs);
+    }
+
+    /// Encodes multiple Redis commands into a single contiguous pipeline wire buffer.
+    public static func encodePipeline(string[][] commands): int[] {
+        int[] out = [];
+        int c = 0;
+        while (c < commands.length()) {
+            int[] one = RespCodec.encodeCommand(commands[c]);
+            int i = 0;
+            while (i < one.length()) {
+                out.push(one[i]);
+                i = i + 1;
+            }
+            c = c + 1;
+        }
+        return out;
+    }
+}
+
+/// Buffered binary-safe streaming RESP2/RESP3 reader over a `TcpStream`.
+/// Enforces max line length (64 KiB), max bulk length (16 MiB), max array count (1M), and max nesting depth (32).
+public class RespReader {
+    private TcpStream stream;
+    private int[] buf;
+    private int pos;
+    private AtomicInt? keepAliveFlag;
+    private AtomicInt? writerWaitingFlag;
+
+    new(TcpStream s) {
+        this.stream = s;
+        this.buf = [];
+        this.pos = 0;
+        this.keepAliveFlag = null;
+        this.writerWaitingFlag = null;
+    }
+
+    /// Configures cooperative timeout & write-priority yielding for Pub/Sub subscribers
+    /// (prevents TLS read-mutex starvation both when idle AND under continuous inbound traffic).
+    public func setSubscriberFlags(AtomicInt keepAlive, AtomicInt writerWaiting): void {
+        this.keepAliveFlag = keepAlive;
+        this.writerWaitingFlag = writerWaiting;
+    }
+
+    private func compact(): void {
+        int total = this.buf.length();
+        if (this.pos >= total) {
+            this.buf = [];
+            this.pos = 0;
+            return;
+        }
+        if (this.pos >= 8192 && this.pos * 2 >= total) {
+            int[] next = [];
+            int i = this.pos;
+            while (i < total) {
+                next.push(this.buf[i]);
+                i = i + 1;
+            }
+            this.buf = next;
+            this.pos = 0;
+        }
+    }
+
+    private func fillMore(): void {
+        while (true) {
+            // Yield before acquiring socket/TLS read lock whenever a concurrent SUBSCRIBE/UNSUBSCRIBE writer is waiting
+            AtomicInt? ww = this.writerWaitingFlag;
+            AtomicInt? ka = this.keepAliveFlag;
+            if (ww != null) {
+                while (ww.load() > 0 && (ka == null || ka.load() == 1)) {
+                    Task.sleep(1);
+                }
+            }
+            int[] chunk = this.stream.readBytes(65536);
+            if (chunk.length() == 0) {
+                if (this.stream.lastReadTimedOut()) {
+                    if (ka != null && ka.load() == 1) {
+                        // Brief yield after cooperative TLS read timeout so waiting writers acquire the TLS mutex
+                        Task.sleep(1);
+                        continue;
+                    }
+                    throw new TimeoutError("Redis socket read timed out");
+                }
+                throw new RedisError("Redis server closed connection unexpectedly");
+            }
+            int i = 0;
+            while (i < chunk.length()) {
+                this.buf.push(chunk[i] & 255);
+                i = i + 1;
+            }
+            return;
+        }
+    }
+
+    private func ensureBytes(int needed): void {
+        while (this.buf.length() - this.pos < needed) {
+            this.fillMore();
+        }
+    }
+
+    private func readLine(): string {
+        int scan = this.pos;
+        while (true) {
+            while (scan + 1 < this.buf.length()) {
+                if (this.buf[scan] == 13 && this.buf[scan + 1] == 10) {
+                    string line = HttpCodec.decodeUtf8Bytes(this.buf, this.pos, scan);
+                    this.pos = scan + 2;
+                    this.compact();
+                    return line;
+                }
+                if (scan - this.pos > 65536) {
+                    throw new RedisError("RESP line exceeds 64 KiB limit");
+                }
+                scan = scan + 1;
+            }
+            if (this.buf.length() - this.pos > 65536) {
+                throw new RedisError("RESP line exceeds 64 KiB limit");
+            }
+            int prevLen = this.buf.length();
+            this.fillMore();
+            if (scan > prevLen - 1 && prevLen > 0) {
+                scan = prevLen - 1;
+            }
+        }
+        return "";
+    }
+
+    private func readStrictLineInt(string label): int {
+        string line = this.readLine();
+        int? parsed = RespCodec.tryParseInt(line);
+        if (parsed == null) {
+            throw new RedisError("Malformed RESP " + label + ": '" + line + "'");
+        }
+        return parsed;
+    }
+
+    private func hasNullByte(int start, int end): bool {
+        int i = start;
+        while (i < end) {
+            if ((this.buf[i] & 255) == 0) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    private func readExactBulkBytes(int byteLen): int[] {
+        if (byteLen > 16777216) {
+            throw new RedisError("RESP bulk string exceeds 16 MiB limit");
+        }
+        this.ensureBytes(byteLen + 2);
+        int start = this.pos;
+        int end = start + byteLen;
+        if (this.buf[end] != 13 || this.buf[end + 1] != 10) {
+            throw new RedisError("Malformed RESP bulk string terminator");
+        }
+        int[] raw = [];
+        int i = start;
+        while (i < end) {
+            raw.push(this.buf[i] & 255);
+            i = i + 1;
+        }
+        this.pos = end + 2;
+        this.compact();
+        return raw;
+    }
+
+    /// Reads one complete binary-safe RESP2/RESP3 value from the stream (depth-bounded).
+    public func readValue(int depth): RedisValue {
+        if (depth > 32) {
+            throw new RedisError("RESP nesting depth limit exceeded");
+        }
+        this.ensureBytes(1);
+        int prefix = this.buf[this.pos] & 255;
+        this.pos = this.pos + 1;
+
+        if (prefix == 43) {
+            // '+' Simple String
+            return RedisValue.Simple(this.readLine());
+        }
+        if (prefix == 45) {
+            // '-' Simple Error
+            return RedisValue.Error(this.readLine());
+        }
+        if (prefix == 58) {
+            // ':' Integer
+            return RedisValue.Integer(this.readStrictLineInt("integer"));
+        }
+        if (prefix == 44) {
+            // ',' RESP3 Double
+            return RedisValue.Double(this.readLine());
+        }
+        if (prefix == 40) {
+            // '(' RESP3 BigNumber
+            return RedisValue.BigNumber(this.readLine());
+        }
+        if (prefix == 36) {
+            // '$' Bulk String (binary-safe!)
+            int byteLen = this.readStrictLineInt("bulk length");
+            if (byteLen == -1) {
+                return RedisValue.Nil;
+            }
+            if (byteLen < 0) {
+                throw new RedisError("Invalid negative RESP bulk length: " + byteLen);
+            }
+            if (byteLen > 16777216) {
+                throw new RedisError("RESP bulk string exceeds 16 MiB limit");
+            }
+            this.ensureBytes(byteLen + 2);
+            int start = this.pos;
+            int end = start + byteLen;
+            if (this.buf[end] != 13 || this.buf[end + 1] != 10) {
+                throw new RedisError("Malformed RESP bulk string terminator");
+            }
+            bool isText = this.hasNullByte(start, end) == false && HttpCodec.isValidUtf8Bytes(this.buf, start, end);
+            if (isText) {
+                string text = HttpCodec.decodeUtf8Bytes(this.buf, start, end);
+                this.pos = end + 2;
+                this.compact();
+                return RedisValue.Bulk(text);
+            }
+            int[] raw = [];
+            int i = start;
+            while (i < end) {
+                raw.push(this.buf[i] & 255);
+                i = i + 1;
+            }
+            this.pos = end + 2;
+            this.compact();
+            return RedisValue.BulkBytes(raw);
+        }
+        if (prefix == 33) {
+            // '!' RESP3 Blob Error
+            int byteLen = this.readStrictLineInt("blob error length");
+            if (byteLen < 0) {
+                throw new RedisError("Invalid negative RESP3 blob error length");
+            }
+            int[] raw = this.readExactBulkBytes(byteLen);
+            return RedisValue.Error(HttpCodec.decodeUtf8Bytes(raw, 0, raw.length()));
+        }
+        if (prefix == 61) {
+            // '=' RESP3 Verbatim String ("txt:..." -> strip 4-byte format prefix when present)
+            int byteLen = this.readStrictLineInt("verbatim length");
+            if (byteLen < 0) {
+                throw new RedisError("Invalid negative RESP3 verbatim length");
+            }
+            int[] raw = this.readExactBulkBytes(byteLen);
+            int off = 0;
+            if (raw.length() >= 4 && raw[3] == 58) {
+                off = 4;
+            }
+            return RedisValue.Bulk(HttpCodec.decodeUtf8Bytes(raw, off, raw.length()));
+        }
+        if (prefix == 42 || prefix == 62 || prefix == 126) {
+            // '*' Array, '>' RESP3 Push, '~' RESP3 Set
+            int count = this.readStrictLineInt("array length");
+            if (count == -1) {
+                return RedisValue.Nil;
+            }
+            if (count < 0 || count > 1000000) {
+                throw new RedisError("RESP array length out of bounds: " + count);
+            }
+            RedisValue[] items = [];
+            int i = 0;
+            while (i < count) {
+                items.push(this.readValue(depth + 1));
+                i = i + 1;
+            }
+            return RedisValue.Array(items);
+        }
+        if (prefix == 37) {
+            // '%' RESP3 Map (count key-value pairs -> flat 2*count array)
+            int pairCount = this.readStrictLineInt("map length");
+            if (pairCount < 0 || pairCount > 500000) {
+                throw new RedisError("RESP3 map length out of bounds: " + pairCount);
+            }
+            RedisValue[] flat = [];
+            int i = 0;
+            while (i < pairCount) {
+                flat.push(this.readValue(depth + 1));
+                flat.push(this.readValue(depth + 1));
+                i = i + 1;
+            }
+            return RedisValue.Array(flat);
+        }
+        if (prefix == 124) {
+            // '|' RESP3 Attribute map (skip attributes and return the following real reply)
+            int attrPairs = this.readStrictLineInt("attribute length");
+            if (attrPairs < 0 || attrPairs > 10000) {
+                throw new RedisError("RESP3 attribute length out of bounds");
+            }
+            int i = 0;
+            while (i < attrPairs) {
+                this.readValue(depth + 1);
+                this.readValue(depth + 1);
+                i = i + 1;
+            }
+            return this.readValue(depth + 1);
+        }
+        if (prefix == 95) {
+            // '_' RESP3 Null MUST be exact `_\r\n`
+            if (this.readLine().length() != 0) {
+                throw new RedisError("Invalid RESP3 null payload");
+            }
+            return RedisValue.Nil;
+        }
+        if (prefix == 35) {
+            // '#' RESP3 Boolean
+            string bStr = this.readLine();
+            if (bStr == "t") {
+                return RedisValue.Integer(1);
+            }
+            if (bStr == "f") {
+                return RedisValue.Integer(0);
+            }
+            throw new RedisError("Invalid RESP3 boolean value: '" + bStr + "'");
+        }
+        throw new RedisError("Unsupported RESP type byte: " + prefix);
+    }
+}

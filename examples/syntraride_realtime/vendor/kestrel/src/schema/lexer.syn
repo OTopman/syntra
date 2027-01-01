@@ -1,0 +1,249 @@
+// Kestrel `.kestrel` Schema Lexer with exact line:col spans
+import "string_builder";
+
+public class SchemaToken {
+    public string kind; // "IDENT"|"STRING"|"INT"|"FLOAT"|"ARROW"|"LPAREN"|"RPAREN"|"LBRACE"|"RBRACE"|"LBRACKET"|"RBRACKET"|"COLON"|"COMMA"|"DOT"|"SEMI"|"EQ"|"EOF"
+    public string text;
+    public int line;
+    public int col;
+
+    new(string kind, string text, int line, int col) {
+        this.kind = kind;
+        this.text = text;
+        this.line = line;
+        this.col = col;
+    }
+}
+
+public class SchemaLexer {
+    private string src;
+    private int len;
+    private int pos;
+    private int line;
+    private int col;
+
+    new(string src) {
+        this.src = src;
+        this.len = src.length();
+        this.pos = 0;
+        this.line = 1;
+        this.col = 1;
+    }
+
+    public static func tokenize(string src): SchemaToken[] {
+        SchemaLexer lx = new SchemaLexer(src);
+        return lx.scanAll();
+    }
+
+    private func peekCode(int offset): int {
+        int idx = this.pos + offset;
+        if (idx >= this.len) {
+            return -1;
+        }
+        return this.src.charCodeAt(idx);
+    }
+
+    private func advance(): int {
+        int c = this.src.charCodeAt(this.pos);
+        this.pos = this.pos + 1;
+        if (c == 10) {
+            this.line = this.line + 1;
+            this.col = 1;
+        } else {
+            this.col = this.col + 1;
+        }
+        return c;
+    }
+
+    private static func isIdentStart(int c): bool {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36;
+    }
+
+    private static func isIdentPart(int c): bool {
+        return SchemaLexer.isIdentStart(c) || (c >= 48 && c <= 57);
+    }
+
+    private func skipWhitespaceAndComments(): void {
+        while (this.pos < this.len) {
+            int c = this.peekCode(0);
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                this.advance();
+                continue;
+            }
+            if (c == 47 && this.peekCode(1) == 47) {
+                // `//` line comment
+                this.advance();
+                this.advance();
+                while (this.pos < this.len && this.peekCode(0) != 10) {
+                    this.advance();
+                }
+                continue;
+            }
+            if (c == 47 && this.peekCode(1) == 42) {
+                // `/* ... */` block comment
+                int startLine = this.line;
+                int startCol = this.col;
+                this.advance();
+                this.advance();
+                bool closed = false;
+                while (this.pos < this.len) {
+                    if (this.peekCode(0) == 42 && this.peekCode(1) == 47) {
+                        this.advance();
+                        this.advance();
+                        closed = true;
+                        break;
+                    }
+                    this.advance();
+                }
+                if (!closed) {
+                    throw new DatabaseError("[KESTREL_SCHEMA_ERROR] " + startLine + ":" + startCol + ": Unterminated block comment");
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    private func scanString(int quoteCode): SchemaToken {
+        int startLine = this.line;
+        int startCol = this.col;
+        this.advance(); // opening quote
+        StringBuilder sb = new StringBuilder();
+        while (this.pos < this.len) {
+            int c = this.peekCode(0);
+            if (c == quoteCode) {
+                this.advance();
+                return new SchemaToken("STRING", sb.toString(), startLine, startCol);
+            }
+            if (c == 92) {
+                // Escape sequence
+                this.advance();
+                if (this.pos >= this.len) {
+                    throw new DatabaseError("[KESTREL_SCHEMA_ERROR] " + startLine + ":" + startCol + ": Unterminated escape sequence in string literal");
+                }
+                int esc = this.advance();
+                if (esc == 110) {
+                    sb.append("\n");
+                } else if (esc == 114) {
+                    sb.append("\r");
+                } else if (esc == 116) {
+                    sb.append("\t");
+                } else if (esc == 92) {
+                    sb.append("\\");
+                } else if (esc == 39) {
+                    sb.append("'");
+                } else if (esc == 34) {
+                    sb.append("\"");
+                } else {
+                    sb.append(String.fromCharCode(esc));
+                }
+                continue;
+            }
+            if (c == 10 && quoteCode != 96) {
+                throw new DatabaseError("[KESTREL_SCHEMA_ERROR] " + startLine + ":" + startCol + ": Unterminated string literal");
+            }
+            sb.append(this.src.charAt(this.pos));
+            this.advance();
+        }
+        throw new DatabaseError("[KESTREL_SCHEMA_ERROR] " + startLine + ":" + startCol + ": Unterminated string literal");
+    }
+
+    private func scanNumber(): SchemaToken {
+        int startLine = this.line;
+        int startCol = this.col;
+        StringBuilder sb = new StringBuilder();
+        if (this.peekCode(0) == 45) {
+            sb.append("-");
+            this.advance();
+        }
+        bool isFloat = false;
+        while (this.pos < this.len) {
+            int c = this.peekCode(0);
+            if (c >= 48 && c <= 57) {
+                sb.append(this.src.charAt(this.pos));
+                this.advance();
+            } else if (c == 46 && !isFloat && this.peekCode(1) >= 48 && this.peekCode(1) <= 57) {
+                isFloat = true;
+                sb.append(".");
+                this.advance();
+            } else {
+                break;
+            }
+        }
+        if (isFloat) {
+            return new SchemaToken("FLOAT", sb.toString(), startLine, startCol);
+        }
+        return new SchemaToken("INT", sb.toString(), startLine, startCol);
+    }
+
+    private func scanIdent(): SchemaToken {
+        int startLine = this.line;
+        int startCol = this.col;
+        int startPos = this.pos;
+        while (this.pos < this.len && SchemaLexer.isIdentPart(this.peekCode(0))) {
+            this.advance();
+        }
+        return new SchemaToken("IDENT", this.src.substring(startPos, this.pos), startLine, startCol);
+    }
+
+    public func scanAll(): SchemaToken[] {
+        SchemaToken[] tokens = [];
+        while (true) {
+            this.skipWhitespaceAndComments();
+            if (this.pos >= this.len) {
+                tokens.push(new SchemaToken("EOF", "", this.line, this.col));
+                break;
+            }
+            int c = this.peekCode(0);
+            int l = this.line;
+            int col = this.col;
+            if (c == 39 || c == 34 || c == 96) {
+                tokens.push(this.scanString(c));
+            } else if ((c >= 48 && c <= 57) || (c == 45 && this.peekCode(1) >= 48 && this.peekCode(1) <= 57)) {
+                tokens.push(this.scanNumber());
+            } else if (SchemaLexer.isIdentStart(c)) {
+                tokens.push(this.scanIdent());
+            } else if (c == 61 && this.peekCode(1) == 62) {
+                this.advance();
+                this.advance();
+                tokens.push(new SchemaToken("ARROW", "=>", l, col));
+            } else if (c == 61) {
+                this.advance();
+                tokens.push(new SchemaToken("EQ", "=", l, col));
+            } else if (c == 40) {
+                this.advance();
+                tokens.push(new SchemaToken("LPAREN", "(", l, col));
+            } else if (c == 41) {
+                this.advance();
+                tokens.push(new SchemaToken("RPAREN", ")", l, col));
+            } else if (c == 123) {
+                this.advance();
+                tokens.push(new SchemaToken("LBRACE", "{", l, col));
+            } else if (c == 125) {
+                this.advance();
+                tokens.push(new SchemaToken("RBRACE", "}", l, col));
+            } else if (c == 91) {
+                this.advance();
+                tokens.push(new SchemaToken("LBRACKET", "[", l, col));
+            } else if (c == 93) {
+                this.advance();
+                tokens.push(new SchemaToken("RBRACKET", "]", l, col));
+            } else if (c == 58) {
+                this.advance();
+                tokens.push(new SchemaToken("COLON", ":", l, col));
+            } else if (c == 44) {
+                this.advance();
+                tokens.push(new SchemaToken("COMMA", ",", l, col));
+            } else if (c == 46) {
+                this.advance();
+                tokens.push(new SchemaToken("DOT", ".", l, col));
+            } else if (c == 59) {
+                this.advance();
+                tokens.push(new SchemaToken("SEMI", ";", l, col));
+            } else {
+                throw new DatabaseError("[KESTREL_SCHEMA_ERROR] " + l + ":" + col + ": Unexpected character '" + this.src.charAt(this.pos) + "'");
+            }
+        }
+        return tokens;
+    }
+}

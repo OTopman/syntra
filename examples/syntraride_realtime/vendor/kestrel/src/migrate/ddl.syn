@@ -1,0 +1,1217 @@
+// Kestrel 3-Dialect DDL & Trigger Emitter (SQLite3, PostgreSQL, MySQL / MariaDB)
+// Emits deterministic `up.sql` & reversible `down.sql`, including SQLite 12-step safe table rebuilds,
+// `.onUpdateNow()` auto-triggers, custom triggers, and statement-boundary splitter that preserves trigger bodies.
+import "string_builder";
+import "codec";
+import "dialect";
+import "schema/ast";
+import "migrate/diff";
+import "migrate/planner";
+
+public class DdlPlan {
+    public string upSql;
+    public string downSql;
+    public string[] upStatements;
+    public string[] downStatements;
+
+    new(string[] upStmts, string[] downStmts) {
+        this.upStatements = upStmts;
+        this.downStatements = downStmts;
+        this.upSql = DdlEmitter.joinStatements(upStmts);
+        this.downSql = DdlEmitter.joinStatements(downStmts);
+    }
+}
+
+public class DdlEmitter {
+    public static func joinStatements(string[] stmts): string {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while (i < stmts.length()) {
+            string s = stmts[i].trim();
+            if (s != "") {
+                sb.append(s);
+                if (!s.endsWith(";")) {
+                    sb.append(";");
+                }
+                sb.append("\n\n");
+            }
+            i = i + 1;
+        }
+        return sb.toString();
+    }
+
+    /// Splits a multi-statement SQL migration file into executable individual statements while
+    /// keeping `BEGIN ... END;` trigger bodies (including `CASE ... END` and `END IF/LOOP/WHILE/REPEAT`)
+    /// and PostgreSQL `$$ ... $$` / `E'...'` bodies intact!
+    public static func splitStatements(string sql): string[] {
+        string[] out = [];
+        StringBuilder cur = new StringBuilder();
+        int n = sql.length();
+        int i = 0;
+        bool inSingle = false;
+        bool inEscapeSingle = false;
+        bool inDouble = false;
+        bool inBacktick = false;
+        string dollarTag = "";
+        bool inLineComment = false;
+        bool inBlockComment = false;
+        int beginDepth = 0;
+        int caseDepth = 0;
+
+        while (i < n) {
+            int c = sql.charCodeAt(i);
+            int next = -1;
+            if (i + 1 < n) {
+                next = sql.charCodeAt(i + 1);
+            }
+
+            if (inLineComment) {
+                if (c == 10) {
+                    inLineComment = false;
+                    cur.append("\n");
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inBlockComment) {
+                if (c == 42 && next == 47) {
+                    inBlockComment = false;
+                    cur.append(" ");
+                    i = i + 2;
+                    continue;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (dollarTag != "") {
+                int tl = dollarTag.length();
+                if (c == 36 && i + tl <= n && sql.substring(i, i + tl) == dollarTag) {
+                    cur.append(dollarTag);
+                    dollarTag = "";
+                    i = i + tl;
+                    continue;
+                }
+                cur.append(sql.charAt(i));
+                i = i + 1;
+                continue;
+            }
+            if (inSingle) {
+                if (inEscapeSingle && c == 92 && i + 1 < n) {
+                    cur.append(sql.substring(i, i + 2));
+                    i = i + 2;
+                    continue;
+                }
+                cur.append(sql.charAt(i));
+                if (c == 39) {
+                    if (next == 39) {
+                        cur.append("'");
+                        i = i + 2;
+                        continue;
+                    }
+                    inSingle = false;
+                    inEscapeSingle = false;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inDouble) {
+                cur.append(sql.charAt(i));
+                if (c == 34) {
+                    if (next == 34) {
+                        cur.append("\"");
+                        i = i + 2;
+                        continue;
+                    }
+                    inDouble = false;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inBacktick) {
+                cur.append(sql.charAt(i));
+                if (c == 96) {
+                    if (next == 96) {
+                        cur.append("`");
+                        i = i + 2;
+                        continue;
+                    }
+                    inBacktick = false;
+                }
+                i = i + 1;
+                continue;
+            }
+
+            if (c == 45 && next == 45) {
+                inLineComment = true;
+                i = i + 2;
+                continue;
+            }
+            if (c == 47 && next == 42) {
+                inBlockComment = true;
+                i = i + 2;
+                continue;
+            }
+            if (c == 36) {
+                string tag = Dialect.matchDollarQuoteTag(sql, i);
+                if (tag != "") {
+                    dollarTag = tag;
+                    cur.append(tag);
+                    i = i + tag.length();
+                    continue;
+                }
+            }
+            if ((c == 69 || c == 101) && next == 39 && (i == 0 || !DdlEmitter.isIdentChar(sql.charCodeAt(i - 1)))) {
+                inSingle = true;
+                inEscapeSingle = true;
+                cur.append(sql.substring(i, i + 2));
+                i = i + 2;
+                continue;
+            }
+            if (c == 39) {
+                inSingle = true;
+                inEscapeSingle = false;
+                cur.append("'");
+                i = i + 1;
+                continue;
+            }
+            if (c == 34) {
+                inDouble = true;
+                cur.append("\"");
+                i = i + 1;
+                continue;
+            }
+            if (c == 96) {
+                inBacktick = true;
+                cur.append("`");
+                i = i + 1;
+                continue;
+            }
+
+            // Track SQL trigger `BEGIN ... END` and nested `CASE ... END [CASE]` blocks while ignoring
+            // `END IF`, `END LOOP`, `END WHILE`, and `END REPEAT` so trigger bodies never split early!
+            if (DdlEmitter.isWordAt(sql, i, "BEGIN")) {
+                string soFar = cur.toString().toUpperCase();
+                if (soFar.contains("CREATE TRIGGER")) {
+                    beginDepth = beginDepth + 1;
+                }
+            } else if (beginDepth > 0 && DdlEmitter.isWordAt(sql, i, "CASE")) {
+                caseDepth = caseDepth + 1;
+            } else if (DdlEmitter.isWordAt(sql, i, "END")) {
+                string afterEnd = DdlEmitter.nextWordUpper(sql, i + 3);
+                if (afterEnd == "CASE") {
+                    if (caseDepth > 0) {
+                        caseDepth = caseDepth - 1;
+                    }
+                    // Consume `END <ws> CASE` together so the trailing `CASE` never re-increments caseDepth!
+                    int j = i + 3;
+                    while (j < n) {
+                        int wc = sql.charCodeAt(j);
+                        if (wc == 32 || wc == 9 || wc == 10 || wc == 13) { j = j + 1; } else { break; }
+                    }
+                    int endAfterCase = j + 4;
+                    if (endAfterCase <= n) {
+                        cur.append(sql.substring(i, endAfterCase));
+                        i = endAfterCase;
+                        continue;
+                    }
+                } else if (afterEnd != "IF" && afterEnd != "LOOP" && afterEnd != "WHILE" && afterEnd != "REPEAT") {
+                    if (caseDepth > 0) {
+                        caseDepth = caseDepth - 1;
+                    } else if (beginDepth > 0) {
+                        beginDepth = beginDepth - 1;
+                    }
+                }
+            }
+
+            if (c == 59 && beginDepth == 0) {
+                string stmt = cur.toString().trim();
+                if (stmt != "") {
+                    out.push(stmt);
+                }
+                cur = new StringBuilder();
+                i = i + 1;
+                continue;
+            }
+
+            cur.append(sql.charAt(i));
+            i = i + 1;
+        }
+
+        string tail = cur.toString().trim();
+        if (tail != "") {
+            out.push(tail);
+        }
+        return out;
+    }
+
+    private static func nextWordUpper(string sql, int pos): string {
+        int n = sql.length();
+        int i = pos;
+        while (i < n) {
+            int c = sql.charCodeAt(i);
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        int start = i;
+        while (i < n && DdlEmitter.isIdentChar(sql.charCodeAt(i))) {
+            i = i + 1;
+        }
+        if (i == start) {
+            return "";
+        }
+        return sql.substring(start, i).toUpperCase();
+    }
+
+    private static func isIdentChar(int c): bool {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+    }
+
+    private static func isWordAt(string sql, int pos, string wordUpper): bool {
+        int wl = wordUpper.length();
+        if (pos + wl > sql.length()) {
+            return false;
+        }
+        if (pos > 0 && DdlEmitter.isIdentChar(sql.charCodeAt(pos - 1))) {
+            return false;
+        }
+        if (pos + wl < sql.length() && DdlEmitter.isIdentChar(sql.charCodeAt(pos + wl))) {
+            return false;
+        }
+        return sql.substring(pos, pos + wl).toUpperCase() == wordUpper;
+    }
+
+    private static func sqlQuoteLiteral(string s): string {
+        StringBuilder sb = new StringBuilder();
+        sb.append("'");
+        int i = 0;
+        while (i < s.length()) {
+            if (s.charAt(i) == "'") {
+                sb.append("''");
+            } else {
+                sb.append(s.charAt(i));
+            }
+            i = i + 1;
+        }
+        sb.append("'");
+        return sb.toString();
+    }
+
+    private static func sqlTypeFor(KestrelColumn c, string dialect): string {
+        if (dialect == "sqlite") {
+            if (c.kind == "int" || c.kind == "bigint" || c.kind == "boolean") {
+                return "INTEGER";
+            }
+            if (c.kind == "float") {
+                return "REAL";
+            }
+            if (c.kind == "bytes") {
+                return "BLOB";
+            }
+            return "TEXT";
+        }
+        if (dialect == "postgres") {
+            if (c.isPrimaryKey && c.isAutoIncrement) {
+                return "BIGSERIAL";
+            }
+            if (c.kind == "uuid") {
+                return "UUID";
+            }
+            if (c.kind == "varchar") {
+                return "VARCHAR(" + c.length + ")";
+            }
+            if (c.kind == "text" || c.kind == "enum") {
+                return "TEXT";
+            }
+            if (c.kind == "int") {
+                return "INTEGER";
+            }
+            if (c.kind == "bigint") {
+                return "BIGINT";
+            }
+            if (c.kind == "float") {
+                return "DOUBLE PRECISION";
+            }
+            if (c.kind == "boolean") {
+                return "BOOLEAN";
+            }
+            if (c.kind == "timestamp") {
+                return "TIMESTAMPTZ";
+            }
+            if (c.kind == "json") {
+                return "JSONB";
+            }
+            if (c.kind == "bytes") {
+                return "BYTEA";
+            }
+            return "TEXT";
+        }
+        // MySQL / MariaDB
+        if (c.kind == "uuid") {
+            return "CHAR(36)";
+        }
+        if (c.kind == "varchar") {
+            return "VARCHAR(" + c.length + ")";
+        }
+        if (c.kind == "enum") {
+            return "VARCHAR(64)";
+        }
+        if (c.kind == "text") {
+            return "TEXT";
+        }
+        if (c.kind == "int") {
+            return "INT";
+        }
+        if (c.kind == "bigint") {
+            return "BIGINT";
+        }
+        if (c.kind == "float") {
+            return "DOUBLE";
+        }
+        if (c.kind == "boolean") {
+            return "TINYINT(1)";
+        }
+        if (c.kind == "timestamp") {
+            return "DATETIME(6)";
+        }
+        if (c.kind == "json") {
+            return "JSON";
+        }
+        if (c.kind == "bytes") {
+            return "LONGBLOB";
+        }
+        return "TEXT";
+    }
+
+    private static func defaultClauseFor(KestrelColumn c, string dialect): string {
+        if (!c.hasDefault) {
+            return "";
+        }
+        if (c.defaultKind == "now") {
+            if (dialect == "sqlite") {
+                return " DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))";
+            }
+            if (dialect == "mysql") {
+                return " DEFAULT CURRENT_TIMESTAMP(6)";
+            }
+            return " DEFAULT CURRENT_TIMESTAMP";
+        }
+        if (c.defaultKind == "random") {
+            if (dialect == "postgres") {
+                return " DEFAULT gen_random_uuid()";
+            }
+            return "";
+        }
+        if (c.defaultKind == "string") {
+            return " DEFAULT " + DdlEmitter.sqlQuoteLiteral(c.defaultValue);
+        }
+        if (c.defaultKind == "int" || c.defaultKind == "float") {
+            return " DEFAULT " + c.defaultValue;
+        }
+        if (c.defaultKind == "bool") {
+            if (dialect == "sqlite" || dialect == "mysql") {
+                if (c.defaultValue == "true") {
+                    return " DEFAULT 1";
+                }
+                return " DEFAULT 0";
+            }
+            if (c.defaultValue == "true") {
+                return " DEFAULT TRUE";
+            }
+            return " DEFAULT FALSE";
+        }
+        return "";
+    }
+
+    private static func uniqueConstraintName(string tblDbName, string colName): string {
+        return KestrelCodec.boundedIdent("uq_", tblDbName + "_" + colName, "");
+    }
+
+    private static func fkConstraintName(string tblDbName, string colName): string {
+        return KestrelCodec.boundedIdent("fk_", tblDbName + "_" + colName, "");
+    }
+
+    private static func enumCheckName(string tblDbName, string colName): string {
+        return KestrelCodec.boundedIdent("chk_enum_", tblDbName + "_" + colName, "");
+    }
+
+    private static func enumCheckExpr(KestrelColumn c, Dialect d): string {
+        StringBuilder evList = new StringBuilder();
+        int ei = 0;
+        while (ei < c.enumValues.length()) {
+            if (ei > 0) {
+                evList.append(", ");
+            }
+            evList.append(DdlEmitter.sqlQuoteLiteral(c.enumValues[ei]));
+            ei = ei + 1;
+        }
+        return d.quoteIdent(c.columnName) + " IN (" + evList.toString() + ")";
+    }
+
+    private static func fkEqual(KestrelColumn a, KestrelColumn b): bool {
+        if (a.hasFk != b.hasFk) {
+            return false;
+        }
+        if (!a.hasFk) {
+            return true;
+        }
+        KestrelForeignKey fa = a.getFk();
+        KestrelForeignKey fb = b.getFk();
+        return fa.targetTable == fb.targetTable
+            && fa.targetColumn == fb.targetColumn
+            && fa.onDelete == fb.onDelete
+            && fa.onUpdate == fb.onUpdate;
+    }
+
+    private static func enumValuesEqual(string[] a, string[] b): bool {
+        if (a.length() != b.length()) {
+            return false;
+        }
+        int i = 0;
+        while (i < a.length()) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    private static func enumConstraintChanged(KestrelColumn a, KestrelColumn b): bool {
+        bool aEnum = (a.kind == "enum" && a.enumValues.length() > 0);
+        bool bEnum = (b.kind == "enum" && b.enumValues.length() > 0);
+        if (aEnum != bEnum) {
+            return true;
+        }
+        if (!aEnum) {
+            return false;
+        }
+        return !DdlEmitter.enumValuesEqual(a.enumValues, b.enumValues);
+    }
+
+    private static func fkConstraintClause(KestrelColumn c, KestrelSchema schema, Dialect d): string {
+        KestrelForeignKey fk = c.getFk();
+        string refTblDb = fk.targetTable;
+        Maybe<KestrelTable> targetOpt = schema.findTable(fk.targetTable);
+        if (targetOpt.hasValue()) {
+            refTblDb = targetOpt.unwrap().dbName;
+        }
+        string refCol = fk.targetColumn;
+        if (refCol == "") {
+            refCol = KestrelCodec.toSnakeCase(fk.targetField);
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("FOREIGN KEY (" + d.quoteIdent(c.columnName) + ") REFERENCES " + d.quoteIdent(refTblDb) + " (" + d.quoteIdent(refCol) + ")");
+        if (fk.onDelete != "") {
+            sb.append(" ON DELETE " + fk.onDelete);
+        }
+        if (fk.onUpdate != "") {
+            sb.append(" ON UPDATE " + fk.onUpdate);
+        }
+        return sb.toString();
+    }
+
+    private static func columnDefSql(
+        KestrelColumn c,
+        KestrelSchema schema,
+        Dialect d,
+        bool includeCompositePk,
+        bool emitInlineFk,
+        bool emitUnique,
+        bool emitEnumCheck
+    ): string {
+        StringBuilder sb = new StringBuilder();
+        sb.append(d.quoteIdent(c.columnName) + " " + DdlEmitter.sqlTypeFor(c, d.name));
+
+        if (!includeCompositePk && c.isPrimaryKey) {
+            if (d.name == "sqlite" && c.isAutoIncrement) {
+                sb.append(" PRIMARY KEY AUTOINCREMENT");
+            } else if (d.name == "mysql" && c.isAutoIncrement) {
+                sb.append(" AUTO_INCREMENT PRIMARY KEY");
+            } else {
+                sb.append(" PRIMARY KEY");
+            }
+        } else if (includeCompositePk && d.name == "mysql" && c.isAutoIncrement) {
+            // Preserve AUTO_INCREMENT during MySQL MODIFY COLUMN without re-declaring PRIMARY KEY
+            sb.append(" AUTO_INCREMENT");
+        }
+        if (c.isNotNull && (!c.isPrimaryKey || includeCompositePk)) {
+            sb.append(" NOT NULL");
+        }
+        if (emitUnique && c.isUnique && !c.isPrimaryKey) {
+            sb.append(" UNIQUE");
+        }
+        sb.append(DdlEmitter.defaultClauseFor(c, d.name));
+
+        if (emitEnumCheck && c.kind == "enum" && c.enumValues.length() > 0) {
+            sb.append(" CHECK (" + DdlEmitter.enumCheckExpr(c, d) + ")");
+        }
+
+        if (emitInlineFk && c.hasFk) {
+            KestrelForeignKey fk = c.getFk();
+            string refTblDb = fk.targetTable;
+            Maybe<KestrelTable> targetOpt = schema.findTable(fk.targetTable);
+            if (targetOpt.hasValue()) {
+                refTblDb = targetOpt.unwrap().dbName;
+            }
+            string refCol = fk.targetColumn;
+            if (refCol == "") {
+                refCol = KestrelCodec.toSnakeCase(fk.targetField);
+            }
+            sb.append(" REFERENCES " + d.quoteIdent(refTblDb) + " (" + d.quoteIdent(refCol) + ")");
+            if (fk.onDelete != "") {
+                sb.append(" ON DELETE " + fk.onDelete);
+            }
+            if (fk.onUpdate != "") {
+                sb.append(" ON UPDATE " + fk.onUpdate);
+            }
+        }
+
+        return sb.toString();
+    }
+
+    public static func createTableSql(KestrelTable tbl, KestrelSchema schema, Dialect d, string overrideTableName): string {
+        string tblDbName = tbl.dbName;
+        if (overrideTableName != "") {
+            tblDbName = overrideTableName;
+        }
+        bool hasCompPk = tbl.compositePrimaryKeyCols.length() > 0;
+        // SQLite uses inline column constraints (always rebuilt via 12-step rebuild on alter);
+        // PG & MySQL emit deterministic named table-level UNIQUE, CHECK, and FOREIGN KEY constraints
+        // so online ALTER TABLE can drop/alter them reliably by exact name!
+        bool useInlineConstraints = (d.name == "sqlite");
+        StringBuilder sb = new StringBuilder();
+        sb.append("CREATE TABLE " + d.quoteIdent(tblDbName) + " (\n");
+
+        string[] lines = [];
+        int ci = 0;
+        while (ci < tbl.columns.length()) {
+            lines.push("    " + DdlEmitter.columnDefSql(tbl.columns[ci], schema, d, hasCompPk, useInlineConstraints, useInlineConstraints, useInlineConstraints));
+            ci = ci + 1;
+        }
+        if (hasCompPk) {
+            string[] qCols = [];
+            int pi = 0;
+            while (pi < tbl.compositePrimaryKeyCols.length()) {
+                qCols.push(d.quoteIdent(tbl.compositePrimaryKeyCols[pi]));
+                pi = pi + 1;
+            }
+            lines.push("    PRIMARY KEY (" + qCols.join(", ") + ")");
+        }
+        if (!useInlineConstraints) {
+            ci = 0;
+            while (ci < tbl.columns.length()) {
+                KestrelColumn c = tbl.columns[ci];
+                if (c.isUnique && !c.isPrimaryKey) {
+                    string uqName = DdlEmitter.uniqueConstraintName(tblDbName, c.columnName);
+                    if (d.name == "mysql") {
+                        lines.push("    UNIQUE KEY " + d.quoteIdent(uqName) + " (" + d.quoteIdent(c.columnName) + ")");
+                    } else {
+                        lines.push("    CONSTRAINT " + d.quoteIdent(uqName) + " UNIQUE (" + d.quoteIdent(c.columnName) + ")");
+                    }
+                }
+                if (c.kind == "enum" && c.enumValues.length() > 0) {
+                    string chkName = DdlEmitter.enumCheckName(tblDbName, c.columnName);
+                    lines.push("    CONSTRAINT " + d.quoteIdent(chkName) + " CHECK (" + DdlEmitter.enumCheckExpr(c, d) + ")");
+                }
+                if (c.hasFk) {
+                    string fkName = DdlEmitter.fkConstraintName(tblDbName, c.columnName);
+                    lines.push("    CONSTRAINT " + d.quoteIdent(fkName) + " " + DdlEmitter.fkConstraintClause(c, schema, d));
+                }
+                ci = ci + 1;
+            }
+        }
+        int chi = 0;
+        while (chi < tbl.checks.length()) {
+            KestrelCheck chk = tbl.checks[chi];
+            lines.push("    CONSTRAINT " + d.quoteIdent(chk.name) + " CHECK (" + chk.expression + ")");
+            chi = chi + 1;
+        }
+
+        sb.append(lines.join(",\n"));
+        sb.append("\n)");
+        if (d.name == "mysql") {
+            sb.append(" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+        }
+        return sb.toString();
+    }
+
+    public static func createIndexSql(KestrelTable tbl, KestrelIndex idx, Dialect d): string {
+        string kw = "CREATE INDEX ";
+        if (idx.isUnique) {
+            kw = "CREATE UNIQUE INDEX ";
+        }
+        string[] colExprs = [];
+        int i = 0;
+        while (i < idx.columns.length()) {
+            string part = d.quoteIdent(idx.columns[i]);
+            if (i < idx.directions.length() && idx.directions[i] == "DESC") {
+                part = part + " DESC";
+            }
+            colExprs.push(part);
+            i = i + 1;
+        }
+        return kw + d.quoteIdent(idx.name) + " ON " + d.quoteIdent(tbl.dbName) + " (" + colExprs.join(", ") + ")";
+    }
+
+    public static func dropIndexSql(KestrelTable tbl, string idxName, Dialect d): string {
+        if (d.name == "mysql") {
+            return "DROP INDEX " + d.quoteIdent(idxName) + " ON " + d.quoteIdent(tbl.dbName);
+        }
+        return "DROP INDEX IF EXISTS " + d.quoteIdent(idxName);
+    }
+
+    private static func onUpdateTriggerName(KestrelTable tbl, KestrelColumn col): string {
+        return KestrelCodec.boundedIdent("trg_", tbl.dbName + "_" + col.columnName, "_updated_at");
+    }
+
+    public static func emitOnUpdateTriggerForCol(KestrelTable tbl, KestrelColumn col, Dialect d, string[] stmts, Map<string, bool> pgHelperCols): void {
+        if (!col.isOnUpdateNow) {
+            return;
+        }
+        KestrelColumn[] pkCols = tbl.primaryKeyColumns();
+        string trgName = DdlEmitter.onUpdateTriggerName(tbl, col);
+        if (d.name == "sqlite") {
+            if (pkCols.length() > 0) {
+                string[] whereParts = [];
+                int pi = 0;
+                while (pi < pkCols.length()) {
+                    string qc = d.quoteIdent(pkCols[pi].columnName);
+                    whereParts.push(qc + " = NEW." + qc);
+                    pi = pi + 1;
+                }
+                string qUp = d.quoteIdent(col.columnName);
+                stmts.push(
+                    "CREATE TRIGGER " + d.quoteIdent(trgName)
+                    + " AFTER UPDATE ON " + d.quoteIdent(tbl.dbName)
+                    + " FOR EACH ROW WHEN NEW." + qUp + " = OLD." + qUp
+                    + " BEGIN UPDATE " + d.quoteIdent(tbl.dbName)
+                    + " SET " + qUp + " = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE "
+                    + whereParts.join(" AND ") + "; END"
+                );
+            }
+        } else if (d.name == "postgres") {
+            // Per-column helper function so tables with different `.onUpdateNow()` column names never collide!
+            string fnName = KestrelCodec.boundedIdent("_kestrel_set_", col.columnName, "");
+            if (!pgHelperCols.has(fnName)) {
+                stmts.push(
+                    "CREATE OR REPLACE FUNCTION " + fnName + "() RETURNS TRIGGER AS $$\n"
+                    + "BEGIN\n"
+                    + "    NEW." + d.quoteIdent(col.columnName) + " = CURRENT_TIMESTAMP;\n"
+                    + "    RETURN NEW;\n"
+                    + "END;\n"
+                    + "$$ LANGUAGE plpgsql"
+                );
+                pgHelperCols.set(fnName, true);
+            }
+            stmts.push(
+                "CREATE TRIGGER " + d.quoteIdent(trgName)
+                + " BEFORE UPDATE ON " + d.quoteIdent(tbl.dbName)
+                + " FOR EACH ROW EXECUTE FUNCTION " + fnName + "()"
+            );
+        } else {
+            // MySQL / MariaDB
+            stmts.push(
+                "CREATE TRIGGER " + d.quoteIdent(trgName)
+                + " BEFORE UPDATE ON " + d.quoteIdent(tbl.dbName)
+                + " FOR EACH ROW SET NEW." + d.quoteIdent(col.columnName) + " = CURRENT_TIMESTAMP(6)"
+            );
+        }
+    }
+
+    public static func emitOnUpdateTriggers(KestrelTable tbl, Dialect d, string[] stmts, Map<string, bool> pgHelperCols): void {
+        int ci = 0;
+        while (ci < tbl.columns.length()) {
+            if (tbl.columns[ci].isOnUpdateNow) {
+                DdlEmitter.emitOnUpdateTriggerForCol(tbl, tbl.columns[ci], d, stmts, pgHelperCols);
+            }
+            ci = ci + 1;
+        }
+    }
+
+    public static func emitCustomTrigger(KestrelTable tbl, KestrelTrigger trg, Dialect d, string[] stmts): void {
+        string body = trg.bodySql.trim();
+        if (!body.endsWith(";")) {
+            body = body + ";";
+        }
+        if (d.name == "sqlite") {
+            stmts.push(
+                "CREATE TRIGGER " + d.quoteIdent(trg.name)
+                + " " + trg.timing + " ON " + d.quoteIdent(tbl.dbName)
+                + " FOR EACH ROW BEGIN " + body + " END"
+            );
+        } else if (d.name == "postgres") {
+            string fnName = KestrelCodec.boundedIdent("_kestrel_trg_", trg.name, "");
+            // PostgreSQL BEFORE DELETE triggers MUST return OLD (returning NEW=NULL silently cancels DELETE!)
+            string retStmt = "RETURN NEW;";
+            if (trg.timing.toUpperCase().contains("DELETE")) {
+                retStmt = "RETURN OLD;";
+            }
+            stmts.push(
+                "CREATE OR REPLACE FUNCTION " + d.quoteIdent(fnName) + "() RETURNS TRIGGER AS $$\n"
+                + "BEGIN\n"
+                + "    " + body + "\n"
+                + "    " + retStmt + "\n"
+                + "END;\n"
+                + "$$ LANGUAGE plpgsql"
+            );
+            stmts.push(
+                "CREATE TRIGGER " + d.quoteIdent(trg.name)
+                + " " + trg.timing + " ON " + d.quoteIdent(tbl.dbName)
+                + " FOR EACH ROW EXECUTE FUNCTION " + d.quoteIdent(fnName) + "()"
+            );
+        } else {
+            stmts.push(
+                "CREATE TRIGGER " + d.quoteIdent(trg.name)
+                + " " + trg.timing + " ON " + d.quoteIdent(tbl.dbName)
+                + " FOR EACH ROW BEGIN " + body + " END"
+            );
+        }
+    }
+
+    public static func dropTriggerSql(KestrelTable tbl, string trgName, Dialect d): string {
+        if (d.name == "postgres") {
+            return "DROP TRIGGER IF EXISTS " + d.quoteIdent(trgName) + " ON " + d.quoteIdent(tbl.dbName);
+        }
+        return "DROP TRIGGER IF EXISTS " + d.quoteIdent(trgName);
+    }
+
+    /// Emits SQLite's official 12-step safe table rebuild preserving all shared columns, indexes & triggers.
+    private static func emitSqliteTableRebuild(
+        KestrelTable oldTbl,
+        KestrelTable newTbl,
+        KestrelSchema newSchema,
+        Dialect d,
+        string[] stmts,
+        Map<string, bool> pgHelperCols
+    ): void {
+        string tmpName = KestrelCodec.boundedIdent("__kestrel_rebuild_", newTbl.dbName, "");
+        stmts.push("PRAGMA foreign_keys = OFF");
+        stmts.push(DdlEmitter.createTableSql(newTbl, newSchema, d, tmpName));
+
+        // Copy all columns present in BOTH old and new table definitions
+        string[] sharedCols = [];
+        int ci = 0;
+        while (ci < newTbl.columns.length()) {
+            string cn = newTbl.columns[ci].columnName;
+            if (oldTbl.findColumnByDbName(cn).hasValue()) {
+                sharedCols.push(d.quoteIdent(cn));
+            }
+            ci = ci + 1;
+        }
+        if (sharedCols.length() > 0) {
+            string colList = sharedCols.join(", ");
+            stmts.push(
+                "INSERT INTO " + d.quoteIdent(tmpName) + " (" + colList + ") "
+                + "SELECT " + colList + " FROM " + d.quoteIdent(oldTbl.dbName)
+            );
+        }
+
+        stmts.push("DROP TABLE " + d.quoteIdent(oldTbl.dbName));
+        stmts.push("ALTER TABLE " + d.quoteIdent(tmpName) + " RENAME TO " + d.quoteIdent(newTbl.dbName));
+
+        // Recreate indexes & triggers on the rebuilt table
+        int ii = 0;
+        while (ii < newTbl.indexes.length()) {
+            stmts.push(DdlEmitter.createIndexSql(newTbl, newTbl.indexes[ii], d));
+            ii = ii + 1;
+        }
+        DdlEmitter.emitOnUpdateTriggers(newTbl, d, stmts, pgHelperCols);
+        int tri = 0;
+        while (tri < newTbl.triggers.length()) {
+            DdlEmitter.emitCustomTrigger(newTbl, newTbl.triggers[tri], d, stmts);
+            tri = tri + 1;
+        }
+        stmts.push("PRAGMA foreign_keys = ON");
+    }
+
+    private static func pgDefaultExpr(KestrelColumn c): string {
+        string clause = DdlEmitter.defaultClauseFor(c, "postgres");
+        if (clause.startsWith(" DEFAULT ")) {
+            return clause.substring(9, clause.length());
+        }
+        return "";
+    }
+
+    private static func emitAddColumnOps(
+        KestrelTable tbl,
+        KestrelColumn col,
+        KestrelSchema schema,
+        Dialect d,
+        string[] stmts,
+        Map<string, bool> pgHelpers
+    ): void {
+        if (d.name != "sqlite" && col.isPrimaryKey) {
+            throw new DatabaseError("[KESTREL_UNSUPPORTED_ALTER] Adding primary key column '" + tbl.dbName + "." + col.columnName + "' requires a manual migration on " + d.name);
+        }
+        bool inlineConstraints = (d.name == "sqlite");
+        stmts.push(
+            "ALTER TABLE " + d.quoteIdent(tbl.dbName)
+            + " ADD COLUMN " + DdlEmitter.columnDefSql(col, schema, d, true, inlineConstraints, inlineConstraints, inlineConstraints)
+        );
+        if (!inlineConstraints) {
+            if (col.isUnique && !col.isPrimaryKey) {
+                string uqName = DdlEmitter.uniqueConstraintName(tbl.dbName, col.columnName);
+                if (d.name == "mysql") {
+                    stmts.push("ALTER TABLE " + d.quoteIdent(tbl.dbName) + " ADD UNIQUE INDEX " + d.quoteIdent(uqName) + " (" + d.quoteIdent(col.columnName) + ")");
+                } else {
+                    stmts.push("ALTER TABLE " + d.quoteIdent(tbl.dbName) + " ADD CONSTRAINT " + d.quoteIdent(uqName) + " UNIQUE (" + d.quoteIdent(col.columnName) + ")");
+                }
+            }
+            if (col.kind == "enum" && col.enumValues.length() > 0) {
+                string chkName = DdlEmitter.enumCheckName(tbl.dbName, col.columnName);
+                stmts.push("ALTER TABLE " + d.quoteIdent(tbl.dbName) + " ADD CONSTRAINT " + d.quoteIdent(chkName) + " CHECK (" + DdlEmitter.enumCheckExpr(col, d) + ")");
+            }
+            if (col.hasFk) {
+                string fkName = DdlEmitter.fkConstraintName(tbl.dbName, col.columnName);
+                stmts.push("ALTER TABLE " + d.quoteIdent(tbl.dbName) + " ADD CONSTRAINT " + d.quoteIdent(fkName) + " " + DdlEmitter.fkConstraintClause(col, schema, d));
+            }
+        }
+        if (col.isOnUpdateNow) {
+            DdlEmitter.emitOnUpdateTriggerForCol(tbl, col, d, stmts, pgHelpers);
+        }
+    }
+
+    private static func emitDropColumnOps(KestrelTable tbl, KestrelColumn col, Dialect d, string[] stmts): void {
+        if (d.name != "sqlite" && col.isPrimaryKey) {
+            throw new DatabaseError("[KESTREL_UNSUPPORTED_ALTER] Dropping primary key column '" + tbl.dbName + "." + col.columnName + "' requires a manual migration on " + d.name);
+        }
+        if (col.isOnUpdateNow) {
+            stmts.push(DdlEmitter.dropTriggerSql(tbl, DdlEmitter.onUpdateTriggerName(tbl, col), d));
+        }
+        if (d.name == "mysql" && col.hasFk) {
+            string fkName = DdlEmitter.fkConstraintName(tbl.dbName, col.columnName);
+            stmts.push("ALTER TABLE " + d.quoteIdent(tbl.dbName) + " DROP FOREIGN KEY " + d.quoteIdent(fkName));
+        }
+        if (d.name == "mysql" && col.kind == "enum" && col.enumValues.length() > 0) {
+            string chkName = DdlEmitter.enumCheckName(tbl.dbName, col.columnName);
+            stmts.push("ALTER TABLE " + d.quoteIdent(tbl.dbName) + " DROP CHECK " + d.quoteIdent(chkName));
+        }
+        stmts.push(
+            "ALTER TABLE " + d.quoteIdent(tbl.dbName)
+            + " DROP COLUMN " + d.quoteIdent(col.columnName)
+        );
+    }
+
+    private static func emitAlterColumnOps(
+        KestrelTable fromTbl,
+        KestrelTable toTbl,
+        KestrelColumn fromCol,
+        KestrelColumn toCol,
+        KestrelSchema toSchema,
+        Dialect d,
+        string[] stmts,
+        Map<string, bool> pgHelpers
+    ): void {
+        if (fromCol.isPrimaryKey != toCol.isPrimaryKey) {
+            throw new DatabaseError("[KESTREL_UNSUPPORTED_ALTER] Changing primary key on '" + toTbl.dbName + "." + toCol.columnName + "' requires a manual migration on " + d.name);
+        }
+        if (d.name == "postgres" && fromCol.isAutoIncrement != toCol.isAutoIncrement) {
+            throw new DatabaseError("[KESTREL_UNSUPPORTED_ALTER] Changing autoIncrement on '" + toTbl.dbName + "." + toCol.columnName + "' requires a manual migration on postgres");
+        }
+
+        bool fkChanged = !DdlEmitter.fkEqual(fromCol, toCol);
+        bool enumChanged = DdlEmitter.enumConstraintChanged(fromCol, toCol);
+
+        // 1. Drop obsolete triggers / constraints BEFORE modifying column definition
+        if (fromCol.isOnUpdateNow && !toCol.isOnUpdateNow) {
+            stmts.push(DdlEmitter.dropTriggerSql(fromTbl, DdlEmitter.onUpdateTriggerName(fromTbl, fromCol), d));
+        }
+        if (fkChanged && fromCol.hasFk) {
+            string fkName = DdlEmitter.fkConstraintName(fromTbl.dbName, fromCol.columnName);
+            if (d.name == "mysql") {
+                stmts.push("ALTER TABLE " + d.quoteIdent(fromTbl.dbName) + " DROP FOREIGN KEY " + d.quoteIdent(fkName));
+            } else {
+                stmts.push("ALTER TABLE " + d.quoteIdent(fromTbl.dbName) + " DROP CONSTRAINT IF EXISTS " + d.quoteIdent(fkName));
+            }
+        }
+        if (enumChanged && fromCol.kind == "enum" && fromCol.enumValues.length() > 0) {
+            string chkName = DdlEmitter.enumCheckName(fromTbl.dbName, fromCol.columnName);
+            if (d.name == "mysql") {
+                stmts.push("ALTER TABLE " + d.quoteIdent(fromTbl.dbName) + " DROP CHECK " + d.quoteIdent(chkName));
+            } else {
+                stmts.push("ALTER TABLE " + d.quoteIdent(fromTbl.dbName) + " DROP CONSTRAINT IF EXISTS " + d.quoteIdent(chkName));
+            }
+        }
+        if (fromCol.isUnique && !toCol.isUnique && !fromCol.isPrimaryKey) {
+            string uqName = DdlEmitter.uniqueConstraintName(fromTbl.dbName, fromCol.columnName);
+            if (d.name == "mysql") {
+                stmts.push("ALTER TABLE " + d.quoteIdent(fromTbl.dbName) + " DROP INDEX " + d.quoteIdent(uqName));
+            } else {
+                stmts.push("ALTER TABLE " + d.quoteIdent(fromTbl.dbName) + " DROP CONSTRAINT IF EXISTS " + d.quoteIdent(uqName));
+            }
+        }
+
+        // 2. Alter core column type / nullability / default
+        if (d.name == "postgres") {
+            string oldPgType = DdlEmitter.sqlTypeFor(fromCol, "postgres");
+            string newPgType = DdlEmitter.sqlTypeFor(toCol, "postgres");
+            string oldDef = DdlEmitter.pgDefaultExpr(fromCol);
+            string newDef = DdlEmitter.pgDefaultExpr(toCol);
+            bool typeChanges = (oldPgType != newPgType && newPgType != "BIGSERIAL" && oldPgType != "BIGSERIAL");
+            bool droppedDefBeforeType = false;
+            if (typeChanges && oldDef != "" && oldDef != newDef) {
+                // Drop old DEFAULT before changing column TYPE so PostgreSQL never fails casting old default to new type!
+                stmts.push("ALTER TABLE " + d.quoteIdent(toTbl.dbName) + " ALTER COLUMN " + d.quoteIdent(toCol.columnName) + " DROP DEFAULT");
+                droppedDefBeforeType = true;
+            }
+            if (typeChanges) {
+                stmts.push(
+                    "ALTER TABLE " + d.quoteIdent(toTbl.dbName)
+                    + " ALTER COLUMN " + d.quoteIdent(toCol.columnName)
+                    + " TYPE " + newPgType
+                );
+            }
+            if (fromCol.isNotNull != toCol.isNotNull) {
+                if (toCol.isNotNull) {
+                    stmts.push("ALTER TABLE " + d.quoteIdent(toTbl.dbName) + " ALTER COLUMN " + d.quoteIdent(toCol.columnName) + " SET NOT NULL");
+                } else {
+                    stmts.push("ALTER TABLE " + d.quoteIdent(toTbl.dbName) + " ALTER COLUMN " + d.quoteIdent(toCol.columnName) + " DROP NOT NULL");
+                }
+            }
+            if (oldDef != newDef) {
+                if (newDef != "") {
+                    stmts.push("ALTER TABLE " + d.quoteIdent(toTbl.dbName) + " ALTER COLUMN " + d.quoteIdent(toCol.columnName) + " SET DEFAULT " + newDef);
+                } else if (!droppedDefBeforeType) {
+                    stmts.push("ALTER TABLE " + d.quoteIdent(toTbl.dbName) + " ALTER COLUMN " + d.quoteIdent(toCol.columnName) + " DROP DEFAULT");
+                }
+            }
+        } else if (d.name == "mysql") {
+            string oldDefSql = DdlEmitter.columnDefSql(fromCol, toSchema, d, true, false, false, false);
+            string newDefSql = DdlEmitter.columnDefSql(toCol, toSchema, d, true, false, false, false);
+            if (oldDefSql != newDefSql) {
+                stmts.push(
+                    "ALTER TABLE " + d.quoteIdent(toTbl.dbName)
+                    + " MODIFY COLUMN " + newDefSql
+                );
+            }
+        }
+
+        // 3. Add new constraints / triggers AFTER column definition matches target
+        if (!fromCol.isUnique && toCol.isUnique && !toCol.isPrimaryKey) {
+            string uqName = DdlEmitter.uniqueConstraintName(toTbl.dbName, toCol.columnName);
+            if (d.name == "mysql") {
+                stmts.push("ALTER TABLE " + d.quoteIdent(toTbl.dbName) + " ADD UNIQUE INDEX " + d.quoteIdent(uqName) + " (" + d.quoteIdent(toCol.columnName) + ")");
+            } else {
+                stmts.push("ALTER TABLE " + d.quoteIdent(toTbl.dbName) + " ADD CONSTRAINT " + d.quoteIdent(uqName) + " UNIQUE (" + d.quoteIdent(toCol.columnName) + ")");
+            }
+        }
+        if (enumChanged && toCol.kind == "enum" && toCol.enumValues.length() > 0) {
+            string chkName = DdlEmitter.enumCheckName(toTbl.dbName, toCol.columnName);
+            stmts.push("ALTER TABLE " + d.quoteIdent(toTbl.dbName) + " ADD CONSTRAINT " + d.quoteIdent(chkName) + " CHECK (" + DdlEmitter.enumCheckExpr(toCol, d) + ")");
+        }
+        if (fkChanged && toCol.hasFk) {
+            string fkName = DdlEmitter.fkConstraintName(toTbl.dbName, toCol.columnName);
+            stmts.push("ALTER TABLE " + d.quoteIdent(toTbl.dbName) + " ADD CONSTRAINT " + d.quoteIdent(fkName) + " " + DdlEmitter.fkConstraintClause(toCol, toSchema, d));
+        }
+        if (!fromCol.isOnUpdateNow && toCol.isOnUpdateNow) {
+            DdlEmitter.emitOnUpdateTriggerForCol(toTbl, toCol, d, stmts, pgHelpers);
+        }
+    }
+
+    /// Generates complete `up` and strictly reverse-dependency-ordered `down` DDL statements for a `SchemaDiff`.
+    public static func emitPlan(
+        KestrelSchema oldSchema,
+        KestrelSchema newSchema,
+        SchemaDiff diff,
+        string dialectName,
+        bool allowDestructive
+    ): DdlPlan {
+        MigrationPlanner.enforceDestructiveGate(diff, allowDestructive);
+        Dialect d = new Dialect(dialectName);
+        string[] up = [];
+        string[] down = [];
+        Map<string, bool> pgUpHelpers = new Map<string, bool>();
+        Map<string, bool> pgDownHelpers = new Map<string, bool>();
+
+        // ── UP PHASE 1: Create added tables in topological FK order (parents before children) ──
+        KestrelTable[] sortedAdded = MigrationPlanner.topoSortTables(diff.addedTables, newSchema);
+        int i = 0;
+        while (i < sortedAdded.length()) {
+            KestrelTable t = sortedAdded[i];
+            up.push(DdlEmitter.createTableSql(t, newSchema, d, ""));
+            int ii = 0;
+            while (ii < t.indexes.length()) {
+                up.push(DdlEmitter.createIndexSql(t, t.indexes[ii], d));
+                ii = ii + 1;
+            }
+            DdlEmitter.emitOnUpdateTriggers(t, d, up, pgUpHelpers);
+            int tri = 0;
+            while (tri < t.triggers.length()) {
+                DdlEmitter.emitCustomTrigger(t, t.triggers[tri], d, up);
+                tri = tri + 1;
+            }
+            i = i + 1;
+        }
+
+        // ── UP PHASE 2: Altered tables ──
+        int ai = 0;
+        while (ai < diff.alteredTables.length()) {
+            TableDiff td = diff.alteredTables[ai];
+            if (d.name == "sqlite" && td.requiresSqliteRebuild()) {
+                DdlEmitter.emitSqliteTableRebuild(td.oldTable, td.newTable, newSchema, d, up, pgUpHelpers);
+            } else {
+                if (d.name != "sqlite" && td.pkChanged) {
+                    throw new DatabaseError("[KESTREL_UNSUPPORTED_ALTER] Changing primary key on table '" + td.newTable.dbName + "' requires a manual migration on " + d.name);
+                }
+                int k = 0;
+                while (k < td.droppedTriggers.length()) {
+                    up.push(DdlEmitter.dropTriggerSql(td.oldTable, td.droppedTriggers[k].name, d));
+                    k = k + 1;
+                }
+                k = 0;
+                while (k < td.droppedChecks.length()) {
+                    KestrelCheck dchk = td.droppedChecks[k];
+                    if (d.name == "mysql") {
+                        up.push("ALTER TABLE " + d.quoteIdent(td.oldTable.dbName) + " DROP CHECK " + d.quoteIdent(dchk.name));
+                    } else if (d.name == "postgres") {
+                        up.push("ALTER TABLE " + d.quoteIdent(td.oldTable.dbName) + " DROP CONSTRAINT IF EXISTS " + d.quoteIdent(dchk.name));
+                    }
+                    k = k + 1;
+                }
+                k = 0;
+                while (k < td.droppedIndexes.length()) {
+                    up.push(DdlEmitter.dropIndexSql(td.oldTable, td.droppedIndexes[k].name, d));
+                    k = k + 1;
+                }
+                k = 0;
+                while (k < td.addedColumns.length()) {
+                    DdlEmitter.emitAddColumnOps(td.newTable, td.addedColumns[k], newSchema, d, up, pgUpHelpers);
+                    k = k + 1;
+                }
+                k = 0;
+                while (k < td.droppedColumns.length()) {
+                    DdlEmitter.emitDropColumnOps(td.oldTable, td.droppedColumns[k], d, up);
+                    k = k + 1;
+                }
+                k = 0;
+                while (k < td.alteredColumns.length()) {
+                    ColumnDiff cd = td.alteredColumns[k];
+                    DdlEmitter.emitAlterColumnOps(td.oldTable, td.newTable, cd.oldCol, cd.newCol, newSchema, d, up, pgUpHelpers);
+                    k = k + 1;
+                }
+                k = 0;
+                while (k < td.addedChecks.length()) {
+                    KestrelCheck achk = td.addedChecks[k];
+                    up.push("ALTER TABLE " + d.quoteIdent(td.newTable.dbName) + " ADD CONSTRAINT " + d.quoteIdent(achk.name) + " CHECK (" + achk.expression + ")");
+                    k = k + 1;
+                }
+                k = 0;
+                while (k < td.addedIndexes.length()) {
+                    up.push(DdlEmitter.createIndexSql(td.newTable, td.addedIndexes[k], d));
+                    k = k + 1;
+                }
+                k = 0;
+                while (k < td.addedTriggers.length()) {
+                    DdlEmitter.emitCustomTrigger(td.newTable, td.addedTriggers[k], d, up);
+                    k = k + 1;
+                }
+            }
+            ai = ai + 1;
+        }
+
+        // ── UP PHASE 3: Drop removed tables in reverse FK order ──
+        KestrelTable[] recreateDropped = MigrationPlanner.topoSortTables(diff.droppedTables, oldSchema);
+        KestrelTable[] sortedDropped = MigrationPlanner.reverseTables(recreateDropped);
+        i = 0;
+        while (i < sortedDropped.length()) {
+            up.push("DROP TABLE IF EXISTS " + d.quoteIdent(sortedDropped[i].dbName));
+            i = i + 1;
+        }
+
+        // ── DOWN PHASE 1 (inverse of UP PHASE 3): Recreate dropped tables + indexes + triggers in topo FK order ──
+        i = 0;
+        while (i < recreateDropped.length()) {
+            KestrelTable t = recreateDropped[i];
+            down.push(DdlEmitter.createTableSql(t, oldSchema, d, ""));
+            int ii = 0;
+            while (ii < t.indexes.length()) {
+                down.push(DdlEmitter.createIndexSql(t, t.indexes[ii], d));
+                ii = ii + 1;
+            }
+            DdlEmitter.emitOnUpdateTriggers(t, d, down, pgDownHelpers);
+            int tri = 0;
+            while (tri < t.triggers.length()) {
+                DdlEmitter.emitCustomTrigger(t, t.triggers[tri], d, down);
+                tri = tri + 1;
+            }
+            i = i + 1;
+        }
+
+        // ── DOWN PHASE 2 (inverse of UP PHASE 2): Reverse altered tables in strict reverse order ──
+        ai = diff.alteredTables.length() - 1;
+        while (ai >= 0) {
+            TableDiff td = diff.alteredTables[ai];
+            if (d.name == "sqlite" && (td.requiresSqliteRebuild() || td.addedColumns.length() > 0)) {
+                // Single SQLite 12-step rebuild cleanly restores exact oldTable schema, indexes & triggers!
+                DdlEmitter.emitSqliteTableRebuild(td.newTable, td.oldTable, oldSchema, d, down, pgDownHelpers);
+            } else {
+                int k = td.addedTriggers.length() - 1;
+                while (k >= 0) {
+                    down.push(DdlEmitter.dropTriggerSql(td.newTable, td.addedTriggers[k].name, d));
+                    k = k - 1;
+                }
+                k = td.addedIndexes.length() - 1;
+                while (k >= 0) {
+                    down.push(DdlEmitter.dropIndexSql(td.newTable, td.addedIndexes[k].name, d));
+                    k = k - 1;
+                }
+                k = td.addedChecks.length() - 1;
+                while (k >= 0) {
+                    KestrelCheck achk = td.addedChecks[k];
+                    if (d.name == "mysql") {
+                        down.push("ALTER TABLE " + d.quoteIdent(td.newTable.dbName) + " DROP CHECK " + d.quoteIdent(achk.name));
+                    } else if (d.name == "postgres") {
+                        down.push("ALTER TABLE " + d.quoteIdent(td.newTable.dbName) + " DROP CONSTRAINT IF EXISTS " + d.quoteIdent(achk.name));
+                    }
+                    k = k - 1;
+                }
+                k = td.alteredColumns.length() - 1;
+                while (k >= 0) {
+                    ColumnDiff cd = td.alteredColumns[k];
+                    DdlEmitter.emitAlterColumnOps(td.newTable, td.oldTable, cd.newCol, cd.oldCol, oldSchema, d, down, pgDownHelpers);
+                    k = k - 1;
+                }
+                k = 0;
+                while (k < td.droppedColumns.length()) {
+                    DdlEmitter.emitAddColumnOps(td.oldTable, td.droppedColumns[k], oldSchema, d, down, pgDownHelpers);
+                    k = k + 1;
+                }
+                k = td.addedColumns.length() - 1;
+                while (k >= 0) {
+                    DdlEmitter.emitDropColumnOps(td.newTable, td.addedColumns[k], d, down);
+                    k = k - 1;
+                }
+                k = 0;
+                while (k < td.droppedIndexes.length()) {
+                    down.push(DdlEmitter.createIndexSql(td.oldTable, td.droppedIndexes[k], d));
+                    k = k + 1;
+                }
+                k = 0;
+                while (k < td.droppedChecks.length()) {
+                    KestrelCheck dchk = td.droppedChecks[k];
+                    down.push("ALTER TABLE " + d.quoteIdent(td.oldTable.dbName) + " ADD CONSTRAINT " + d.quoteIdent(dchk.name) + " CHECK (" + dchk.expression + ")");
+                    k = k + 1;
+                }
+                k = 0;
+                while (k < td.droppedTriggers.length()) {
+                    DdlEmitter.emitCustomTrigger(td.oldTable, td.droppedTriggers[k], d, down);
+                    k = k + 1;
+                }
+            }
+            ai = ai - 1;
+        }
+
+        // ── DOWN PHASE 3 (inverse of UP PHASE 1): Drop added tables in reverse FK order ──
+        KestrelTable[] revAdded = MigrationPlanner.reverseTables(sortedAdded);
+        i = 0;
+        while (i < revAdded.length()) {
+            down.push("DROP TABLE IF EXISTS " + d.quoteIdent(revAdded[i].dbName));
+            i = i + 1;
+        }
+
+        return new DdlPlan(up, down);
+    }
+}

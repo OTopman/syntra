@@ -1,0 +1,748 @@
+// Production-Hardened JWS Signing, Constant-Time Verification, Thread-Safe KeyRing & RFC 7517 JWKS
+// Supports HS256, HS512, RS256 (RFC 7518 §3.3 RSA >=2048..4096), ES256 (NIST P-256 + RFC 6979), and EdDSA (Ed25519).
+
+import "crypto";
+import "http";
+import "claims";
+
+/// Tagged union representing the exact outcome of JWT verification.
+public enum JwtVerifyResult {
+    Valid(JwtClaims claims),
+    Expired(string reason),
+    Invalid(string reason),
+
+    public func isValid(): bool {
+        return match (this) {
+            JwtVerifyResult.Valid(_) => true,
+            _ => false,
+        };
+    }
+
+    public func claimsOrNull(): JwtClaims? {
+        return match (this) {
+            JwtVerifyResult.Valid(c) => c,
+            _ => null,
+        };
+    }
+}
+
+/// Verification policy enforcing algorithm pinning, `typ` pinning, issuer/audience checks, and bounded clock skew.
+public class JwtVerifyOptions {
+    public JwtAlg? requiredAlg;
+    public string expectedIssuer;
+    public string expectedAudience;
+    public string expectedType;
+    public int skewSeconds;
+    public int? overrideNowSec;
+    public bool mustHaveExp;
+
+    new() {
+        this.requiredAlg = null;
+        this.expectedIssuer = "";
+        this.expectedAudience = "";
+        this.expectedType = "";
+        this.skewSeconds = 30;
+        this.overrideNowSec = null;
+        this.mustHaveExp = false;
+    }
+
+    public func requireAlgorithm(JwtAlg alg): JwtVerifyOptions {
+        this.requiredAlg = alg;
+        return this;
+    }
+
+    public func requireIssuer(string iss): JwtVerifyOptions {
+        this.expectedIssuer = iss;
+        return this;
+    }
+
+    public func requireAudience(string aud): JwtVerifyOptions {
+        this.expectedAudience = aud;
+        return this;
+    }
+
+    /// Pins the JWS `"typ"` header (case-insensitive, e.g. `"JWT"` or `"at+jwt"` per RFC 8725 / RFC 9068).
+    public func requireType(string typ): JwtVerifyOptions {
+        this.expectedType = typ;
+        return this;
+    }
+
+    /// Configures clock skew leeway in seconds (strictly bounded to `0..86400`).
+    public func clockSkewSeconds(int seconds): JwtVerifyOptions {
+        if (seconds < 0 || seconds > 86400) {
+            throw new ValueError("JwtVerifyOptions.clockSkewSeconds must be in 0..86400, got " + seconds);
+        }
+        this.skewSeconds = seconds;
+        return this;
+    }
+
+    public func requireExpiration(): JwtVerifyOptions {
+        this.mustHaveExp = true;
+        return this;
+    }
+
+    /// Overrides wall-clock UTC seconds (useful for deterministic unit tests).
+    public func nowEpochSec(int epochSec): JwtVerifyOptions {
+        this.overrideNowSec = epochSec;
+        return this;
+    }
+
+    public func effectiveNowSec(): int {
+        int? ov = this.overrideNowSec;
+        if (ov != null) { return ov; }
+        return System.timeMs() / 1000;
+    }
+}
+
+/// Single verification key bound strictly to one `JwtAlg` (eliminates cross-algorithm confusion).
+public class JwtKeyEntry {
+    public string kid;
+    public JwtAlg alg;
+    public int[] primaryBytes;   // HMAC secret, Ed25519 pub32, RSA modulus n, or EC P-256 pubX32
+    public int[] secondaryBytes; // RSA exponent e or EC P-256 pubY32
+
+    new(string k, JwtAlg a, int[] pBytes, int[] sBytes) {
+        this.kid = k;
+        this.alg = a;
+        this.primaryBytes = pBytes;
+        this.secondaryBytes = sBytes;
+    }
+}
+
+/// Thread-safe multi-key verification ring supporting race-free live `kid` rotation and RFC 7517 JWKS refresh.
+public class JwtKeyRing {
+    private Mutex lock;
+    private Map<string, JwtKeyEntry> keys;
+
+    new() {
+        this.lock = new Mutex();
+        this.keys = new Map<string, JwtKeyEntry>();
+    }
+
+    private static func copyBytes(int[] src): int[] {
+        int[] out = [];
+        int i = 0;
+        while (i < src.length()) {
+            out.push(src[i] & 255);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public static func stripLeadingZeros(int[] raw): int[] {
+        int i = 0;
+        while (i < raw.length() && (raw[i] & 255) == 0) {
+            i = i + 1;
+        }
+        int[] out = [];
+        while (i < raw.length()) {
+            out.push(raw[i] & 255);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public static func validateRsaParams(int[] nBytes, int[] eBytes): void {
+        int[] nStripped = JwtKeyRing.stripLeadingZeros(nBytes);
+        // RFC 7518 §3.3 MUST: RSA key size >= 2048 bits (and <= 4096 bits)
+        if (nStripped.length() < 256 || nStripped.length() > 512) {
+            throw new ValueError("RS256 RSA modulus must be 2048..4096 bits (RFC 7518 §3.3)");
+        }
+        if (nStripped.length() == 256 && (nStripped[0] & 255) < 128) {
+            throw new ValueError("RS256 RSA modulus must be at least 2048 bits (RFC 7518 §3.3)");
+        }
+        if ((nStripped[nStripped.length() - 1] & 1) == 0) {
+            throw new ValueError("RS256 RSA modulus must be odd");
+        }
+        int[] eStripped = JwtKeyRing.stripLeadingZeros(eBytes);
+        if (eStripped.length() == 0 || eStripped.length() > 4) {
+            throw new ValueError("RS256 RSA public exponent must be 1..4 bytes (<= 2^32 - 1)");
+        }
+        if ((eStripped[eStripped.length() - 1] & 1) == 0) {
+            throw new ValueError("RS256 RSA public exponent must be odd");
+        }
+        if (eStripped.length() == 1 && (eStripped[0] & 255) < 3) {
+            throw new ValueError("RS256 RSA public exponent must be >= 3");
+        }
+    }
+
+    private static func padLeft32(int[] raw): int[] {
+        if (raw.length() == 0) {
+            throw new ValueError("EC P-256 coordinate cannot be empty");
+        }
+        if (raw.length() == 32) {
+            return JwtKeyRing.copyBytes(raw);
+        }
+        if (raw.length() > 32) {
+            throw new ValueError("EC P-256 coordinate exceeds 32 bytes");
+        }
+        int[] out = [];
+        int pad = 32 - raw.length();
+        int i = 0;
+        while (i < pad) { out.push(0); i = i + 1; }
+        int j = 0;
+        while (j < raw.length()) { out.push(raw[j] & 255); j = j + 1; }
+        return out;
+    }
+
+    private static func wipeIfHmac(JwtKeyEntry? entry): void {
+        if (entry == null) { return; }
+        match (entry.alg) {
+            JwtAlg.HS256 => { Zeroize.wipe(entry.primaryBytes); },
+            JwtAlg.HS512 => { Zeroize.wipe(entry.primaryBytes); },
+            _ => {},
+        }
+    }
+
+    private func putEntry(JwtKeyEntry entry): void {
+        JwtKeyEntry? replaced = null;
+        this.lock.lock();
+        try {
+            if (this.keys.has(entry.kid)) {
+                replaced = this.keys.get(entry.kid);
+            }
+            this.keys.set(entry.kid, entry);
+        } finally {
+            this.lock.unlock();
+        }
+        // Safe because `getKey` always returns a defensive copy made while holding `this.lock`
+        JwtKeyRing.wipeIfHmac(replaced);
+    }
+
+    public func addHmacSha256(string kid, string secret): JwtKeyRing {
+        if (secret.length() == 0) {
+            throw new ValueError("JwtKeyRing HMAC secret cannot be empty");
+        }
+        this.putEntry(new JwtKeyEntry(kid, JwtAlg.HS256, Sha256.utf8Bytes(secret), []));
+        return this;
+    }
+
+    public func addHmacSha512(string kid, string secret): JwtKeyRing {
+        if (secret.length() == 0) {
+            throw new ValueError("JwtKeyRing HMAC secret cannot be empty");
+        }
+        this.putEntry(new JwtKeyEntry(kid, JwtAlg.HS512, Sha256.utf8Bytes(secret), []));
+        return this;
+    }
+
+    public func addEd25519(string kid, int[] publicKey32): JwtKeyRing {
+        if (publicKey32.length() != 32) {
+            throw new ValueError("JwtKeyRing Ed25519 public key must be exactly 32 bytes");
+        }
+        this.putEntry(new JwtKeyEntry(kid, JwtAlg.EdDSA, JwtKeyRing.copyBytes(publicKey32), []));
+        return this;
+    }
+
+    /// Registers an RSA public key (`RS256`, >= 2048..4096 bits per RFC 7518 §3.3).
+    public func addRsa(string kid, int[] nBytes, int[] eBytes): JwtKeyRing {
+        JwtKeyRing.validateRsaParams(nBytes, eBytes);
+        int[] nNorm = JwtKeyRing.stripLeadingZeros(nBytes);
+        int[] eNorm = JwtKeyRing.stripLeadingZeros(eBytes);
+        this.putEntry(new JwtKeyEntry(kid, JwtAlg.RS256, nNorm, eNorm));
+        return this;
+    }
+
+    /// Registers a NIST P-256 EC public key (`ES256`) from affine coordinates `(pubX32, pubY32)`.
+    public func addEcP256(string kid, int[] pubX32, int[] pubY32): JwtKeyRing {
+        int[] x = JwtKeyRing.padLeft32(pubX32);
+        int[] y = JwtKeyRing.padLeft32(pubY32);
+        this.putEntry(new JwtKeyEntry(kid, JwtAlg.ES256, x, y));
+        return this;
+    }
+
+    private static func parseJwksEntries(string jwksJson): JwtKeyEntry[] {
+        JwtJsonObject root = JwtJson.parseObjectStrict(jwksJson);
+        if (root.rawNested.has("keys") == false) {
+            throw new JwtError("JWKS document missing required 'keys' array");
+        }
+        JwtJsonObject[] jwks = JwtJson.parseObjectArray(root.rawNested.get("keys"));
+        JwtKeyEntry[] entries = [];
+        int i = 0;
+        while (i < jwks.length()) {
+            JwtJsonObject kObj = jwks[i];
+            i = i + 1;
+
+            // Strict RFC 7517 §4.2 `use` validation (skip non-string or non-"sig")
+            if (kObj.keyKinds.has("use")) {
+                if (kObj.keyKinds.get("use") != "str" || kObj.strs.get("use") != "sig") {
+                    continue;
+                }
+            }
+            // Strict RFC 7517 §4.3 `key_ops` validation: if present, MUST contain "verify"
+            if (kObj.keyKinds.has("key_ops")) {
+                if (kObj.rawNested.has("key_ops") == false) {
+                    continue;
+                }
+                string[]? ops = null;
+                try { ops = JwtJson.tryParseStringArray(kObj.rawNested.get("key_ops")); } catch (e) { ops = null; }
+                if (ops == null) {
+                    continue;
+                }
+                bool hasVerify = false;
+                int oi = 0;
+                while (oi < ops.length()) {
+                    if (ops[oi] == "verify") { hasVerify = true; break; }
+                    oi = oi + 1;
+                }
+                if (hasVerify == false) {
+                    continue;
+                }
+            }
+            if (kObj.keyKinds.has("kty") == false || kObj.keyKinds.get("kty") != "str"
+                || kObj.keyKinds.has("kid") == false || kObj.keyKinds.get("kid") != "str") {
+                continue;
+            }
+            if (kObj.keyKinds.has("alg") && kObj.keyKinds.get("alg") != "str") {
+                continue;
+            }
+
+            string kty = kObj.strs.get("kty");
+            string kid = kObj.strs.get("kid");
+            if (kid.length() == 0) {
+                continue;
+            }
+
+            // Isolate per-key decoding errors so one bad/unsupported JWK never aborts loading valid keys!
+            try {
+                if (kty == "RSA" && kObj.strs.has("n") && kObj.strs.has("e")) {
+                    if (kObj.strs.has("alg") && kObj.strs.get("alg") != "RS256") { continue; }
+                    int[] nBytes = Base64.decodeUrl(kObj.strs.get("n"));
+                    int[] eBytes = Base64.decodeUrl(kObj.strs.get("e"));
+                    JwtKeyRing.validateRsaParams(nBytes, eBytes);
+                    entries.push(new JwtKeyEntry(kid, JwtAlg.RS256, JwtKeyRing.stripLeadingZeros(nBytes), JwtKeyRing.stripLeadingZeros(eBytes)));
+                } else if (kty == "EC" && kObj.strs.has("crv") && kObj.strs.get("crv") == "P-256"
+                    && kObj.strs.has("x") && kObj.strs.has("y")) {
+                    if (kObj.strs.has("alg") && kObj.strs.get("alg") != "ES256") { continue; }
+                    int[] xBytes = JwtKeyRing.padLeft32(Base64.decodeUrl(kObj.strs.get("x")));
+                    int[] yBytes = JwtKeyRing.padLeft32(Base64.decodeUrl(kObj.strs.get("y")));
+                    entries.push(new JwtKeyEntry(kid, JwtAlg.ES256, xBytes, yBytes));
+                } else if (kty == "OKP" && kObj.strs.has("crv") && kObj.strs.get("crv") == "Ed25519"
+                    && kObj.strs.has("x")) {
+                    if (kObj.strs.has("alg") && kObj.strs.get("alg") != "EdDSA") { continue; }
+                    int[] pubBytes = Base64.decodeUrl(kObj.strs.get("x"));
+                    if (pubBytes.length() == 32) {
+                        entries.push(new JwtKeyEntry(kid, JwtAlg.EdDSA, pubBytes, []));
+                    }
+                }
+            } catch (e) {
+                // Skip invalid or unsupported individual JWK cleanly
+            }
+        }
+        return entries;
+    }
+
+    /// Loads signing keys (`RSA`/`RS256`, `EC`/`P-256`/`ES256`, `OKP`/`Ed25519`/`EdDSA`) additively from JWKS JSON.
+    /// Individual malformed or unsupported keys are skipped without aborting valid keys.
+    public func loadJwksJson(string jwksJson): int {
+        JwtKeyEntry[] entries = JwtKeyRing.parseJwksEntries(jwksJson);
+        int i = 0;
+        while (i < entries.length()) {
+            this.putEntry(entries[i]);
+            i = i + 1;
+        }
+        return entries.length();
+    }
+
+    /// Atomically replaces the entire key ring with keys parsed from `jwksJson` (evicting revoked/removed keys!).
+    public func replaceJwksJson(string jwksJson): int {
+        JwtKeyEntry[] entries = JwtKeyRing.parseJwksEntries(jwksJson);
+        Map<string, JwtKeyEntry> fresh = new Map<string, JwtKeyEntry>();
+        int i = 0;
+        while (i < entries.length()) {
+            fresh.set(entries[i].kid, entries[i]);
+            i = i + 1;
+        }
+        JwtKeyEntry[] evicted = [];
+        this.lock.lock();
+        try {
+            string[] oldKeys = this.keys.keys();
+            int oi = 0;
+            while (oi < oldKeys.length()) {
+                evicted.push(this.keys.get(oldKeys[oi]));
+                oi = oi + 1;
+            }
+            this.keys = fresh;
+        } finally {
+            this.lock.unlock();
+        }
+        int ei = 0;
+        while (ei < evicted.length()) {
+            JwtKeyRing.wipeIfHmac(evicted[ei]);
+            ei = ei + 1;
+        }
+        return entries.length();
+    }
+
+    private static func downloadJwksBody(string host, int port, string path, bool useTls, string caCertPath): string {
+        Map<string, string> hdrs = new Map<string, string>();
+        hdrs.set("Accept", "application/json");
+        HttpResponse res = HttpClient.requestBytesWithOptions("GET", host, port, useTls, path, [], "", hdrs, caCertPath, 10000);
+        if (res.isValid == false) {
+            throw new JwtError("JWKS endpoint returned truncated or malformed HTTP response");
+        }
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+            throw new JwtError("JWKS endpoint returned HTTP " + res.statusCode);
+        }
+        return res.body;
+    }
+
+    /// Fetches an RFC 7517 JWKS endpoint and additively loads all signing keys.
+    public func fetchJwks(string host, int port, string path, bool useTls, string caCertPath): int {
+        return this.loadJwksJson(JwtKeyRing.downloadJwksBody(host, port, path, useTls, caCertPath));
+    }
+
+    /// Fetches an RFC 7517 JWKS endpoint and atomically replaces all keys in the ring (revoking dropped keys).
+    public func refreshJwks(string host, int port, string path, bool useTls, string caCertPath): int {
+        return this.replaceJwksJson(JwtKeyRing.downloadJwksBody(host, port, path, useTls, caCertPath));
+    }
+
+    /// Returns a defensive clone of the key entry for `kid` (eliminating use-after-zeroize races during rotation).
+    public func getKey(string kid): JwtKeyEntry? {
+        this.lock.lock();
+        try {
+            if (this.keys.has(kid)) {
+                JwtKeyEntry e = this.keys.get(kid);
+                return new JwtKeyEntry(
+                    e.kid,
+                    e.alg,
+                    JwtKeyRing.copyBytes(e.primaryBytes),
+                    JwtKeyRing.copyBytes(e.secondaryBytes)
+                );
+            }
+            return null;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    /// Removes a key by `kid` and wipes any symmetric HMAC secret bytes from memory (race-free with cloned `getKey`).
+    public func removeKey(string kid): bool {
+        JwtKeyEntry? removed = null;
+        this.lock.lock();
+        try {
+            if (this.keys.has(kid)) {
+                removed = this.keys.get(kid);
+                this.keys.delete(kid);
+            }
+        } finally {
+            this.lock.unlock();
+        }
+        if (removed != null) {
+            JwtKeyRing.wipeIfHmac(removed);
+            return true;
+        }
+        return false;
+    }
+}
+
+/// RFC 7515 / RFC 7518 / RFC 7519 / RFC 8725 JWT signing & strict constant-time verification engine.
+public class Jwt {
+    private static func buildHeaderJson(JwtAlg alg, string kid, string typ): string {
+        string t = typ;
+        if (t.length() == 0) { t = "JWT"; }
+        if (kid.length() > 0) {
+            return "{\"alg\":" + JwtJson.escapeString(alg.headerName())
+                + ",\"typ\":" + JwtJson.escapeString(t)
+                + ",\"kid\":" + JwtJson.escapeString(kid) + "}";
+        }
+        return "{\"alg\":" + JwtJson.escapeString(alg.headerName())
+            + ",\"typ\":" + JwtJson.escapeString(t) + "}";
+    }
+
+    /// Overflow-free RFC 7519 §4.1.4 expiration check: expired iff `now >= exp + skew`.
+    private static func isTokenExpired(int now, int exp, int skew): bool {
+        if (exp > now) {
+            return false;
+        }
+        if (exp < 0 && now >= 0) {
+            if (now >= skew) { return true; }
+            return exp <= now - skew;
+        }
+        return (now - exp) >= skew;
+    }
+
+    /// Overflow-free RFC 7519 §4.1.5 not-before check: not yet valid iff `now + skew < nbf`.
+    private static func isTokenNotYetValid(int now, int nbf, int skew): bool {
+        if (nbf <= now) {
+            return false;
+        }
+        if (now < 0 && nbf >= 0) {
+            return (now + skew) < nbf;
+        }
+        return (nbf - now) > skew;
+    }
+
+    /// Signs `claims` using HMAC-SHA256 (`HS256`), wiping temporary secret bytes in `finally`.
+    public static func signHs256(JwtClaims claims, string secret, string kid): string {
+        if (secret.length() == 0) {
+            throw new ValueError("Jwt.signHs256 secret cannot be empty");
+        }
+        string headerB64 = Base64.encodeUrlString(Jwt.buildHeaderJson(JwtAlg.HS256, kid, "JWT"));
+        string payloadB64 = Base64.encodeUrlString(claims.toJson());
+        string signingInput = headerB64 + "." + payloadB64;
+        int[] secretBytes = Sha256.utf8Bytes(secret);
+        try {
+            int[] sig = HmacSha256.computeBytes(secretBytes, Sha256.utf8Bytes(signingInput));
+            return signingInput + "." + Base64.encodeUrl(sig);
+        } finally {
+            Zeroize.wipe(secretBytes);
+        }
+    }
+
+    /// Signs `claims` using HMAC-SHA512 (`HS512`), wiping temporary secret bytes in `finally`.
+    public static func signHs512(JwtClaims claims, string secret, string kid): string {
+        if (secret.length() == 0) {
+            throw new ValueError("Jwt.signHs512 secret cannot be empty");
+        }
+        string headerB64 = Base64.encodeUrlString(Jwt.buildHeaderJson(JwtAlg.HS512, kid, "JWT"));
+        string payloadB64 = Base64.encodeUrlString(claims.toJson());
+        string signingInput = headerB64 + "." + payloadB64;
+        int[] secretBytes = Sha256.utf8Bytes(secret);
+        try {
+            int[] sig = HmacSha512.computeBytes(secretBytes, Sha256.utf8Bytes(signingInput));
+            return signingInput + "." + Base64.encodeUrl(sig);
+        } finally {
+            Zeroize.wipe(secretBytes);
+        }
+    }
+
+    /// Signs `claims` using NIST P-256 ECDSA + SHA-256 (`ES256`, RFC 6979 deterministic).
+    public static func signEs256(JwtClaims claims, int[] privKey32, string kid): string {
+        if (privKey32.length() != 32) {
+            throw new ValueError("Jwt.signEs256 private key must be exactly 32 bytes");
+        }
+        string headerB64 = Base64.encodeUrlString(Jwt.buildHeaderJson(JwtAlg.ES256, kid, "JWT"));
+        string payloadB64 = Base64.encodeUrlString(claims.toJson());
+        string signingInput = headerB64 + "." + payloadB64;
+        int[] sig = EcdsaP256.sign(privKey32, Sha256.utf8Bytes(signingInput));
+        return signingInput + "." + Base64.encodeUrl(sig);
+    }
+
+    /// Signs `claims` using RFC 8032 Ed25519 (`EdDSA`).
+    public static func signEdDsa(JwtClaims claims, int[] seed32, string kid): string {
+        if (seed32.length() != 32) {
+            throw new ValueError("Jwt.signEdDsa seed must be exactly 32 bytes");
+        }
+        string headerB64 = Base64.encodeUrlString(Jwt.buildHeaderJson(JwtAlg.EdDSA, kid, "JWT"));
+        string payloadB64 = Base64.encodeUrlString(claims.toJson());
+        string signingInput = headerB64 + "." + payloadB64;
+        int[] sig = Ed25519.sign(seed32, Sha256.utf8Bytes(signingInput));
+        return signingInput + "." + Base64.encodeUrl(sig);
+    }
+
+    /// Splits a compact JWS string into exactly 3 non-empty dot-separated segments, rejecting >64 KiB DoS inputs.
+    private static func splitCompactJws(string token): string[]? {
+        if (token.length() == 0 || token.length() > 65536) {
+            return null;
+        }
+        int d1 = token.indexOf(".");
+        if (d1 <= 0) { return null; }
+        string rest = token.slice(d1 + 1, token.length());
+        int d2Rel = rest.indexOf(".");
+        if (d2Rel <= 0) { return null; }
+        int d2 = d1 + 1 + d2Rel;
+        string p3 = token.slice(d2 + 1, token.length());
+        if (p3.length() == 0 || p3.indexOf(".") >= 0) {
+            return null;
+        }
+        return [token.slice(0, d1), token.slice(d1 + 1, d2), p3];
+    }
+
+    private static func verifyInternal(
+        string token,
+        JwtKeyEntry? singleKey,
+        JwtKeyRing? ring,
+        JwtVerifyOptions opts
+    ): JwtVerifyResult {
+        string[]? segsOpt = Jwt.splitCompactJws(token);
+        if (segsOpt == null) {
+            return JwtVerifyResult.Invalid("Malformed or oversized JWT");
+        }
+        string[] segs = segsOpt;
+        string headerB64 = segs[0];
+        string payloadB64 = segs[1];
+        string sigB64 = segs[2];
+
+        // 1. Decode & strictly parse JWS Protected Header (unpadded canonical Base64URL + strict UTF-8)
+        JwtJsonObject? hdrOpt = null;
+        try {
+            string hdrJson = Base64.decodeUrlString(headerB64);
+            hdrOpt = JwtJson.parseObjectStrict(hdrJson);
+        } catch (e) {
+            return JwtVerifyResult.Invalid("Invalid JWT header encoding or JSON");
+        }
+        JwtJsonObject hdr = hdrOpt!;
+
+        // RFC 7515 §4.1.11 MUST: reject any unsupported critical header extensions
+        if (hdr.keyKinds.has("crit")) {
+            return JwtVerifyResult.Invalid("Unsupported critical JWS header extension ('crit')");
+        }
+
+        if (hdr.strs.has("alg") == false) {
+            return JwtVerifyResult.Invalid("JWT header missing required 'alg' field");
+        }
+        string algName = hdr.strs.get("alg");
+        JwtAlg? parsedAlgOpt = JwtAlgParser.parse(algName);
+        if (parsedAlgOpt == null) {
+            return JwtVerifyResult.Invalid("Unsupported or disallowed JWT algorithm");
+        }
+        JwtAlg headerAlg = parsedAlgOpt;
+
+        // Enforce explicit algorithm pinning
+        JwtAlg? reqAlg = opts.requiredAlg;
+        if (reqAlg != null && headerAlg.equals(reqAlg) == false) {
+            return JwtVerifyResult.Invalid("JWT algorithm does not match required algorithm");
+        }
+
+        // Enforce RFC 8725 / RFC 9068 `typ` pinning when configured
+        if (opts.expectedType.length() > 0) {
+            if (hdr.strs.has("typ") == false || hdr.strs.get("typ").toLower() != opts.expectedType.toLower()) {
+                return JwtVerifyResult.Invalid("JWT 'typ' header mismatch");
+            }
+        }
+
+        // 2. Resolve verification key (cloned by `ring.getKey` or fresh owned `singleKey`) & wipe HMAC copy in `finally`
+        JwtKeyEntry? keyOpt = singleKey;
+        if (keyOpt == null && ring != null) {
+            if (hdr.strs.has("kid") == false) {
+                return JwtVerifyResult.Invalid("JWT header missing required 'kid' for key ring lookup");
+            }
+            string kid = hdr.strs.get("kid");
+            keyOpt = ring.getKey(kid);
+            if (keyOpt == null) {
+                return JwtVerifyResult.Invalid("Unknown JWT key id");
+            }
+        }
+        if (keyOpt == null) {
+            return JwtVerifyResult.Invalid("No verification key configured");
+        }
+        JwtKeyEntry key = keyOpt;
+
+        bool sigValid = false;
+        try {
+            if (key.alg.equals(headerAlg) == false) {
+                return JwtVerifyResult.Invalid("Key algorithm mismatch rejected");
+            }
+
+            // 3. Strictly decode unpadded canonical Base64URL signature & verify cryptographically
+            int[] sigBytes = [];
+            try {
+                sigBytes = Base64.decodeUrl(sigB64);
+            } catch (e) {
+                return JwtVerifyResult.Invalid("Invalid or non-canonical Base64URL signature");
+            }
+
+            int[] signingBytes = Sha256.utf8Bytes(headerB64 + "." + payloadB64);
+            try {
+                sigValid = match (headerAlg) {
+                    JwtAlg.HS256 => sigBytes.length() == 32 && ConstantTime.equals(HmacSha256.computeBytes(key.primaryBytes, signingBytes), sigBytes),
+                    JwtAlg.HS512 => sigBytes.length() == 64 && ConstantTime.equals(HmacSha512.computeBytes(key.primaryBytes, signingBytes), sigBytes),
+                    JwtAlg.RS256 => sigBytes.length() == key.primaryBytes.length() && sigBytes.length() <= 512 && RsaSha256.verify(key.primaryBytes, key.secondaryBytes, signingBytes, sigBytes),
+                    JwtAlg.ES256 => sigBytes.length() == 64 && EcdsaP256.verify(key.primaryBytes, key.secondaryBytes, signingBytes, sigBytes),
+                    JwtAlg.EdDSA => sigBytes.length() == 64 && Ed25519.verify(key.primaryBytes, signingBytes, sigBytes),
+                };
+            } catch (e) {
+                sigValid = false;
+            }
+        } finally {
+            match (key.alg) {
+                JwtAlg.HS256 => { Zeroize.wipe(key.primaryBytes); },
+                JwtAlg.HS512 => { Zeroize.wipe(key.primaryBytes); },
+                _ => {},
+            }
+        }
+        if (sigValid == false) {
+            return JwtVerifyResult.Invalid("JWT cryptographic signature verification failed");
+        }
+
+        // 4. Decode & strictly validate RFC 7519 claims
+        JwtClaims? claimsOpt = null;
+        try {
+            string payloadJson = Base64.decodeUrlString(payloadB64);
+            claimsOpt = JwtClaims.fromJson(payloadJson);
+        } catch (e) {
+            return JwtVerifyResult.Invalid("Invalid JWT payload encoding or claims");
+        }
+        JwtClaims claims = claimsOpt!;
+
+        int now = opts.effectiveNowSec();
+        int skew = opts.skewSeconds;
+        if (opts.mustHaveExp && claims.hasExp == false) {
+            return JwtVerifyResult.Invalid("JWT missing required 'exp' claim");
+        }
+        if (claims.hasExp && Jwt.isTokenExpired(now, claims.exp, skew)) {
+            return JwtVerifyResult.Expired("JWT token has expired");
+        }
+        if (claims.hasNbf && Jwt.isTokenNotYetValid(now, claims.nbf, skew)) {
+            return JwtVerifyResult.Invalid("JWT token is not yet valid");
+        }
+        if (opts.expectedIssuer.length() > 0 && claims.iss != opts.expectedIssuer) {
+            return JwtVerifyResult.Invalid("JWT issuer mismatch");
+        }
+        if (opts.expectedAudience.length() > 0 && claims.hasAudience(opts.expectedAudience) == false) {
+            return JwtVerifyResult.Invalid("JWT audience mismatch");
+        }
+
+        return JwtVerifyResult.Valid(claims);
+    }
+
+    /// Verifies a JWT pinned strictly to `HS256` (rejects empty secrets; wipes secret bytes on all exit paths).
+    public static func verifyHs256(string token, string secret, JwtVerifyOptions opts): JwtVerifyResult {
+        if (secret.length() == 0) {
+            return JwtVerifyResult.Invalid("HMAC-SHA256 verification secret cannot be empty");
+        }
+        JwtKeyEntry key = new JwtKeyEntry("", JwtAlg.HS256, Sha256.utf8Bytes(secret), []);
+        try {
+            return Jwt.verifyInternal(token, key, null, opts);
+        } finally {
+            Zeroize.wipe(key.primaryBytes);
+        }
+    }
+
+    /// Verifies a JWT pinned strictly to `HS512` (rejects empty secrets; wipes secret bytes on all exit paths).
+    public static func verifyHs512(string token, string secret, JwtVerifyOptions opts): JwtVerifyResult {
+        if (secret.length() == 0) {
+            return JwtVerifyResult.Invalid("HMAC-SHA512 verification secret cannot be empty");
+        }
+        JwtKeyEntry key = new JwtKeyEntry("", JwtAlg.HS512, Sha256.utf8Bytes(secret), []);
+        try {
+            return Jwt.verifyInternal(token, key, null, opts);
+        } finally {
+            Zeroize.wipe(key.primaryBytes);
+        }
+    }
+
+    /// Verifies a JWT pinned strictly to `RS256` (RSA 2048..4096 PKCS#1 v1.5 + SHA-256 per RFC 7518 §3.3).
+    public static func verifyRs256(string token, int[] nBytes, int[] eBytes, JwtVerifyOptions opts): JwtVerifyResult {
+        try {
+            JwtKeyRing.validateRsaParams(nBytes, eBytes);
+        } catch (e) {
+            return JwtVerifyResult.Invalid("Invalid RSA public key parameters");
+        }
+        JwtKeyEntry key = new JwtKeyEntry("", JwtAlg.RS256, JwtKeyRing.stripLeadingZeros(nBytes), JwtKeyRing.stripLeadingZeros(eBytes));
+        return Jwt.verifyInternal(token, key, null, opts);
+    }
+
+    /// Verifies a JWT pinned strictly to `ES256` (NIST P-256 ECDSA + SHA-256).
+    public static func verifyEs256(string token, int[] pubX32, int[] pubY32, JwtVerifyOptions opts): JwtVerifyResult {
+        if (pubX32.length() != 32 || pubY32.length() != 32) {
+            return JwtVerifyResult.Invalid("ECDSA P-256 public key coordinates must be 32 bytes each");
+        }
+        JwtKeyEntry key = new JwtKeyEntry("", JwtAlg.ES256, pubX32, pubY32);
+        return Jwt.verifyInternal(token, key, null, opts);
+    }
+
+    /// Verifies a JWT pinned strictly to `EdDSA` (Ed25519).
+    public static func verifyEdDsa(string token, int[] publicKey32, JwtVerifyOptions opts): JwtVerifyResult {
+        if (publicKey32.length() != 32) {
+            return JwtVerifyResult.Invalid("Ed25519 public key must be exactly 32 bytes");
+        }
+        JwtKeyEntry key = new JwtKeyEntry("", JwtAlg.EdDSA, publicKey32, []);
+        return Jwt.verifyInternal(token, key, null, opts);
+    }
+
+    /// Verifies a JWT using a thread-safe `JwtKeyRing` (including JWKS-loaded keys) selected by `kid`.
+    public static func verifyWithRing(string token, JwtKeyRing ring, JwtVerifyOptions opts): JwtVerifyResult {
+        return Jwt.verifyInternal(token, null, ring, opts);
+    }
+}

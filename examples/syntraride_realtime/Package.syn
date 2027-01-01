@@ -1,0 +1,21 @@
+// Package.syn — SyntraRide Real-Time Full-Stack Production Application
+// Integrates ALL 5 Syntra ecosystem packages in real time:
+//   - kestrel   (real on-disk SQLite WAL database, migrations, triggers, ACID transactions, typed SQL)
+//   - redis     (bounded connection pool, distributed locks, atomic Lua rate limiting, live Pub/Sub)
+//   - jwt       (ES256 NIST P-256 + live RFC 7517 JWKS key ring + RFC 6750 Bearer middleware)
+//   - storage   (S3 SigV4 authenticated uploads + live presigned download URLs)
+//   - telemetry (structured JSON logging, W3C Trace Context + live OTLP export, Prometheus /metrics)
+//   + web.App   (non-blocking kqueue/epoll async event loop + live RFC 6455 WebSocketHub)
+package Config {
+    name = "syntraride_realtime"
+    version = "0.1.0"
+    edition = "2026"
+
+    dependencies = [
+        Dependency.path("kestrel", "vendor/kestrel"),
+        Dependency.path("redis", "vendor/redis"),
+        Dependency.path("jwt", "vendor/jwt"),
+        Dependency.path("storage", "vendor/storage"),
+        Dependency.path("telemetry", "vendor/telemetry")
+    ]
+}

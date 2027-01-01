@@ -1,0 +1,562 @@
+// Kestrel Pure-Syntra Codecs: strict int/float/bool parsing, UUIDv4, PG bytea, UTC ISO-8601,
+// identifier validation, URL decoding, JSON string escaping, and naming helpers.
+import "crypto";
+import "datetime";
+import "string_builder";
+import "system";
+
+public class KestrelCodec {
+    public static func hexNibble(int code): int {
+        if (code >= 48 && code <= 57) {
+            return code - 48;
+        }
+        if (code >= 65 && code <= 70) {
+            return code - 55;
+        }
+        if (code >= 97 && code <= 102) {
+            return code - 87;
+        }
+        return -1;
+    }
+
+    public static func lastIndexOfChar(string s, string ch): int {
+        int i = s.length() - 1;
+        while (i >= 0) {
+            if (s.charAt(i) == ch) {
+                return i;
+            }
+            i = i - 1;
+        }
+        return -1;
+    }
+
+    public static func parseIntStrict(string raw): int {
+        string s = raw.trim();
+        int len = s.length();
+        if (len == 0) {
+            throw new DatabaseError("[KESTREL_QUERY_ERROR] Cannot parse empty string as int");
+        }
+        int idx = 0;
+        bool neg = false;
+        if (s.charAt(0) == "-") {
+            neg = true;
+            idx = 1;
+        } else if (s.charAt(0) == "+") {
+            idx = 1;
+        }
+        if (idx >= len) {
+            throw new DatabaseError("[KESTREL_QUERY_ERROR] Invalid integer literal: '" + raw + "'");
+        }
+        // Accumulate negatively so INT64_MIN (-9223372036854775808) parses without overflow.
+        int minI64 = -9223372036854775807 - 1;
+        int limit = -9223372036854775807;
+        if (neg) {
+            limit = minI64;
+        }
+        int acc = 0;
+        while (idx < len) {
+            int c = s.charCodeAt(idx);
+            if (c < 48 || c > 57) {
+                throw new DatabaseError("[KESTREL_QUERY_ERROR] Invalid integer literal: '" + raw + "'");
+            }
+            int d = c - 48;
+            if (acc < limit / 10) {
+                throw new DatabaseError("[KESTREL_QUERY_ERROR] Integer overflow: '" + raw + "'");
+            }
+            acc = acc * 10;
+            if (acc < limit + d) {
+                throw new DatabaseError("[KESTREL_QUERY_ERROR] Integer overflow: '" + raw + "'");
+            }
+            acc = acc - d;
+            idx = idx + 1;
+        }
+        if (neg) {
+            return acc;
+        }
+        return 0 - acc;
+    }
+
+    /// Exact pure-Syntra conversion from 64-bit signed int to IEEE-754 float64.
+    public static func intToFloat(int n): float {
+        if (n == 0) {
+            return 0.0;
+        }
+        bool neg = false;
+        int v = n;
+        if (v < 0) {
+            neg = true;
+            if (v == (-9223372036854775807 - 1)) {
+                return -9223372036854775808.0;
+            }
+            v = 0 - v;
+        }
+        float acc = 0.0;
+        float bitVal = 1.0;
+        while (v > 0) {
+            if ((v & 1) != 0) {
+                acc = acc + bitVal;
+            }
+            v = v >> 1;
+            bitVal = bitVal * 2.0;
+        }
+        if (neg) {
+            return 0.0 - acc;
+        }
+        return acc;
+    }
+
+    /// Strict pure-Syntra floating-point parser supporting sign, fractional digits, and `e`/`E` exponents.
+    public static func parseFloatStrict(string raw): float {
+        string s = raw.trim();
+        int len = s.length();
+        if (len == 0) {
+            throw new DatabaseError("[KESTREL_QUERY_ERROR] Cannot parse empty string as float");
+        }
+        int idx = 0;
+        bool neg = false;
+        if (s.charAt(0) == "-") {
+            neg = true;
+            idx = 1;
+        } else if (s.charAt(0) == "+") {
+            idx = 1;
+        }
+        if (idx >= len) {
+            throw new DatabaseError("[KESTREL_QUERY_ERROR] Invalid float literal: '" + raw + "'");
+        }
+
+        float[] digits = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+        float result = 0.0;
+        int digitCount = 0;
+        while (idx < len && s.charCodeAt(idx) >= 48 && s.charCodeAt(idx) <= 57) {
+            int d = s.charCodeAt(idx) - 48;
+            result = result * 10.0 + digits[d];
+            digitCount = digitCount + 1;
+            idx = idx + 1;
+        }
+
+        if (idx < len && s.charAt(idx) == ".") {
+            idx = idx + 1;
+            float fracScale = 0.1;
+            while (idx < len && s.charCodeAt(idx) >= 48 && s.charCodeAt(idx) <= 57) {
+                int d = s.charCodeAt(idx) - 48;
+                result = result + digits[d] * fracScale;
+                fracScale = fracScale * 0.1;
+                digitCount = digitCount + 1;
+                idx = idx + 1;
+            }
+        }
+
+        if (digitCount == 0) {
+            throw new DatabaseError("[KESTREL_QUERY_ERROR] Invalid float literal: '" + raw + "'");
+        }
+
+        if (idx < len && (s.charAt(idx) == "e" || s.charAt(idx) == "E")) {
+            idx = idx + 1;
+            bool expNeg = false;
+            if (idx < len && s.charAt(idx) == "-") {
+                expNeg = true;
+                idx = idx + 1;
+            } else if (idx < len && s.charAt(idx) == "+") {
+                idx = idx + 1;
+            }
+            int expVal = 0;
+            int expDigits = 0;
+            while (idx < len && s.charCodeAt(idx) >= 48 && s.charCodeAt(idx) <= 57) {
+                expVal = expVal * 10 + (s.charCodeAt(idx) - 48);
+                expDigits = expDigits + 1;
+                idx = idx + 1;
+            }
+            if (expDigits == 0 || expVal > 308) {
+                throw new DatabaseError("[KESTREL_QUERY_ERROR] Invalid float exponent in '" + raw + "'");
+            }
+            int step = 0;
+            while (step < expVal) {
+                if (expNeg) {
+                    result = result / 10.0;
+                } else {
+                    result = result * 10.0;
+                }
+                step = step + 1;
+            }
+        }
+
+        if (idx != len) {
+            throw new DatabaseError("[KESTREL_QUERY_ERROR] Trailing characters in float literal: '" + raw + "'");
+        }
+        if (neg) {
+            return 0.0 - result;
+        }
+        return result;
+    }
+
+    public static func parseBool(string raw): bool {
+        string s = raw.trim().toLowerCase();
+        if (s == "true" || s == "t" || s == "1" || s == "yes" || s == "on") {
+            return true;
+        }
+        if (s == "false" || s == "f" || s == "0" || s == "no" || s == "off") {
+            return false;
+        }
+        throw new DatabaseError("[KESTREL_QUERY_ERROR] Invalid boolean value: '" + raw + "'");
+    }
+
+    /// Decodes PostgreSQL hex-encoded bytea (`\xdeadbeef`) or plain hex into raw bytes (`int[]`).
+    public static func decodePgBytea(string raw): int[] {
+        if (raw == "") {
+            return [];
+        }
+        string hexStr = raw;
+        if (raw.length() >= 2 && raw.charCodeAt(0) == 92 && (raw.charAt(1) == "x" || raw.charAt(1) == "X")) {
+            hexStr = raw.substring(2, raw.length());
+        }
+        return Hex.decode(hexStr);
+    }
+
+    /// Generates a cryptographically random RFC-4122 Version 4 UUID string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`).
+    public static func uuidV4(): string {
+        int[] raw = System.secureRandomBytes(16);
+        // Set version 4 (0100xxxx) on byte 6 and RFC-4122 variant (10xxxxxx) on byte 8
+        raw[6] = (raw[6] & 15) | 64;
+        raw[8] = (raw[8] & 63) | 128;
+        string h = Hex.encode(raw);
+        return h.substring(0, 8)
+            + "-" + h.substring(8, 12)
+            + "-" + h.substring(12, 16)
+            + "-" + h.substring(16, 20)
+            + "-" + h.substring(20, 32);
+    }
+
+    /// Returns the current UTC timestamp in canonical ISO-8601 format (`YYYY-MM-DDTHH:MM:SS.sssZ`).
+    public static func nowIsoUtc(): string {
+        return DateTime.fromUnixMs(System.timeMs()).toIso8601();
+    }
+
+    /// Returns the current UTC timestamp formatted for MySQL strict-mode `DATETIME(6)` (`YYYY-MM-DD HH:MM:SS.sss000`).
+    public static func nowMysqlUtc(): string {
+        string iso = KestrelCodec.nowIsoUtc();
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        int n = iso.length();
+        while (i < n) {
+            string ch = iso.charAt(i);
+            if (ch == "T") {
+                sb.append(" ");
+            } else if (ch == "Z") {
+                // MySQL DATETIME(6) rejects trailing 'Z' in STRICT_TRANS_TABLES mode
+            } else {
+                sb.append(ch);
+            }
+            i = i + 1;
+        }
+        return sb.toString();
+    }
+
+    /// Returns a dialect-appropriate UTC timestamp string (MySQL strict DATETIME vs ISO-8601).
+    public static func nowForDialect(string dialect): string {
+        if (dialect == "mysql") {
+            return KestrelCodec.nowMysqlUtc();
+        }
+        return KestrelCodec.nowIsoUtc();
+    }
+
+    /// Builds a deterministic, collision-resistant SQL identifier guaranteed to be <= 64 characters.
+    public static func boundedIdent(string prefix, string body, string suffix): string {
+        string full = prefix + body + suffix;
+        if (full.length() <= 64) {
+            return full;
+        }
+        string h = Sha256.hash(full).substring(0, 8);
+        return full.substring(0, 55) + "_" + h;
+    }
+
+    /// Validates a SQL identifier against `^[A-Za-z_][A-Za-z0-9_]{0,63}$`.
+    public static func isValidIdentifier(string ident): bool {
+        int len = ident.length();
+        if (len == 0 || len > 64) {
+            return false;
+        }
+        int c0 = ident.charCodeAt(0);
+        bool firstOk = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95;
+        if (!firstOk) {
+            return false;
+        }
+        int i = 1;
+        while (i < len) {
+            int c = ident.charCodeAt(i);
+            bool ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+            if (!ok) {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    public static func isReservedSyntraKeyword(string ident): bool {
+        return ident == "namespace" || ident == "import" || ident == "extern" || ident == "func" || ident == "fn"
+            || ident == "async" || ident == "await" || ident == "return" || ident == "break" || ident == "continue"
+            || ident == "if" || ident == "else" || ident == "while" || ident == "for" || ident == "in"
+            || ident == "try" || ident == "catch" || ident == "finally" || ident == "throw"
+            || ident == "class" || ident == "enum" || ident == "custom" || ident == "struct" || ident == "interface"
+            || ident == "implements" || ident == "extends" || ident == "new" || ident == "this" || ident == "super"
+            || ident == "public" || ident == "private" || ident == "static" || ident == "override" || ident == "const"
+            || ident == "int" || ident == "float" || ident == "bool" || ident == "string" || ident == "void"
+            || ident == "true" || ident == "false" || ident == "null" || ident == "match" || ident == "constructor";
+    }
+
+    public static func isReservedKestrelMember(string camel): bool {
+        return camel == "eng" || camel == "postgres" || camel == "mysql" || camel == "sqlite" || camel == "memory"
+            || camel == "connect" || camel == "fromEngine" || camel == "host" || camel == "port" || camel == "user"
+            || camel == "password" || camel == "database" || camel == "tls" || camel == "caCert" || camel == "poolSize"
+            || camel == "connectTimeoutMs" || camel == "queryTimeoutMs" || camel == "wal" || camel == "foreignKeys"
+            || camel == "busyTimeoutMs" || camel == "engine" || camel == "toSafeString" || camel == "ping"
+            || camel == "close" || camel == "onQuery" || camel == "raw" || camel == "execRaw"
+            || camel == "transaction" || camel == "transactionWith";
+    }
+
+    /// Percent-decodes URL path/credential/query segments (`%20`, UTF-8 `%XX`, etc.) without corrupting non-ASCII runes.
+    public static func urlPercentDecode(string input): string {
+        int len = input.length();
+        StringBuilder sb = new StringBuilder();
+        int[] outBytes = [];
+        int i = 0;
+        while (i < len) {
+            int c = input.charCodeAt(i);
+            if (c == 37 && i + 2 < len) {
+                int hi = KestrelCodec.hexNibble(input.charCodeAt(i + 1));
+                int lo = KestrelCodec.hexNibble(input.charCodeAt(i + 2));
+                if (hi >= 0 && lo >= 0) {
+                    outBytes.push((hi << 4) | lo);
+                    i = i + 3;
+                    continue;
+                }
+            }
+            if (c < 128) {
+                outBytes.push(c);
+            } else {
+                if (outBytes.length() > 0) {
+                    sb.append(KestrelCodec.utf8BytesToString(outBytes));
+                    outBytes = [];
+                }
+                sb.append(input.charAt(i));
+            }
+            i = i + 1;
+        }
+        if (outBytes.length() > 0) {
+            sb.append(KestrelCodec.utf8BytesToString(outBytes));
+        }
+        return sb.toString();
+    }
+
+    public static func utf8BytesToString(int[] bytes): string {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        int n = bytes.length();
+        while (i < n) {
+            int b0 = bytes[i] & 255;
+            if (b0 < 128) {
+                sb.append(String.fromCharCode(b0));
+                i = i + 1;
+            } else if (b0 >= 194 && b0 <= 223 && i + 1 < n) {
+                int b1 = bytes[i + 1] & 255;
+                if ((b1 & 192) == 128) {
+                    int cp = ((b0 & 31) << 6) | (b1 & 63);
+                    sb.append(String.fromCharCode(cp));
+                    i = i + 2;
+                } else {
+                    sb.append("?");
+                    i = i + 1;
+                }
+            } else if (b0 >= 224 && b0 <= 239 && i + 2 < n) {
+                int b1 = bytes[i + 1] & 255;
+                int b2 = bytes[i + 2] & 255;
+                if ((b1 & 192) == 128 && (b2 & 192) == 128) {
+                    int cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+                    // Reject overlong 3-byte sequences (< 0x800) and UTF-16 surrogates (0xD800..0xDFFF)
+                    if (cp >= 2048 && (cp < 55296 || cp > 57343)) {
+                        sb.append(String.fromCharCode(cp));
+                        i = i + 3;
+                    } else {
+                        sb.append("?");
+                        i = i + 1;
+                    }
+                } else {
+                    sb.append("?");
+                    i = i + 1;
+                }
+            } else if (b0 >= 240 && b0 <= 244 && i + 3 < n) {
+                int b1 = bytes[i + 1] & 255;
+                int b2 = bytes[i + 2] & 255;
+                int b3 = bytes[i + 3] & 255;
+                if ((b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128) {
+                    int cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63);
+                    // Reject overlong 4-byte sequences (< 0x10000) and code points > U+10FFFF
+                    if (cp >= 65536 && cp <= 1114111) {
+                        sb.append(String.fromCharCode(cp));
+                        i = i + 4;
+                    } else {
+                        sb.append("?");
+                        i = i + 1;
+                    }
+                } else {
+                    sb.append("?");
+                    i = i + 1;
+                }
+            } else {
+                sb.append("?");
+                i = i + 1;
+            }
+        }
+        return sb.toString();
+    }
+
+    /// Escapes a UTF-8 string into a syntactically valid Syntra source string literal (including quotes).
+    /// Uses Syntra's `\u{XX}` escape for control characters instead of JSON's `\b`/`\f`/`\u00XX`.
+    public static func syntraStringLiteral(string s): string {
+        StringBuilder sb = new StringBuilder();
+        sb.append("\"");
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            int c = s.charCodeAt(i);
+            if (c == 34) {
+                sb.append("\\\"");
+            } else if (c == 92) {
+                sb.append("\\\\");
+            } else if (c == 10) {
+                sb.append("\\n");
+            } else if (c == 13) {
+                sb.append("\\r");
+            } else if (c == 9) {
+                sb.append("\\t");
+            } else if (c == 0) {
+                sb.append("\\0");
+            } else if (c < 32) {
+                string hex = Hex.encode([c]);
+                sb.append("\\u{" + hex + "}");
+            } else {
+                sb.append(s.charAt(i));
+            }
+            i = i + 1;
+        }
+        sb.append("\"");
+        return sb.toString();
+    }
+
+    /// Escapes a UTF-8 string into a safe RFC 8259 JSON string literal (including quotes).
+    public static func jsonString(string s): string {
+        StringBuilder sb = new StringBuilder();
+        sb.append("\"");
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            int c = s.charCodeAt(i);
+            if (c == 34) {
+                sb.append("\\\"");
+            } else if (c == 92) {
+                sb.append("\\\\");
+            } else if (c == 10) {
+                sb.append("\\n");
+            } else if (c == 13) {
+                sb.append("\\r");
+            } else if (c == 9) {
+                sb.append("\\t");
+            } else if (c == 8) {
+                sb.append("\\b");
+            } else if (c == 12) {
+                sb.append("\\f");
+            } else if (c < 32) {
+                string hex = Hex.encode([c]);
+                sb.append("\\u00" + hex);
+            } else {
+                sb.append(s.charAt(i));
+            }
+            i = i + 1;
+        }
+        sb.append("\"");
+        return sb.toString();
+    }
+
+    /// Converts `camelCase` / `PascalCase` into `snake_case`.
+    public static func toSnakeCase(string s): string {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            int c = s.charCodeAt(i);
+            if (c >= 65 && c <= 90) {
+                if (i > 0) {
+                    int prev = s.charCodeAt(i - 1);
+                    if (prev != 95 && !(prev >= 65 && prev <= 90)) {
+                        sb.append("_");
+                    }
+                }
+                sb.append(String.fromCharCode(c + 32));
+            } else if (c == 45) {
+                sb.append("_");
+            } else {
+                sb.append(s.charAt(i));
+            }
+            i = i + 1;
+        }
+        return sb.toString();
+    }
+
+    /// Converts `snake_case` into `camelCase`.
+    public static func toCamelCase(string s): string {
+        StringBuilder sb = new StringBuilder();
+        bool upperNext = false;
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            int c = s.charCodeAt(i);
+            if (c == 95 || c == 45) {
+                if (sb.length() > 0) {
+                    upperNext = true;
+                }
+            } else if (upperNext) {
+                if (c >= 97 && c <= 122) {
+                    sb.append(String.fromCharCode(c - 32));
+                } else {
+                    sb.append(s.charAt(i));
+                }
+                upperNext = false;
+            } else {
+                sb.append(s.charAt(i));
+            }
+            i = i + 1;
+        }
+        return sb.toString();
+    }
+
+    /// Converts `snake_case` or `camelCase` into `PascalCase`.
+    public static func toPascalCase(string s): string {
+        string camel = KestrelCodec.toCamelCase(s);
+        if (camel == "") {
+            return "";
+        }
+        int c0 = camel.charCodeAt(0);
+        if (c0 >= 97 && c0 <= 122) {
+            return String.fromCharCode(c0 - 32) + camel.substring(1, camel.length());
+        }
+        return camel;
+    }
+
+    /// Converts plural English table names (`users`, `categories`, `boxes`) to singular (`user`, `category`, `box`).
+    public static func singularize(string word): string {
+        int n = word.length();
+        if (n <= 2) {
+            return word;
+        }
+        if (word.endsWith("ies") && n > 3) {
+            return word.substring(0, n - 3) + "y";
+        }
+        if (word.endsWith("sses") || word.endsWith("xes") || word.endsWith("ches") || word.endsWith("shes")) {
+            return word.substring(0, n - 2);
+        }
+        if (word.endsWith("s") && !word.endsWith("ss") && !word.endsWith("us") && !word.endsWith("is")) {
+            return word.substring(0, n - 1);
+        }
+        return word;
+    }
+}

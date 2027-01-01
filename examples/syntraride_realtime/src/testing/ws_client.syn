@@ -1,0 +1,128 @@
+// Minimal RFC 6455 WebSocket client for verifying live real-time push frames.
+import "crypto";
+import "net";
+import "system";
+import "kestrel";
+import "testing/assert";
+
+public class RealTimeWsClient {
+    public TcpStream sock;
+    private int[] buf;
+    private int pos;
+
+    new(TcpStream s, int[] initialBuf) {
+        this.sock = s;
+        this.buf = initialBuf;
+        this.pos = 0;
+    }
+
+    public static func connect(string host, int port, string path): RealTimeWsClient {
+        TcpStream sock = TcpStream.connect(host, port);
+        sock.setReadTimeout(30000);
+        string wsKey = Base64.encode(System.secureRandomBytes(16));
+        string req = "GET " + path + " HTTP/1.1\r\n"
+            + "Host: " + host + ":" + port + "\r\n"
+            + "Upgrade: websocket\r\n"
+            + "Connection: Upgrade\r\n"
+            + "Sec-WebSocket-Key: " + wsKey + "\r\n"
+            + "Sec-WebSocket-Version: 13\r\n\r\n";
+        sock.write(req);
+
+        int[] raw = [];
+        int hdrEnd = -1;
+        while (hdrEnd < 0) {
+            int[] chunk = sock.readBytes(4096);
+            if (chunk.length() == 0) {
+                throw new ValueError("WS handshake closed early");
+            }
+            int i = 0;
+            while (i < chunk.length()) {
+                raw.push(chunk[i] & 255);
+                i = i + 1;
+            }
+            int k = 0;
+            while (k + 3 < raw.length()) {
+                if (raw[k] == 13 && raw[k + 1] == 10 && raw[k + 2] == 13 && raw[k + 3] == 10) {
+                    hdrEnd = k + 4;
+                    break;
+                }
+                k = k + 1;
+            }
+        }
+
+        int[] hdrBytes = [];
+        int hi = 0;
+        while (hi < hdrEnd) {
+            hdrBytes.push(raw[hi]);
+            hi = hi + 1;
+        }
+        string hdrText = KestrelCodec.utf8BytesToString(hdrBytes);
+        assertTrue(hdrText.startsWith("HTTP/1.1 101"), "WS 101 Switching Protocols: " + hdrText);
+
+        int[] leftover = [];
+        int li = hdrEnd;
+        while (li < raw.length()) {
+            leftover.push(raw[li]);
+            li = li + 1;
+        }
+        return new RealTimeWsClient(sock, leftover);
+    }
+
+    private func readExact(int count): int[] {
+        while (this.buf.length() - this.pos < count) {
+            int[] chunk = this.sock.readBytes(4096);
+            if (chunk.length() == 0) {
+                throw new ValueError(
+                    "WS client EOF (timedOut=" + this.sock.lastReadTimedOut() + ") waiting for " + count + " bytes"
+                );
+            }
+            int i = 0;
+            while (i < chunk.length()) {
+                this.buf.push(chunk[i] & 255);
+                i = i + 1;
+            }
+        }
+        int[] out = [];
+        int k = 0;
+        while (k < count) {
+            out.push(this.buf[this.pos + k]);
+            k = k + 1;
+        }
+        this.pos = this.pos + count;
+        return out;
+    }
+
+    public func readTextFrame(): string {
+        while (true) {
+            int[] h2 = this.readExact(2);
+            int opcode = h2[0] & 15;
+            int len7 = h2[1] & 127;
+            int payLen = len7;
+            if (len7 == 126) {
+                int[] ext = this.readExact(2);
+                payLen = ((ext[0] & 255) << 8) | (ext[1] & 255);
+            } else if (len7 == 127) {
+                int[] ext = this.readExact(8);
+                payLen = ((ext[4] & 255) << 24)
+                    | ((ext[5] & 255) << 16)
+                    | ((ext[6] & 255) << 8)
+                    | (ext[7] & 255);
+            }
+            int[] payload = [];
+            if (payLen > 0) {
+                payload = this.readExact(payLen);
+            }
+            if (opcode == 1) {
+                return KestrelCodec.utf8BytesToString(payload);
+            }
+            if (opcode == 8) {
+                throw new ValueError("WS closed by server");
+            }
+        }
+        return "";
+    }
+
+    public func close(): void {
+        try { this.sock.close(); } catch (e) {}
+    }
+}

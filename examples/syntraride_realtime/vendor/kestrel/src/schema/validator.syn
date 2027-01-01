@@ -1,0 +1,544 @@
+// Kestrel Two-Pass Schema Semantic Validator
+// Enforces identifier safety, forward references, FK type parity, enum default validity,
+// unambiguous belongsTo resolution, composite PKs, and M:N join-table synthesis.
+import "codec";
+import "schema/ast";
+import "schema/parser";
+
+public class SchemaValidator {
+    private static func failAt(int line, int col, string msg): void {
+        throw new DatabaseError("[KESTREL_SCHEMA_ERROR] " + line + ":" + col + ": " + msg);
+    }
+
+    private static func isReservedSyntraKeyword(string ident): bool {
+        return KestrelCodec.isReservedSyntraKeyword(ident);
+    }
+
+    private static func isReservedKestrelMember(string camel): bool {
+        return KestrelCodec.isReservedKestrelMember(camel);
+    }
+
+    private static func enumConstKey(string rawVal): string {
+        string out = "";
+        int i = 0;
+        while (i < rawVal.length()) {
+            int c = rawVal.charCodeAt(i);
+            if ((c >= 65 && c <= 90) || (c >= 48 && c <= 57)) {
+                out = out + rawVal.charAt(i);
+            } else if (c >= 97 && c <= 122) {
+                out = out + String.fromCharCode(c - 32);
+            } else {
+                out = out + "_";
+            }
+            i = i + 1;
+        }
+        if (out == "" || (out.charCodeAt(0) >= 48 && out.charCodeAt(0) <= 57)) {
+            return "V_" + out;
+        }
+        return out;
+    }
+
+    private static func typesCompatibleForFk(KestrelColumn src, KestrelColumn dst): bool {
+        if (src.kind == dst.kind) {
+            return true;
+        }
+        if ((src.kind == "int" || src.kind == "bigint") && (dst.kind == "int" || dst.kind == "bigint")) {
+            return true;
+        }
+        if ((src.kind == "varchar" || src.kind == "text") && (dst.kind == "varchar" || dst.kind == "text")) {
+            return true;
+        }
+        return false;
+    }
+
+    /// Parses and validates a `.kestrel` schema document in two passes.
+    public static func parseAndValidate(string src): KestrelSchema {
+        KestrelSchema schema = SchemaParser.parse(src);
+        SchemaValidator.validate(schema);
+        return schema;
+    }
+
+    public static func validate(KestrelSchema schema): void {
+        if (schema.sourceDialect != "sqlite" && schema.sourceDialect != "postgres" && schema.sourceDialect != "mysql") {
+            throw new DatabaseError("[KESTREL_SCHEMA_ERROR] 1:1: Unsupported source dialect '" + schema.sourceDialect + "' (expected 'sqlite', 'postgres', or 'mysql')");
+        }
+
+        Map<string, bool> seenLogical = new Map<string, bool>();
+        Map<string, bool> seenDbNames = new Map<string, bool>();
+        Map<string, bool> seenModelNames = new Map<string, bool>();
+        Map<string, bool> seenEnumNames = new Map<string, bool>();
+
+        // ── Pass 1: Local table, column, index, check & trigger validation ──
+        int ti = 0;
+        while (ti < schema.tables.length()) {
+            KestrelTable tbl = schema.tables[ti];
+            if (!KestrelCodec.isValidIdentifier(tbl.name)) {
+                SchemaValidator.failAt(tbl.line, tbl.col, "Invalid table identifier '" + tbl.name + "'");
+            }
+            if (SchemaValidator.isReservedSyntraKeyword(tbl.name) || SchemaValidator.isReservedSyntraKeyword(KestrelCodec.toCamelCase(tbl.name))) {
+                SchemaValidator.failAt(tbl.line, tbl.col, "Table name '" + tbl.name + "' is a reserved Syntra keyword");
+            }
+            if (SchemaValidator.isReservedKestrelMember(KestrelCodec.toCamelCase(tbl.name))) {
+                SchemaValidator.failAt(tbl.line, tbl.col, "Table name '" + tbl.name + "' collides with reserved Kestrel client method '" + KestrelCodec.toCamelCase(tbl.name) + "'");
+            }
+            if (!KestrelCodec.isValidIdentifier(tbl.dbName)) {
+                SchemaValidator.failAt(tbl.line, tbl.col, "Invalid physical SQL table name '" + tbl.dbName + "'");
+            }
+            if (seenLogical.has(tbl.name)) {
+                SchemaValidator.failAt(tbl.line, tbl.col, "Duplicate table definition '" + tbl.name + "'");
+            }
+            if (seenDbNames.has(tbl.dbName)) {
+                SchemaValidator.failAt(tbl.line, tbl.col, "Duplicate physical SQL table name '" + tbl.dbName + "'");
+            }
+            if (seenModelNames.has(tbl.modelName)) {
+                SchemaValidator.failAt(tbl.line, tbl.col, "Table '" + tbl.name + "' produces duplicate generated model class name '" + tbl.modelName + "'");
+            }
+            seenLogical.set(tbl.name, true);
+            seenDbNames.set(tbl.dbName, true);
+            seenModelNames.set(tbl.modelName, true);
+
+            if (tbl.columns.length() == 0) {
+                SchemaValidator.failAt(tbl.line, tbl.col, "Table '" + tbl.name + "' must define at least one column");
+            }
+
+            Map<string, bool> seenFields = new Map<string, bool>();
+            Map<string, bool> seenSqlCols = new Map<string, bool>();
+            int pkCount = 0;
+            int softDelCount = 0;
+
+            int ci = 0;
+            while (ci < tbl.columns.length()) {
+                KestrelColumn col = tbl.columns[ci];
+                if (!KestrelCodec.isValidIdentifier(col.fieldName)) {
+                    SchemaValidator.failAt(col.line, col.col, "Invalid field identifier '" + col.fieldName + "' in table '" + tbl.name + "'");
+                }
+                if (SchemaValidator.isReservedSyntraKeyword(col.fieldName)) {
+                    SchemaValidator.failAt(col.line, col.col, "Field name '" + col.fieldName + "' in table '" + tbl.name + "' is a reserved Syntra keyword");
+                }
+                if (!KestrelCodec.isValidIdentifier(col.columnName)) {
+                    SchemaValidator.failAt(col.line, col.col, "Invalid SQL column name '" + col.columnName + "' in table '" + tbl.name + "'");
+                }
+                if (seenFields.has(col.fieldName)) {
+                    SchemaValidator.failAt(col.line, col.col, "Duplicate field '" + col.fieldName + "' in table '" + tbl.name + "'");
+                }
+                if (seenSqlCols.has(col.columnName)) {
+                    SchemaValidator.failAt(col.line, col.col, "Duplicate SQL column name '" + col.columnName + "' in table '" + tbl.name + "'");
+                }
+                seenFields.set(col.fieldName, true);
+                seenSqlCols.set(col.columnName, true);
+
+                if (col.kind == "varchar" && col.length <= 0) {
+                    SchemaValidator.failAt(col.line, col.col, "varchar length must be > 0 on '" + tbl.name + "." + col.fieldName + "'");
+                }
+                if (col.kind == "enum") {
+                    if (col.enumValues.length() == 0) {
+                        SchemaValidator.failAt(col.line, col.col, "enum column '" + tbl.name + "." + col.fieldName + "' must declare at least one value");
+                    }
+                    Map<string, bool> seenEv = new Map<string, bool>();
+                    Map<string, bool> seenEvConsts = new Map<string, bool>();
+                    int ei = 0;
+                    while (ei < col.enumValues.length()) {
+                        string ev = col.enumValues[ei];
+                        if (ev == "") {
+                            SchemaValidator.failAt(col.line, col.col, "enum value cannot be empty on '" + tbl.name + "." + col.fieldName + "'");
+                        }
+                        if (seenEv.has(ev)) {
+                            SchemaValidator.failAt(col.line, col.col, "Duplicate enum value '" + ev + "' on '" + tbl.name + "." + col.fieldName + "'");
+                        }
+                        string constKey = SchemaValidator.enumConstKey(ev);
+                        if (seenEvConsts.has(constKey)) {
+                            SchemaValidator.failAt(col.line, col.col, "Enum value '" + ev + "' collides with generated constant '" + constKey + "' on '" + tbl.name + "." + col.fieldName + "'");
+                        }
+                        seenEv.set(ev, true);
+                        seenEvConsts.set(constKey, true);
+                        ei = ei + 1;
+                    }
+                    string enumClass = tbl.modelName + KestrelCodec.toPascalCase(col.fieldName);
+                    if (seenEnumNames.has(enumClass)) {
+                        enumClass = enumClass + "Enum";
+                    }
+                    col.enumTypeName = enumClass;
+                    seenEnumNames.set(enumClass, true);
+                }
+
+                if (col.isAutoIncrement && col.kind != "int" && col.kind != "bigint") {
+                    SchemaValidator.failAt(col.line, col.col, ".autoIncrement() is only valid on col.int() or col.bigint() ('" + tbl.name + "." + col.fieldName + "')");
+                }
+                if (col.isDefaultRandom && col.kind != "uuid") {
+                    SchemaValidator.failAt(col.line, col.col, ".defaultRandom() is only valid on col.uuid() ('" + tbl.name + "." + col.fieldName + "')");
+                }
+                if (col.isSoftDelete) {
+                    softDelCount = softDelCount + 1;
+                    if (col.isNotNull || col.isPrimaryKey) {
+                        SchemaValidator.failAt(col.line, col.col, ".softDelete() column '" + tbl.name + "." + col.fieldName + "' must be nullable");
+                    }
+                    if (softDelCount > 1) {
+                        SchemaValidator.failAt(col.line, col.col, "Table '" + tbl.name + "' cannot define more than one .softDelete() column");
+                    }
+                }
+                if (col.isPrimaryKey) {
+                    pkCount = pkCount + 1;
+                }
+
+                // Validate explicit .default(...) value against column type
+                if (col.hasDefault && col.defaultKind != "now" && col.defaultKind != "random") {
+                    if (col.kind == "int" || col.kind == "bigint") {
+                        if (col.defaultKind != "int") {
+                            SchemaValidator.failAt(col.line, col.col, "Default value on integer column '" + tbl.name + "." + col.fieldName + "' must be an integer");
+                        }
+                    } else if (col.kind == "float") {
+                        if (col.defaultKind != "float" && col.defaultKind != "int") {
+                            SchemaValidator.failAt(col.line, col.col, "Default value on float column '" + tbl.name + "." + col.fieldName + "' must be numeric");
+                        }
+                    } else if (col.kind == "boolean") {
+                        if (col.defaultKind != "bool") {
+                            SchemaValidator.failAt(col.line, col.col, "Default value on boolean column '" + tbl.name + "." + col.fieldName + "' must be true or false");
+                        }
+                    } else if (col.kind == "enum") {
+                        if (col.defaultKind != "string") {
+                            SchemaValidator.failAt(col.line, col.col, "Default value on enum column '" + tbl.name + "." + col.fieldName + "' must be a string");
+                        }
+                        bool validEnum = false;
+                        int evi = 0;
+                        while (evi < col.enumValues.length()) {
+                            if (col.enumValues[evi] == col.defaultValue) {
+                                validEnum = true;
+                                break;
+                            }
+                            evi = evi + 1;
+                        }
+                        if (!validEnum) {
+                            SchemaValidator.failAt(col.line, col.col, "Default value '" + col.defaultValue + "' is not a member of enum '" + tbl.name + "." + col.fieldName + "'");
+                        }
+                    } else {
+                        if (col.defaultKind != "string") {
+                            SchemaValidator.failAt(col.line, col.col, "Default value on text/uuid/timestamp/json column '" + tbl.name + "." + col.fieldName + "' must be a string");
+                        }
+                    }
+                }
+
+                ci = ci + 1;
+            }
+
+            // Validate composite primary key vs single primaryKey()
+            if (tbl.compositePrimaryKeyFields.length() > 0) {
+                if (pkCount > 0) {
+                    SchemaValidator.failAt(tbl.line, tbl.col, "Table '" + tbl.name + "' cannot mix column .primaryKey() and table t.primaryKey(...)");
+                }
+                tbl.compositePrimaryKeyCols = [];
+                int pki = 0;
+                while (pki < tbl.compositePrimaryKeyFields.length()) {
+                    string pkField = tbl.compositePrimaryKeyFields[pki];
+                    Maybe<KestrelColumn> mc = tbl.findColumnByField(pkField);
+                    if (mc.isEmpty()) {
+                        SchemaValidator.failAt(tbl.line, tbl.col, "Composite primaryKey references unknown field '" + pkField + "' on table '" + tbl.name + "'");
+                    }
+                    KestrelColumn pkCol = mc.unwrap();
+                    pkCol.isNotNull = true;
+                    tbl.compositePrimaryKeyCols.push(pkCol.columnName);
+                    pki = pki + 1;
+                }
+            } else if (pkCount == 0) {
+                SchemaValidator.failAt(tbl.line, tbl.col, "Table '" + tbl.name + "' must define a primary key via .primaryKey() or t.primaryKey(...)");
+            } else if (pkCount > 1) {
+                SchemaValidator.failAt(tbl.line, tbl.col, "Table '" + tbl.name + "' has multiple .primaryKey() columns; use t.primaryKey(t.a, t.b) for a composite key");
+            }
+
+            // Validate relation field names don't collide with column field names
+            int ri = 0;
+            while (ri < tbl.relations.length()) {
+                KestrelRelation rel = tbl.relations[ri];
+                if (!KestrelCodec.isValidIdentifier(rel.fieldName)) {
+                    SchemaValidator.failAt(rel.line, rel.col, "Invalid relation identifier '" + rel.fieldName + "' in table '" + tbl.name + "'");
+                }
+                if (SchemaValidator.isReservedSyntraKeyword(rel.fieldName)) {
+                    SchemaValidator.failAt(rel.line, rel.col, "Relation name '" + rel.fieldName + "' in table '" + tbl.name + "' is a reserved Syntra keyword");
+                }
+                if (seenFields.has(rel.fieldName)) {
+                    SchemaValidator.failAt(rel.line, rel.col, "Relation '" + rel.fieldName + "' collides with an existing field in table '" + tbl.name + "'");
+                }
+                seenFields.set(rel.fieldName, true);
+                ri = ri + 1;
+            }
+
+            // Resolve & validate table indexes
+            int ii = 0;
+            while (ii < tbl.indexes.length()) {
+                KestrelIndex idx = tbl.indexes[ii];
+                if (!KestrelCodec.isValidIdentifier(idx.name)) {
+                    SchemaValidator.failAt(idx.line, idx.col, "Invalid index identifier '" + idx.name + "'");
+                }
+                if (idx.fields.length() == 0) {
+                    SchemaValidator.failAt(idx.line, idx.col, "Index '" + idx.name + "' must reference at least one column");
+                }
+                idx.columns = [];
+                int fi = 0;
+                while (fi < idx.fields.length()) {
+                    string idxField = idx.fields[fi];
+                    Maybe<KestrelColumn> mc = tbl.findColumnByField(idxField);
+                    if (mc.isEmpty()) {
+                        mc = tbl.findColumnByDbName(idxField);
+                    }
+                    if (mc.isEmpty()) {
+                        SchemaValidator.failAt(idx.line, idx.col, "Index '" + idx.name + "' references unknown column '" + idxField + "' on table '" + tbl.name + "'");
+                    }
+                    idx.columns.push(mc.unwrap().columnName);
+                    fi = fi + 1;
+                }
+                ii = ii + 1;
+            }
+
+            // Validate checks & triggers
+            int chi = 0;
+            while (chi < tbl.checks.length()) {
+                KestrelCheck chk = tbl.checks[chi];
+                if (!KestrelCodec.isValidIdentifier(chk.name)) {
+                    SchemaValidator.failAt(chk.line, chk.col, "Invalid check constraint name '" + chk.name + "'");
+                }
+                if (chk.expression.trim() == "") {
+                    SchemaValidator.failAt(chk.line, chk.col, "Check constraint '" + chk.name + "' cannot have an empty expression");
+                }
+                chi = chi + 1;
+            }
+            int tri = 0;
+            while (tri < tbl.triggers.length()) {
+                KestrelTrigger trg = tbl.triggers[tri];
+                if (!KestrelCodec.isValidIdentifier(trg.name)) {
+                    SchemaValidator.failAt(trg.line, trg.col, "Invalid trigger identifier '" + trg.name + "'");
+                }
+                if (trg.bodySql.trim() == "") {
+                    SchemaValidator.failAt(trg.line, trg.col, "Trigger '" + trg.name + "' cannot have an empty SQL body");
+                }
+                tri = tri + 1;
+            }
+
+            ti = ti + 1;
+        }
+
+        // ── Pass 2: Cross-table FK type parity, relations & M:N join table synthesis ──
+        KestrelTable[] syntheticJoinTables = [];
+        Map<string, bool> createdSynthetic = new Map<string, bool>();
+
+        ti = 0;
+        while (ti < schema.tables.length()) {
+            KestrelTable tbl = schema.tables[ti];
+
+            // 2a. Validate all .references(...) foreign keys
+            int ci = 0;
+            while (ci < tbl.columns.length()) {
+                KestrelColumn col = tbl.columns[ci];
+                if (col.hasFk) {
+                    KestrelForeignKey fk = col.getFk();
+                    Maybe<KestrelTable> targetOpt = schema.findTable(fk.targetTable);
+                    if (targetOpt.isEmpty()) {
+                        SchemaValidator.failAt(col.line, col.col, "Foreign key on '" + tbl.name + "." + col.fieldName + "' references unknown table '" + fk.targetTable + "'");
+                    }
+                    KestrelTable targetTbl = targetOpt.unwrap();
+                    Maybe<KestrelColumn> targetColOpt = targetTbl.findColumnByField(fk.targetField);
+                    if (targetColOpt.isEmpty()) {
+                        targetColOpt = targetTbl.findColumnByDbName(fk.targetField);
+                    }
+                    if (targetColOpt.isEmpty()) {
+                        SchemaValidator.failAt(col.line, col.col, "Foreign key on '" + tbl.name + "." + col.fieldName + "' references unknown column '" + fk.targetTable + "." + fk.targetField + "'");
+                    }
+                    KestrelColumn targetCol = targetColOpt.unwrap();
+                    if (!SchemaValidator.typesCompatibleForFk(col, targetCol)) {
+                        SchemaValidator.failAt(
+                            col.line,
+                            col.col,
+                            "Foreign key type mismatch: '" + tbl.name + "." + col.fieldName + "' (" + col.kind + ") cannot reference '" + targetTbl.name + "." + targetCol.fieldName + "' (" + targetCol.kind + ")"
+                        );
+                    }
+                    fk.targetTable = targetTbl.name;
+                    fk.targetField = targetCol.fieldName;
+                    fk.targetColumn = targetCol.columnName;
+                }
+                ci = ci + 1;
+            }
+
+            // 2b. Resolve & validate all inline rel.* definitions
+            int ri = 0;
+            while (ri < tbl.relations.length()) {
+                KestrelRelation rel = tbl.relations[ri];
+                Maybe<KestrelTable> targetOpt = schema.findTable(rel.targetTable);
+                if (targetOpt.isEmpty()) {
+                    SchemaValidator.failAt(rel.line, rel.col, "Relation '" + tbl.name + "." + rel.fieldName + "' references unknown table '" + rel.targetTable + "'");
+                }
+                KestrelTable targetTbl = targetOpt.unwrap();
+                rel.targetTable = targetTbl.name;
+
+                if (rel.kind == "belongsTo") {
+                    if (rel.foreignKey != "") {
+                        Maybe<KestrelColumn> fkColOpt = tbl.findColumnByField(rel.foreignKey);
+                        if (fkColOpt.isEmpty()) {
+                            SchemaValidator.failAt(rel.line, rel.col, "Relation '" + tbl.name + "." + rel.fieldName + "' specifies unknown foreignKey '" + rel.foreignKey + "'");
+                        }
+                        KestrelColumn fkCol = fkColOpt.unwrap();
+                        if (!fkCol.hasFk || fkCol.getFk().targetTable != targetTbl.name) {
+                            SchemaValidator.failAt(rel.line, rel.col, "Foreign key '" + tbl.name + "." + rel.foreignKey + "' does not reference table '" + targetTbl.name + "'");
+                        }
+                        rel.targetField = fkCol.getFk().targetField;
+                    } else {
+                        // Auto-infer single FK referencing targetTbl; reject ambiguity if >1!
+                        string[] matchingFks = [];
+                        string matchedTargetField = "";
+                        int k = 0;
+                        while (k < tbl.columns.length()) {
+                            KestrelColumn c = tbl.columns[k];
+                            if (c.hasFk && c.getFk().targetTable == targetTbl.name) {
+                                matchingFks.push(c.fieldName);
+                                matchedTargetField = c.getFk().targetField;
+                            }
+                            k = k + 1;
+                        }
+                        if (matchingFks.length() == 0) {
+                            SchemaValidator.failAt(rel.line, rel.col, "Relation '" + tbl.name + "." + rel.fieldName + "' (belongsTo '" + targetTbl.name + "') found no matching .references(() => " + targetTbl.name + ".id) column on '" + tbl.name + "'");
+                        }
+                        if (matchingFks.length() > 1) {
+                            SchemaValidator.failAt(
+                                rel.line,
+                                rel.col,
+                                "Ambiguous belongsTo relation '" + tbl.name + "." + rel.fieldName + "': multiple foreign keys reference '" + targetTbl.name + "' (" + matchingFks.join(", ") + "); pass { foreignKey: '<field>' }"
+                            );
+                        }
+                        rel.foreignKey = matchingFks[0];
+                        rel.targetField = matchedTargetField;
+                    }
+                } else if (rel.kind == "hasOne" || rel.kind == "hasMany") {
+                    if (rel.targetField == "" && rel.foreignKey != "") {
+                        rel.targetField = rel.foreignKey;
+                    }
+                    if (rel.targetField == "") {
+                        // Try to auto-infer unique FK on targetTbl referencing tbl
+                        string[] backFks = [];
+                        int k = 0;
+                        while (k < targetTbl.columns.length()) {
+                            KestrelColumn tc = targetTbl.columns[k];
+                            if (tc.hasFk && tc.getFk().targetTable == tbl.name) {
+                                backFks.push(tc.fieldName);
+                            }
+                            k = k + 1;
+                        }
+                        if (backFks.length() == 1) {
+                            rel.targetField = backFks[0];
+                        } else {
+                            SchemaValidator.failAt(rel.line, rel.col, "Relation '" + tbl.name + "." + rel.fieldName + "' must specify target foreign key field (e.g. () => " + targetTbl.name + ".<fkField>)");
+                        }
+                    }
+                    Maybe<KestrelColumn> targetFkOpt = targetTbl.findColumnByField(rel.targetField);
+                    if (targetFkOpt.isEmpty()) {
+                        SchemaValidator.failAt(rel.line, rel.col, "Relation '" + tbl.name + "." + rel.fieldName + "' references unknown field '" + targetTbl.name + "." + rel.targetField + "'");
+                    }
+                    KestrelColumn targetFk = targetFkOpt.unwrap();
+                    if (!targetFk.hasFk || targetFk.getFk().targetTable != tbl.name) {
+                        SchemaValidator.failAt(rel.line, rel.col, "Field '" + targetTbl.name + "." + rel.targetField + "' does not have .references(() => " + tbl.name + "...)");
+                    }
+                } else if (rel.kind == "manyToMany") {
+                    if (rel.throughTable == "") {
+                        SchemaValidator.failAt(rel.line, rel.col, "manyToMany relation '" + tbl.name + "." + rel.fieldName + "' requires { through: '<join_table>' }");
+                    }
+                    if (!KestrelCodec.isValidIdentifier(rel.throughTable)) {
+                        SchemaValidator.failAt(rel.line, rel.col, "Invalid through join table name '" + rel.throughTable + "'");
+                    }
+                    KestrelColumn[] selfPks = tbl.primaryKeyColumns();
+                    KestrelColumn[] targetPks = targetTbl.primaryKeyColumns();
+                    if (selfPks.length() != 1 || targetPks.length() != 1) {
+                        SchemaValidator.failAt(rel.line, rel.col, "manyToMany requires single-column primary keys on both '" + tbl.name + "' and '" + targetTbl.name + "'");
+                    }
+                    string selfJoinCol = KestrelCodec.toSnakeCase(KestrelCodec.singularize(tbl.name)) + "_id";
+                    string targetJoinCol = KestrelCodec.toSnakeCase(KestrelCodec.singularize(targetTbl.name)) + "_id";
+                    if (selfJoinCol == targetJoinCol) {
+                        targetJoinCol = "target_" + targetJoinCol;
+                    }
+                    rel.throughSelfCol = selfJoinCol;
+                    rel.throughTargetCol = targetJoinCol;
+
+                    // If an explicit through join table exists, resolve its physical dbName & FK columns!
+                    Maybe<KestrelTable> explicitJoinOpt = schema.findTable(rel.throughTable);
+                    if (explicitJoinOpt.hasValue()) {
+                        KestrelTable jt = explicitJoinOpt.unwrap();
+                        rel.throughTable = jt.dbName;
+                        if (jt.findColumnByDbName(selfJoinCol).isEmpty()) {
+                            // Try resolving via explicit FK referencing `tbl`
+                            string resolvedSelf = "";
+                            int jk = 0;
+                            while (jk < jt.columns.length()) {
+                                if (jt.columns[jk].hasFk && jt.columns[jk].getFk().targetTable == tbl.name) {
+                                    resolvedSelf = jt.columns[jk].columnName;
+                                    break;
+                                }
+                                jk = jk + 1;
+                            }
+                            if (resolvedSelf == "") {
+                                SchemaValidator.failAt(rel.line, rel.col, "Explicit through join table '" + rel.throughTable + "' is missing column '" + selfJoinCol + "' or an FK referencing '" + tbl.name + "'");
+                            }
+                            rel.throughSelfCol = resolvedSelf;
+                        }
+                        if (jt.findColumnByDbName(targetJoinCol).isEmpty()) {
+                            string resolvedTarget = "";
+                            int jk = 0;
+                            while (jk < jt.columns.length()) {
+                                if (jt.columns[jk].hasFk && jt.columns[jk].getFk().targetTable == targetTbl.name && jt.columns[jk].columnName != rel.throughSelfCol) {
+                                    resolvedTarget = jt.columns[jk].columnName;
+                                    break;
+                                }
+                                jk = jk + 1;
+                            }
+                            if (resolvedTarget == "") {
+                                SchemaValidator.failAt(rel.line, rel.col, "Explicit through join table '" + rel.throughTable + "' is missing column '" + targetJoinCol + "' or an FK referencing '" + targetTbl.name + "'");
+                            }
+                            rel.throughTargetCol = resolvedTarget;
+                        }
+                    } else if (!createdSynthetic.has(rel.throughTable)) {
+                        KestrelTable joinTbl = new KestrelTable(rel.throughTable, rel.line, rel.col);
+                        joinTbl.isSyntheticJoinTable = true;
+
+                        KestrelColumn colA = new KestrelColumn(KestrelCodec.toCamelCase(selfJoinCol), selfPks[0].kind, rel.line, rel.col);
+                        colA.columnName = selfJoinCol;
+                        colA.length = selfPks[0].length;
+                        colA.isNotNull = true;
+                        KestrelForeignKey fkA = new KestrelForeignKey(tbl.name, selfPks[0].fieldName);
+                        fkA.targetColumn = selfPks[0].columnName;
+                        fkA.onDelete = "CASCADE";
+                        colA.setFk(fkA);
+
+                        KestrelColumn colB = new KestrelColumn(KestrelCodec.toCamelCase(targetJoinCol), targetPks[0].kind, rel.line, rel.col);
+                        colB.columnName = targetJoinCol;
+                        colB.length = targetPks[0].length;
+                        colB.isNotNull = true;
+                        KestrelForeignKey fkB = new KestrelForeignKey(targetTbl.name, targetPks[0].fieldName);
+                        fkB.targetColumn = targetPks[0].columnName;
+                        fkB.onDelete = "CASCADE";
+                        colB.setFk(fkB);
+
+                        joinTbl.columns.push(colA);
+                        joinTbl.columns.push(colB);
+                        joinTbl.compositePrimaryKeyFields = [colA.fieldName, colB.fieldName];
+                        joinTbl.compositePrimaryKeyCols = [colA.columnName, colB.columnName];
+
+                        string joinIdxName = KestrelCodec.boundedIdent("idx_", rel.throughTable + "_" + targetJoinCol, "");
+                        KestrelIndex revIdx = new KestrelIndex(joinIdxName, false, rel.line, rel.col);
+                        revIdx.fields = [colB.fieldName];
+                        revIdx.columns = [colB.columnName];
+                        revIdx.directions = ["ASC"];
+                        joinTbl.indexes.push(revIdx);
+
+                        syntheticJoinTables.push(joinTbl);
+                        createdSynthetic.set(rel.throughTable, true);
+                    }
+                }
+
+                ri = ri + 1;
+            }
+
+            ti = ti + 1;
+        }
+
+        // Append auto-synthesized M:N join tables so migrations & DDL create them automatically
+        int si = 0;
+        while (si < syntheticJoinTables.length()) {
+            schema.tables.push(syntheticJoinTables[si]);
+            si = si + 1;
+        }
+    }
+}

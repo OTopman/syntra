@@ -1,0 +1,326 @@
+// Kestrel Schema AST: Source, Tables, Columns, Foreign Keys, Relations, Indexes, Checks & Triggers
+import "codec";
+import "types";
+
+public class KestrelForeignKey {
+    public string targetTable;
+    public string targetField;
+    public string targetColumn;
+    public string onDelete;
+    public string onUpdate;
+
+    new(string targetTable, string targetField) {
+        this.targetTable = targetTable;
+        this.targetField = targetField;
+        this.targetColumn = "";
+        this.onDelete = "";
+        this.onUpdate = "";
+    }
+}
+
+public class KestrelColumn {
+    public string fieldName;      // Syntra property name (e.g. "name", "passwordHash")
+    public string columnName;     // Physical SQL column name (e.g. "full_name", "password_hash")
+    public bool explicitColumnName;
+    public string kind;           // "uuid"|"varchar"|"text"|"int"|"bigint"|"float"|"boolean"|"timestamp"|"json"|"bytes"|"enum"
+    public int length;            // For varchar(n)
+    public string[] enumValues;
+    public string enumTypeName;   // Generated enum class name, e.g. "UserRole"
+    public bool isPrimaryKey;
+    public bool isAutoIncrement;
+    public bool isDefaultRandom;
+    public bool isNotNull;
+    public bool isUnique;
+    public bool isHidden;
+    public bool isSoftDelete;
+    public bool isDefaultNow;
+    public bool isOnUpdateNow;
+    public bool hasDefault;
+    public string defaultKind;    // "none"|"string"|"int"|"float"|"bool"|"now"|"random"
+    public string defaultValue;
+    public bool hasFk;
+    public KestrelForeignKey[] fkBox;
+    public int line;
+    public int col;
+
+    new(string fieldName, string kind, int line, int col) {
+        this.fieldName = fieldName;
+        this.columnName = KestrelCodec.toSnakeCase(fieldName);
+        this.explicitColumnName = false;
+        this.kind = kind;
+        this.length = 0;
+        this.enumValues = [];
+        this.enumTypeName = "";
+        this.isPrimaryKey = false;
+        this.isAutoIncrement = false;
+        this.isDefaultRandom = false;
+        this.isNotNull = false;
+        this.isUnique = false;
+        this.isHidden = false;
+        this.isSoftDelete = false;
+        this.isDefaultNow = false;
+        this.isOnUpdateNow = false;
+        this.hasDefault = false;
+        this.defaultKind = "none";
+        this.defaultValue = "";
+        this.hasFk = false;
+        this.fkBox = [];
+        this.line = line;
+        this.col = col;
+    }
+
+    public func setFk(KestrelForeignKey fk): void {
+        this.hasFk = true;
+        this.fkBox = [fk];
+    }
+
+    public func getFk(): KestrelForeignKey {
+        return this.fkBox[0];
+    }
+
+    /// Returns the Syntra type string (`string`, `int`, `float`, `bool`, `int[]`) for this column.
+    public func syntraType(): string {
+        if (this.kind == "int" || this.kind == "bigint") {
+            return "int";
+        }
+        if (this.kind == "float") {
+            return "float";
+        }
+        if (this.kind == "boolean") {
+            return "bool";
+        }
+        if (this.kind == "bytes") {
+            return "int[]";
+        }
+        return "string";
+    }
+
+    public func isNumeric(): bool {
+        return this.kind == "int" || this.kind == "bigint" || this.kind == "float";
+    }
+
+    public func isNullable(): bool {
+        return !this.isNotNull && !this.isPrimaryKey;
+    }
+
+    public func isRequiredOnCreate(): bool {
+        if (this.isNullable()) {
+            return false;
+        }
+        if (this.isAutoIncrement || this.isDefaultRandom || this.isDefaultNow || this.hasDefault) {
+            return false;
+        }
+        return true;
+    }
+}
+
+public class KestrelRelation {
+    public string fieldName;
+    public string kind;           // "hasOne"|"hasMany"|"belongsTo"|"manyToMany"
+    public string targetTable;
+    public string targetField;    // Target FK field for hasOne/hasMany, or target PK field for belongsTo
+    public string foreignKey;     // Local FK field for belongsTo
+    public string throughTable;   // Join table name for manyToMany
+    public string throughSelfCol;
+    public string throughTargetCol;
+    public int line;
+    public int col;
+
+    new(string fieldName, string kind, string targetTable, int line, int col) {
+        this.fieldName = fieldName;
+        this.kind = kind;
+        this.targetTable = targetTable;
+        this.targetField = "";
+        this.foreignKey = "";
+        this.throughTable = "";
+        this.throughSelfCol = "";
+        this.throughTargetCol = "";
+        this.line = line;
+        this.col = col;
+    }
+}
+
+public class KestrelIndex {
+    public string name;
+    public bool isUnique;
+    public string[] fields;       // Schema field names
+    public string[] columns;      // Resolved SQL column names
+    public string[] directions;   // "ASC" | "DESC"
+    public int line;
+    public int col;
+
+    new(string name, bool isUnique, int line, int col) {
+        this.name = name;
+        this.isUnique = isUnique;
+        this.fields = [];
+        this.columns = [];
+        this.directions = [];
+        this.line = line;
+        this.col = col;
+    }
+}
+
+public class KestrelCheck {
+    public string name;
+    public string expression;
+    public int line;
+    public int col;
+
+    new(string name, string expression, int line, int col) {
+        this.name = name;
+        this.expression = expression;
+        this.line = line;
+        this.col = col;
+    }
+}
+
+public class KestrelTrigger {
+    public string name;
+    public string timing;         // "AFTER INSERT"|"AFTER UPDATE"|"BEFORE UPDATE"|"AFTER DELETE"|"BEFORE INSERT"|"BEFORE DELETE"
+    public string bodySql;
+    public int line;
+    public int col;
+
+    new(string name, string timing, string bodySql, int line, int col) {
+        this.name = name;
+        this.timing = timing;
+        this.bodySql = bodySql;
+        this.line = line;
+        this.col = col;
+    }
+}
+
+public class KestrelTable {
+    public string name;           // Logical schema name (e.g. "users")
+    public string dbName;         // Physical SQL table name (defaults to `name`, overridden by `.table(...)`)
+    public string modelName;      // Singular PascalCase class name (e.g. "User")
+    public KestrelColumn[] columns;
+    public KestrelRelation[] relations;
+    public KestrelIndex[] indexes;
+    public string[] compositePrimaryKeyFields;
+    public string[] compositePrimaryKeyCols;
+    public KestrelCheck[] checks;
+    public KestrelTrigger[] triggers;
+    public bool isSyntheticJoinTable;
+    public int line;
+    public int col;
+
+    new(string name, int line, int col) {
+        this.name = name;
+        this.dbName = name;
+        this.modelName = KestrelCodec.toPascalCase(KestrelCodec.singularize(name));
+        this.columns = [];
+        this.relations = [];
+        this.indexes = [];
+        this.compositePrimaryKeyFields = [];
+        this.compositePrimaryKeyCols = [];
+        this.checks = [];
+        this.triggers = [];
+        this.isSyntheticJoinTable = false;
+        this.line = line;
+        this.col = col;
+    }
+
+    public func findColumnByField(string field): Maybe<KestrelColumn> {
+        Maybe<KestrelColumn> res = new Maybe<KestrelColumn>();
+        int i = 0;
+        int n = this.columns.length();
+        while (i < n) {
+            if (this.columns[i].fieldName == field) {
+                res.set(this.columns[i]);
+                return res;
+            }
+            i = i + 1;
+        }
+        return res;
+    }
+
+    public func findColumnByDbName(string colName): Maybe<KestrelColumn> {
+        Maybe<KestrelColumn> res = new Maybe<KestrelColumn>();
+        int i = 0;
+        int n = this.columns.length();
+        while (i < n) {
+            if (this.columns[i].columnName == colName) {
+                res.set(this.columns[i]);
+                return res;
+            }
+            i = i + 1;
+        }
+        return res;
+    }
+
+    public func primaryKeyColumns(): KestrelColumn[] {
+        KestrelColumn[] out = [];
+        if (this.compositePrimaryKeyFields.length() > 0) {
+            int i = 0;
+            while (i < this.compositePrimaryKeyFields.length()) {
+                Maybe<KestrelColumn> c = this.findColumnByField(this.compositePrimaryKeyFields[i]);
+                if (c.hasValue()) {
+                    out.push(c.unwrap());
+                }
+                i = i + 1;
+            }
+            return out;
+        }
+        int j = 0;
+        while (j < this.columns.length()) {
+            if (this.columns[j].isPrimaryKey) {
+                out.push(this.columns[j]);
+            }
+            j = j + 1;
+        }
+        return out;
+    }
+
+    public func softDeleteColumn(): Maybe<KestrelColumn> {
+        Maybe<KestrelColumn> res = new Maybe<KestrelColumn>();
+        int i = 0;
+        while (i < this.columns.length()) {
+            if (this.columns[i].isSoftDelete) {
+                res.set(this.columns[i]);
+                return res;
+            }
+            i = i + 1;
+        }
+        return res;
+    }
+
+    public func hasSoftDelete(): bool {
+        return this.softDeleteColumn().hasValue();
+    }
+
+    public func hasHiddenColumns(): bool {
+        int i = 0;
+        while (i < this.columns.length()) {
+            if (this.columns[i].isHidden) {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+public class KestrelSchema {
+    public string sourceDialect;
+    public KestrelTable[] tables;
+
+    new(string sourceDialect) {
+        this.sourceDialect = sourceDialect;
+        this.tables = [];
+    }
+
+    public func findTable(string name): Maybe<KestrelTable> {
+        Maybe<KestrelTable> res = new Maybe<KestrelTable>();
+        int i = 0;
+        int n = this.tables.length();
+        while (i < n) {
+            if (this.tables[i].name == name || this.tables[i].dbName == name) {
+                res.set(this.tables[i]);
+                return res;
+            }
+            i = i + 1;
+        }
+        return res;
+    }
+}

@@ -1,0 +1,357 @@
+// Kestrel Connection Configuration: URL parser + structured builders + credential redaction
+import "codec";
+
+public class KestrelConfig {
+    public string dialect;          // "sqlite" | "postgres" | "mysql"
+    public string host;
+    public int port;
+    public string user;
+    public string password;
+    public string database;
+    public string path;             // SQLite file path or ":memory:"
+    public bool useTls;
+    public string caCertPath;
+    public int poolSize;
+    public int connectTimeoutMs;
+    public int queryTimeoutMs;
+    public bool walMode;
+    public bool foreignKeys;
+    public int busyTimeoutMs;
+
+    new(string dialect) {
+        this.dialect = dialect;
+        this.host = "127.0.0.1";
+        if (dialect == "postgres") {
+            this.port = 5432;
+        } else if (dialect == "mysql") {
+            this.port = 3306;
+        } else {
+            this.port = 0;
+        }
+        this.user = "";
+        this.password = "";
+        this.database = "";
+        this.path = ":memory:";
+        this.useTls = false;
+        this.caCertPath = "";
+        this.poolSize = 8;
+        this.connectTimeoutMs = 5000;
+        this.queryTimeoutMs = 30000;
+        this.walMode = true;
+        this.foreignKeys = true;
+        this.busyTimeoutMs = 5000;
+    }
+
+    public static func sqlite(string filePath): KestrelConfig {
+        KestrelConfig cfg = new KestrelConfig("sqlite");
+        cfg.path = filePath;
+        return cfg;
+    }
+
+    public static func memory(): KestrelConfig {
+        KestrelConfig cfg = new KestrelConfig("sqlite");
+        cfg.path = ":memory:";
+        cfg.walMode = false;
+        return cfg;
+    }
+
+    public static func postgres(): KestrelConfig {
+        return new KestrelConfig("postgres");
+    }
+
+    public static func mysql(): KestrelConfig {
+        return new KestrelConfig("mysql");
+    }
+
+    /// Parses a connection URL for SQLite, PostgreSQL, or MySQL / MariaDB:
+    /// - `sqlite://data/app.db` or `sqlite://:memory:` or `sqlite:///abs/path.db`
+    /// - `postgres://user:pass@host:5432/dbname?sslmode=require&pool_size=16`
+    /// - `postgresql://...`
+    /// - `mysql://user:pass@host:3306/dbname?tls=true&ca_cert=/path/ca.pem`
+    public static func fromUrl(string url): KestrelConfig {
+        string trimmed = url.trim();
+        int sepIdx = trimmed.indexOf("://");
+        if (sepIdx < 0) {
+            throw new DatabaseError("[KESTREL_INVALID_CONFIG] Invalid database URL (missing '://'): " + KestrelConfig.redactUrl(trimmed));
+        }
+        string scheme = trimmed.substring(0, sepIdx).toLowerCase();
+        string rest = trimmed.substring(sepIdx + 3, trimmed.length());
+
+        // Split optional query string `?k=v&...`
+        string queryPart = "";
+        int qIdx = rest.indexOf("?");
+        if (qIdx >= 0) {
+            queryPart = rest.substring(qIdx + 1, rest.length());
+            rest = rest.substring(0, qIdx);
+        }
+
+        KestrelConfig cfg = new KestrelConfig("sqlite");
+        if (scheme == "sqlite" || scheme == "sqlite3") {
+            if (rest == "" || rest == ":memory:" || rest == "/:memory:") {
+                cfg = KestrelConfig.memory();
+            } else {
+                cfg = KestrelConfig.sqlite(KestrelCodec.urlPercentDecode(rest));
+            }
+        } else if (scheme == "postgres" || scheme == "postgresql") {
+            cfg = KestrelConfig.postgres();
+            KestrelConfig.parseNetworkUrlBody(cfg, rest, trimmed);
+        } else if (scheme == "mysql" || scheme == "mariadb") {
+            cfg = KestrelConfig.mysql();
+            KestrelConfig.parseNetworkUrlBody(cfg, rest, trimmed);
+        } else {
+            throw new DatabaseError("[KESTREL_INVALID_CONFIG] Unsupported database URL scheme '" + scheme + "'");
+        }
+
+        if (queryPart != "") {
+            KestrelConfig.applyUrlQueryParams(cfg, queryPart);
+        }
+        cfg.validate();
+        return cfg;
+    }
+
+    private static func parseNetworkUrlBody(KestrelConfig cfg, string body, string fullUrl): void {
+        string authority = body;
+        string dbName = "";
+        int slashIdx = body.indexOf("/");
+        if (slashIdx >= 0) {
+            authority = body.substring(0, slashIdx);
+            dbName = body.substring(slashIdx + 1, body.length());
+        }
+        cfg.database = KestrelCodec.urlPercentDecode(dbName);
+
+        string hostPort = authority;
+        int atIdx = KestrelCodec.lastIndexOfChar(authority, "@");
+        if (atIdx >= 0) {
+            string userInfo = authority.substring(0, atIdx);
+            hostPort = authority.substring(atIdx + 1, authority.length());
+            int colonIdx = userInfo.indexOf(":");
+            if (colonIdx >= 0) {
+                cfg.user = KestrelCodec.urlPercentDecode(userInfo.substring(0, colonIdx));
+                cfg.password = KestrelCodec.urlPercentDecode(userInfo.substring(colonIdx + 1, userInfo.length()));
+            } else {
+                cfg.user = KestrelCodec.urlPercentDecode(userInfo);
+            }
+        }
+
+        if (hostPort == "") {
+            throw new DatabaseError("[KESTREL_INVALID_CONFIG] Missing host in URL: " + KestrelConfig.redactUrl(fullUrl));
+        }
+        if (hostPort.startsWith("[")) {
+            int rb = hostPort.indexOf("]");
+            if (rb < 0) {
+                throw new DatabaseError("[KESTREL_INVALID_CONFIG] Unterminated IPv6 host in URL: " + KestrelConfig.redactUrl(fullUrl));
+            }
+            cfg.host = hostPort.substring(1, rb);
+            if (rb + 1 < hostPort.length() && hostPort.charAt(rb + 1) == ":") {
+                cfg.port = KestrelCodec.parseIntStrict(hostPort.substring(rb + 2, hostPort.length()));
+            }
+        } else {
+            int colonPort = KestrelCodec.lastIndexOfChar(hostPort, ":");
+            if (colonPort >= 0) {
+                cfg.host = hostPort.substring(0, colonPort);
+                cfg.port = KestrelCodec.parseIntStrict(hostPort.substring(colonPort + 1, hostPort.length()));
+            } else {
+                cfg.host = hostPort;
+            }
+        }
+    }
+
+    private static func applyUrlQueryParams(KestrelConfig cfg, string query): void {
+        string[] pairs = query.split("&");
+        for (pair in pairs) {
+            if (pair == "") {
+                continue;
+            }
+            int eq = pair.indexOf("=");
+            if (eq < 0) {
+                continue;
+            }
+            string k = KestrelCodec.urlPercentDecode(pair.substring(0, eq)).toLowerCase();
+            string v = KestrelCodec.urlPercentDecode(pair.substring(eq + 1, pair.length()));
+            if (k == "sslmode") {
+                string vl = v.toLowerCase();
+                if (vl == "require" || vl == "verify-ca" || vl == "verify-full") {
+                    cfg.useTls = true;
+                } else if (vl == "disable") {
+                    cfg.useTls = false;
+                } else {
+                    throw new DatabaseError("[KESTREL_INVALID_CONFIG] Unsupported sslmode '" + v + "'");
+                }
+            } else if (k == "tls" || k == "ssl") {
+                cfg.useTls = KestrelCodec.parseBool(v);
+            } else if (k == "ca_cert" || k == "sslrootcert") {
+                cfg.caCertPath = v;
+                if (v != "") {
+                    cfg.useTls = true;
+                }
+            } else if (k == "pool_size" || k == "max_connections") {
+                cfg.poolSize = KestrelCodec.parseIntStrict(v);
+            } else if (k == "connect_timeout_ms") {
+                cfg.connectTimeoutMs = KestrelCodec.parseIntStrict(v);
+            } else if (k == "query_timeout_ms") {
+                cfg.queryTimeoutMs = KestrelCodec.parseIntStrict(v);
+            } else if (k == "wal") {
+                cfg.walMode = KestrelCodec.parseBool(v);
+            } else if (k == "foreign_keys") {
+                cfg.foreignKeys = KestrelCodec.parseBool(v);
+            } else if (k == "busy_timeout_ms") {
+                cfg.busyTimeoutMs = KestrelCodec.parseIntStrict(v);
+            }
+        }
+    }
+
+    public func host(string h): KestrelConfig {
+        this.host = h;
+        return this;
+    }
+
+    public func port(int p): KestrelConfig {
+        this.port = p;
+        return this;
+    }
+
+    public func user(string u): KestrelConfig {
+        this.user = u;
+        return this;
+    }
+
+    public func password(string pw): KestrelConfig {
+        this.password = pw;
+        return this;
+    }
+
+    public func database(string db): KestrelConfig {
+        this.database = db;
+        return this;
+    }
+
+    public func path(string p): KestrelConfig {
+        this.path = p;
+        return this;
+    }
+
+    public func tls(bool enabled): KestrelConfig {
+        this.useTls = enabled;
+        return this;
+    }
+
+    public func caCert(string pemPath): KestrelConfig {
+        this.caCertPath = pemPath;
+        if (pemPath != "") {
+            this.useTls = true;
+        }
+        return this;
+    }
+
+    public func poolSize(int n): KestrelConfig {
+        this.poolSize = n;
+        return this;
+    }
+
+    public func connectTimeoutMs(int ms): KestrelConfig {
+        this.connectTimeoutMs = ms;
+        return this;
+    }
+
+    public func queryTimeoutMs(int ms): KestrelConfig {
+        this.queryTimeoutMs = ms;
+        return this;
+    }
+
+    public func wal(bool enabled): KestrelConfig {
+        this.walMode = enabled;
+        return this;
+    }
+
+    public func foreignKeys(bool enabled): KestrelConfig {
+        this.foreignKeys = enabled;
+        return this;
+    }
+
+    public func busyTimeoutMs(int ms): KestrelConfig {
+        this.busyTimeoutMs = ms;
+        return this;
+    }
+
+    public func validate(): void {
+        if (this.dialect != "sqlite" && this.dialect != "postgres" && this.dialect != "mysql") {
+            throw new DatabaseError("[KESTREL_INVALID_CONFIG] Unsupported dialect '" + this.dialect + "'");
+        }
+        if (this.poolSize < 1 || this.poolSize > 512) {
+            throw new DatabaseError("[KESTREL_INVALID_CONFIG] poolSize must be between 1 and 512");
+        }
+        if (this.connectTimeoutMs < 1 || this.queryTimeoutMs < 1) {
+            throw new TimeoutError("[KESTREL_INVALID_CONFIG] timeouts must be positive milliseconds");
+        }
+        if (this.dialect == "sqlite") {
+            if (this.path.trim() == "") {
+                throw new DatabaseError("[KESTREL_INVALID_CONFIG] SQLite path cannot be empty");
+            }
+            if (this.busyTimeoutMs < 0) {
+                throw new TimeoutError("[KESTREL_INVALID_CONFIG] SQLite busyTimeoutMs cannot be negative");
+            }
+        } else {
+            if (this.host.trim() == "") {
+                throw new DatabaseError("[KESTREL_INVALID_CONFIG] Host cannot be empty for " + this.dialect);
+            }
+            if (this.port < 1 || this.port > 65535) {
+                throw new DatabaseError("[KESTREL_INVALID_CONFIG] Port out of range [1..65535]: " + this.port);
+            }
+            if (this.user.trim() == "") {
+                throw new DatabaseError("[KESTREL_INVALID_CONFIG] User cannot be empty for " + this.dialect);
+            }
+            if (this.database.trim() == "") {
+                throw new DatabaseError("[KESTREL_INVALID_CONFIG] Database name cannot be empty for " + this.dialect);
+            }
+        }
+    }
+
+    /// Redacts credentials from any URL string so passwords never appear in logs or errors.
+    public static func redactUrl(string url): string {
+        int sepIdx = url.indexOf("://");
+        if (sepIdx < 0) {
+            return url;
+        }
+        string prefix = url.substring(0, sepIdx + 3);
+        string rest = url.substring(sepIdx + 3, url.length());
+        int slashIdx = rest.indexOf("/");
+        int qIdx = rest.indexOf("?");
+        int authEnd = rest.length();
+        if (slashIdx >= 0 && slashIdx < authEnd) {
+            authEnd = slashIdx;
+        }
+        if (qIdx >= 0 && qIdx < authEnd) {
+            authEnd = qIdx;
+        }
+        string authority = rest.substring(0, authEnd);
+        string tail = rest.substring(authEnd, rest.length());
+        int atIdx = KestrelCodec.lastIndexOfChar(authority, "@");
+        if (atIdx < 0) {
+            return url;
+        }
+        string userInfo = authority.substring(0, atIdx);
+        string hostPart = authority.substring(atIdx + 1, authority.length());
+        int colonIdx = userInfo.indexOf(":");
+        if (colonIdx < 0) {
+            return url;
+        }
+        string userOnly = userInfo.substring(0, colonIdx);
+        return prefix + userOnly + ":***@" + hostPart + tail;
+    }
+
+    /// Returns a human-readable connection description with password always replaced by `***`.
+    public func toSafeString(): string {
+        if (this.dialect == "sqlite") {
+            return "sqlite://" + this.path + " (wal=" + this.walMode + ", fk=" + this.foreignKeys + ")";
+        }
+        string pwPart = "";
+        if (this.password != "") {
+            pwPart = ":***";
+        }
+        string tlsPart = "";
+        if (this.useTls) {
+            tlsPart = "?tls=true";
+        }
+        return this.dialect + "://" + this.user + pwPart + "@" + this.host + ":" + this.port + "/" + this.database + tlsPart;
+    }
+}

@@ -1,0 +1,670 @@
+// Kestrel 3-Dialect SQL Rewriter & Runtime `IN (:array)` Binder
+// Translates `:param`, `IN (:arr)`, `ILIKE`, and `FOR UPDATE [SKIP LOCKED]` cleanly across
+// SQLite3, PostgreSQL, and MySQL / MariaDB without ever interpolating user data.
+import "string_builder";
+import "types";
+import "dialect";
+
+public class RewrittenSql {
+    public string sql;
+    public Param[] params;
+
+    new(string sql, Param[] params) {
+        this.sql = sql;
+        this.params = params;
+    }
+}
+
+public class SqlRewriter {
+    private static func isIdentChar(int c): bool {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95;
+    }
+
+    private static func isIdentStart(int c): bool {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+    }
+
+    private static func skipWhitespaceLeft(string s, int idx): int {
+        int i = idx;
+        while (i >= 0) {
+            int c = s.charCodeAt(i);
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                i = i - 1;
+            } else {
+                break;
+            }
+        }
+        return i;
+    }
+
+    private static func skipWhitespaceRight(string s, int idx): int {
+        int i = idx;
+        int n = s.length();
+        while (i < n) {
+            int c = s.charCodeAt(i);
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        return i;
+    }
+
+    /// Walks backwards from `exprEnd` (inclusive) to find the start of a SQL LHS expression
+    /// such as `u.email`, `"full_name"`, `COALESCE(a, b)`, or `(x)`.
+    private static func findLhsExprStart(string s, int exprEnd): int {
+        int i = exprEnd;
+        if (i < 0) {
+            return 0;
+        }
+        if (s.charCodeAt(i) == 41) {
+            // Balanced parenthesized expression or function call `fn(...)`
+            int depth = 0;
+            while (i >= 0) {
+                int c = s.charCodeAt(i);
+                if (c == 41) {
+                    depth = depth + 1;
+                } else if (c == 40) {
+                    depth = depth - 1;
+                    if (depth == 0) {
+                        i = i - 1;
+                        break;
+                    }
+                }
+                i = i - 1;
+            }
+            // Include any function name immediately before `(`
+            while (i >= 0) {
+                int c = s.charCodeAt(i);
+                if (SqlRewriter.isIdentChar(c) || c == 46 || c == 34 || c == 96) {
+                    i = i - 1;
+                } else {
+                    break;
+                }
+            }
+            return i + 1;
+        }
+        while (i >= 0) {
+            int ch = s.charCodeAt(i);
+            if (SqlRewriter.isIdentChar(ch) || ch == 46 || ch == 34 || ch == 96) {
+                i = i - 1;
+            } else {
+                break;
+            }
+        }
+        return i + 1;
+    }
+
+    /// Walks forward from `exprStart` (inclusive) to find the exclusive end of a SQL RHS expression
+    /// such as `'foo%'`, `:search`, `CONCAT('%', :q, '%')`, or `('%' || :q || '%')`.
+    private static func findRhsExprEnd(string s, int exprStart): int {
+        int n = s.length();
+        int i = exprStart;
+        if (i >= n) {
+            return i;
+        }
+        int c0 = s.charCodeAt(i);
+        if (c0 == 39) {
+            i = i + 1;
+            while (i < n) {
+                if (s.charCodeAt(i) == 39) {
+                    i = i + 1;
+                    if (i < n && s.charCodeAt(i) == 39) {
+                        i = i + 1;
+                        continue;
+                    }
+                    break;
+                }
+                i = i + 1;
+            }
+            return i;
+        }
+        if (c0 == 40) {
+            int depth = 0;
+            bool inSq = false;
+            while (i < n) {
+                int ch = s.charCodeAt(i);
+                if (inSq) {
+                    if (ch == 39) {
+                        if (i + 1 < n && s.charCodeAt(i + 1) == 39) { i = i + 2; continue; }
+                        inSq = false;
+                    }
+                    i = i + 1;
+                    continue;
+                }
+                if (ch == 39) { inSq = true; i = i + 1; continue; }
+                if (ch == 40) { depth = depth + 1; }
+                else if (ch == 41) {
+                    depth = depth - 1;
+                    if (depth == 0) { return i + 1; }
+                }
+                i = i + 1;
+            }
+            return i;
+        }
+        // Identifier / parameter / function call like `CONCAT('%', :q, '%')`
+        while (i < n) {
+            int ch = s.charCodeAt(i);
+            if (SqlRewriter.isIdentChar(ch) || ch == 58 || ch == 46 || ch == 63 || ch == 36) {
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        if (i < n && s.charCodeAt(i) == 40) {
+            return SqlRewriter.findRhsExprEnd(s, i);
+        }
+        return i;
+    }
+
+    /// Lowers `lhs ILIKE rhs` into `LOWER(lhs) LIKE LOWER(rhs)` for SQLite and MySQL while
+    /// keeping native `ILIKE` on PostgreSQL. Respects strings, identifiers, comments, dollar-quotes,
+    /// and parenthesized/function-call LHS and RHS expressions.
+    public static func lowerIlike(string sql, string dialect): string {
+        if (dialect == "postgres") {
+            return sql;
+        }
+        string cur = sql;
+        int guard = 0;
+        while (guard < 64) {
+            int pos = SqlRewriter.findKeywordOutsideStrings(cur, "ILIKE");
+            if (pos < 0) {
+                break;
+            }
+            guard = guard + 1;
+
+            int lEnd = SqlRewriter.skipWhitespaceLeft(cur, pos - 1);
+            bool isNotIlike = false;
+            if (lEnd >= 2 && cur.substring(lEnd - 2, lEnd + 1).toUpperCase() == "NOT"
+                && (lEnd - 3 < 0 || !SqlRewriter.isIdentChar(cur.charCodeAt(lEnd - 3)))) {
+                isNotIlike = true;
+                lEnd = SqlRewriter.skipWhitespaceLeft(cur, lEnd - 3);
+            }
+            int lStart = SqlRewriter.findLhsExprStart(cur, lEnd);
+            int rStart = SqlRewriter.skipWhitespaceRight(cur, pos + 5);
+            int rEnd = SqlRewriter.findRhsExprEnd(cur, rStart);
+
+            if (lStart <= lEnd && rEnd > rStart) {
+                string lhs = cur.substring(lStart, lEnd + 1);
+                string rhs = cur.substring(rStart, rEnd);
+                string op = " LIKE ";
+                if (isNotIlike) {
+                    op = " NOT LIKE ";
+                }
+                cur = cur.substring(0, lStart)
+                    + "LOWER(" + lhs + ")" + op + "LOWER(" + rhs + ")"
+                    + cur.substring(rEnd, cur.length());
+            } else {
+                cur = cur.substring(0, pos) + "LIKE" + cur.substring(pos + 5, cur.length());
+            }
+        }
+        return cur;
+    }
+
+    /// Rewrites `<lhs> IN (:empty)` -> `(1 = 0)` and `<lhs> NOT IN (:empty)` -> `(1 = 1)`
+    /// so empty array bindings match exact SQL set semantics instead of broken `NOT IN (NULL)`!
+    private static func rewriteEmptyInArrays(string sql, Map<string, Param[]> arrayMap): string {
+        string cur = sql;
+        int guard = 0;
+        while (guard < 64) {
+            bool replaced = false;
+            int n = cur.length();
+            int i = 0;
+            bool inSingle = false;
+            bool inEscapeSingle = false;
+            bool inDouble = false;
+            bool inBacktick = false;
+            bool inLineComment = false;
+            bool inBlockComment = false;
+            string dollarTag = "";
+
+            while (i < n) {
+                int c = cur.charCodeAt(i);
+                int next = -1;
+                if (i + 1 < n) { next = cur.charCodeAt(i + 1); }
+
+                if (inLineComment) { if (c == 10) { inLineComment = false; } i = i + 1; continue; }
+                if (inBlockComment) { if (c == 42 && next == 47) { inBlockComment = false; i = i + 2; continue; } i = i + 1; continue; }
+                if (dollarTag != "") {
+                    int tl = dollarTag.length();
+                    if (c == 36 && i + tl <= n && cur.substring(i, i + tl) == dollarTag) { dollarTag = ""; i = i + tl; continue; }
+                    i = i + 1; continue;
+                }
+                if (inSingle) {
+                    if (inEscapeSingle && c == 92 && i + 1 < n) { i = i + 2; continue; }
+                    if (c == 39) {
+                        if (next == 39) { i = i + 2; continue; }
+                        inSingle = false; inEscapeSingle = false;
+                    }
+                    i = i + 1; continue;
+                }
+                if (inDouble) {
+                    if (c == 34) { if (next == 34) { i = i + 2; continue; } inDouble = false; }
+                    i = i + 1; continue;
+                }
+                if (inBacktick) {
+                    if (c == 96) { if (next == 96) { i = i + 2; continue; } inBacktick = false; }
+                    i = i + 1; continue;
+                }
+
+                if (c == 45 && next == 45) { inLineComment = true; i = i + 2; continue; }
+                if (c == 47 && next == 42) { inBlockComment = true; i = i + 2; continue; }
+                if ((c == 69 || c == 101) && next == 39 && (i == 0 || !SqlRewriter.isIdentChar(cur.charCodeAt(i - 1)))) {
+                    inSingle = true; inEscapeSingle = true; i = i + 2; continue;
+                }
+                if (c == 39) { inSingle = true; inEscapeSingle = false; i = i + 1; continue; }
+                if (c == 34) { inDouble = true; i = i + 1; continue; }
+                if (c == 96) { inBacktick = true; i = i + 1; continue; }
+                if (c == 36) {
+                    string tag = Dialect.matchDollarQuoteTag(cur, i);
+                    if (tag != "") { dollarTag = tag; i = i + tag.length(); continue; }
+                }
+
+                if (c == 58) {
+                    if (next == 58) { i = i + 2; continue; }
+                    if (next >= 0 && SqlRewriter.isIdentStart(next)) {
+                        int pStart = i + 1;
+                        int pEnd = pStart;
+                        while (pEnd < n && SqlRewriter.isIdentChar(cur.charCodeAt(pEnd))) {
+                            pEnd = pEnd + 1;
+                        }
+                        string pName = cur.substring(pStart, pEnd);
+                        if (arrayMap.has(pName) && arrayMap.get(pName).length() == 0) {
+                            int rParen = SqlRewriter.skipWhitespaceRight(cur, pEnd);
+                            int lParen = SqlRewriter.skipWhitespaceLeft(cur, i - 1);
+                            if (rParen < n && cur.charCodeAt(rParen) == 41 && lParen >= 0 && cur.charCodeAt(lParen) == 40) {
+                                int inEnd = SqlRewriter.skipWhitespaceLeft(cur, lParen - 1);
+                                if (inEnd >= 1 && cur.substring(inEnd - 1, inEnd + 1).toUpperCase() == "IN"
+                                    && (inEnd - 2 < 0 || !SqlRewriter.isIdentChar(cur.charCodeAt(inEnd - 2)))) {
+                                    bool isNotIn = false;
+                                    int beforeKw = SqlRewriter.skipWhitespaceLeft(cur, inEnd - 2);
+                                    if (beforeKw >= 2 && cur.substring(beforeKw - 2, beforeKw + 1).toUpperCase() == "NOT"
+                                        && (beforeKw - 3 < 0 || !SqlRewriter.isIdentChar(cur.charCodeAt(beforeKw - 3)))) {
+                                        isNotIn = true;
+                                        beforeKw = SqlRewriter.skipWhitespaceLeft(cur, beforeKw - 3);
+                                    }
+                                    int lhsStart = SqlRewriter.findLhsExprStart(cur, beforeKw);
+                                    if (lhsStart <= beforeKw) {
+                                        string repl = "(1 = 0)";
+                                        if (isNotIn) {
+                                            repl = "(1 = 1)";
+                                        }
+                                        cur = cur.substring(0, lhsStart) + repl + cur.substring(rParen + 1, n);
+                                        replaced = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        i = pEnd;
+                        continue;
+                    }
+                }
+                i = i + 1;
+            }
+            if (!replaced) {
+                break;
+            }
+            guard = guard + 1;
+        }
+        return cur;
+    }
+
+    /// Strips `FOR UPDATE [SKIP LOCKED | NOWAIT]` on SQLite (which serializes writes via BEGIN IMMEDIATE).
+    public static func adaptRowLocking(string sql, string dialect): string {
+        if (dialect != "sqlite") {
+            return sql;
+        }
+        int pos = SqlRewriter.findKeywordOutsideStrings(sql, "FOR");
+        if (pos < 0) {
+            return sql;
+        }
+        string tail = sql.substring(pos, sql.length()).trim().toUpperCase();
+        if (tail.startsWith("FOR UPDATE") || tail.startsWith("FOR SHARE")) {
+            return sql.substring(0, pos).trim();
+        }
+        return sql;
+    }
+
+    /// Rewrites named `:param` placeholders (including dynamic `IN (:array_param)` expansion)
+    /// into dialect-safe bind placeholders (`?` for SQLite/MySQL, `$1..$N` for PostgreSQL)
+    /// and produces the exact flat `Param[]` array in bind order.
+    public static func bindNamed(
+        string rawSql,
+        string dialect,
+        Map<string, Param> scalarMap,
+        Map<string, Param[]> arrayMap
+    ): RewrittenSql {
+        string adapted = SqlRewriter.adaptRowLocking(SqlRewriter.lowerIlike(rawSql, dialect), dialect);
+        adapted = SqlRewriter.rewriteEmptyInArrays(adapted, arrayMap);
+        StringBuilder out = new StringBuilder();
+        Param[] flatParams = [];
+        int pgIndex = 0;
+
+        int n = adapted.length();
+        int i = 0;
+        bool inSingle = false;
+        bool inEscapeSingle = false;
+        bool inDouble = false;
+        bool inBacktick = false;
+        bool inLineComment = false;
+        bool inBlockComment = false;
+        string dollarTag = "";
+
+        while (i < n) {
+            int c = adapted.charCodeAt(i);
+            int next = -1;
+            if (i + 1 < n) {
+                next = adapted.charCodeAt(i + 1);
+            }
+
+            if (inLineComment) {
+                out.append(adapted.charAt(i));
+                if (c == 10) {
+                    inLineComment = false;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inBlockComment) {
+                out.append(adapted.charAt(i));
+                if (c == 42 && next == 47) {
+                    out.append("/");
+                    inBlockComment = false;
+                    i = i + 2;
+                    continue;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (dollarTag != "") {
+                int tl = dollarTag.length();
+                if (c == 36 && i + tl <= n && adapted.substring(i, i + tl) == dollarTag) {
+                    out.append(dollarTag);
+                    dollarTag = "";
+                    i = i + tl;
+                    continue;
+                }
+                out.append(adapted.charAt(i));
+                i = i + 1;
+                continue;
+            }
+            if (inSingle) {
+                if (inEscapeSingle && c == 92 && i + 1 < n) {
+                    out.append(adapted.substring(i, i + 2));
+                    i = i + 2;
+                    continue;
+                }
+                out.append(adapted.charAt(i));
+                if (c == 39) {
+                    if (next == 39) {
+                        out.append("'");
+                        i = i + 2;
+                        continue;
+                    }
+                    inSingle = false;
+                    inEscapeSingle = false;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inDouble) {
+                out.append(adapted.charAt(i));
+                if (c == 34) {
+                    if (next == 34) { out.append("\""); i = i + 2; continue; }
+                    inDouble = false;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inBacktick) {
+                out.append(adapted.charAt(i));
+                if (c == 96) {
+                    if (next == 96) { out.append("`"); i = i + 2; continue; }
+                    inBacktick = false;
+                }
+                i = i + 1;
+                continue;
+            }
+
+            if (c == 45 && next == 45) {
+                inLineComment = true;
+                out.append("--");
+                i = i + 2;
+                continue;
+            }
+            if (c == 47 && next == 42) {
+                inBlockComment = true;
+                out.append("/*");
+                i = i + 2;
+                continue;
+            }
+            if ((c == 69 || c == 101) && next == 39 && (i == 0 || !SqlRewriter.isIdentChar(adapted.charCodeAt(i - 1)))) {
+                inSingle = true;
+                inEscapeSingle = true;
+                out.append(adapted.substring(i, i + 2));
+                i = i + 2;
+                continue;
+            }
+            if (c == 39) {
+                inSingle = true;
+                inEscapeSingle = false;
+                out.append("'");
+                i = i + 1;
+                continue;
+            }
+            if (c == 34) {
+                inDouble = true;
+                out.append("\"");
+                i = i + 1;
+                continue;
+            }
+            if (c == 96) {
+                inBacktick = true;
+                out.append("`");
+                i = i + 1;
+                continue;
+            }
+            if (c == 36) {
+                string tag = Dialect.matchDollarQuoteTag(adapted, i);
+                if (tag != "") {
+                    dollarTag = tag;
+                    out.append(tag);
+                    i = i + tag.length();
+                    continue;
+                }
+            }
+
+            if (c == 58) {
+                if (next == 58) {
+                    out.append("::");
+                    i = i + 2;
+                    continue;
+                }
+                if (next >= 0 && SqlRewriter.isIdentStart(next)) {
+                    int start = i + 1;
+                    int j = start;
+                    while (j < n && SqlRewriter.isIdentChar(adapted.charCodeAt(j))) {
+                        j = j + 1;
+                    }
+                    string pName = adapted.substring(start, j);
+                    if (arrayMap.has(pName)) {
+                        Param[] items = arrayMap.get(pName);
+                        if (items.length() == 0) {
+                            // Empty IN () guard: `NULL` evaluates `col IN (NULL)` -> FALSE safely in SQL!
+                            out.append("NULL");
+                        } else {
+                            int ai = 0;
+                            while (ai < items.length()) {
+                                if (ai > 0) {
+                                    out.append(", ");
+                                }
+                                pgIndex = pgIndex + 1;
+                                if (dialect == "postgres") {
+                                    out.append("$" + pgIndex);
+                                } else {
+                                    out.append("?");
+                                }
+                                flatParams.push(items[ai]);
+                                ai = ai + 1;
+                            }
+                        }
+                    } else if (scalarMap.has(pName)) {
+                        pgIndex = pgIndex + 1;
+                        if (dialect == "postgres") {
+                            out.append("$" + pgIndex);
+                        } else {
+                            out.append("?");
+                        }
+                        flatParams.push(scalarMap.get(pName));
+                    } else {
+                        throw new DatabaseError("[KESTREL_SQL_ERROR] Missing bound value for SQL parameter ':" + pName + "'");
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+
+            out.append(adapted.charAt(i));
+            i = i + 1;
+        }
+
+        return new RewrittenSql(out.toString(), flatParams);
+    }
+
+    /// Helper for codegen: wraps `string[]` into `Param[]` for `arrayMap`.
+    public static func stringParams(string[] vals): Param[] {
+        Param[] out = [];
+        int i = 0;
+        while (i < vals.length()) {
+            out.push(Param.ofAutoText(vals[i]));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    /// Helper for codegen: wraps `int[]` into `Param[]` for `arrayMap`.
+    public static func intParams(int[] vals): Param[] {
+        Param[] out = [];
+        int i = 0;
+        while (i < vals.length()) {
+            out.push(Param.ofInt(vals[i]));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    /// Helper for codegen: wraps `float[]` into `Param[]` for `arrayMap`.
+    public static func floatParams(float[] vals): Param[] {
+        Param[] out = [];
+        int i = 0;
+        while (i < vals.length()) {
+            out.push(Param.ofFloat(vals[i]));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    /// Helper for codegen: wraps `bool[]` into `Param[]` for `arrayMap`.
+    public static func boolParams(bool[] vals): Param[] {
+        Param[] out = [];
+        int i = 0;
+        while (i < vals.length()) {
+            out.push(Param.ofBool(vals[i]));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    private static func findKeywordOutsideStrings(string sql, string keywordUpper): int {
+        int n = sql.length();
+        int kwLen = keywordUpper.length();
+        int i = 0;
+        bool inSingle = false;
+        bool inEscapeSingle = false;
+        bool inDouble = false;
+        bool inBacktick = false;
+        bool inLineComment = false;
+        bool inBlockComment = false;
+        string dollarTag = "";
+        while (i < n) {
+            int c = sql.charCodeAt(i);
+            int next = -1;
+            if (i + 1 < n) { next = sql.charCodeAt(i + 1); }
+
+            if (inLineComment) {
+                if (c == 10) { inLineComment = false; }
+                i = i + 1;
+                continue;
+            }
+            if (inBlockComment) {
+                if (c == 42 && next == 47) { inBlockComment = false; i = i + 2; continue; }
+                i = i + 1;
+                continue;
+            }
+            if (dollarTag != "") {
+                int tl = dollarTag.length();
+                if (c == 36 && i + tl <= n && sql.substring(i, i + tl) == dollarTag) {
+                    dollarTag = "";
+                    i = i + tl;
+                    continue;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inSingle) {
+                if (inEscapeSingle && c == 92 && i + 1 < n) { i = i + 2; continue; }
+                if (c == 39) {
+                    if (next == 39) { i = i + 2; continue; }
+                    inSingle = false;
+                    inEscapeSingle = false;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inDouble) {
+                if (c == 34) {
+                    if (next == 34) { i = i + 2; continue; }
+                    inDouble = false;
+                }
+                i = i + 1;
+                continue;
+            }
+            if (inBacktick) {
+                if (c == 96) {
+                    if (next == 96) { i = i + 2; continue; }
+                    inBacktick = false;
+                }
+                i = i + 1;
+                continue;
+            }
+
+            if (c == 45 && next == 45) { inLineComment = true; i = i + 2; continue; }
+            if (c == 47 && next == 42) { inBlockComment = true; i = i + 2; continue; }
+            if ((c == 69 || c == 101) && next == 39 && (i == 0 || !SqlRewriter.isIdentChar(sql.charCodeAt(i - 1)))) {
+                inSingle = true; inEscapeSingle = true; i = i + 2; continue;
+            }
+            if (c == 39) { inSingle = true; inEscapeSingle = false; i = i + 1; continue; }
+            if (c == 34) { inDouble = true; i = i + 1; continue; }
+            if (c == 96) { inBacktick = true; i = i + 1; continue; }
+            if (c == 36) {
+                string tag = Dialect.matchDollarQuoteTag(sql, i);
+                if (tag != "") { dollarTag = tag; i = i + tag.length(); continue; }
+            }
+
+            if (i + kwLen <= n) {
+                bool prevBoundary = (i == 0) || !SqlRewriter.isIdentChar(sql.charCodeAt(i - 1));
+                bool nextBoundary = (i + kwLen == n) || !SqlRewriter.isIdentChar(sql.charCodeAt(i + kwLen));
+                if (prevBoundary && nextBoundary) {
+                    string slice = sql.substring(i, i + kwLen).toUpperCase();
+                    if (slice == keywordUpper) {
+                        return i;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        return -1;
+    }
+}

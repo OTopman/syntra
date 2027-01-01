@@ -1,0 +1,1606 @@
+// Kestrel Hybrid Typed Code Generator -> emits `src/generated/kestrel.syn`
+// Generates:
+// 1. Direct `Kestrel` class with fluent `.postgres()` / `.mysql()` / `.sqlite()` / `.connect()` / `.memory()`
+// 2. Typed Enums for every `col.enum([...])`
+// 3. Model classes with `.column()` mapping, `has<Col>` nullability, and `.hidden()`-safe `toJson()`
+// 4. 1-line CRUD Repos (`get`, `find`, `findBy<Unique>`, `all`, `count`, `withHidden`, `withTrashed`,
+//    `create`, dirty-tracked `update` + atomic `increment`/`decrement`, `upsertBy<Unique>`,
+//    chunked `createMany`, `softDelete`, `restore`, `delete`)
+// 5. 1:1, 1:N, N:1, M:N & chunked N+1-free Batch Relation Loaders
+// 6. 1-line strongly-typed methods + exact projection structs for every query in `db/queries.sql`
+import "string_builder";
+import "codec";
+import "schema/ast";
+import "queries/sql_parser";
+
+public class KestrelCodegen {
+    private static func defaultValExpr(string syntraType): string {
+        if (syntraType == "int") {
+            return "0";
+        }
+        if (syntraType == "float") {
+            return "0.0";
+        }
+        if (syntraType == "bool") {
+            return "false";
+        }
+        if (syntraType == "int[]") {
+            return "[]";
+        }
+        return "\"\"";
+    }
+
+    private static func paramExpr(string kind, string syntraType, string expr): string {
+        if (syntraType == "int") {
+            return "Param.ofInt(" + expr + ")";
+        }
+        if (syntraType == "float") {
+            return "Param.ofFloat(" + expr + ")";
+        }
+        if (syntraType == "bool") {
+            return "Param.ofBool(" + expr + ")";
+        }
+        if (syntraType == "int[]") {
+            return "Param.ofBytes(" + expr + ")";
+        }
+        if (kind == "uuid" || kind == "timestamp" || kind == "json" || kind == "enum") {
+            return "Param.ofAutoText(" + expr + ")";
+        }
+        return "Param.ofStr(" + expr + ")";
+    }
+
+    private static func rowReadExpr(string syntraType, string sqlCol): string {
+        string qCol = KestrelCodec.syntraStringLiteral(sqlCol);
+        if (syntraType == "int") {
+            return "row.getInt(" + qCol + ")";
+        }
+        if (syntraType == "float") {
+            return "row.getFloat(" + qCol + ")";
+        }
+        if (syntraType == "bool") {
+            return "row.getBool(" + qCol + ")";
+        }
+        if (syntraType == "int[]") {
+            return "row.getBytes(" + qCol + ")";
+        }
+        return "row.getString(" + qCol + ")";
+    }
+
+    private static func enumConstName(string rawVal): string {
+        StringBuilder sb = new StringBuilder();
+        int i = 0;
+        while (i < rawVal.length()) {
+            int c = rawVal.charCodeAt(i);
+            if ((c >= 65 && c <= 90) || (c >= 48 && c <= 57)) {
+                sb.append(rawVal.charAt(i));
+            } else if (c >= 97 && c <= 122) {
+                sb.append(String.fromCharCode(c - 32));
+            } else {
+                sb.append("_");
+            }
+            i = i + 1;
+        }
+        string out = sb.toString();
+        if (out == "" || (out.charCodeAt(0) >= 48 && out.charCodeAt(0) <= 57)) {
+            return "V_" + out;
+        }
+        return out;
+    }
+
+    private static func appendJsonField(StringBuilder sb, string jsonKey, string syntraType, string valExpr, bool isNullable, string hasExpr): void {
+        if (isNullable) {
+            sb.append("        if (" + hasExpr + ") {\n");
+            KestrelCodegen.appendJsonVal(sb, "            ", syntraType, valExpr);
+            sb.append("        } else {\n");
+            sb.append("            sb.append(\"null\");\n");
+            sb.append("        }\n");
+        } else {
+            KestrelCodegen.appendJsonVal(sb, "        ", syntraType, valExpr);
+        }
+    }
+
+    private static func appendJsonVal(StringBuilder sb, string indent, string syntraType, string valExpr): void {
+        if (syntraType == "int" || syntraType == "float") {
+            sb.append(indent + "sb.append(\"\" + " + valExpr + ");\n");
+        } else if (syntraType == "bool") {
+            sb.append(indent + "if (" + valExpr + ") { sb.append(\"true\"); } else { sb.append(\"false\"); }\n");
+        } else if (syntraType == "int[]") {
+            sb.append(indent + "sb.append(KestrelCodec.jsonString(Hex.encode(" + valExpr + ")));\n");
+        } else {
+            sb.append(indent + "sb.append(KestrelCodec.jsonString(" + valExpr + "));\n");
+        }
+    }
+
+    /// Generates the complete, zero-reflection, 100% type-safe `src/generated/kestrel.syn` source file.
+    public static func generate(KestrelSchema schema, SqlQueryDef[] queries): string {
+        StringBuilder sb = new StringBuilder();
+        sb.append("// ==========================================================================\n");
+        sb.append("// AUTO-GENERATED BY KESTREL — DO NOT EDIT MANUALLY\n");
+        sb.append("// Source dialect: " + schema.sourceDialect + "\n");
+        sb.append("// ==========================================================================\n");
+        sb.append("import \"crypto\";\n");
+        sb.append("import \"string_builder\";\n");
+        sb.append("import \"kestrel\";\n\n");
+
+        // Precompute batch relation group class names so 1:N / M:N names stay concise (`PostGroups`)
+        // while disambiguating if two different relations target the same model!
+        Map<string, int> targetRelCounts = new Map<string, int>();
+        int ti = 0;
+        while (ti < schema.tables.length()) {
+            KestrelTable tbl = schema.tables[ti];
+            if (!tbl.isSyntheticJoinTable) {
+                int ri = 0;
+                while (ri < tbl.relations.length()) {
+                    KestrelRelation rel = tbl.relations[ri];
+                    if (rel.kind == "hasMany" || rel.kind == "manyToMany") {
+                        Maybe<KestrelTable> tt = schema.findTable(rel.targetTable);
+                        if (tt.hasValue()) {
+                            string tm = tt.unwrap().modelName;
+                            int prev = 0;
+                            if (targetRelCounts.has(tm)) {
+                                prev = targetRelCounts.get(tm);
+                            }
+                            targetRelCounts.set(tm, prev + 1);
+                        }
+                    }
+                    ri = ri + 1;
+                }
+            }
+            ti = ti + 1;
+        }
+
+        Map<string, string> relGroupClassNames = new Map<string, string>();
+        ti = 0;
+        while (ti < schema.tables.length()) {
+            KestrelTable tbl = schema.tables[ti];
+            if (!tbl.isSyntheticJoinTable) {
+                int ri = 0;
+                while (ri < tbl.relations.length()) {
+                    KestrelRelation rel = tbl.relations[ri];
+                    if (rel.kind == "hasMany" || rel.kind == "manyToMany") {
+                        Maybe<KestrelTable> tt = schema.findTable(rel.targetTable);
+                        if (tt.hasValue()) {
+                            string tm = tt.unwrap().modelName;
+                            string key = tbl.name + "." + rel.fieldName;
+                            if (targetRelCounts.get(tm) == 1) {
+                                relGroupClassNames.set(key, tm + "Groups");
+                            } else {
+                                relGroupClassNames.set(key, tbl.modelName + KestrelCodec.toPascalCase(rel.fieldName) + "Groups");
+                            }
+                        }
+                    }
+                    ri = ri + 1;
+                }
+            }
+            ti = ti + 1;
+        }
+
+        // ── 1. Emit Enum classes ──
+        ti = 0;
+        while (ti < schema.tables.length()) {
+            KestrelTable tbl = schema.tables[ti];
+            if (!tbl.isSyntheticJoinTable) {
+                int ci = 0;
+                while (ci < tbl.columns.length()) {
+                    KestrelColumn col = tbl.columns[ci];
+                    if (col.kind == "enum" && col.enumTypeName != "") {
+                        KestrelCodegen.emitEnumClass(sb, col);
+                    }
+                    ci = ci + 1;
+                }
+            }
+            ti = ti + 1;
+        }
+
+        // ── 2. Emit Model classes ──
+        ti = 0;
+        while (ti < schema.tables.length()) {
+            KestrelTable tbl = schema.tables[ti];
+            if (!tbl.isSyntheticJoinTable) {
+                KestrelCodegen.emitModelClass(sb, tbl);
+            }
+            ti = ti + 1;
+        }
+
+        // ── 3. Emit Batch Relation Group classes ──
+        ti = 0;
+        while (ti < schema.tables.length()) {
+            KestrelTable tbl = schema.tables[ti];
+            if (!tbl.isSyntheticJoinTable) {
+                KestrelColumn[] pks = tbl.primaryKeyColumns();
+                if (pks.length() == 1) {
+                    int ri = 0;
+                    while (ri < tbl.relations.length()) {
+                        KestrelRelation rel = tbl.relations[ri];
+                        if (rel.kind == "hasMany" || rel.kind == "manyToMany") {
+                            Maybe<KestrelTable> tt = schema.findTable(rel.targetTable);
+                            if (tt.hasValue()) {
+                                string gName = relGroupClassNames.get(tbl.name + "." + rel.fieldName);
+                                KestrelCodegen.emitRelationGroupClass(sb, gName, tbl, pks[0], tt.unwrap());
+                            }
+                        }
+                        ri = ri + 1;
+                    }
+                }
+            }
+            ti = ti + 1;
+        }
+
+        // ── 4. Emit Builders & Repositories per table ──
+        ti = 0;
+        while (ti < schema.tables.length()) {
+            KestrelTable tbl = schema.tables[ti];
+            if (!tbl.isSyntheticJoinTable) {
+                KestrelCodegen.emitTableBuildersAndRepo(sb, schema, tbl, relGroupClassNames);
+            }
+            ti = ti + 1;
+        }
+
+        // ── 5. Emit Exact Projection Row structs for `db/queries.sql` ──
+        int qi = 0;
+        while (qi < queries.length()) {
+            SqlQueryDef q = queries[qi];
+            if (q.cardinality == "one" || q.cardinality == "one?" || q.cardinality == "many") {
+                KestrelCodegen.emitSqlRowClass(sb, q);
+            }
+            qi = qi + 1;
+        }
+
+        // ── 6. Emit Unified `Kestrel` Client Class (Direct Connection Builders + Repos + Typed SQL Queries) ──
+        KestrelCodegen.emitKestrelClientClass(sb, schema, queries);
+
+        return sb.toString();
+    }
+
+    private static func emitEnumClass(StringBuilder sb, KestrelColumn col): void {
+        sb.append("public class " + col.enumTypeName + " {\n");
+        int i = 0;
+        while (i < col.enumValues.length()) {
+            string val = col.enumValues[i];
+            sb.append("    public static string " + KestrelCodegen.enumConstName(val) + " = " + KestrelCodec.syntraStringLiteral(val) + ";\n");
+            i = i + 1;
+        }
+        sb.append("\n    public static func isValid(string val): bool {\n");
+        sb.append("        return ");
+        i = 0;
+        while (i < col.enumValues.length()) {
+            if (i > 0) {
+                sb.append(" || ");
+            }
+            sb.append("val == " + KestrelCodec.syntraStringLiteral(col.enumValues[i]));
+            i = i + 1;
+        }
+        sb.append(";\n    }\n}\n\n");
+    }
+
+    private static func emitModelClass(StringBuilder sb, KestrelTable tbl): void {
+        sb.append("public class " + tbl.modelName + " {\n");
+        int ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            sb.append("    public " + c.syntraType() + " " + c.fieldName + ";\n");
+            if (c.isNullable()) {
+                sb.append("    public bool has" + KestrelCodec.toPascalCase(c.fieldName) + ";\n");
+            }
+            if (c.isHidden) {
+                sb.append("    public bool " + c.fieldName + "Loaded;\n");
+            }
+            ci = ci + 1;
+        }
+
+        sb.append("\n    new() {\n");
+        ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            sb.append("        this." + c.fieldName + " = " + KestrelCodegen.defaultValExpr(c.syntraType()) + ";\n");
+            if (c.isNullable()) {
+                sb.append("        this.has" + KestrelCodec.toPascalCase(c.fieldName) + " = false;\n");
+            }
+            if (c.isHidden) {
+                sb.append("        this." + c.fieldName + "Loaded = false;\n");
+            }
+            ci = ci + 1;
+        }
+        sb.append("    }\n\n");
+
+        // fromRow(Row row, bool includeHidden)
+        sb.append("    public static func fromRow(Row row, bool includeHidden): " + tbl.modelName + " {\n");
+        sb.append("        " + tbl.modelName + " m = new " + tbl.modelName + "();\n");
+        ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            string qCol = KestrelCodec.jsonString(c.columnName);
+            string readCall = KestrelCodegen.rowReadExpr(c.syntraType(), c.columnName);
+            if (c.isHidden) {
+                sb.append("        if (includeHidden && row.hasCol(" + qCol + ")) {\n");
+                sb.append("            m." + c.fieldName + "Loaded = true;\n");
+                if (c.isNullable()) {
+                    sb.append("            if (!row.isNull(" + qCol + ")) {\n");
+                    sb.append("                m.has" + KestrelCodec.toPascalCase(c.fieldName) + " = true;\n");
+                    sb.append("                m." + c.fieldName + " = " + readCall + ";\n");
+                    sb.append("            }\n");
+                } else {
+                    sb.append("            m." + c.fieldName + " = " + readCall + ";\n");
+                }
+                sb.append("        }\n");
+            } else if (c.isNullable()) {
+                sb.append("        if (row.hasCol(" + qCol + ") && !row.isNull(" + qCol + ")) {\n");
+                sb.append("            m.has" + KestrelCodec.toPascalCase(c.fieldName) + " = true;\n");
+                sb.append("            m." + c.fieldName + " = " + readCall + ";\n");
+                sb.append("        }\n");
+            } else {
+                sb.append("        if (row.hasCol(" + qCol + ")) {\n");
+                sb.append("            m." + c.fieldName + " = " + readCall + ";\n");
+                sb.append("        }\n");
+            }
+            ci = ci + 1;
+        }
+        sb.append("        return m;\n    }\n\n");
+
+        // toJson() — ALWAYS omits `.hidden()` fields!
+        sb.append("    /// Serializes this model to RFC 8259 JSON, automatically excluding `.hidden()` columns.\n");
+        sb.append("    public func toJson(): string {\n");
+        sb.append("        StringBuilder sb = new StringBuilder();\n");
+        sb.append("        sb.append(\"{\");\n");
+        bool firstField = true;
+        ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            if (!c.isHidden) {
+                if (!firstField) {
+                    sb.append("        sb.append(\",\");\n");
+                }
+                firstField = false;
+                sb.append("        sb.append(" + KestrelCodec.syntraStringLiteral(KestrelCodec.jsonString(c.fieldName) + ":") + ");\n");
+                KestrelCodegen.appendJsonField(
+                    sb,
+                    c.fieldName,
+                    c.syntraType(),
+                    "this." + c.fieldName,
+                    c.isNullable(),
+                    "this.has" + KestrelCodec.toPascalCase(c.fieldName)
+                );
+            }
+            ci = ci + 1;
+        }
+        sb.append("        sb.append(\"}\");\n");
+        sb.append("        return sb.toString();\n    }\n}\n\n");
+    }
+
+    private static func emitRelationGroupClass(
+        StringBuilder sb,
+        string groupClassName,
+        KestrelTable ownerTbl,
+        KestrelColumn ownerPk,
+        KestrelTable targetTbl
+    ): void {
+        string tm = targetTbl.modelName;
+        string pkType = ownerPk.syntraType();
+        sb.append("public class " + groupClassName + " {\n");
+        sb.append("    private Map<string, " + tm + "[]> grouped;\n\n");
+        sb.append("    new() {\n");
+        sb.append("        this.grouped = new Map<string, " + tm + "[]>();\n");
+        sb.append("    }\n\n");
+        sb.append("    public func addItem(string ownerKey, " + tm + " item): void {\n");
+        sb.append("        if (this.grouped.has(ownerKey)) {\n");
+        sb.append("            " + tm + "[] cur = this.grouped.get(ownerKey);\n");
+        sb.append("            cur.push(item);\n");
+        sb.append("            this.grouped.set(ownerKey, cur);\n");
+        sb.append("        } else {\n");
+        sb.append("            " + tm + "[] list = [item];\n");
+        sb.append("            this.grouped.set(ownerKey, list);\n");
+        sb.append("        }\n");
+        sb.append("    }\n\n");
+        sb.append("    public func for" + ownerTbl.modelName + "(" + pkType + " ownerId): " + tm + "[] {\n");
+        sb.append("        string key = \"\" + ownerId;\n");
+        sb.append("        if (this.grouped.has(key)) {\n");
+        sb.append("            return this.grouped.get(key);\n");
+        sb.append("        }\n");
+        sb.append("        return [];\n");
+        sb.append("    }\n}\n\n");
+    }
+
+    private static func emitTableBuildersAndRepo(
+        StringBuilder sb,
+        KestrelSchema schema,
+        KestrelTable tbl,
+        Map<string, string> relGroupClassNames
+    ): void {
+        string m = tbl.modelName;
+        KestrelColumn[] pks = tbl.primaryKeyColumns();
+        bool singlePk = (pks.length() == 1);
+
+        // ── A. `<Model>Row` for createMany ──
+        sb.append("public class " + m + "Row {\n");
+        int ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            string pCap = KestrelCodec.toPascalCase(c.fieldName);
+            sb.append("    public bool set" + pCap + ";\n");
+            sb.append("    public " + c.syntraType() + " val" + pCap + ";\n");
+            ci = ci + 1;
+        }
+        sb.append("\n    new() {\n");
+        ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            string pCap = KestrelCodec.toPascalCase(c.fieldName);
+            sb.append("        this.set" + pCap + " = false;\n");
+            sb.append("        this.val" + pCap + " = " + KestrelCodegen.defaultValExpr(c.syntraType()) + ";\n");
+            ci = ci + 1;
+        }
+        sb.append("    }\n\n");
+        sb.append("    public static func newRow(): " + m + "Row {\n");
+        sb.append("        return new " + m + "Row();\n");
+        sb.append("    }\n");
+        ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            string pCap = KestrelCodec.toPascalCase(c.fieldName);
+            sb.append("\n    public func " + c.fieldName + "(" + c.syntraType() + " v): " + m + "Row {\n");
+            sb.append("        this.set" + pCap + " = true;\n");
+            sb.append("        this.val" + pCap + " = v;\n");
+            sb.append("        return this;\n");
+            sb.append("    }\n");
+            ci = ci + 1;
+        }
+        sb.append("}\n\n");
+
+        // ── B. `<Model>CreateBuilder` ──
+        sb.append("public class " + m + "CreateBuilder {\n");
+        sb.append("    private KestrelEngine eng;\n");
+        sb.append("    private bool includeHidden;\n");
+        sb.append("    private " + m + "Row data;\n\n");
+        sb.append("    new(KestrelEngine eng, bool includeHidden) {\n");
+        sb.append("        this.eng = eng;\n");
+        sb.append("        this.includeHidden = includeHidden;\n");
+        sb.append("        this.data = new " + m + "Row();\n");
+        sb.append("    }\n");
+        ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            sb.append("\n    public func " + c.fieldName + "(" + c.syntraType() + " v): " + m + "CreateBuilder {\n");
+            sb.append("        this.data." + c.fieldName + "(v);\n");
+            sb.append("        return this;\n");
+            sb.append("    }\n");
+            ci = ci + 1;
+        }
+
+        // .save()
+        sb.append("\n    public func save(): " + m + " {\n");
+        sb.append("        Dialect d = this.eng.dialect();\n");
+        sb.append("        string[] colNames = [];\n");
+        sb.append("        string[] phs = [];\n");
+        sb.append("        Param[] binds = [];\n");
+        // Auto-generate UUIDv4 for .defaultRandom() columns if omitted
+        ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            string pCap = KestrelCodec.toPascalCase(c.fieldName);
+            if (c.isDefaultRandom) {
+                sb.append("        if (!this.data.set" + pCap + ") {\n");
+                sb.append("            this.data.set" + pCap + " = true;\n");
+                sb.append("            this.data.val" + pCap + " = KestrelCodec.uuidV4();\n");
+                sb.append("        }\n");
+            }
+            if (c.isRequiredOnCreate()) {
+                sb.append("        if (!this.data.set" + pCap + ") {\n");
+                sb.append("            throw new DatabaseError(\"[KESTREL_NOT_NULL] Missing required field '" + tbl.name + "." + c.fieldName + "'\");\n");
+                sb.append("        }\n");
+            }
+            if (c.kind == "enum" && c.enumTypeName != "") {
+                sb.append("        if (this.data.set" + pCap + " && !" + c.enumTypeName + ".isValid(this.data.val" + pCap + ")) {\n");
+                sb.append("            throw new DatabaseError(\"[KESTREL_CHECK] Invalid enum value for '" + tbl.name + "." + c.fieldName + "': \" + this.data.val" + pCap + ");\n");
+                sb.append("        }\n");
+            }
+            sb.append("        if (this.data.set" + pCap + ") {\n");
+            sb.append("            colNames.push(d.quoteIdent(" + KestrelCodec.jsonString(c.columnName) + "));\n");
+            sb.append("            phs.push(\"?\");\n");
+            sb.append("            binds.push(" + KestrelCodegen.paramExpr(c.kind, c.syntraType(), "this.data.val" + pCap) + ");\n");
+            sb.append("        }\n");
+            ci = ci + 1;
+        }
+        sb.append("        string sql = \"\";\n");
+        sb.append("        if (colNames.length() == 0) {\n");
+        sb.append("            if (this.eng.dialectName() == \"mysql\") {\n");
+        sb.append("                sql = \"INSERT INTO \" + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(tbl.dbName) + ") + \" () VALUES ()\";\n");
+        sb.append("            } else {\n");
+        sb.append("                sql = \"INSERT INTO \" + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(tbl.dbName) + ") + \" DEFAULT VALUES\";\n");
+        sb.append("            }\n");
+        sb.append("        } else {\n");
+        sb.append("            sql = \"INSERT INTO \" + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(tbl.dbName) + ") + \" (\" + colNames.join(\", \") + \") VALUES (\" + phs.join(\", \") + \")\";\n");
+        sb.append("        }\n");
+        if (singlePk) {
+            KestrelColumn pk = pks[0];
+            string pkCap = KestrelCodec.toPascalCase(pk.fieldName);
+            if (pk.isAutoIncrement) {
+                sb.append("        if (this.eng.dialectName() == \"postgres\") {\n");
+                sb.append("            Rows insRows = this.eng.query(sql + \" RETURNING \" + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(pk.columnName) + "), binds);\n");
+                sb.append("            int newId = insRows.at(0).getInt(" + KestrelCodec.syntraStringLiteral(pk.columnName) + ");\n");
+                sb.append("            return new " + m + "Repo(this.eng, this.includeHidden, true).get(newId);\n");
+                sb.append("        }\n");
+                sb.append("        ExecResult er = this.eng.execute(sql, binds);\n");
+                sb.append("        int newId = er.lastInsertId;\n");
+                sb.append("        if (this.data.set" + pkCap + ") {\n");
+                sb.append("            newId = this.data.val" + pkCap + ";\n");
+                sb.append("        }\n");
+                sb.append("        return new " + m + "Repo(this.eng, this.includeHidden, true).get(newId);\n");
+            } else {
+                sb.append("        this.eng.execute(sql, binds);\n");
+                sb.append("        return new " + m + "Repo(this.eng, this.includeHidden, true).get(this.data.val" + pkCap + ");\n");
+            }
+        } else {
+            sb.append("        this.eng.execute(sql, binds);\n");
+            // Fetch back the inserted composite-PK row with server defaults populated
+            sb.append("        string[] pkWhere = [];\n");
+            sb.append("        Param[] pkBinds = [];\n");
+            int pki = 0;
+            while (pki < pks.length()) {
+                KestrelColumn pkc = pks[pki];
+                string pkCap = KestrelCodec.toPascalCase(pkc.fieldName);
+                sb.append("        pkWhere.push(d.quoteIdent(" + KestrelCodec.syntraStringLiteral(pkc.columnName) + ") + \" = ?\");\n");
+                sb.append("        pkBinds.push(" + KestrelCodegen.paramExpr(pkc.kind, pkc.syntraType(), "this.data.val" + pkCap) + ");\n");
+                pki = pki + 1;
+            }
+            sb.append("        " + m + "Repo cRepo = new " + m + "Repo(this.eng, this.includeHidden, true);\n");
+            sb.append("        string selSql = \"SELECT \" + cRepo.selectAliasedColumns(d, \"t\") + \" FROM \" + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(tbl.dbName) + ") + \" t WHERE \" + pkWhere.join(\" AND \") + \" LIMIT 1\";\n");
+            sb.append("        Rows cRows = this.eng.query(selSql, pkBinds);\n");
+            sb.append("        if (cRows.length() > 0) {\n");
+            sb.append("            return " + m + ".fromRow(cRows.at(0), this.includeHidden);\n");
+            sb.append("        }\n");
+            sb.append("        " + m + " fallback = new " + m + "();\n");
+            ci = 0;
+            while (ci < tbl.columns.length()) {
+                KestrelColumn c = tbl.columns[ci];
+                string pCap = KestrelCodec.toPascalCase(c.fieldName);
+                sb.append("        if (this.data.set" + pCap + ") { fallback." + c.fieldName + " = this.data.val" + pCap + ";");
+                if (c.isNullable()) {
+                    sb.append(" fallback.has" + pCap + " = true;");
+                }
+                sb.append(" }\n");
+                ci = ci + 1;
+            }
+            sb.append("        return fallback;\n");
+        }
+        sb.append("    }\n}\n\n");
+
+        // ── C. `<Model>CreateManyBuilder` (chunked safely for SQLite bind limits) ──
+        sb.append("public class " + m + "CreateManyBuilder {\n");
+        sb.append("    private KestrelEngine eng;\n");
+        sb.append("    private " + m + "Row[] rows;\n");
+        sb.append("    private bool ignoreDups;\n\n");
+        sb.append("    new(KestrelEngine eng, " + m + "Row[] rows) {\n");
+        sb.append("        this.eng = eng;\n");
+        sb.append("        this.rows = rows;\n");
+        sb.append("        this.ignoreDups = false;\n");
+        sb.append("    }\n\n");
+        sb.append("    public func skipDuplicates(): " + m + "CreateManyBuilder {\n");
+        sb.append("        this.ignoreDups = true;\n");
+        sb.append("        return this;\n");
+        sb.append("    }\n\n");
+        sb.append("    public func save(): int {\n");
+        sb.append("        if (this.rows.length() == 0) {\n");
+        sb.append("            return 0;\n");
+        sb.append("        }\n");
+        sb.append("        Dialect d = this.eng.dialect();\n");
+        sb.append("        int[] totalBox = [0];\n");
+        sb.append("        " + m + "Row[] items = this.rows;\n");
+        sb.append("        bool skipDups = this.ignoreDups;\n");
+        sb.append("        this.eng.transaction((KestrelEngine tx) => {\n");
+        sb.append("            int i = 0;\n");
+        sb.append("            while (i < items.length()) {\n");
+        sb.append("                " + m + "Row item = items[i];\n");
+        sb.append("                string[] colNames = [];\n");
+        sb.append("                string[] phs = [];\n");
+        sb.append("                Param[] binds = [];\n");
+        ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            string pCap = KestrelCodec.toPascalCase(c.fieldName);
+            if (c.isDefaultRandom) {
+                sb.append("                if (!item.set" + pCap + ") {\n");
+                sb.append("                    item.set" + pCap + " = true;\n");
+                sb.append("                    item.val" + pCap + " = KestrelCodec.uuidV4();\n");
+                sb.append("                }\n");
+            }
+            if (c.isRequiredOnCreate()) {
+                sb.append("                if (!item.set" + pCap + ") {\n");
+                sb.append("                    throw new DatabaseError(\"[KESTREL_NOT_NULL] Missing required field '" + tbl.name + "." + c.fieldName + "' in createMany row \" + i);\n");
+                sb.append("                }\n");
+            }
+            if (c.kind == "enum" && c.enumTypeName != "") {
+                sb.append("                if (item.set" + pCap + " && !" + c.enumTypeName + ".isValid(item.val" + pCap + ")) {\n");
+                sb.append("                    throw new DatabaseError(\"[KESTREL_CHECK] Invalid enum value for '" + tbl.name + "." + c.fieldName + "' in createMany row \" + i + \": \" + item.val" + pCap + ");\n");
+                sb.append("                }\n");
+            }
+            sb.append("                if (item.set" + pCap + ") {\n");
+            sb.append("                    colNames.push(d.quoteIdent(" + KestrelCodec.syntraStringLiteral(c.columnName) + "));\n");
+            sb.append("                    phs.push(\"?\");\n");
+            sb.append("                    binds.push(" + KestrelCodegen.paramExpr(c.kind, c.syntraType(), "item.val" + pCap) + ");\n");
+            sb.append("                }\n");
+            ci = ci + 1;
+        }
+        sb.append("                string prefix = \"INSERT INTO \";\n");
+        sb.append("                string suffix = \"\";\n");
+        sb.append("                if (skipDups) {\n");
+        sb.append("                    if (tx.dialectName() == \"sqlite\") {\n");
+        sb.append("                        prefix = \"INSERT OR IGNORE INTO \";\n");
+        sb.append("                    } else if (tx.dialectName() == \"mysql\") {\n");
+        sb.append("                        prefix = \"INSERT IGNORE INTO \";\n");
+        sb.append("                    } else {\n");
+        sb.append("                        suffix = \" ON CONFLICT DO NOTHING\";\n");
+        sb.append("                    }\n");
+        sb.append("                }\n");
+        sb.append("                string sql = \"\";\n");
+        sb.append("                if (colNames.length() == 0) {\n");
+        sb.append("                    if (tx.dialectName() == \"mysql\") {\n");
+        sb.append("                        sql = prefix + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(tbl.dbName) + ") + \" () VALUES ()\" + suffix;\n");
+        sb.append("                    } else {\n");
+        sb.append("                        sql = prefix + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(tbl.dbName) + ") + \" DEFAULT VALUES\" + suffix;\n");
+        sb.append("                    }\n");
+        sb.append("                } else {\n");
+        sb.append("                    sql = prefix + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(tbl.dbName) + ") + \" (\" + colNames.join(\", \") + \") VALUES (\" + phs.join(\", \") + \")\" + suffix;\n");
+        sb.append("                }\n");
+        sb.append("                ExecResult er = tx.execute(sql, binds);\n");
+        sb.append("                totalBox[0] = totalBox[0] + er.affectedRows;\n");
+        sb.append("                i = i + 1;\n");
+        sb.append("            }\n");
+        sb.append("        });\n");
+        sb.append("        return totalBox[0];\n");
+        sb.append("    }\n}\n\n");
+
+        // ── D. `<Model>UpdateBuilder` (dirty-tracked + `.clear<Nullable>()` + coalesced atomic `.increment<Num>()` / `.decrement<Num>()`) ──
+        if (singlePk) {
+            KestrelColumn pk = pks[0];
+            sb.append("public class " + m + "UpdateBuilder {\n");
+            sb.append("    private KestrelEngine eng;\n");
+            sb.append("    private " + pk.syntraType() + " targetId;\n");
+            sb.append("    private bool includeHidden;\n");
+            sb.append("    private bool includeTrashed;\n");
+            ci = 0;
+            while (ci < tbl.columns.length()) {
+                KestrelColumn c = tbl.columns[ci];
+                if (!c.isPrimaryKey) {
+                    string pCap = KestrelCodec.toPascalCase(c.fieldName);
+                    sb.append("    private bool dirty" + pCap + ";\n");
+                    sb.append("    private bool null" + pCap + ";\n");
+                    sb.append("    private " + c.syntraType() + " val" + pCap + ";\n");
+                    if (c.isNumeric()) {
+                        sb.append("    private bool deltaSet" + pCap + ";\n");
+                        sb.append("    private " + c.syntraType() + " delta" + pCap + ";\n");
+                    }
+                }
+                ci = ci + 1;
+            }
+            sb.append("\n    new(KestrelEngine eng, " + pk.syntraType() + " targetId, bool includeHidden, bool includeTrashed) {\n");
+            sb.append("        this.eng = eng;\n");
+            sb.append("        this.targetId = targetId;\n");
+            sb.append("        this.includeHidden = includeHidden;\n");
+            sb.append("        this.includeTrashed = includeTrashed;\n");
+            ci = 0;
+            while (ci < tbl.columns.length()) {
+                KestrelColumn c = tbl.columns[ci];
+                if (!c.isPrimaryKey) {
+                    string pCap = KestrelCodec.toPascalCase(c.fieldName);
+                    sb.append("        this.dirty" + pCap + " = false;\n");
+                    sb.append("        this.null" + pCap + " = false;\n");
+                    sb.append("        this.val" + pCap + " = " + KestrelCodegen.defaultValExpr(c.syntraType()) + ";\n");
+                    if (c.isNumeric()) {
+                        sb.append("        this.deltaSet" + pCap + " = false;\n");
+                        sb.append("        this.delta" + pCap + " = " + KestrelCodegen.defaultValExpr(c.syntraType()) + ";\n");
+                    }
+                }
+                ci = ci + 1;
+            }
+            sb.append("    }\n");
+
+            ci = 0;
+            while (ci < tbl.columns.length()) {
+                KestrelColumn c = tbl.columns[ci];
+                if (!c.isPrimaryKey) {
+                    string pCap = KestrelCodec.toPascalCase(c.fieldName);
+                    sb.append("\n    public func " + c.fieldName + "(" + c.syntraType() + " v): " + m + "UpdateBuilder {\n");
+                    if (c.kind == "enum" && c.enumTypeName != "") {
+                        sb.append("        if (!" + c.enumTypeName + ".isValid(v)) {\n");
+                        sb.append("            throw new DatabaseError(\"[KESTREL_CHECK] Invalid enum value for '" + tbl.name + "." + c.fieldName + "': \" + v);\n");
+                        sb.append("        }\n");
+                    }
+                    sb.append("        this.dirty" + pCap + " = true;\n");
+                    sb.append("        this.null" + pCap + " = false;\n");
+                    sb.append("        this.val" + pCap + " = v;\n");
+                    if (c.isNumeric()) {
+                        sb.append("        this.deltaSet" + pCap + " = false;\n");
+                        sb.append("        this.delta" + pCap + " = " + KestrelCodegen.defaultValExpr(c.syntraType()) + ";\n");
+                    }
+                    sb.append("        return this;\n");
+                    sb.append("    }\n");
+
+                    if (c.isNullable()) {
+                        sb.append("\n    public func clear" + pCap + "(): " + m + "UpdateBuilder {\n");
+                        sb.append("        this.dirty" + pCap + " = true;\n");
+                        sb.append("        this.null" + pCap + " = true;\n");
+                        if (c.isNumeric()) {
+                            sb.append("        this.deltaSet" + pCap + " = false;\n");
+                            sb.append("        this.delta" + pCap + " = " + KestrelCodegen.defaultValExpr(c.syntraType()) + ";\n");
+                        }
+                        sb.append("        return this;\n");
+                        sb.append("    }\n");
+                    }
+
+                    if (c.isNumeric()) {
+                        string nt = c.syntraType();
+                        sb.append("\n    public func increment" + pCap + "(" + nt + " delta): " + m + "UpdateBuilder {\n");
+                        sb.append("        this.dirty" + pCap + " = false;\n");
+                        sb.append("        this.null" + pCap + " = false;\n");
+                        sb.append("        this.deltaSet" + pCap + " = true;\n");
+                        sb.append("        this.delta" + pCap + " = this.delta" + pCap + " + delta;\n");
+                        sb.append("        return this;\n");
+                        sb.append("    }\n");
+
+                        sb.append("\n    public func decrement" + pCap + "(" + nt + " delta): " + m + "UpdateBuilder {\n");
+                        sb.append("        this.dirty" + pCap + " = false;\n");
+                        sb.append("        this.null" + pCap + " = false;\n");
+                        sb.append("        this.deltaSet" + pCap + " = true;\n");
+                        sb.append("        this.delta" + pCap + " = this.delta" + pCap + " - delta;\n");
+                        sb.append("        return this;\n");
+                        sb.append("    }\n");
+                    }
+                }
+                ci = ci + 1;
+            }
+
+            sb.append("\n    public func save(): " + m + " {\n");
+            sb.append("        Dialect d = this.eng.dialect();\n");
+            sb.append("        string[] setClauses = [];\n");
+            sb.append("        Param[] allParams = [];\n");
+            ci = 0;
+            while (ci < tbl.columns.length()) {
+                KestrelColumn c = tbl.columns[ci];
+                if (!c.isPrimaryKey) {
+                    string pCap = KestrelCodec.toPascalCase(c.fieldName);
+                    string qCol = KestrelCodec.jsonString(c.columnName);
+                    sb.append("        if (this.dirty" + pCap + ") {\n");
+                    sb.append("            if (this.null" + pCap + ") {\n");
+                    sb.append("                setClauses.push(d.quoteIdent(" + qCol + ") + \" = NULL\");\n");
+                    sb.append("            } else {\n");
+                    sb.append("                setClauses.push(d.quoteIdent(" + qCol + ") + \" = ?\");\n");
+                    sb.append("                allParams.push(" + KestrelCodegen.paramExpr(c.kind, c.syntraType(), "this.val" + pCap) + ");\n");
+                    sb.append("            }\n");
+                    sb.append("        }\n");
+                    if (c.isNumeric()) {
+                        sb.append("        if (this.deltaSet" + pCap + ") {\n");
+                        sb.append("            string qc" + pCap + " = d.quoteIdent(" + qCol + ");\n");
+                        sb.append("            setClauses.push(qc" + pCap + " + \" = \" + qc" + pCap + " + \" + ?\");\n");
+                        sb.append("            allParams.push(" + KestrelCodegen.paramExpr(c.kind, c.syntraType(), "this.delta" + pCap) + ");\n");
+                        sb.append("        }\n");
+                    }
+                }
+                ci = ci + 1;
+            }
+            sb.append("        if (setClauses.length() == 0) {\n");
+            sb.append("            return new " + m + "Repo(this.eng, this.includeHidden, this.includeTrashed).get(this.targetId);\n");
+            sb.append("        }\n");
+            sb.append("        allParams.push(" + KestrelCodegen.paramExpr(pk.kind, pk.syntraType(), "this.targetId") + ");\n");
+            sb.append("        string sql = \"UPDATE \" + d.quoteIdent(" + KestrelCodec.jsonString(tbl.dbName) + ") + \" SET \" + setClauses.join(\", \") + \" WHERE \" + d.quoteIdent(" + KestrelCodec.jsonString(pk.columnName) + ") + \" = ?\";\n");
+            Maybe<KestrelColumn> sdOpt = tbl.softDeleteColumn();
+            if (sdOpt.hasValue()) {
+                sb.append("        if (!this.includeTrashed) {\n");
+                sb.append("            sql = sql + \" AND \" + d.quoteIdent(" + KestrelCodec.jsonString(sdOpt.unwrap().columnName) + ") + \" IS NULL\";\n");
+                sb.append("        }\n");
+            }
+            sb.append("        ExecResult er = this.eng.execute(sql, allParams);\n");
+            sb.append("        if (er.affectedRows == 0) {\n");
+            sb.append("            throw new DatabaseError(\"[KESTREL_NOT_FOUND] " + m + " not found for update: \" + this.targetId);\n");
+            sb.append("        }\n");
+            sb.append("        return new " + m + "Repo(this.eng, this.includeHidden, this.includeTrashed).get(this.targetId);\n");
+            sb.append("    }\n}\n\n");
+        }
+
+        // ── E. `<Model>UpsertBy<Unique>Builder` per `.unique()` non-PK column ──
+        ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn uCol = tbl.columns[ci];
+            if (uCol.isUnique && !uCol.isPrimaryKey) {
+                KestrelCodegen.emitUpsertBuilder(sb, tbl, uCol);
+            }
+            ci = ci + 1;
+        }
+
+        // ── F. `<Model>Repo` ──
+        KestrelCodegen.emitRepoClass(sb, schema, tbl, relGroupClassNames);
+    }
+
+    private static func emitUpsertBuilder(StringBuilder sb, KestrelTable tbl, KestrelColumn uCol): void {
+        string m = tbl.modelName;
+        string uCap = KestrelCodec.toPascalCase(uCol.fieldName);
+        string cls = m + "UpsertBy" + uCap + "Builder";
+
+        sb.append("public class " + cls + " {\n");
+        sb.append("    private KestrelEngine eng;\n");
+        sb.append("    private bool includeHidden;\n");
+        sb.append("    private " + uCol.syntraType() + " conflictVal;\n");
+        sb.append("    private bool inUpdateMode;\n");
+        sb.append("    private " + m + "Row crtData;\n");
+        sb.append("    private string[] updCols;\n");
+        sb.append("    private Param[] updParams;\n");
+        sb.append("    private Map<string, int> updColPos;\n\n");
+
+        sb.append("    new(KestrelEngine eng, " + uCol.syntraType() + " conflictVal, bool includeHidden) {\n");
+        sb.append("        this.eng = eng;\n");
+        sb.append("        this.includeHidden = includeHidden;\n");
+        sb.append("        this.conflictVal = conflictVal;\n");
+        sb.append("        this.inUpdateMode = false;\n");
+        sb.append("        this.crtData = new " + m + "Row();\n");
+        sb.append("        this.crtData." + uCol.fieldName + "(conflictVal);\n");
+        sb.append("        this.updCols = [];\n");
+        sb.append("        this.updParams = [];\n");
+        sb.append("        this.updColPos = new Map<string, int>();\n");
+        sb.append("    }\n\n");
+
+        sb.append("    public func onCreate(): " + cls + " {\n");
+        sb.append("        this.inUpdateMode = false;\n");
+        sb.append("        return this;\n");
+        sb.append("    }\n\n");
+
+        sb.append("    public func onUpdate(): " + cls + " {\n");
+        sb.append("        this.inUpdateMode = true;\n");
+        sb.append("        return this;\n");
+        sb.append("    }\n");
+
+        int ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            string qCol = KestrelCodec.syntraStringLiteral(c.columnName);
+            sb.append("\n    public func " + c.fieldName + "(" + c.syntraType() + " v): " + cls + " {\n");
+            if (c.kind == "enum" && c.enumTypeName != "") {
+                sb.append("        if (!" + c.enumTypeName + ".isValid(v)) {\n");
+                sb.append("            throw new DatabaseError(\"[KESTREL_CHECK] Invalid enum value for '" + tbl.name + "." + c.fieldName + "': \" + v);\n");
+                sb.append("        }\n");
+            }
+            sb.append("        if (this.inUpdateMode) {\n");
+            sb.append("            if (this.updColPos.has(" + qCol + ")) {\n");
+            sb.append("                int idx = this.updColPos.get(" + qCol + ");\n");
+            sb.append("                this.updParams[idx] = " + KestrelCodegen.paramExpr(c.kind, c.syntraType(), "v") + ";\n");
+            sb.append("            } else {\n");
+            sb.append("                this.updColPos.set(" + qCol + ", this.updCols.length());\n");
+            sb.append("                this.updCols.push(this.eng.dialect().quoteIdent(" + qCol + ") + \" = ?\");\n");
+            sb.append("                this.updParams.push(" + KestrelCodegen.paramExpr(c.kind, c.syntraType(), "v") + ");\n");
+            sb.append("            }\n");
+            sb.append("        } else {\n");
+            sb.append("            this.crtData." + c.fieldName + "(v);\n");
+            sb.append("        }\n");
+            sb.append("        return this;\n");
+            sb.append("    }\n");
+            ci = ci + 1;
+        }
+
+        sb.append("\n    public func save(): " + m + " {\n");
+        sb.append("        Dialect d = this.eng.dialect();\n");
+        sb.append("        string[] colNames = [];\n");
+        sb.append("        string[] phs = [];\n");
+        sb.append("        Param[] binds = [];\n");
+        ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            string pCap = KestrelCodec.toPascalCase(c.fieldName);
+            if (c.isDefaultRandom) {
+                sb.append("        if (!this.crtData.set" + pCap + ") {\n");
+                sb.append("            this.crtData.set" + pCap + " = true;\n");
+                sb.append("            this.crtData.val" + pCap + " = KestrelCodec.uuidV4();\n");
+                sb.append("        }\n");
+            }
+            sb.append("        if (this.crtData.set" + pCap + ") {\n");
+            sb.append("            colNames.push(d.quoteIdent(" + KestrelCodec.jsonString(c.columnName) + "));\n");
+            sb.append("            phs.push(\"?\");\n");
+            sb.append("            binds.push(" + KestrelCodegen.paramExpr(c.kind, c.syntraType(), "this.crtData.val" + pCap) + ");\n");
+            sb.append("        }\n");
+            ci = ci + 1;
+        }
+        sb.append("        string sql = \"INSERT INTO \" + d.quoteIdent(" + KestrelCodec.jsonString(tbl.dbName) + ") + \" (\" + colNames.join(\", \") + \") VALUES (\" + phs.join(\", \") + \")\";\n");
+        sb.append("        if (this.updCols.length() > 0) {\n");
+        sb.append("            int ui = 0;\n");
+        sb.append("            while (ui < this.updParams.length()) {\n");
+        sb.append("                binds.push(this.updParams[ui]);\n");
+        sb.append("                ui = ui + 1;\n");
+        sb.append("            }\n");
+        sb.append("            if (this.eng.dialectName() == \"mysql\") {\n");
+        sb.append("                sql = sql + \" ON DUPLICATE KEY UPDATE \" + this.updCols.join(\", \");\n");
+        sb.append("            } else {\n");
+        sb.append("                sql = sql + \" ON CONFLICT (\" + d.quoteIdent(" + KestrelCodec.jsonString(uCol.columnName) + ") + \") DO UPDATE SET \" + this.updCols.join(\", \");\n");
+        sb.append("            }\n");
+        sb.append("        } else {\n");
+        sb.append("            if (this.eng.dialectName() == \"mysql\") {\n");
+        sb.append("                string qc = d.quoteIdent(" + KestrelCodec.jsonString(uCol.columnName) + ");\n");
+        sb.append("                sql = sql + \" ON DUPLICATE KEY UPDATE \" + qc + \" = \" + qc;\n");
+        sb.append("            } else {\n");
+        sb.append("                sql = sql + \" ON CONFLICT (\" + d.quoteIdent(" + KestrelCodec.jsonString(uCol.columnName) + ") + \") DO NOTHING\";\n");
+        sb.append("            }\n");
+        sb.append("        }\n");
+        sb.append("        this.eng.execute(sql, binds);\n");
+        sb.append("        return new " + m + "Repo(this.eng, this.includeHidden, true).findBy" + uCap + "(this.conflictVal).orThrow(\"Upsert failed to load " + m + "\");\n");
+        sb.append("    }\n}\n\n");
+    }
+
+    private static func emitRepoClass(
+        StringBuilder sb,
+        KestrelSchema schema,
+        KestrelTable tbl,
+        Map<string, string> relGroupClassNames
+    ): void {
+        string m = tbl.modelName;
+        KestrelColumn[] pks = tbl.primaryKeyColumns();
+        bool singlePk = (pks.length() == 1);
+        Maybe<KestrelColumn> sdOpt = tbl.softDeleteColumn();
+
+        sb.append("public class " + m + "Repo {\n");
+        sb.append("    private KestrelEngine eng;\n");
+        sb.append("    private bool includeHidden;\n");
+        sb.append("    private bool includeTrashed;\n\n");
+
+        sb.append("    new(KestrelEngine eng, bool includeHidden, bool includeTrashed) {\n");
+        sb.append("        this.eng = eng;\n");
+        sb.append("        this.includeHidden = includeHidden;\n");
+        sb.append("        this.includeTrashed = includeTrashed;\n");
+        sb.append("    }\n\n");
+
+        sb.append("    public func withHidden(): " + m + "Repo {\n");
+        sb.append("        return new " + m + "Repo(this.eng, true, this.includeTrashed);\n");
+        sb.append("    }\n\n");
+
+        sb.append("    public func withTrashed(): " + m + "Repo {\n");
+        sb.append("        return new " + m + "Repo(this.eng, this.includeHidden, true);\n");
+        sb.append("    }\n\n");
+
+        // Column projection helper respecting `.hidden()`!
+        sb.append("    private func selectColumns(Dialect d): string {\n");
+        sb.append("        string[] cols = [];\n");
+        int ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            if (c.isHidden) {
+                sb.append("        if (this.includeHidden) {\n");
+                sb.append("            cols.push(d.quoteIdent(" + KestrelCodec.jsonString(c.columnName) + "));\n");
+                sb.append("        }\n");
+            } else {
+                sb.append("        cols.push(d.quoteIdent(" + KestrelCodec.jsonString(c.columnName) + "));\n");
+            }
+            ci = ci + 1;
+        }
+        sb.append("        return cols.join(\", \");\n");
+        sb.append("    }\n\n");
+
+        // Prefixed column projection helper (for M:N JOINs)
+        sb.append("    public func selectAliasedColumns(Dialect d, string alias): string {\n");
+        sb.append("        string[] cols = [];\n");
+        ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn c = tbl.columns[ci];
+            if (c.isHidden) {
+                sb.append("        if (this.includeHidden) {\n");
+                sb.append("            cols.push(alias + \".\" + d.quoteIdent(" + KestrelCodec.jsonString(c.columnName) + "));\n");
+                sb.append("        }\n");
+            } else {
+                sb.append("        cols.push(alias + \".\" + d.quoteIdent(" + KestrelCodec.jsonString(c.columnName) + "));\n");
+            }
+            ci = ci + 1;
+        }
+        sb.append("        return cols.join(\", \");\n");
+        sb.append("    }\n\n");
+
+        if (singlePk) {
+            KestrelColumn pk = pks[0];
+            string pkType = pk.syntraType();
+            string qPk = KestrelCodec.jsonString(pk.columnName);
+
+            // find(id): Maybe<Model>
+            sb.append("    public func find(" + pkType + " id): Maybe<" + m + "> {\n");
+            sb.append("        Dialect d = this.eng.dialect();\n");
+            sb.append("        string sql = \"SELECT \" + this.selectColumns(d) + \" FROM \" + d.quoteIdent(" + KestrelCodec.jsonString(tbl.dbName) + ") + \" WHERE \" + d.quoteIdent(" + qPk + ") + \" = ?\";\n");
+            if (sdOpt.hasValue()) {
+                sb.append("        if (!this.includeTrashed) {\n");
+                sb.append("            sql = sql + \" AND \" + d.quoteIdent(" + KestrelCodec.jsonString(sdOpt.unwrap().columnName) + ") + \" IS NULL\";\n");
+                sb.append("        }\n");
+            }
+            sb.append("        sql = sql + \" LIMIT 1\";\n");
+            sb.append("        Rows rows = this.eng.query(sql, [" + KestrelCodegen.paramExpr(pk.kind, pkType, "id") + "]);\n");
+            sb.append("        Maybe<" + m + "> res = new Maybe<" + m + ">();\n");
+            sb.append("        if (rows.length() > 0) {\n");
+            sb.append("            res.set(" + m + ".fromRow(rows.at(0), this.includeHidden));\n");
+            sb.append("        }\n");
+            sb.append("        return res;\n");
+            sb.append("    }\n\n");
+
+            // get(id): Model
+            sb.append("    public func get(" + pkType + " id): " + m + " {\n");
+            sb.append("        return this.find(id).orThrow(\"" + m + " not found: \" + id);\n");
+            sb.append("    }\n\n");
+        }
+
+        // findBy<Unique>(val): Maybe<Model> for every `.unique()` column
+        ci = 0;
+        while (ci < tbl.columns.length()) {
+            KestrelColumn uCol = tbl.columns[ci];
+            if (uCol.isUnique && !uCol.isPrimaryKey) {
+                string uCap = KestrelCodec.toPascalCase(uCol.fieldName);
+                sb.append("    public func findBy" + uCap + "(" + uCol.syntraType() + " val): Maybe<" + m + "> {\n");
+                sb.append("        Dialect d = this.eng.dialect();\n");
+                sb.append("        string sql = \"SELECT \" + this.selectColumns(d) + \" FROM \" + d.quoteIdent(" + KestrelCodec.jsonString(tbl.dbName) + ") + \" WHERE \" + d.quoteIdent(" + KestrelCodec.jsonString(uCol.columnName) + ") + \" = ?\";\n");
+                if (sdOpt.hasValue()) {
+                    sb.append("        if (!this.includeTrashed) {\n");
+                    sb.append("            sql = sql + \" AND \" + d.quoteIdent(" + KestrelCodec.jsonString(sdOpt.unwrap().columnName) + ") + \" IS NULL\";\n");
+                    sb.append("        }\n");
+                }
+                sb.append("        sql = sql + \" LIMIT 1\";\n");
+                sb.append("        Rows rows = this.eng.query(sql, [" + KestrelCodegen.paramExpr(uCol.kind, uCol.syntraType(), "val") + "]);\n");
+                sb.append("        Maybe<" + m + "> res = new Maybe<" + m + ">();\n");
+                sb.append("        if (rows.length() > 0) {\n");
+                sb.append("            res.set(" + m + ".fromRow(rows.at(0), this.includeHidden));\n");
+                sb.append("        }\n");
+                sb.append("        return res;\n");
+                sb.append("    }\n\n");
+            }
+            ci = ci + 1;
+        }
+
+        // all(): Model[]
+        sb.append("    public func all(): " + m + "[] {\n");
+        sb.append("        Dialect d = this.eng.dialect();\n");
+        sb.append("        string sql = \"SELECT \" + this.selectColumns(d) + \" FROM \" + d.quoteIdent(" + KestrelCodec.jsonString(tbl.dbName) + ");\n");
+        if (sdOpt.hasValue()) {
+            sb.append("        if (!this.includeTrashed) {\n");
+            sb.append("            sql = sql + \" WHERE \" + d.quoteIdent(" + KestrelCodec.jsonString(sdOpt.unwrap().columnName) + ") + \" IS NULL\";\n");
+            sb.append("        }\n");
+        }
+        sb.append("        Rows rows = this.eng.query(sql, []);\n");
+        sb.append("        " + m + "[] out = [];\n");
+        sb.append("        int i = 0;\n");
+        sb.append("        while (i < rows.length()) {\n");
+        sb.append("            out.push(" + m + ".fromRow(rows.at(i), this.includeHidden));\n");
+        sb.append("            i = i + 1;\n");
+        sb.append("        }\n");
+        sb.append("        return out;\n");
+        sb.append("    }\n\n");
+
+        // count(): int
+        sb.append("    public func count(): int {\n");
+        sb.append("        Dialect d = this.eng.dialect();\n");
+        sb.append("        string sql = \"SELECT COUNT(*) AS cnt FROM \" + d.quoteIdent(" + KestrelCodec.jsonString(tbl.dbName) + ");\n");
+        if (sdOpt.hasValue()) {
+            sb.append("        if (!this.includeTrashed) {\n");
+            sb.append("            sql = sql + \" WHERE \" + d.quoteIdent(" + KestrelCodec.jsonString(sdOpt.unwrap().columnName) + ") + \" IS NULL\";\n");
+            sb.append("        }\n");
+        }
+        sb.append("        Rows rows = this.eng.query(sql, []);\n");
+        sb.append("        if (rows.length() == 0) {\n");
+        sb.append("            return 0;\n");
+        sb.append("        }\n");
+        sb.append("        return rows.at(0).getInt(\"cnt\");\n");
+        sb.append("    }\n\n");
+
+        // create() / createMany()
+        sb.append("    public func create(): " + m + "CreateBuilder {\n");
+        sb.append("        return new " + m + "CreateBuilder(this.eng, this.includeHidden);\n");
+        sb.append("    }\n\n");
+
+        sb.append("    public func createMany(" + m + "Row[] rows): " + m + "CreateManyBuilder {\n");
+        sb.append("        return new " + m + "CreateManyBuilder(this.eng, rows);\n");
+        sb.append("    }\n\n");
+
+        if (singlePk) {
+            KestrelColumn pk = pks[0];
+            string pkType = pk.syntraType();
+            string qPk = KestrelCodec.jsonString(pk.columnName);
+
+            sb.append("    public func update(" + pkType + " id): " + m + "UpdateBuilder {\n");
+            sb.append("        return new " + m + "UpdateBuilder(this.eng, id, this.includeHidden, this.includeTrashed);\n");
+            sb.append("    }\n\n");
+
+            // upsertBy<Unique>
+            ci = 0;
+            while (ci < tbl.columns.length()) {
+                KestrelColumn uCol = tbl.columns[ci];
+                if (uCol.isUnique && !uCol.isPrimaryKey) {
+                    string uCap = KestrelCodec.toPascalCase(uCol.fieldName);
+                    sb.append("    public func upsertBy" + uCap + "(" + uCol.syntraType() + " val): " + m + "UpsertBy" + uCap + "Builder {\n");
+                    sb.append("        return new " + m + "UpsertBy" + uCap + "Builder(this.eng, val, this.includeHidden);\n");
+                    sb.append("    }\n\n");
+                }
+                ci = ci + 1;
+            }
+
+            // softDelete & restore (when table has .softDelete())
+            if (sdOpt.hasValue()) {
+                KestrelColumn sd = sdOpt.unwrap();
+                string qSd = KestrelCodec.jsonString(sd.columnName);
+                sb.append("    public func softDelete(" + pkType + " id): void {\n");
+                sb.append("        Dialect d = this.eng.dialect();\n");
+                sb.append("        string sql = \"UPDATE \" + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(tbl.dbName) + ") + \" SET \" + d.quoteIdent(" + qSd + ") + \" = ? WHERE \" + d.quoteIdent(" + qPk + ") + \" = ? AND \" + d.quoteIdent(" + qSd + ") + \" IS NULL\";\n");
+                sb.append("        this.eng.execute(sql, [Param.ofAutoText(KestrelCodec.nowForDialect(this.eng.dialectName())), " + KestrelCodegen.paramExpr(pk.kind, pkType, "id") + "]);\n");
+                sb.append("    }\n\n");
+
+                sb.append("    public func restore(" + pkType + " id): void {\n");
+                sb.append("        Dialect d = this.eng.dialect();\n");
+                sb.append("        string sql = \"UPDATE \" + d.quoteIdent(" + KestrelCodec.jsonString(tbl.dbName) + ") + \" SET \" + d.quoteIdent(" + qSd + ") + \" = NULL WHERE \" + d.quoteIdent(" + qPk + ") + \" = ?\";\n");
+                sb.append("        this.eng.execute(sql, [" + KestrelCodegen.paramExpr(pk.kind, pkType, "id") + "]);\n");
+                sb.append("    }\n\n");
+            }
+
+            // delete (hard delete)
+            sb.append("    public func delete(" + pkType + " id): void {\n");
+            sb.append("        Dialect d = this.eng.dialect();\n");
+            sb.append("        string sql = \"DELETE FROM \" + d.quoteIdent(" + KestrelCodec.jsonString(tbl.dbName) + ") + \" WHERE \" + d.quoteIdent(" + qPk + ") + \" = ?\";\n");
+            sb.append("        this.eng.execute(sql, [" + KestrelCodegen.paramExpr(pk.kind, pkType, "id") + "]);\n");
+            sb.append("    }\n\n");
+        }
+
+        // ── Inline Relation & Batch Loader Methods ──
+        int ri = 0;
+        while (ri < tbl.relations.length()) {
+            KestrelRelation rel = tbl.relations[ri];
+            Maybe<KestrelTable> targetOpt = schema.findTable(rel.targetTable);
+            if (targetOpt.hasValue() && singlePk) {
+                KestrelCodegen.emitRelationMethods(sb, tbl, pks[0], rel, targetOpt.unwrap(), relGroupClassNames);
+            }
+            ri = ri + 1;
+        }
+
+        sb.append("}\n\n");
+    }
+
+    private static func emitRelationMethods(
+        StringBuilder sb,
+        KestrelTable ownerTbl,
+        KestrelColumn ownerPk,
+        KestrelRelation rel,
+        KestrelTable targetTbl,
+        Map<string, string> relGroupClassNames
+    ): void {
+        string om = ownerTbl.modelName;
+        string tm = targetTbl.modelName;
+        string relName = rel.fieldName;
+        string relPascal = KestrelCodec.toPascalCase(relName);
+        Maybe<KestrelColumn> targetSd = targetTbl.softDeleteColumn();
+
+        if (rel.kind == "hasOne") {
+            KestrelColumn fkCol = targetTbl.findColumnByField(rel.targetField).unwrap();
+            sb.append("    public func " + relName + "Of(" + om + " item): Maybe<" + tm + "> {\n");
+            sb.append("        Dialect d = this.eng.dialect();\n");
+            sb.append("        " + tm + "Repo tRepo = new " + tm + "Repo(this.eng, false, this.includeTrashed);\n");
+            sb.append("        string sql = \"SELECT \" + tRepo.selectAliasedColumns(d, \"t\") + \" FROM \" + d.quoteIdent(" + KestrelCodec.jsonString(targetTbl.dbName) + ") + \" t WHERE t.\" + d.quoteIdent(" + KestrelCodec.jsonString(fkCol.columnName) + ") + \" = ?\";\n");
+            if (targetSd.hasValue()) {
+                sb.append("        if (!this.includeTrashed) {\n");
+                sb.append("            sql = sql + \" AND t.\" + d.quoteIdent(" + KestrelCodec.jsonString(targetSd.unwrap().columnName) + ") + \" IS NULL\";\n");
+                sb.append("        }\n");
+            }
+            sb.append("        sql = sql + \" LIMIT 1\";\n");
+            sb.append("        Rows rows = this.eng.query(sql, [" + KestrelCodegen.paramExpr(ownerPk.kind, ownerPk.syntraType(), "item." + ownerPk.fieldName) + "]);\n");
+            sb.append("        Maybe<" + tm + "> res = new Maybe<" + tm + ">();\n");
+            sb.append("        if (rows.length() > 0) {\n");
+            sb.append("            res.set(" + tm + ".fromRow(rows.at(0), false));\n");
+            sb.append("        }\n");
+            sb.append("        return res;\n");
+            sb.append("    }\n\n");
+            return;
+        }
+
+        if (rel.kind == "hasMany") {
+            KestrelColumn fkCol = targetTbl.findColumnByField(rel.targetField).unwrap();
+            string groupClass = relGroupClassNames.get(ownerTbl.name + "." + rel.fieldName);
+
+            // 1. Single-owner loader: `postsOf(User item): Post[]`
+            sb.append("    public func " + relName + "Of(" + om + " item): " + tm + "[] {\n");
+            sb.append("        Dialect d = this.eng.dialect();\n");
+            sb.append("        " + tm + "Repo tRepo = new " + tm + "Repo(this.eng, false, this.includeTrashed);\n");
+            sb.append("        string sql = \"SELECT \" + tRepo.selectAliasedColumns(d, \"t\") + \" FROM \" + d.quoteIdent(" + KestrelCodec.jsonString(targetTbl.dbName) + ") + \" t WHERE t.\" + d.quoteIdent(" + KestrelCodec.jsonString(fkCol.columnName) + ") + \" = ?\";\n");
+            if (targetSd.hasValue()) {
+                sb.append("        if (!this.includeTrashed) {\n");
+                sb.append("            sql = sql + \" AND t.\" + d.quoteIdent(" + KestrelCodec.jsonString(targetSd.unwrap().columnName) + ") + \" IS NULL\";\n");
+                sb.append("        }\n");
+            }
+            sb.append("        Rows rows = this.eng.query(sql, [" + KestrelCodegen.paramExpr(ownerPk.kind, ownerPk.syntraType(), "item." + ownerPk.fieldName) + "]);\n");
+            sb.append("        " + tm + "[] out = [];\n");
+            sb.append("        int i = 0;\n");
+            sb.append("        while (i < rows.length()) {\n");
+            sb.append("            out.push(" + tm + ".fromRow(rows.at(i), false));\n");
+            sb.append("            i = i + 1;\n");
+            sb.append("        }\n");
+            sb.append("        return out;\n");
+            sb.append("    }\n\n");
+
+            // 2. N+1-free chunked batch loader: `loadPosts(User[] items): PostGroups` (500-ID chunks!)
+            sb.append("    public func load" + relPascal + "(" + om + "[] items): " + groupClass + " {\n");
+            sb.append("        " + groupClass + " groups = new " + groupClass + "();\n");
+            sb.append("        if (items.length() == 0) {\n");
+            sb.append("            return groups;\n");
+            sb.append("        }\n");
+            sb.append("        Dialect d = this.eng.dialect();\n");
+            sb.append("        " + tm + "Repo tRepo = new " + tm + "Repo(this.eng, false, this.includeTrashed);\n");
+            sb.append("        int offset = 0;\n");
+            sb.append("        while (offset < items.length()) {\n");
+            sb.append("            int end = offset + 500;\n");
+            sb.append("            if (end > items.length()) {\n");
+            sb.append("                end = items.length();\n");
+            sb.append("            }\n");
+            sb.append("            string[] phs = [];\n");
+            sb.append("            Param[] binds = [];\n");
+            sb.append("            int k = offset;\n");
+            sb.append("            while (k < end) {\n");
+            sb.append("                phs.push(\"?\");\n");
+            sb.append("                binds.push(" + KestrelCodegen.paramExpr(ownerPk.kind, ownerPk.syntraType(), "items[k]." + ownerPk.fieldName) + ");\n");
+            sb.append("                k = k + 1;\n");
+            sb.append("            }\n");
+            sb.append("            string sql = \"SELECT \" + tRepo.selectAliasedColumns(d, \"t\") + \" FROM \" + d.quoteIdent(" + KestrelCodec.jsonString(targetTbl.dbName) + ") + \" t WHERE t.\" + d.quoteIdent(" + KestrelCodec.jsonString(fkCol.columnName) + ") + \" IN (\" + phs.join(\", \") + \")\";\n");
+            if (targetSd.hasValue()) {
+                sb.append("            if (!this.includeTrashed) {\n");
+                sb.append("                sql = sql + \" AND t.\" + d.quoteIdent(" + KestrelCodec.jsonString(targetSd.unwrap().columnName) + ") + \" IS NULL\";\n");
+                sb.append("            }\n");
+            }
+            sb.append("            Rows rows = this.eng.query(sql, binds);\n");
+            sb.append("            int r = 0;\n");
+            sb.append("            while (r < rows.length()) {\n");
+            sb.append("                " + tm + " child = " + tm + ".fromRow(rows.at(r), false);\n");
+            sb.append("                groups.addItem(\"\" + child." + fkCol.fieldName + ", child);\n");
+            sb.append("                r = r + 1;\n");
+            sb.append("            }\n");
+            sb.append("            offset = end;\n");
+            sb.append("        }\n");
+            sb.append("        return groups;\n");
+            sb.append("    }\n\n");
+            return;
+        }
+
+        if (rel.kind == "belongsTo") {
+            KestrelColumn localFk = ownerTbl.findColumnByField(rel.foreignKey).unwrap();
+            if (localFk.isNullable()) {
+                string hasFk = "item.has" + KestrelCodec.toPascalCase(localFk.fieldName);
+                sb.append("    public func " + relName + "Of(" + om + " item): Maybe<" + tm + "> {\n");
+                sb.append("        if (!" + hasFk + ") {\n");
+                sb.append("            return new Maybe<" + tm + ">();\n");
+                sb.append("        }\n");
+                sb.append("        return new " + tm + "Repo(this.eng, false, this.includeTrashed).find(item." + localFk.fieldName + ");\n");
+                sb.append("    }\n\n");
+            } else {
+                sb.append("    public func " + relName + "Of(" + om + " item): " + tm + " {\n");
+                sb.append("        return new " + tm + "Repo(this.eng, false, this.includeTrashed).get(item." + localFk.fieldName + ");\n");
+                sb.append("    }\n\n");
+            }
+            return;
+        }
+
+        if (rel.kind == "manyToMany") {
+            KestrelColumn[] tPks = targetTbl.primaryKeyColumns();
+            if (tPks.length() != 1) {
+                return;
+            }
+            KestrelColumn targetPk = tPks[0];
+            string groupClass = relGroupClassNames.get(ownerTbl.name + "." + rel.fieldName);
+            string singularPascal = KestrelCodec.toPascalCase(KestrelCodec.singularize(relName));
+
+            // 1. rolesOf(User item): Role[]
+            sb.append("    public func " + relName + "Of(" + om + " item): " + tm + "[] {\n");
+            sb.append("        Dialect d = this.eng.dialect();\n");
+            sb.append("        " + tm + "Repo tRepo = new " + tm + "Repo(this.eng, false, this.includeTrashed);\n");
+            sb.append("        string sql = \"SELECT \" + tRepo.selectAliasedColumns(d, \"t\") + \" FROM \" + d.quoteIdent(" + KestrelCodec.jsonString(targetTbl.dbName) + ") + \" t INNER JOIN \" + d.quoteIdent(" + KestrelCodec.jsonString(rel.throughTable) + ") + \" j ON j.\" + d.quoteIdent(" + KestrelCodec.jsonString(rel.throughTargetCol) + ") + \" = t.\" + d.quoteIdent(" + KestrelCodec.jsonString(targetPk.columnName) + ") + \" WHERE j.\" + d.quoteIdent(" + KestrelCodec.jsonString(rel.throughSelfCol) + ") + \" = ?\";\n");
+            if (targetSd.hasValue()) {
+                sb.append("        if (!this.includeTrashed) {\n");
+                sb.append("            sql = sql + \" AND t.\" + d.quoteIdent(" + KestrelCodec.jsonString(targetSd.unwrap().columnName) + ") + \" IS NULL\";\n");
+                sb.append("        }\n");
+            }
+            sb.append("        Rows rows = this.eng.query(sql, [" + KestrelCodegen.paramExpr(ownerPk.kind, ownerPk.syntraType(), "item." + ownerPk.fieldName) + "]);\n");
+            sb.append("        " + tm + "[] out = [];\n");
+            sb.append("        int i = 0;\n");
+            sb.append("        while (i < rows.length()) {\n");
+            sb.append("            out.push(" + tm + ".fromRow(rows.at(i), false));\n");
+            sb.append("            i = i + 1;\n");
+            sb.append("        }\n");
+            sb.append("        return out;\n");
+            sb.append("    }\n\n");
+
+            // 2. attachRole(selfId, targetId)
+            sb.append("    public func attach" + singularPascal + "(" + ownerPk.syntraType() + " selfId, " + targetPk.syntraType() + " targetId): void {\n");
+            sb.append("        Dialect d = this.eng.dialect();\n");
+            sb.append("        string prefix = \"INSERT INTO \";\n");
+            sb.append("        string suffix = \"\";\n");
+            sb.append("        if (this.eng.dialectName() == \"sqlite\") {\n");
+            sb.append("            prefix = \"INSERT OR IGNORE INTO \";\n");
+            sb.append("        } else if (this.eng.dialectName() == \"mysql\") {\n");
+            sb.append("            prefix = \"INSERT IGNORE INTO \";\n");
+            sb.append("        } else {\n");
+            sb.append("            suffix = \" ON CONFLICT DO NOTHING\";\n");
+            sb.append("        }\n");
+            sb.append("        string sql = prefix + d.quoteIdent(" + KestrelCodec.jsonString(rel.throughTable) + ") + \" (\" + d.quoteIdent(" + KestrelCodec.jsonString(rel.throughSelfCol) + ") + \", \" + d.quoteIdent(" + KestrelCodec.jsonString(rel.throughTargetCol) + ") + \") VALUES (?, ?)\" + suffix;\n");
+            sb.append("        this.eng.execute(sql, [" + KestrelCodegen.paramExpr(ownerPk.kind, ownerPk.syntraType(), "selfId") + ", " + KestrelCodegen.paramExpr(targetPk.kind, targetPk.syntraType(), "targetId") + "]);\n");
+            sb.append("    }\n\n");
+
+            // 3. detachRole(selfId, targetId)
+            sb.append("    public func detach" + singularPascal + "(" + ownerPk.syntraType() + " selfId, " + targetPk.syntraType() + " targetId): void {\n");
+            sb.append("        Dialect d = this.eng.dialect();\n");
+            sb.append("        string sql = \"DELETE FROM \" + d.quoteIdent(" + KestrelCodec.jsonString(rel.throughTable) + ") + \" WHERE \" + d.quoteIdent(" + KestrelCodec.jsonString(rel.throughSelfCol) + ") + \" = ? AND \" + d.quoteIdent(" + KestrelCodec.jsonString(rel.throughTargetCol) + ") + \" = ?\";\n");
+            sb.append("        this.eng.execute(sql, [" + KestrelCodegen.paramExpr(ownerPk.kind, ownerPk.syntraType(), "selfId") + ", " + KestrelCodegen.paramExpr(targetPk.kind, targetPk.syntraType(), "targetId") + "]);\n");
+            sb.append("    }\n\n");
+
+            // 4. N+1-free chunked batch loader: `loadRoles(User[] items): RoleGroups`
+            sb.append("    public func load" + relPascal + "(" + om + "[] items): " + groupClass + " {\n");
+            sb.append("        " + groupClass + " groups = new " + groupClass + "();\n");
+            sb.append("        if (items.length() == 0) {\n");
+            sb.append("            return groups;\n");
+            sb.append("        }\n");
+            sb.append("        Dialect d = this.eng.dialect();\n");
+            sb.append("        " + tm + "Repo tRepo = new " + tm + "Repo(this.eng, false, this.includeTrashed);\n");
+            sb.append("        int offset = 0;\n");
+            sb.append("        while (offset < items.length()) {\n");
+            sb.append("            int end = offset + 500;\n");
+            sb.append("            if (end > items.length()) {\n");
+            sb.append("                end = items.length();\n");
+            sb.append("            }\n");
+            sb.append("            string[] phs = [];\n");
+            sb.append("            Param[] binds = [];\n");
+            sb.append("            int k = offset;\n");
+            sb.append("            while (k < end) {\n");
+            sb.append("                phs.push(\"?\");\n");
+            sb.append("                binds.push(" + KestrelCodegen.paramExpr(ownerPk.kind, ownerPk.syntraType(), "items[k]." + ownerPk.fieldName) + ");\n");
+            sb.append("                k = k + 1;\n");
+            sb.append("            }\n");
+            sb.append("            string sql = \"SELECT j.\" + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(rel.throughSelfCol) + ") + \" AS __kestrel_owner_id, \" + tRepo.selectAliasedColumns(d, \"t\") + \" FROM \" + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(targetTbl.dbName) + ") + \" t INNER JOIN \" + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(rel.throughTable) + ") + \" j ON j.\" + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(rel.throughTargetCol) + ") + \" = t.\" + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(targetPk.columnName) + ") + \" WHERE j.\" + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(rel.throughSelfCol) + ") + \" IN (\" + phs.join(\", \") + \")\";\n");
+            if (targetSd.hasValue()) {
+                sb.append("            if (!this.includeTrashed) {\n");
+                sb.append("                sql = sql + \" AND t.\" + d.quoteIdent(" + KestrelCodec.syntraStringLiteral(targetSd.unwrap().columnName) + ") + \" IS NULL\";\n");
+                sb.append("            }\n");
+            }
+            sb.append("            Rows rows = this.eng.query(sql, binds);\n");
+            sb.append("            int r = 0;\n");
+            sb.append("            while (r < rows.length()) {\n");
+            sb.append("                Row rr = rows.at(r);\n");
+            sb.append("                groups.addItem(rr.getString(\"__kestrel_owner_id\"), " + tm + ".fromRow(rr, false));\n");
+            sb.append("                r = r + 1;\n");
+            sb.append("            }\n");
+            sb.append("            offset = end;\n");
+            sb.append("        }\n");
+            sb.append("        return groups;\n");
+            sb.append("    }\n\n");
+        }
+    }
+
+    private static func emitSqlRowClass(StringBuilder sb, SqlQueryDef q): void {
+        sb.append("public class " + q.rowClassName + " {\n");
+        int i = 0;
+        while (i < q.returns.length()) {
+            SqlReturnCol rc = q.returns[i];
+            sb.append("    public " + rc.syntraType + " " + rc.fieldName + ";\n");
+            if (rc.nullable) {
+                sb.append("    public bool has" + KestrelCodec.toPascalCase(rc.fieldName) + ";\n");
+            }
+            i = i + 1;
+        }
+        sb.append("\n    new() {\n");
+        i = 0;
+        while (i < q.returns.length()) {
+            SqlReturnCol rc = q.returns[i];
+            sb.append("        this." + rc.fieldName + " = " + KestrelCodegen.defaultValExpr(rc.syntraType) + ";\n");
+            if (rc.nullable) {
+                sb.append("        this.has" + KestrelCodec.toPascalCase(rc.fieldName) + " = false;\n");
+            }
+            i = i + 1;
+        }
+        sb.append("    }\n\n");
+
+        sb.append("    public static func fromRow(Row row): " + q.rowClassName + " {\n");
+        sb.append("        " + q.rowClassName + " out = new " + q.rowClassName + "();\n");
+        i = 0;
+        while (i < q.returns.length()) {
+            SqlReturnCol rc = q.returns[i];
+            string qCol = KestrelCodec.jsonString(rc.sqlName);
+            string rd = KestrelCodegen.rowReadExpr(rc.syntraType, rc.sqlName);
+            if (rc.nullable) {
+                sb.append("        if (row.hasCol(" + qCol + ") && !row.isNull(" + qCol + ")) {\n");
+                sb.append("            out.has" + KestrelCodec.toPascalCase(rc.fieldName) + " = true;\n");
+                sb.append("            out." + rc.fieldName + " = " + rd + ";\n");
+                sb.append("        }\n");
+            } else {
+                sb.append("        if (row.hasCol(" + qCol + ")) {\n");
+                sb.append("            out." + rc.fieldName + " = " + rd + ";\n");
+                sb.append("        }\n");
+            }
+            i = i + 1;
+        }
+        sb.append("        return out;\n    }\n\n");
+
+        sb.append("    public func toJson(): string {\n");
+        sb.append("        StringBuilder sb = new StringBuilder();\n");
+        sb.append("        sb.append(\"{\");\n");
+        i = 0;
+        while (i < q.returns.length()) {
+            SqlReturnCol rc = q.returns[i];
+            if (i > 0) {
+                sb.append("        sb.append(\",\");\n");
+            }
+            sb.append("        sb.append(" + KestrelCodec.syntraStringLiteral(KestrelCodec.jsonString(rc.fieldName) + ":") + ");\n");
+            KestrelCodegen.appendJsonField(
+                sb,
+                rc.fieldName,
+                rc.syntraType,
+                "this." + rc.fieldName,
+                rc.nullable,
+                "this.has" + KestrelCodec.toPascalCase(rc.fieldName)
+            );
+            i = i + 1;
+        }
+        sb.append("        sb.append(\"}\");\n");
+        sb.append("        return sb.toString();\n    }\n}\n\n");
+    }
+
+    private static func emitKestrelClientClass(StringBuilder sb, KestrelSchema schema, SqlQueryDef[] queries): void {
+        sb.append("/// Unified generated Kestrel database client (Direct fluent connection + CRUD Repos + Typed SQL Queries).\n");
+        sb.append("public class Kestrel {\n");
+        sb.append("    private KestrelEngine eng;\n");
+
+        // Typed repository fields (one per non-synthetic table)
+        int ti = 0;
+        while (ti < schema.tables.length()) {
+            KestrelTable tbl = schema.tables[ti];
+            if (!tbl.isSyntheticJoinTable) {
+                sb.append("    public " + tbl.modelName + "Repo " + KestrelCodec.toCamelCase(tbl.name) + ";\n");
+            }
+            ti = ti + 1;
+        }
+
+        sb.append("\n    new(KestrelEngine eng) {\n");
+        sb.append("        this.eng = eng;\n");
+        ti = 0;
+        while (ti < schema.tables.length()) {
+            KestrelTable tbl = schema.tables[ti];
+            if (!tbl.isSyntheticJoinTable) {
+                sb.append("        this." + KestrelCodec.toCamelCase(tbl.name) + " = new " + tbl.modelName + "Repo(eng, false, false);\n");
+            }
+            ti = ti + 1;
+        }
+        sb.append("    }\n\n");
+
+        // Direct fluent static builders — zero KestrelConfig wrapper, zero manual instantiation!
+        sb.append("    public static func postgres(): Kestrel {\n");
+        sb.append("        return new Kestrel(KestrelEngine.fromConfig(KestrelConfig.postgres()));\n");
+        sb.append("    }\n\n");
+
+        sb.append("    public static func mysql(): Kestrel {\n");
+        sb.append("        return new Kestrel(KestrelEngine.fromConfig(KestrelConfig.mysql()));\n");
+        sb.append("    }\n\n");
+
+        sb.append("    public static func sqlite(string filePath): Kestrel {\n");
+        sb.append("        return new Kestrel(KestrelEngine.fromConfig(KestrelConfig.sqlite(filePath)));\n");
+        sb.append("    }\n\n");
+
+        sb.append("    public static func memory(): Kestrel {\n");
+        sb.append("        return new Kestrel(KestrelEngine.memory());\n");
+        sb.append("    }\n\n");
+
+        sb.append("    public static func connect(string url): Kestrel {\n");
+        sb.append("        return new Kestrel(KestrelEngine.connect(url));\n");
+        sb.append("    }\n\n");
+
+        // Direct chainable connection setters returning `Kestrel`
+        sb.append("    public func host(string h): Kestrel { this.eng.config.host(h); return this; }\n");
+        sb.append("    public func port(int p): Kestrel { this.eng.config.port(p); return this; }\n");
+        sb.append("    public func user(string u): Kestrel { this.eng.config.user(u); return this; }\n");
+        sb.append("    public func password(string pw): Kestrel { this.eng.config.password(pw); return this; }\n");
+        sb.append("    public func database(string dbName): Kestrel { this.eng.config.database(dbName); return this; }\n");
+        sb.append("    public func tls(bool enabled): Kestrel { this.eng.config.tls(enabled); return this; }\n");
+        sb.append("    public func caCert(string pemPath): Kestrel { this.eng.config.caCert(pemPath); return this; }\n");
+        sb.append("    public func poolSize(int n): Kestrel { this.eng.config.poolSize(n); return this; }\n");
+        sb.append("    public func connectTimeoutMs(int ms): Kestrel { this.eng.config.connectTimeoutMs(ms); return this; }\n");
+        sb.append("    public func queryTimeoutMs(int ms): Kestrel { this.eng.config.queryTimeoutMs(ms); return this; }\n");
+        sb.append("    public func wal(bool enabled): Kestrel { this.eng.config.wal(enabled); return this; }\n");
+        sb.append("    public func foreignKeys(bool enabled): Kestrel { this.eng.config.foreignKeys(enabled); return this; }\n");
+        sb.append("    public func busyTimeoutMs(int ms): Kestrel { this.eng.config.busyTimeoutMs(ms); return this; }\n\n");
+
+        // Core runtime methods
+        sb.append("    public func engine(): KestrelEngine { return this.eng; }\n");
+        sb.append("    public func toSafeString(): string { return this.eng.config.toSafeString(); }\n");
+        sb.append("    public func ping(): bool { return this.eng.ping(); }\n");
+        sb.append("    public func close(): void { this.eng.close(); }\n");
+        sb.append("    public func onQuery((QueryEvent) => void hook): void { this.eng.onQuery(hook); }\n");
+        sb.append("    public func raw(string sql, Param[] params): Rows { return this.eng.raw(sql, params); }\n");
+        sb.append("    public func execRaw(string sql, Param[] params): int { return this.eng.execRaw(sql, params); }\n\n");
+
+        sb.append("    public func transaction((Kestrel) => void work): void {\n");
+        sb.append("        this.eng.transaction((KestrelEngine txEng) => {\n");
+        sb.append("            work(new Kestrel(txEng));\n");
+        sb.append("        });\n");
+        sb.append("    }\n\n");
+
+        sb.append("    public func transactionWith(string isolation, (Kestrel) => void work): void {\n");
+        sb.append("        this.eng.transactionWith(isolation, (KestrelEngine txEng) => {\n");
+        sb.append("            work(new Kestrel(txEng));\n");
+        sb.append("        });\n");
+        sb.append("    }\n");
+
+        // ── 1-Line Strongly-Typed Methods for EVERY query in `db/queries.sql` ──
+        int qi = 0;
+        while (qi < queries.length()) {
+            KestrelCodegen.emitSqlQueryMethod(sb, queries[qi]);
+            qi = qi + 1;
+        }
+
+        sb.append("}\n");
+    }
+
+    private static func emitSqlQueryMethod(StringBuilder sb, SqlQueryDef q): void {
+        // Signature parameter list
+        string[] sigParams = [];
+        int pi = 0;
+        while (pi < q.params.length()) {
+            SqlQueryParam qp = q.params[pi];
+            sigParams.push(qp.syntraType() + " " + qp.camelName);
+            pi = pi + 1;
+        }
+
+        string retType = "void";
+        if (q.cardinality == "one") {
+            retType = q.rowClassName;
+        } else if (q.cardinality == "one?") {
+            retType = "Maybe<" + q.rowClassName + ">";
+        } else if (q.cardinality == "many") {
+            retType = q.rowClassName + "[]";
+        } else if (q.cardinality == "execrows") {
+            retType = "int";
+        }
+
+        sb.append("\n    public func " + q.methodName + "(" + sigParams.join(", ") + "): " + retType + " {\n");
+        sb.append("        Map<string, Param> __k_scalars = new Map<string, Param>();\n");
+        sb.append("        Map<string, Param[]> __k_arrays = new Map<string, Param[]>();\n");
+        pi = 0;
+        while (pi < q.params.length()) {
+            SqlQueryParam qp = q.params[pi];
+            string qKey = KestrelCodec.syntraStringLiteral(qp.name);
+            if (qp.isArray) {
+                if (qp.elemType == "int") {
+                    sb.append("        __k_arrays.set(" + qKey + ", SqlRewriter.intParams(" + qp.camelName + "));\n");
+                } else if (qp.elemType == "float") {
+                    sb.append("        __k_arrays.set(" + qKey + ", SqlRewriter.floatParams(" + qp.camelName + "));\n");
+                } else if (qp.elemType == "bool") {
+                    sb.append("        __k_arrays.set(" + qKey + ", SqlRewriter.boolParams(" + qp.camelName + "));\n");
+                } else {
+                    sb.append("        __k_arrays.set(" + qKey + ", SqlRewriter.stringParams(" + qp.camelName + "));\n");
+                }
+            } else {
+                string sType = qp.syntraType();
+                string pCall = KestrelCodegen.paramExpr("text", sType, qp.camelName);
+                if (sType == "string") {
+                    pCall = "Param.ofAutoText(" + qp.camelName + ")";
+                }
+                sb.append("        __k_scalars.set(" + qKey + ", " + pCall + ");\n");
+            }
+            pi = pi + 1;
+        }
+
+        sb.append("        RewrittenSql __k_rw = SqlRewriter.bindNamed(" + KestrelCodec.syntraStringLiteral(q.rawSql) + ", this.eng.dialectName(), __k_scalars, __k_arrays);\n");
+
+        if (q.cardinality == "exec") {
+            sb.append("        this.eng.execute(__k_rw.sql, __k_rw.params);\n");
+        } else if (q.cardinality == "execrows") {
+            sb.append("        return this.eng.execute(__k_rw.sql, __k_rw.params).affectedRows;\n");
+        } else if (q.cardinality == "one") {
+            sb.append("        Rows __k_rows = this.eng.query(__k_rw.sql, __k_rw.params);\n");
+            sb.append("        if (__k_rows.length() == 0) {\n");
+            sb.append("            throw new DatabaseError(\"[KESTREL_NOT_FOUND] Query '" + q.name + "' returned 0 rows\");\n");
+            sb.append("        }\n");
+            sb.append("        return " + q.rowClassName + ".fromRow(__k_rows.at(0));\n");
+        } else if (q.cardinality == "one?") {
+            sb.append("        Rows __k_rows = this.eng.query(__k_rw.sql, __k_rw.params);\n");
+            sb.append("        Maybe<" + q.rowClassName + "> __k_res = new Maybe<" + q.rowClassName + ">();\n");
+            sb.append("        if (__k_rows.length() > 0) {\n");
+            sb.append("            __k_res.set(" + q.rowClassName + ".fromRow(__k_rows.at(0)));\n");
+            sb.append("        }\n");
+            sb.append("        return __k_res;\n");
+        } else {
+            sb.append("        Rows __k_rows = this.eng.query(__k_rw.sql, __k_rw.params);\n");
+            sb.append("        " + q.rowClassName + "[] __k_out = [];\n");
+            sb.append("        int __k_i = 0;\n");
+            sb.append("        while (__k_i < __k_rows.length()) {\n");
+            sb.append("            __k_out.push(" + q.rowClassName + ".fromRow(__k_rows.at(__k_i)));\n");
+            sb.append("            __k_i = __k_i + 1;\n");
+            sb.append("        }\n");
+            sb.append("        return __k_out;\n");
+        }
+        sb.append("    }\n");
+    }
+}
