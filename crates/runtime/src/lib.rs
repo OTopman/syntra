@@ -244,7 +244,9 @@ mod tests {
 
     #[test]
     fn test_file_io_runtime_and_oop() {
-        let path = "/tmp/syntra_unit_test.txt";
+        let tmp_path =
+            std::env::temp_dir().join(format!("syntra_unit_test_{}.txt", std::process::id()));
+        let path = tmp_path.to_string_lossy().replace('\\', "/");
         let src = format!(
             r#"
         func main(): int {{

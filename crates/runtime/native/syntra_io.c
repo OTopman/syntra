@@ -772,7 +772,13 @@ static void CALLBACK syntra_win_listener_wait_cb(PVOID param, BOOLEAN timed_out)
     if (!entry || !entry->poller) return;
     WSANETWORKEVENTS net_ev;
     memset(&net_ev, 0, sizeof(net_ev));
-    (void)WSAEnumNetworkEvents(entry->sock, entry->accept_event, &net_ev);
+    if (WSAEnumNetworkEvents(entry->sock, entry->accept_event, &net_ev) != 0) {
+        (void)WSAResetEvent(entry->accept_event);
+        return;
+    }
+    if ((net_ev.lNetworkEvents & (FD_ACCEPT | FD_CLOSE)) == 0) {
+        return;
+    }
     if (!entry->removed && entry->poller->iocp) {
         (void)PostQueuedCompletionStatus(
             entry->poller->iocp,
@@ -787,6 +793,8 @@ static void syntra_win_arm_read_locked(syntra_io_poller_t* p, syntra_win_entry_t
     if (!p || !e || e->removed || e->is_listener || e->read_armed) return;
     if (!(e->interest & SYNTRA_IO_READ)) return;
     if (!e->iocp_bound) {
+        /* Detach any WSAEventSelect binding inherited from a listening socket on accept(). */
+        (void)WSAEventSelect(e->sock, NULL, 0);
         HANDLE bound = CreateIoCompletionPort((HANDLE)e->sock, p->iocp, (ULONG_PTR)e, 0);
         if (!bound) {
             e->pending_ops++;
@@ -1129,9 +1137,11 @@ int syntra_io_poller_poll(
     }
 
     int out_count = 0;
+    size_t poll_watch_count = 0;
     size_t write_watch_count = 0;
     WSAPOLLFD* wpoll = NULL;
     int64_t* wtokens = NULL;
+    int* w_is_listener = NULL;
 
     EnterCriticalSection(&p->lock);
     if (p->closed || !p->iocp) {
@@ -1140,52 +1150,73 @@ int syntra_io_poller_poll(
         return -1;
     }
     HANDLE iocp = p->iocp;
-    /* Re-arm level-triggered read readiness probes & collect backpressure write watchers. */
+    /* Re-arm level-triggered read readiness probes & collect listener/write watchers. */
     for (size_t i = 0; i < p->count; i++) {
         syntra_win_entry_t* e = p->entries[i];
         if (!e->is_listener && (e->interest & SYNTRA_IO_READ) && !e->read_armed) {
             syntra_win_arm_read_locked(p, e);
         }
-        if (!e->is_listener && (e->interest & SYNTRA_IO_WRITE)) {
+        if (e->is_listener && (e->interest & SYNTRA_IO_READ)) {
+            poll_watch_count++;
+        } else if (!e->is_listener && (e->interest & SYNTRA_IO_WRITE)) {
+            poll_watch_count++;
             write_watch_count++;
         }
     }
-    if (write_watch_count > 0) {
-        wpoll = (WSAPOLLFD*)malloc(write_watch_count * sizeof(WSAPOLLFD));
-        wtokens = (int64_t*)malloc(write_watch_count * sizeof(int64_t));
-        if (wpoll && wtokens) {
+    if (poll_watch_count > 0) {
+        wpoll = (WSAPOLLFD*)malloc(poll_watch_count * sizeof(WSAPOLLFD));
+        wtokens = (int64_t*)malloc(poll_watch_count * sizeof(int64_t));
+        w_is_listener = (int*)malloc(poll_watch_count * sizeof(int));
+        if (wpoll && wtokens && w_is_listener) {
             size_t wi = 0;
-            for (size_t i = 0; i < p->count && wi < write_watch_count; i++) {
+            for (size_t i = 0; i < p->count && wi < poll_watch_count; i++) {
                 syntra_win_entry_t* e = p->entries[i];
-                if (!e->is_listener && (e->interest & SYNTRA_IO_WRITE)) {
+                if (e->is_listener && (e->interest & SYNTRA_IO_READ)) {
+                    wpoll[wi].fd = e->sock;
+                    wpoll[wi].events = POLLRDNORM;
+                    wpoll[wi].revents = 0;
+                    wtokens[wi] = e->token;
+                    w_is_listener[wi] = 1;
+                    wi++;
+                } else if (!e->is_listener && (e->interest & SYNTRA_IO_WRITE)) {
                     wpoll[wi].fd = e->sock;
                     wpoll[wi].events = POLLOUT;
                     wpoll[wi].revents = 0;
                     wtokens[wi] = e->token;
+                    w_is_listener[wi] = 0;
                     wi++;
                 }
             }
-            write_watch_count = wi;
+            poll_watch_count = wi;
         } else {
             free(wpoll);
             free(wtokens);
+            free(w_is_listener);
             wpoll = NULL;
             wtokens = NULL;
+            w_is_listener = NULL;
+            poll_watch_count = 0;
             write_watch_count = 0;
         }
     }
     LeaveCriticalSection(&p->lock);
 
-    if (write_watch_count > 0) {
-        int wr = WSAPoll(wpoll, (ULONG)write_watch_count, 0);
+    if (poll_watch_count > 0) {
+        int wr = WSAPoll(wpoll, (ULONG)poll_watch_count, 0);
         if (wr > 0) {
-            for (size_t i = 0; i < write_watch_count && out_count < max_events; i++) {
+            for (size_t i = 0; i < poll_watch_count && out_count < max_events; i++) {
                 SHORT rev = wpoll[i].revents;
                 if (rev != 0) {
                     int64_t flags = 0;
-                    if (rev & POLLOUT) flags |= SYNTRA_IO_WRITE;
-                    if (rev & POLLHUP) flags |= SYNTRA_IO_CLOSED;
-                    if (rev & (POLLERR | POLLNVAL)) flags |= SYNTRA_IO_ERROR;
+                    if (w_is_listener[i]) {
+                        if (rev & POLLRDNORM) flags |= SYNTRA_IO_READ;
+                        if (rev & POLLHUP) flags |= SYNTRA_IO_CLOSED;
+                        if (rev & (POLLERR | POLLNVAL)) flags |= SYNTRA_IO_ERROR;
+                    } else {
+                        if (rev & POLLOUT) flags |= SYNTRA_IO_WRITE;
+                        if (rev & POLLHUP) flags |= SYNTRA_IO_CLOSED;
+                        if (rev & (POLLERR | POLLNVAL)) flags |= SYNTRA_IO_ERROR;
+                    }
                     if (flags != 0) {
                         out_tokens[out_count] = wtokens[i];
                         out_flags[out_count] = flags;
@@ -1196,6 +1227,7 @@ int syntra_io_poller_poll(
         }
         free(wpoll);
         free(wtokens);
+        free(w_is_listener);
     }
 
     int remaining_cap = max_events - out_count;
@@ -1278,9 +1310,18 @@ int syntra_io_poller_poll(
             out_count++;
         } else if (oe->lpOverlapped == &e->accept_ov) {
             if (!e->removed) {
-                out_tokens[out_count] = e->token;
-                out_flags[out_count] = SYNTRA_IO_READ;
-                out_count++;
+                int already_emitted = 0;
+                for (int j = 0; j < out_count; j++) {
+                    if (out_tokens[j] == e->token && (out_flags[j] & SYNTRA_IO_READ) != 0) {
+                        already_emitted = 1;
+                        break;
+                    }
+                }
+                if (!already_emitted) {
+                    out_tokens[out_count] = e->token;
+                    out_flags[out_count] = SYNTRA_IO_READ;
+                    out_count++;
+                }
             }
         }
     }

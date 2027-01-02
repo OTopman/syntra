@@ -835,7 +835,13 @@ func main(): void {{
         .current_dir(&dir)
         .output()
         .expect("run tls cl");
-    assert!(cl_run.status.success());
+    assert!(
+        cl_run.status.success(),
+        "TLS Cranelift run failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        cl_run.status,
+        String::from_utf8_lossy(&cl_run.stdout),
+        String::from_utf8_lossy(&cl_run.stderr)
+    );
     assert_eq!(
         filter_banner(&String::from_utf8_lossy(&cl_run.stdout)),
         expected
@@ -854,7 +860,13 @@ func main(): void {{
         .current_dir(&dir)
         .output()
         .expect("run tls llvm");
-    assert!(llvm_run.status.success());
+    assert!(
+        llvm_run.status.success(),
+        "TLS LLVM release run failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        llvm_run.status,
+        String::from_utf8_lossy(&llvm_run.stdout),
+        String::from_utf8_lossy(&llvm_run.stderr)
+    );
     assert_eq!(
         filter_banner(&String::from_utf8_lossy(&llvm_run.stdout)),
         expected

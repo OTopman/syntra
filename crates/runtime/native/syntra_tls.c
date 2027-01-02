@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
@@ -352,6 +353,20 @@ static void syntra_init_tls_syms_impl(void) {
 #endif
     }
     if (!lib) return;
+
+#if !defined(_WIN32) && defined(SIGPIPE)
+    /* OpenSSL SSL_write/SSL_shutdown uses write()/send() without MSG_NOSIGNAL on Linux.
+     * Ignore SIGPIPE once on TLS initialization so peer disconnects return EPIPE instead
+     * of terminating native binaries (matching Rust std::rt behavior in the interpreter). */
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_IGN;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        (void)sigaction(SIGPIPE, &sa, NULL);
+    }
+#endif
 
     g_tls_syms.libssl = lib;
     g_tls_syms.libcrypto = clib;
@@ -1055,7 +1070,9 @@ void syntra_tls_close(syntra_tls_conn_t* conn) {
     conn->ssl = NULL;
     conn->ctx = NULL;
     if (ssl) {
-        conn->ssl_shutdown(ssl);
+        if (conn->handshake_done) {
+            conn->ssl_shutdown(ssl);
+        }
         conn->ssl_free(ssl);
     }
     if (ctx && conn->ctx_free) {

@@ -5254,6 +5254,10 @@ impl Interpreter {
                                     span: *span,
                                 });
                             };
+                            // On Windows, TcpListener::try_clone() duplicates the socket handle
+                            // without preserving FIONBIO non-blocking mode. Re-enable non-blocking
+                            // on the cloned handle so TcpListener.close() reliably interrupts accept.
+                            let _ = listener.set_nonblocking(true);
                             loop {
                                 if lh.closed.load(Ordering::SeqCst) {
                                     return Err(RuntimeError::General {
